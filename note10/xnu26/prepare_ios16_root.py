@@ -187,6 +187,9 @@ OVERLAY = (
       'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c',
       'osfmk/arm64/start.s', 'osfmk/conf/files.arm64', 'pexpert/arm/pe_note10_bootstrap.c',
       'pexpert/arm/pe_note10_irq.c', 'pexpert/pexpert/arm64/EXYNOS9825.h')),
+    ('0079-exynos9825-n10-smp-sgi-selftest-steps.patch',
+     '74d10d9bcff35969bd69c6c8f73d02d5430cc0eb6be359ddfd55e6d7bfbe0adc',
+     ('osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/start.s', 'pexpert/arm/pe_note10_irq.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

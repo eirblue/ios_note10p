@@ -1,0 +1,282 @@
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index bd1e215..f4eb45c 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -25,6 +25,24 @@
+  *   n10_smp_final()             window end: N412F totals
+  *   n10_smp_badirq()            N412I for an interrupt source pe_note10_handle_irq disabled (cap 16)
+  *
++ * v413 (0079): v412 r1 stopped silently (IRQs masked, no capture, WATCHDOG RESET) right after "N412B" and
++ * "cpu_start() cpu: 0", i.e. inside the boot CPU's own late registration: processor_boot(master) -> cpu_start(0) ->
++ * cpu_machine_init -> n10_smp_cpu_machine_init, whose self-SGI is taken at once (thread context, interrupts on) and
++ * runs pe_note10_handle_irq -> n10_smp_ipi -> cpu_signal_handler before N412O. The exact faulting instruction is not
++ * recorded (panic() and the silent stop words leave no line). 0079 removes that whole v412-only CPU0 sequence and
++ * makes every remaining step visible:
++ *   - the boot CPU is not re-registered (no processor_boot(master), cpu_start(0), cpu_machine_init(0), ml_cpu_up,
++ *     self-SGI): CPU0 keeps running exactly as in v411; n10_smp_boot only sets its InitState | StartedState and clears
++ *     its SIGPdisabled (interrupts masked) so the secondaries can signal it;
++ *   - before that, pe_note10_sgi_selftest checks SGI delivery on CPU0 with interrupts masked (one SGI 0 to itself,
++ *     GICC_HPPIR polled, IAR / EOIR by hand, no handler); unless SGI 0 was pending and acknowledged, N413G and return:
++ *     nothing registered, no PSCI call, CPU0-only (v411 behaviour);
++ *   - a secondary keeps 0078's self-SGI in cpu_machine_init (taken once processor_cpu_reinit enables interrupts,
++ *     which first asserts SIGPdisabled is still set); its first IPI steps are logged (N413S / N413T);
++ *   - step lines: N413G self-test, N413B boot CPU signals on, N413R after each ml_processor_register, N413C before
++ *     each PSCI SMC, N413E when a secondary reached n10_smp_entry (start.s stores its MPIDR, MMU off, into
++ *     n10_smp_seen[Aff0]; CPU0 reads it each watchdog tick), N413M around the secondary's GIC init, N413S / N413T at
++ *     SGI take, completion and after cpu_signal_handler for the first N10_SMP_IPI_TRACE IPIs of each CPU.
+  * Fail-safe: nothing here waits for a secondary. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -48,6 +66,7 @@
+ #include <arm/machine_cpu.h>
+ #include <arm/machine_routines.h>
+ #include <arm/pmap.h>
++#include <machine/atomic.h>
+ #include <string.h>
+ 
+ #define N10_PSCI_CPU_ON         0xc4000003ull   /* SMC64; Linux DT /psci cpu_on, method smc */
+@@ -86,8 +105,15 @@ static struct {
+ 	uint32_t irq0, busy0, lsd0;     /* at the previous N412Q (CPU0) */
+ 	bool late_logged;
+ } n10_smp[MAX_CPUS];
+-static bool n10_smp_started;
+-static uint32_t n10_smp_ticks, n10_smp_bad, n10_smp_bad_lines;
++static bool n10_smp_started, n10_smp_ipi_ready;
++static uint32_t n10_smp_ticks, n10_smp_bad, n10_smp_bad_lines, n10_smp_ipi_early;
++/* v413: written by a secondary in n10_smp_entry with the MMU off (MPIDR at index Aff0); CPU0 only reads it. */
++uint64_t n10_smp_seen[8] __attribute__((aligned(64)));
++static uint32_t n10_smp_seen_logged;
++static uint32_t n10_smp_ipi_traced[MAX_CPUS];
++#define N10_SMP_IPI_TRACE       4u              /* v413: N413S / N413T for the first IPIs of each CPU */
++extern uint32_t pe_note10_sgi_selftest(unsigned int cpu, uint32_t *iar);
++void n10_smp_ipi_step(uint32_t iar, uint32_t stage);
+ 
+ static uint32_t
+ n10_smp_ms(uint64_t abs)
+@@ -135,6 +161,7 @@ n10_smp_register(const ml_topology_cpu_t *c)
+ 	if (kr != KERN_SUCCESS) {
+ 		n10_dsslog_trace("N412R cpu=%u kr=%d", c->cpu_id, kr);
+ 	}
++	n10_dsslog_trace("N413R cpu=%u kr=%d t=%u", c->cpu_id, kr, n10_smp_ms(mach_absolute_time()));
+ }
+ 
+ void
+@@ -143,9 +170,36 @@ n10_smp_boot(void)
+ 	const ml_topology_info_t *ti = ml_get_topology_info();
+ 	unsigned int boot = (unsigned int)ml_get_boot_cpu_number();
+ 
++	uint32_t iar = 0x3ff, hppir;
++	uint64_t mpidr;
++	cpu_data_t *cdp = getCpuDatap();
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++
++	hppir = pe_note10_sgi_selftest(boot, &iar);
++	ml_set_interrupts_enabled(intr);
++	n10_dsslog_trace("N413G sgi hppir=0x%x iar=0x%x ok=%d", hppir, iar,
++	    (int)((hppir & 0x3ffu) == 0 && (iar & 0x3ffu) == 0));
++	if ((hppir & 0x3ffu) != 0 || (iar & 0x3ffu) != 0) {
++		return;         /* v413: no SGI delivery on CPU0: stay CPU0-only (v411 behaviour) */
++	}
+ 	n10_smp_started = true;
+ 	n10_dsslog_trace("N412B cpus=%u boot=%u t=%u", ti->num_cpus, boot, n10_smp_ms(mach_absolute_time()));
+-	n10_smp_register(&ti->cpus[boot]);      /* first: its cpu_signal must work before others can signal it */
++	/*
++	 * v413: the boot CPU is not re-registered (v412 stopped inside processor_boot(master) -> cpu_start(0)). It only
++	 * becomes a valid cpu_signal target: InitState | StartedState, SIGPdisabled cleared, interrupts masked meanwhile.
++	 */
++	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
++	intr = ml_set_interrupts_enabled(FALSE);
++	os_atomic_or(&cdp->cpu_flags, InitState | StartedState, relaxed);
++	os_atomic_andnot(&cdp->cpu_signal, SIGPdisabled, acq_rel);
++	n10_smp_ipi_ready = true;
++	n10_smp[boot].mpidr = (uint32_t)mpidr;
++	n10_smp[boot].gic = 1;
++	n10_smp[boot].up_abs = mach_absolute_time();
++	n10_smp[boot].state = N10_SMP_UP;
++	ml_set_interrupts_enabled(intr);
++	n10_dsslog_trace("N413B cpu=%u signals on flags=0x%x sig=0x%x", boot, (uint32_t)os_atomic_load(&cdp->cpu_flags, relaxed),
++	    (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed));
+ 	for (unsigned int i = 0; i < ti->num_cpus && i < MAX_CPUS; i++) {
+ 		if (i != boot) {
+ 			n10_smp_register(&ti->cpus[i]);
+@@ -168,6 +222,8 @@ n10_smp_cpu_on(cpu_data_t *cdp)
+ 	/* read with the MMU off by n10_smp_entry / start_cpu; cpu_start already cleaned CpuDataEntries and the cpu data */
+ 	flush_dcache((vm_offset_t)&cpu_ttep, (unsigned)sizeof(cpu_ttep), FALSE);
+ 	flush_dcache((vm_offset_t)BootArgs, (unsigned)sizeof(*BootArgs), FALSE);
++	n10_dsslog_trace("N413C cpu=%u reg=0x%x entry=0x%llx ctx=0x%llx", cpu, ti->cpus[cpu].phys_id,
++	    (unsigned long long)entry, (unsigned long long)context);
+ 	n10_smp[cpu].on_abs = mach_absolute_time();
+ 	int64_t r = n10_smp_psci_on(ti->cpus[cpu].phys_id, entry, context);
+ 	n10_smp[cpu].psci = (int32_t)r;
+@@ -187,23 +243,23 @@ n10_smp_cpu_machine_init(unsigned int cpu, boolean_t boot)
+ 		return;
+ 	}
+ 	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+-	if (cpu != (unsigned int)ml_get_boot_cpu_number()) {
+-		gic = pe_note10_cpu_init(cpu);
++	if (cpu == (unsigned int)ml_get_boot_cpu_number()) {
++		n10_dsslog_trace("N413M cpu=%u step=boot-skip", cpu);      /* v413: never expected (CPU0 is not re-registered) */
++		return;
+ 	}
++	n10_dsslog_trace("N413M cpu=%u step=gic", cpu);
++	gic = pe_note10_cpu_init(cpu);
+ 	n10_smp[cpu].mpidr = (uint32_t)mpidr;
+ 	n10_smp[cpu].gic = (uint32_t)gic;
+ 	n10_smp[cpu].up_abs = mach_absolute_time();
+ 	n10_smp[cpu].state = N10_SMP_UP;
+-	/* as IOCPU::initCPU: a self-IPI, taken once interrupts are enabled, clears SIGPdisabled (cpu_signal_handler) */
++	/*
++	 * as IOCPU::initCPU (0078): a self-IPI, taken when processor_cpu_reinit enables interrupts; cpu_signal_handler then
++	 * clears SIGPdisabled. It must stay set until then: processor_cpu_reinit asserts assert_ml_cpu_signal_is_enabled(false).
++	 */
+ 	(void)pe_note10_send_ipi(cpu);
+ 	n10_dsslog_trace("N412O cpu=%u mpidr=0x%x gic=%d first=%d up_ms=%u", cpu, (uint32_t)mpidr, gic, (int)boot,
+ 	    n10_smp[cpu].on_abs ? n10_smp_ms(n10_smp[cpu].up_abs - n10_smp[cpu].on_abs) : 0u);
+-	if (ml_get_interrupts_enabled()) {
+-		/* boot CPU registered from n10_smp_boot (thread context), as PE_cpu_machine_init does it */
+-		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-		ml_cpu_up();
+-		ml_set_interrupts_enabled(intr);
+-	}
+ }
+ 
+ void
+@@ -220,7 +276,30 @@ n10_smp_ipi(void)
+ 	if (cpu < MAX_CPUS) {
+ 		n10_smp[cpu].ipi++;
+ 	}
++	if (!n10_smp_ipi_ready) {
++		n10_smp_ipi_early++;    /* v413: before n10_smp_boot made CPU0 a signal target */
++		return;
++	}
+ 	cpu_signal_handler();
++	n10_smp_ipi_step(0, 3);
++}
++
++/* v413: N413S (stage 1 taken, 2 completed) / N413T (stage 3 handled) for the first N10_SMP_IPI_TRACE IPIs per CPU. */
++void
++n10_smp_ipi_step(uint32_t iar, uint32_t stage)
++{
++	unsigned int cpu = (unsigned int)cpu_number();
++
++	if (cpu >= MAX_CPUS || n10_smp_ipi_traced[cpu] >= N10_SMP_IPI_TRACE) {
++		return;
++	}
++	if (stage == 3) {
++		n10_dsslog_trace("N413T cpu=%u n=%u sig=0x%x", cpu, n10_smp_ipi_traced[cpu],
++		    (uint32_t)os_atomic_load(&getCpuDatap()->cpu_signal, relaxed));
++		n10_smp_ipi_traced[cpu]++;
++	} else {
++		n10_dsslog_trace("N413S cpu=%u n=%u stage=%u iar=0x%x", cpu, n10_smp_ipi_traced[cpu], stage, iar);
++	}
+ }
+ 
+ void
+@@ -267,7 +346,21 @@ n10_smp_tick(bool quiet)
+ 	uint64_t now;
+ 	unsigned int count = ml_get_topology_info()->num_cpus;
+ 
+-	if (!n10_smp_started || quiet || ++n10_smp_ticks % N10_SMP_Q_EVERY != 0) {
++	if (!n10_smp_started) {
++		return;
++	}
++	if (!quiet && n10_smp_seen_logged != (1u << count) - 2u) {
++		/* v413: N413E once per secondary that reached n10_smp_entry (lines never dirty on CPU0: clean+invalidate reads memory) */
++		flush_dcache((vm_offset_t)n10_smp_seen, (unsigned)sizeof(n10_smp_seen), FALSE);
++		for (unsigned int cpu = 1; cpu < count && cpu < MAX_CPUS; cpu++) {
++			uint64_t seen = ((volatile uint64_t *)n10_smp_seen)[cpu];
++			if (seen != 0 && !(n10_smp_seen_logged & (1u << cpu))) {
++				n10_smp_seen_logged |= 1u << cpu;
++				n10_dsslog_trace("N413E cpu=%u mpidr=0x%llx state=%c", cpu, (unsigned long long)seen, n10_smp_state(cpu));
++			}
++		}
++	}
++	if (quiet || ++n10_smp_ticks % N10_SMP_Q_EVERY != 0) {
+ 		return;
+ 	}
+ 	now = mach_absolute_time();
+@@ -307,6 +400,10 @@ n10_smp_final(void)
+ 	unsigned int count = ml_get_topology_info()->num_cpus;
+ 
+ 	n = snprintf(ub, sizeof(ub) - 2, "N412F run=%u bad=%u", sched_run_buckets[TH_BUCKET_RUN], n10_smp_bad);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " early=%u seen=0x%x", n10_smp_ipi_early, n10_smp_seen_logged);
++		n = m > 0 && n + m < (int)sizeof(ub) - 2 ? n + m : n;
++	}
+ 	if (n <= 0 || n >= (int)sizeof(ub) - 2) {
+ 		return;
+ 	}
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index ca3cece..15c8653 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -330,6 +330,15 @@ LEXT(n10_smp_entry)
+ 	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
+ 	msr		VBAR_EL1, x1
+ 	isb
++	mrs		x2, MPIDR_EL1					// v413: entry-reached word n10_smp_seen[Aff0] = MPIDR
++	and		x3, x2, #0xff
++	cmp		x3, #8
++	b.hs	1f
++	adrp	x1, EXT(n10_smp_seen)@page
++	add		x1, x1, EXT(n10_smp_seen)@pageoff
++	str		x2, [x1, x3, lsl #3]
++	dsb		sy
++1:
+ 	mov		x21, x0
+ 	adrp	x20, EXT(const_boot_args)@page
+ 	add		x20, x20, EXT(const_boot_args)@pageoff
+diff --git a/pexpert/arm/pe_note10_irq.c b/pexpert/arm/pe_note10_irq.c
+index 41955a7..b90f103 100644
+--- a/pexpert/arm/pe_note10_irq.c
++++ b/pexpert/arm/pe_note10_irq.c
+@@ -104,6 +104,38 @@ pe_note10_cpu_init(unsigned int cpu)
+     return (*note10_gicc(N10_GICC_CTLR)&1) && mask && !(mask&(mask-1));
+ }
+ 
++/*
++ * v413: SGI delivery check on the calling CPU, interrupts masked by the caller: one N10_IPI_SGI to itself, GICC_HPPIR
++ * polled (bounded) until it names N10_IPI_SGI, then acknowledged (IAR) and completed (EOIR) by hand so no handler
++ * runs. Returns the last HPPIR (0x3fe = not bound, 0x3ff = nothing pending); *iar = the acknowledged IAR (0x3ff =
++ * none). Whatever IAR returned below 1020 is completed (a level timer PPI simply pends again).
++ */
++#define N10_GICC_IAR            0x00cu   /* defined here, below bind: no __LINE__ above it moves */
++#define N10_GICC_EOIR           0x010u
++#define N10_GICC_HPPIR          0x018u
++extern void n10_smp_ipi_step(uint32_t iar, uint32_t stage);
++uint32_t pe_note10_sgi_selftest(unsigned int cpu, uint32_t *iar);
++uint32_t
++pe_note10_sgi_selftest(unsigned int cpu, uint32_t *iar)
++{
++    uint32_t hppir=0x3ff, ack=0x3ff;
++    if (!note10_irq_ready || cpu>=N10_SMP_MAX || !note10_gic_mask[cpu] || !iar) return 0x3fe;
++    __builtin_arm_dsb(14);
++    *note10_gicd(N10_GICD_SGIR)=((uint32_t)note10_gic_mask[cpu]<<16)|N10_IPI_SGI;
++    __builtin_arm_dsb(15);
++    for (uint32_t i=0;i<100000 && (hppir&0x3ff)!=N10_IPI_SGI;++i) hppir=*note10_gicc(N10_GICC_HPPIR);
++    if ((hppir&0x3ff)==N10_IPI_SGI) {
++        ack=*note10_gicc(N10_GICC_IAR);
++        if ((ack&0x3ff)<1020) {
++            __builtin_arm_dsb(15);
++            *note10_gicc(N10_GICC_EOIR)=ack;
++            __builtin_arm_dsb(15);
++        }
++    }
++    *iar=ack;
++    return hppir;
++}
++
+ /* v412: one N10_IPI_SGI to XNU cpu (also to itself); 0 when its GIC target bit is unknown. */
+ int
+ pe_note10_send_ipi(unsigned int cpu)
+@@ -125,8 +157,10 @@ pe_note10_handle_irq(void)
+     if (status!=N10_GIC_OK) panic("Note10 IRQ: acknowledge failed");
+     if (irq.intid<16) {
+         /* v412: SGI; complete first so a new IPI can pend while the signal bits are handled */
++        n10_smp_ipi_step(irq.iar,1);    /* v413: N413S taken */
+         if (n10_gic_complete(&note10_io,note10_irq_count,&irq)!=N10_GIC_OK)
+             panic("Note10 IRQ: completion failed");
++        n10_smp_ipi_step(irq.iar,2);    /* v413: N413S completed */
+         if (irq.intid==N10_IPI_SGI) n10_smp_ipi();
+         return;
+     }
