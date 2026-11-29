@@ -199,6 +199,9 @@ OVERLAY = (
     ('0082-exynos9825-n10-smp-low-entry-trampoline.patch',
      '53da72a95ef5de99f9487a3363c61d5470e9def001ca1a75c780cd4442cf59d1',
      ('osfmk/arm64/note10/n10_smp.c',)),
+    ('0083-exynos9825-n10-smp-bringup-ladder.patch',
+     '0646b6bdcf72915ca251b863c90f10d89394859026eae27e1c8acfb71112615e',
+     ('osfmk/arm/arm_init.c', 'osfmk/arm64/machine_routines.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/start.s')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

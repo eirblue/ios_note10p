@@ -1,0 +1,196 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index d492497..4e582be 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -696,6 +696,14 @@ arm_init(
+  *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/* v417: secondary bring-up ladder: stage byte per step of arm_init_cpu (n10_smp_mark, dss slot lines; 0083) */
++extern void n10_smp_mark(unsigned int cpu, unsigned int stage, char c);
++#define N10_MARK(s, c)  n10_smp_mark(cpu_data_ptr->cpu_number, (s), (c))
++#else
++#define N10_MARK(s, c)  do { } while (0)
++#endif
++
+ void
+ arm_init_cpu(
+ 	cpu_data_t      *cpu_data_ptr,
+@@ -725,6 +733,7 @@ arm_init_cpu(
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++	N10_MARK(6, 'M');
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs(false);
+@@ -760,9 +769,12 @@ arm_init_cpu(
+ 	flush_mmu_tlb();
+ #endif
+ 
++	N10_MARK(7, 'W');      /* wfe stream, user TTB, TLB flush done */
+ 	cpu_machine_idle_init(FALSE);
++	N10_MARK(8, 'D');
+ 
+ 	cpu_init();
++	N10_MARK(9, 'C');
+ 
+ #ifdef  APPLETYPHOON
+ 	if ((cpus_defeatures & (0xF << 4 * cpu_data_ptr->cpu_number)) != 0) {
+@@ -773,6 +785,7 @@ arm_init_cpu(
+ 	 * drivers use mach_absolute_time() to implement rate control
+ 	 */
+ 	cpu_timebase_init(FALSE);
++	N10_MARK(10, 'T');
+ 
+ #if KPERF
+ 	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
+@@ -792,13 +805,16 @@ arm_init_cpu(
+ 		commpage_update_timebase();
+ 	}
+ 	PE_init_cpu();
++	N10_MARK(11, 'P');
+ #if __arm64__
+ 	apt_msg_init_cpu();
+ #endif
+ 
+ 	fiq_context_init(TRUE);
++	N10_MARK(12, 'F');
+ 	cpu_data_ptr->rtcPop = EndOfAllTime;
+ 	timer_resync_deadlines();
++	N10_MARK(13, 'R');
+ 
+ 	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr);
+ 	bool should_kprintf = processor_should_kprintf(processor, true);
+@@ -840,6 +856,7 @@ arm_init_cpu(
+ 	}
+ #endif
+ 
++	N10_MARK(14, 'K');      /* load_context of the idle thread next */
+ 	secondary_cpu_main(NULL);
+ }
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index c14822d..b96dbd3 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1414,6 +1414,15 @@ ml_get_boot_cluster_type(void)
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/*
++	 * v417: the Exynos9825 DSU cores (Cortex-A55) report MPIDR.MT=1 with the core number in Aff1 (cpu1 = 0x81000100),
++	 * while the ADT / PSCI reg is the core index (1). Map an MT MPIDR to its Aff1 so secondaries resolve.
++	 */
++	if (phys_id & (1u << 24)) {
++		phys_id = (phys_id >> 8) & 0xffu;
++	}
++#endif
+ 	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index ecf5209..bf73794 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -63,6 +63,14 @@
+  * tail page 0xE20FC000 of the 1 MiB UFS DMA block 0xE2000000; UFS uses its first DMA_SIZE 0x48000 bytes): "ldr x0, ctx;
+  * ldr x1, entry; br x1" with the 64-bit cpu data PA and n10_smp_entry PA as literals (MMU off, PC-relative). N416J logs
+  * the trampoline (written and read back); if the page cannot be mapped or does not read back, no CPU_ON (CPU0-only).
++ * v417 (0083): v416 r1: trampoline ok (N416J ok=1, psci=0), slot "s=...A..": cpu1 reached arm_init_cpu (MMU on) but
++ * not its GIC init within 500 ms (state P for the whole window). Cause (dss capture): ml_get_cpu_number did not map
++ * cpu1's MPIDR 0x81000100 (MT=1, core in Aff1) to ADT reg 1 -> assert trap in ml_get_cpu_number_local (do_cacheid,
++ * cpu_init); fixed in machine_routines.c; start.s indexed slot / seen by Aff0 (= 0 for every core) and now uses Aff1
++ * when MT is set, so E / L / V land. A second slot line "N417W c=<cpu> s=.........."
++ * (n10_smp_slot2) carries stages 6..15: M machine_set_current_thread, W wfe / user TTB / TLB flush, D
++ * cpu_machine_idle_init, C cpu_init, T cpu_timebase_init, P PE_init_cpu, F fiq_context_init, R
++ * timer_resync_deadlines, K before secondary_cpu_main (load_context), J n10_smp_cpu_machine_init entry.
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -133,6 +141,7 @@ static uint32_t n10_smp_seen_logged;
+ static uint32_t n10_smp_ipi_traced[MAX_CPUS];
+ /* v415: per-Aff0 PA of the stage bytes of the core's dss slot line (read with the MMU off by n10_smp_entry) */
+ uint64_t n10_smp_slot[8] __attribute__((aligned(64)));
++static uint64_t n10_smp_slot2[8];      /* v417: PA of stage bytes 6..15 (MMU on only) */
+ #define N10_SMP_UP_MS           500u            /* v415: bounded wait per secondary */
+ /* v416: CPU_ON entry trampolines below 4 GiB: last 16 KiB page of the Linux-reserved UFS DMA block (unused tail) */
+ #define N10_SMP_TRAMP_PA        0xE20FC000ull
+@@ -245,6 +254,10 @@ n10_smp_boot(void)
+ 			uint64_t pa = n10_dss_reserve(line, n);
+ 			n10_smp_slot[aff0] = pa != 0 ? pa + (uint64_t)(n - 7) : 0;
+ 			flush_dcache((vm_offset_t)n10_smp_slot, (unsigned)sizeof(n10_smp_slot), FALSE);
++			/* v417: stages 6..15 */
++			n = snprintf(line, sizeof(line), "N347L N417W c=%u s=..........\n", i);
++			pa = n > 0 && n < (int)sizeof(line) ? n10_dss_reserve(line, n) : 0;
++			n10_smp_slot2[aff0] = pa != 0 ? pa + (uint64_t)(n - 11) : 0;
+ 		}
+ 		n10_smp_register(&ti->cpus[i]);
+ 		uint32_t waited = 0;
+@@ -266,12 +279,14 @@ n10_smp_mark(unsigned int cpu, unsigned int stage, char c)
+ {
+ 	const ml_topology_info_t *ti = ml_get_topology_info();
+ 
+-	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || stage > 5) {
++	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || stage > 15) {
+ 		return;
+ 	}
+ 	uint32_t aff0 = ti->cpus[cpu].phys_id & 0xffu;
+-	if (aff0 < 8 && n10_smp_slot[aff0] != 0) {
++	if (aff0 < 8 && stage <= 5 && n10_smp_slot[aff0] != 0) {
+ 		n10_dss_poke(n10_smp_slot[aff0] + stage, c);
++	} else if (aff0 < 8 && stage >= 6 && n10_smp_slot2[aff0] != 0) {
++		n10_dss_poke(n10_smp_slot2[aff0] + (stage - 6), c);     /* v417 */
+ 	}
+ }
+ 
+@@ -339,6 +354,7 @@ n10_smp_cpu_machine_init(unsigned int cpu, boolean_t boot)
+ 		n10_dsslog_trace("N413M cpu=%u step=boot-skip", cpu);      /* v413: never expected (CPU0 is not re-registered) */
+ 		return;
+ 	}
++	n10_smp_mark(cpu, 15, 'J');     /* v417 */
+ 	n10_dsslog_trace("N413M cpu=%u step=gic", cpu);
+ 	gic = pe_note10_cpu_init(cpu);
+ 	n10_smp_mark(cpu, 4, gic ? 'I' : 'i');  /* v415 */
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index f70afce..1ab5656 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -332,6 +332,9 @@ LEXT(n10_smp_entry)
+ 	mov		x5, xzr
+ 	mrs		x2, MPIDR_EL1
+ 	and		x3, x2, #0xff
++	tbz		x2, #24, 4f				// v417: MT=1 (DSU A55): core number in Aff1
++	ubfx	x3, x2, #8, #8
++4:
+ 	cmp		x3, #8
+ 	b.hs	1f
+ 	adrp	x1, EXT(n10_smp_seen)@page
+@@ -344,12 +347,16 @@ LEXT(n10_smp_entry)
+ 	mov		w6, #0x45					// 'E'
+ 	strb	w6, [x5]
+ 	dsb		sy
++	dc		civac, x5				// v417: to PoC
++	dsb		sy
+ 1:
+ 	msr		OSLAR_EL1, xzr
+ 	cbz		x5, 2f
+ 	mov		w6, #0x4c					// 'L'
+ 	strb	w6, [x5, #1]
+ 	dsb		sy
++	dc		civac, x5
++	dsb		sy
+ 2:
+ 	msr		DAIFSet, #(DAIFSC_ALL)
+ 	adrp	x1, EXT(LowExceptionVectorBase)@page
+@@ -360,6 +367,8 @@ LEXT(n10_smp_entry)
+ 	mov		w6, #0x56					// 'V'
+ 	strb	w6, [x5, #2]
+ 	dsb		sy
++	dc		civac, x5
++	dsb		sy
+ 3:
+ 	mov		x21, x0
+ 	adrp	x20, EXT(const_boot_args)@page
