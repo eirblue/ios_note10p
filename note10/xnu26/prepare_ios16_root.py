@@ -226,6 +226,9 @@ OVERLAY = (
     ('0091-exynos9825-n10-maxvnodes-mediaserverd-nullcall.patch',
      'aceeb02d57661aeb553cecac07a3126a676b285c865acceece2795793240b879',
      ('bsd/dev/unix_startup.c', 'osfmk/arm64/sleh.c')),
+    ('0092-exynos9825-n10-profiled-wait-trace.patch',
+     '47b71fa9bb6dcf9177d3943e5f1d9db25d75fa56d646aadcc429f6d0ea3560e1',
+     ('bsd/dev/arm/systemcalls.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

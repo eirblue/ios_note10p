@@ -1,0 +1,111 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 8823aba..bbc405d 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -300,6 +300,9 @@ n10_sb_who(proc_t p)
+ 	if (strncmp(p->p_comm, "mediaserverd", 13) == 0) {
+ 		return 6;                               /* v423: mediaserverd (N423L) */
+ 	}
++	if (strncmp(p->p_comm, "profiled", 9) == 0) {
++		return 7;                               /* v426: profiled (N426L) */
++	}
+ 	if (strncmp(p->p_comm, "launchd", 8) == 0 && proc_getpid(p) == 1) {
+ 		return 5;                               /* v420: launchd (pid 1; N420B / N420L) */
+ 	}
+@@ -323,13 +326,14 @@ n10_sb_who(proc_t p)
+  * Written with n10_dsslog_write on own caps (outside the shared trace budget, inside the dss area). Observation only:
+  * no argument, return value or state of any call is changed; copyin failures are ignored.
+  */
+-#define N10_SB_SLOTS            128             /* v408: 24 -> 64; backboardd threads from slot N10_SB_BBD_FIRST; v409: 80; v410: 96; v420: 112; v423: 128 */
++#define N10_SB_SLOTS            144             /* v408: 24 -> 64; backboardd threads from slot N10_SB_BBD_FIRST; v409: 80; v410: 96; v420: 112; v423: 128; v426: 144 */
+ #define N10_SB_BBD_FIRST        24
+ #define N10_SB_LSD_FIRST        64              /* v409: lsd threads in slots 64..79 */
+ #define N10_SB_CMD_FIRST        80              /* v410: containermanagerd threads in slots 80..95 */
+ #define N10_CMD_R_MAX           16u             /* v410: N410B cap */
+ #define N10_SB_LCH_FIRST        96              /* v420: launchd threads in slots 96..111 */
+ #define N10_SB_MSD_FIRST        112             /* v423: mediaserverd threads in slots 112..127 */
++#define N10_SB_PRF_FIRST        128             /* v426: profiled threads in slots 128..143 */
+ #define N10_LCH_R_MAX           24u             /* v420: N420B cap */
+ #define N10_SB_RT_MAX           32u             /* v420: N420R cap */
+ #define N10_SB_BT               22              /* v408: user frames per slot (backtrace_user); v409: 10 -> 22 (N409U) */
+@@ -695,7 +699,7 @@ n10_sb_slot(uint64_t tid, const void *th, int pid, int alloc)
+ 		    (alloc == 2 && i >= N10_SB_BBD_FIRST && i < N10_SB_LSD_FIRST) ||
+ 		    (alloc == 3 && i >= N10_SB_LSD_FIRST && i < N10_SB_CMD_FIRST) ||
+ 		    (alloc == 4 && i >= N10_SB_CMD_FIRST && i < N10_SB_LCH_FIRST) || (alloc == 5 && i >= N10_SB_LCH_FIRST && i < N10_SB_MSD_FIRST) ||
+-		    (alloc == 6 && i >= N10_SB_MSD_FIRST))) {
++		    (alloc == 6 && i >= N10_SB_MSD_FIRST && i < N10_SB_PRF_FIRST) || (alloc == 7 && i >= N10_SB_PRF_FIRST))) {
+ 			fr = i;
+ 		}
+ 	}
+@@ -1232,12 +1236,20 @@ n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char
+ static void
+ n10_churn_final(void)
+ {
++	static const char *const first[] = { "mediaserverd", "profiled", "SpringBoard", "backboardd" };  /* v426 */
+ 	char ub[240];
+ 	int n, lines = 0;
++	uint32_t seen = 0;
+ 
+-	for (int pass = 0; pass < 2; pass++) {          /* pass 0: mediaserverd only, so the line cap cannot drop it */
++	for (int pass = 0; pass < 2; pass++) {          /* pass 0: the names above, so the line cap cannot drop them */
+ 		for (int i = 0; i < N10_CHURN_SLOTS && n10_churn[i].comm[0] != '\0' && lines < N10_CHURN_LINES; i++) {
+-			int msd = strncmp(n10_churn[i].comm, "mediaserverd", 13) == 0;
++			int msd = 0;
++			for (int k = 0; k < 4; k++) {
++				if (strncmp(n10_churn[i].comm, first[k], 16) == 0) {
++					msd = 1;
++					seen |= pass == 0 ? 1u << k : 0u;
++				}
++			}
+ 			if ((pass == 0) != msd || (n10_churn[i].exits == 0 && n10_churn[i].execs < 2 && !msd)) {
+ 				continue;
+ 			}
+@@ -1252,6 +1264,14 @@ n10_churn_final(void)
+ 			}
+ 		}
+ 	}
++	for (int k = 0; k < 4; k++) {
++		if ((seen & (1u << k)) == 0) {
++			n = snprintf(ub, sizeof(ub) - 2, "N426A %s none\n", first[k]);  /* v426: never exec'd */
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
++	}
+ 	n = snprintf(ub, sizeof(ub) - 2, "N424V va=%u p=%d\n", n10_va_hits, n10_va_last);
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+@@ -1513,7 +1533,7 @@ void
+ n10_sb_final(void)
+ {
+ 	char line[200], ub[320];
+-	uint64_t mt[7] = { 0, 0, 0, 0, 0, 0, 0 };  /* v420: [5] launchd; v423: [6] mediaserverd */
++	uint64_t mt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };       /* v420: [5] launchd; v423: [6] mediaserverd; v426: [7] profiled */
+ 	uint32_t now = n10_sb_now_ms();
+ 	int n, m;
+ 
+@@ -1523,11 +1543,11 @@ n10_sb_final(void)
+ 	n10_churn_final();                              /* v424 N424C / N424V */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+-		if (n10_sb[i].tid != 0 && w >= 1 && w <= 6 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
++		if (n10_sb[i].tid != 0 && w >= 1 && w <= 7 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+ 			mt[w] = n10_sb[i].tid;
+ 		}
+ 	}
+-	for (int w = 1; w <= 6; w++)
++	for (int w = 1; w <= 7; w++)
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		uint64_t tid = n10_sb[i].tid;
+ 		if (tid == 0 || n10_sb[i].who != w) {
+@@ -1545,6 +1565,10 @@ n10_sb_final(void)
+ 			n = snprintf(line, sizeof(line) - 2, "N409L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
+ 			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+ 			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].calls);
++		} else if (w == 7) {                    /* v426 N426L profiled */
++			n = snprintf(line, sizeof(line) - 2, "N426L pid=%d t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d ty=%u n=%u",
++			    n10_sb[i].pid, tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem,
++			    n10_sb[i].id, n10_sb[i].ppid, n10_sb[i].pty, n10_sb[i].calls);
+ 		} else if (w == 6) {                    /* v423 N423L (pid: which incarnation) */
+ 			n = snprintf(line, sizeof(line) - 2, "N423L pid=%d t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d ty=%u n=%u",
+ 			    n10_sb[i].pid, tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem,
