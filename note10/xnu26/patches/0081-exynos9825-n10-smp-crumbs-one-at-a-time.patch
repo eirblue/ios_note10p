@@ -1,0 +1,226 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6690846..d492497 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -704,6 +704,12 @@ arm_init_cpu(
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	{
++		extern void n10_smp_mark(unsigned int cpu, unsigned int stage, char c);
++		n10_smp_mark(cpu_data_ptr->cpu_number, 3, 'A');     /* v415: secondary in C, MMU on */
++	}
++#endif
+ 
+ #ifdef __arm64__
+ 	configure_timer_apple_regs();
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index 4108b8c..06602b1 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -772,6 +772,45 @@ n10_dss_crumb(char kind, int num, int pid, uint64_t tid, uint32_t a, uint32_t b)
+ 	n10_dss_irq_restore(daif);
+ }
+ 
++/*
++ * v415: n10_dss_reserve appends one complete line (no pending console text) and returns the PA of its first byte (0
++ * when it could not be written); n10_dss_poke later overwrites one byte of such a line in place through the Device
++ * mapping. A secondary writes the same bytes with the MMU off through the PA (osfmk/arm64/start.s n10_smp_entry).
++ */
++uint64_t n10_dss_reserve(const char *s, int n);
++void n10_dss_poke(uint64_t pa, char c);
++
++uint64_t
++n10_dss_reserve(const char *s, int n)
++{
++	uint64_t pa = 0;
++
++	if (n10_dss_state != N10_DSS_ON || !s || n <= 0) {
++		return 0;
++	}
++	uint64_t daif = n10_dss_irq_off();
++	if (n10_dss_take(N10_DSS_SPIN)) {
++		uint64_t at = n10_dss_pos;
++		if (n10_dss_line_len == 0 && n10_dss_append(s, (uint32_t)n, N10_DSS_RESERVE)) {
++			pa = at;
++		}
++		n10_dss_give();
++	}
++	n10_dss_irq_restore(daif);
++	return pa;
++}
++
++void
++n10_dss_poke(uint64_t pa, char c)
++{
++	if (pa < n10_dss_lo || pa >= n10_dss_hi) {
++		return;
++	}
++	volatile uint8_t *dst = (volatile uint8_t *)(n10_dss_map + (vm_offset_t)(pa - n10_dss_map_pa));
++	*dst = (uint8_t)c;
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
+ /*
+  * v385: cave space for the binary chain. The chain used to place its caves
+  * (v315 cave, v324/v325/v334 stubs, run-order text tail incl. the pthread trap
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index f4eb45c..526e0a1 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -43,7 +43,18 @@
+  *     each PSCI SMC, N413E when a secondary reached n10_smp_entry (start.s stores its MPIDR, MMU off, into
+  *     n10_smp_seen[Aff0]; CPU0 reads it each watchdog tick), N413M around the secondary's GIC init, N413S / N413T at
+  *     SGI take, completion and after cpu_signal_handler for the first N10_SMP_IPI_TRACE IPIs of each CPU.
+- * Fail-safe: nothing here waits for a secondary. A core that never comes online stays PROCESSOR_START (never
++ * v415 (0081): v414 r1 started cpu1 and cpu2 (N413C, N412S psci=0, N413R kr=0), registered cpu3's PRNG skip, then
++ * the device reset with S-Boot "RESET CAUSE - TIMA_RKP_VMM_PANIC" (Samsung uH hypervisor at EL2) within ~2 s and no
++ * N413E: a started core did not reach (or did not record) n10_smp_entry. Now:
++ *   - each secondary gets a dss slot line "N415W c=<cpu> s=......" reserved by CPU0 (n10_dss_reserve; PA in
++ *     n10_smp_slot[Aff0], cleaned to PoC before CPU_ON); stages E (entry, before any system register write),
++ *     L (after OSLAR), V (after VBAR) are stored by the core with the MMU off, A (arm_init_cpu, MMU on), I (GIC init,
++ *     cpu_machine_init), U (first IPI handled = cpu_signal on): the ring survives the reset, so the last stage is
++ *     visible after any stop;
++ *   - one secondary at a time: n10_smp_boot registers (and so CPU_ONs) cpu i, then waits <= N10_SMP_UP_MS for its
++ *     cpu_machine_init (state U); if it does not come up, N415T and no further secondary is started (CPU0 and the
++ *     cores already up continue).
++ * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+  * exists and re-armed from its own callout, so it stays on CPU0's timer queue). Observation counters are per CPU and
+@@ -111,6 +122,14 @@ static uint32_t n10_smp_ticks, n10_smp_bad, n10_smp_bad_lines, n10_smp_ipi_early
+ uint64_t n10_smp_seen[8] __attribute__((aligned(64)));
+ static uint32_t n10_smp_seen_logged;
+ static uint32_t n10_smp_ipi_traced[MAX_CPUS];
++/* v415: per-Aff0 PA of the stage bytes of the core's dss slot line (read with the MMU off by n10_smp_entry) */
++uint64_t n10_smp_slot[8] __attribute__((aligned(64)));
++#define N10_SMP_UP_MS           500u            /* v415: bounded wait per secondary */
++extern uint64_t n10_dss_reserve(const char *s, int n);
++extern void n10_dss_poke(uint64_t pa, char c);
++void n10_smp_mark(unsigned int cpu, unsigned int stage, char c);
++static uint32_t n10_smp_marked_u;
++static char n10_smp_state(unsigned int cpu);
+ #define N10_SMP_IPI_TRACE       4u              /* v413: N413S / N413T for the first IPIs of each CPU */
+ extern uint32_t pe_note10_sgi_selftest(unsigned int cpu, uint32_t *iar);
+ void n10_smp_ipi_step(uint32_t iar, uint32_t stage);
+@@ -201,9 +220,44 @@ n10_smp_boot(void)
+ 	n10_dsslog_trace("N413B cpu=%u signals on flags=0x%x sig=0x%x", boot, (uint32_t)os_atomic_load(&cdp->cpu_flags, relaxed),
+ 	    (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed));
+ 	for (unsigned int i = 0; i < ti->num_cpus && i < MAX_CPUS; i++) {
+-		if (i != boot) {
+-			n10_smp_register(&ti->cpus[i]);
++		if (i == boot) {
++			continue;
+ 		}
++		/* v415: the core's breadcrumb slot (stages at line offset 19..24), PA visible to it with the MMU off */
++		char line[40];
++		int n = snprintf(line, sizeof(line), "N347L N415W c=%u s=......\n", i);
++		uint32_t aff0 = ti->cpus[i].phys_id & 0xffu;
++		if (n > 0 && n < (int)sizeof(line) && aff0 < 8) {
++			uint64_t pa = n10_dss_reserve(line, n);
++			n10_smp_slot[aff0] = pa != 0 ? pa + (uint64_t)(n - 7) : 0;
++			flush_dcache((vm_offset_t)n10_smp_slot, (unsigned)sizeof(n10_smp_slot), FALSE);
++		}
++		n10_smp_register(&ti->cpus[i]);
++		uint32_t waited = 0;
++		while (n10_smp[i].state != N10_SMP_UP && waited < N10_SMP_UP_MS) {
++			delay(1000);
++			waited++;
++		}
++		if (n10_smp[i].state != N10_SMP_UP) {
++			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c: no further secondary", i, waited, n10_smp_state(i));
++			break;
++		}
++		n10_dsslog_trace("N415U cpu=%u up after %u ms", i, waited);
++	}
++}
++
++/* v415: stage byte c at index stage (0..5) of cpu's slot line (MMU on: through the dss Device mapping). */
++void
++n10_smp_mark(unsigned int cpu, unsigned int stage, char c)
++{
++	const ml_topology_info_t *ti = ml_get_topology_info();
++
++	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || stage > 5) {
++		return;
++	}
++	uint32_t aff0 = ti->cpus[cpu].phys_id & 0xffu;
++	if (aff0 < 8 && n10_smp_slot[aff0] != 0) {
++		n10_dss_poke(n10_smp_slot[aff0] + stage, c);
+ 	}
+ }
+ 
+@@ -249,6 +303,7 @@ n10_smp_cpu_machine_init(unsigned int cpu, boolean_t boot)
+ 	}
+ 	n10_dsslog_trace("N413M cpu=%u step=gic", cpu);
+ 	gic = pe_note10_cpu_init(cpu);
++	n10_smp_mark(cpu, 4, gic ? 'I' : 'i');  /* v415 */
+ 	n10_smp[cpu].mpidr = (uint32_t)mpidr;
+ 	n10_smp[cpu].gic = (uint32_t)gic;
+ 	n10_smp[cpu].up_abs = mach_absolute_time();
+@@ -282,6 +337,9 @@ n10_smp_ipi(void)
+ 	}
+ 	cpu_signal_handler();
+ 	n10_smp_ipi_step(0, 3);
++	if (cpu < MAX_CPUS && !(__atomic_fetch_or(&n10_smp_marked_u, 1u << cpu, __ATOMIC_RELAXED) & (1u << cpu))) {
++		n10_smp_mark(cpu, 5, 'U');      /* v415: first IPI handled (SIGPdisabled cleared) */
++	}
+ }
+ 
+ /* v413: N413S (stage 1 taken, 2 completed) / N413T (stage 3 handled) for the first N10_SMP_IPI_TRACE IPIs per CPU. */
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 15c8653..f70afce 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -324,21 +324,43 @@ LEXT(start_cpu)
+ 	.align 2
+ 	.globl EXT(n10_smp_entry)
+ LEXT(n10_smp_entry)
+-	msr		OSLAR_EL1, xzr
+-	msr		DAIFSet, #(DAIFSC_ALL)
+-	adrp	x1, EXT(LowExceptionVectorBase)@page
+-	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
+-	msr		VBAR_EL1, x1
+-	isb
+-	mrs		x2, MPIDR_EL1					// v413: entry-reached word n10_smp_seen[Aff0] = MPIDR
++	/*
++	 * v415: first the breadcrumbs (no system register write before them): n10_smp_seen[Aff0] = MPIDR (v413) and
++	 * byte 'E' into this core's dss slot (x5 = n10_smp_slot[Aff0], a PA in the Device-mapped dss ring; 0 = none),
++	 * then 'L' after OSLAR, 'V' after VBAR. All stores go straight to RAM (MMU off). x0 is kept.
++	 */
++	mov		x5, xzr
++	mrs		x2, MPIDR_EL1
+ 	and		x3, x2, #0xff
+ 	cmp		x3, #8
+ 	b.hs	1f
+ 	adrp	x1, EXT(n10_smp_seen)@page
+ 	add		x1, x1, EXT(n10_smp_seen)@pageoff
+ 	str		x2, [x1, x3, lsl #3]
++	adrp	x4, EXT(n10_smp_slot)@page
++	add		x4, x4, EXT(n10_smp_slot)@pageoff
++	ldr		x5, [x4, x3, lsl #3]
++	cbz		x5, 1f
++	mov		w6, #0x45					// 'E'
++	strb	w6, [x5]
+ 	dsb		sy
+ 1:
++	msr		OSLAR_EL1, xzr
++	cbz		x5, 2f
++	mov		w6, #0x4c					// 'L'
++	strb	w6, [x5, #1]
++	dsb		sy
++2:
++	msr		DAIFSet, #(DAIFSC_ALL)
++	adrp	x1, EXT(LowExceptionVectorBase)@page
++	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
++	msr		VBAR_EL1, x1
++	isb
++	cbz		x5, 3f
++	mov		w6, #0x56					// 'V'
++	strb	w6, [x5, #2]
++	dsb		sy
++3:
+ 	mov		x21, x0
+ 	adrp	x20, EXT(const_boot_args)@page
+ 	add		x20, x20, EXT(const_boot_args)@pageoff

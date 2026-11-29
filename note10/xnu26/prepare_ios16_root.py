@@ -193,6 +193,9 @@ OVERLAY = (
     ('0080-exynos9825-n10-prng-secondary-early-drbg-lock.patch',
      'e4da999b22ba90648ddd5ae58563b72959b541b93b0c6ed3cbf3fb62ab2e385f',
      ('osfmk/prng/prng_random.c',)),
+    ('0081-exynos9825-n10-smp-crumbs-one-at-a-time.patch',
+     '155c4aba45612560989d25ea2af626c88d7dab7c7b751f7d95a45cc643f55405',
+     ('osfmk/arm/arm_init.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/start.s')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
