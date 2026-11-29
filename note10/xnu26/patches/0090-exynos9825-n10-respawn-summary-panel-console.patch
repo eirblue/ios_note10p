@@ -1,0 +1,394 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index f32b395..8823aba 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1157,6 +1157,106 @@ n10_sb_enter(int num, const uint64_t *a)
+ #define N10_VA_PATH             "/VirtualAudio.plugin/VirtualAudio"
+ static uint32_t n10_va_lines;
+ static int n10_va_pid = -1;
++static int n10_va_last = -1;
++static uint32_t n10_va_hits;
++/*
++ * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
++ * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
++ * and the last fault frame (pc / lr as file+offset from kern_exit.c n10_fault_note). Updated with preemption disabled
++ * (CPU0 only); read at the window end:
++ *   N424C  mediaserverd first, then every other name with exits > 0 or execs > 1, at most N10_CHURN_LINES lines
++ *   N424V  mediaserverd VirtualAudio plugin denials (0089) and the last denied pid
++ */
++#define N10_CHURN_SLOTS         256
++#define N10_CHURN_LINES         48
++static struct {
++	char comm[17];
++	uint32_t execs, exits;
++	int pid, sig, st;
++	uint32_t ns;
++	uint64_t code;
++	char pc[48], lr[48];
++} n10_churn[N10_CHURN_SLOTS];
++void n10_churn_exec(proc_t p);
++void n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char *pc, const char *lr);
++
++static int
++n10_churn_slot(proc_t p)
++{
++	for (int i = 0; i < N10_CHURN_SLOTS; i++) {
++		if (n10_churn[i].comm[0] == '\0') {
++			memcpy(n10_churn[i].comm, p->p_comm, 16);
++			n10_churn[i].comm[16] = '\0';
++			return i;
++		}
++		if (strncmp(n10_churn[i].comm, p->p_comm, 16) == 0) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++void
++n10_churn_exec(proc_t p)
++{
++	int i;
++
++	disable_preemption();
++	if ((i = n10_churn_slot(p)) >= 0) {
++		n10_churn[i].execs++;
++	}
++	enable_preemption();
++}
++
++/* sig -1: fault frame only (n10_fault_note, before the exit line). */
++void
++n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char *pc, const char *lr)
++{
++	int i;
++
++	disable_preemption();
++	if ((i = n10_churn_slot(p)) >= 0 && sig < 0) {
++		strlcpy(n10_churn[i].pc, pc, sizeof(n10_churn[i].pc));
++		strlcpy(n10_churn[i].lr, lr, sizeof(n10_churn[i].lr));
++	} else if (i >= 0) {
++		n10_churn[i].exits++;
++		n10_churn[i].pid = proc_getpid(p);
++		n10_churn[i].sig = sig;
++		n10_churn[i].st = st;
++		n10_churn[i].ns = ns;
++		n10_churn[i].code = code;
++	}
++	enable_preemption();
++}
++
++static void
++n10_churn_final(void)
++{
++	char ub[240];
++	int n, lines = 0;
++
++	for (int pass = 0; pass < 2; pass++) {          /* pass 0: mediaserverd only, so the line cap cannot drop it */
++		for (int i = 0; i < N10_CHURN_SLOTS && n10_churn[i].comm[0] != '\0' && lines < N10_CHURN_LINES; i++) {
++			int msd = strncmp(n10_churn[i].comm, "mediaserverd", 13) == 0;
++			if ((pass == 0) != msd || (n10_churn[i].exits == 0 && n10_churn[i].execs < 2 && !msd)) {
++				continue;
++			}
++			n = snprintf(ub, sizeof(ub) - 2, "N424C %.16s e=%u x=%u p=%d s=%d st=%d ns=%u c=0x%llx pc=%.40s lr=%.40s",
++			    n10_churn[i].comm, n10_churn[i].execs, n10_churn[i].exits, n10_churn[i].pid, n10_churn[i].sig,
++			    n10_churn[i].st, n10_churn[i].ns, (unsigned long long)n10_churn[i].code, n10_churn[i].pc,
++			    n10_churn[i].lr);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				ub[n++] = '\n';
++				n10_dsslog_final(ub, n);
++				lines++;
++			}
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N424V va=%u p=%d\n", n10_va_hits, n10_va_last);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
+ 
+ static int
+ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -1178,6 +1278,8 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+ 	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
+ 		return 0;
+ 	}
++	n10_va_hits++;
++	n10_va_last = proc_getpid(p);
+ 	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
+ 		n10_va_pid = proc_getpid(p);
+ 		n10_va_lines++;
+@@ -1418,6 +1520,7 @@ n10_sb_final(void)
+ 	n10_smp_final();                                /* v412 N412F */
+ 	n10_cpu_final();                                /* v411 N411C */
+ 	n10_sb_wqline();                                /* v422 N422W */
++	n10_churn_final();                              /* v424 N424C / N424V */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+ 		if (n10_sb[i].tid != 0 && w >= 1 && w <= 6 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index cbea3e8..94be5bd 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -477,6 +477,7 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
+ extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
++extern void n10_churn_exec(proc_t p);           /* v424: bsd/dev/arm/systemcalls.c N424C */
+ #endif
+ 
+ /*
+@@ -2829,6 +2830,7 @@ cleanup_rosetta_fp:
+ 	/* Note10 (v376): every successful exec/spawn image, pid and path. */
+ 	n10_dsslog_trace("N376E pid=%d ppid=%d %.96s", proc_getpid(p), p->p_ppid,
+ 	    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
++	n10_churn_exec(p);                      /* v424 N424C */
+ #endif
+ 	/*
+ 	 * mark as execed
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index e185bfc..5959054 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -312,6 +312,7 @@ n10_crash_messages(proc_t p, mach_vm_offset_t sc)
+ #define N10_FAULT_LINES         48u
+ #define N10_SC_SPAN             0x180000000ull  /* arm64 shared region size */
+ static uint32_t n10_fault_lines;
++extern void n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char *pc, const char *lr);
+ extern struct arm_saved_state *get_user_regs(thread_t);
+ 
+ static void
+@@ -349,12 +350,15 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+ 	struct uthread *ut = current_uthread();
+ 	char wpc[48], wlr[48], wf0[48], wf1[48];
+ 
+-	if ((sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) ||
+-	    __atomic_fetch_add(&n10_fault_lines, 1u, __ATOMIC_RELAXED) >= N10_FAULT_LINES) {
++	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
+ 		return;
+ 	}
+ 	n10_fault_where(wpc, sizeof(wpc), pc, sc);
+ 	n10_fault_where(wlr, sizeof(wlr), (uint64_t)get_saved_state_lr(get_user_regs(current_thread())), sc);
++	n10_churn_exit(p, -1, 0, 0, 0, wpc, wlr);       /* v424: fault frame into the N424C summary */
++	if (__atomic_fetch_add(&n10_fault_lines, 1u, __ATOMIC_RELAXED) >= N10_FAULT_LINES) {
++		return;
++	}
+ 	n10_fault_where(wf0, sizeof(wf0), f0, sc);
+ 	n10_fault_where(wf1, sizeof(wf1), f1, sc);
+ 	n10_dsslog_trace("N393M pid=%d %.16s sig=%d c=0x%llx far=0x%llx pc=%s lr=%s f0=%s f1=%s",
+@@ -2276,6 +2280,9 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		if (WIFSIGNALED(rv) && p == current_proc()) {
+ 			n10_exit_frames(p, WTERMSIG(rv));
+ 		}
++		n10_churn_exit(p, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),       /* v424 N424C */
++		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
++		    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ull, NULL, NULL);
+ 	}
+ #endif
+ 
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 9246d46..3e99338 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -381,6 +381,20 @@ static uint64_t n10_disp_se_ok_at;              /* v403: last completed SwapEnd
+ static uint32_t n10_disp_se_frames, n10_disp_se_logged;
+ static uint32_t *n10_disp_black;                /* v409: one 1440-pixel black row (BGRA), every row (was the test bars) */
+ static uint32_t n10_disp_black_sent;            /* v409: the black frame is sent once */
++/*
++ * v424: panel console. Until an iOS frame shows a non-black pixel (every 8th pixel of every 8th row), each frame that
++ * would be black shows the console instead: the last 95 dss / console lines (osfmk n10_dsslog_screen), iso_font 8x16 at
++ * 2x (90 columns), light grey on black, rendered on timer frames (every 2 s) into one 1440x3040 buffer. The first
++ * non-black iOS frame turns it off for good (N424U); then frames are exactly as before. Same armed frame path, checks
++ * and the two DECON0 trigger writes; N398F how=4 = console frame.
++ */
++extern "C" unsigned char iso_font[256 * 16];   /* osfmk/console/iso_font.c (video_console) */
++extern "C" uint32_t n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols);
++#define N10_CON_ROWS            95u
++#define N10_CON_COLS            90u
++static uint32_t *n10_con_fb;
++static char n10_con_txt[N10_CON_ROWS * N10_CON_COLS];
++static uint32_t n10_con_frames, n10_disp_ui;
+ /* v392 N392F counters: opens, notification ports, selectors 3/4/5/6/8, others. */
+ enum { N10_FB_C_SURF, N10_FB_C_SB, N10_FB_C_SE, N10_FB_C_SW, N10_FB_C_DS, N10_FB_C_OTHER, N10_FB_C_N };
+ static uint32_t n10_fb_opens, n10_fb_notifies;
+@@ -2905,6 +2919,46 @@ n10_disp_swap(IOExternalMethodArguments *args)
+ 	n10_disp_frame(want, 0);
+ }
+ 
++/* v424: no non-black pixel at every 8th pixel of every 8th row (alpha ignored). */
++static bool
++n10_con_black(const uint32_t *src, uint32_t bpr)
++{
++	for (uint32_t y = 0; y < N10_FB_HEIGHT; y += 8u) {
++		const uint32_t *row = src + (uint64_t)y * (bpr / 4u);
++		for (uint32_t x = 0; x < N10_FB_WIDTH; x += 8u) {
++			if ((row[x] & 0x00ffffffu) != 0) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++/* v424: render the console lines into n10_con_fb (single in-flight: n10_disp_busy held). */
++static void
++n10_con_render(void)
++{
++	uint32_t n = n10_dsslog_screen(n10_con_txt, N10_CON_ROWS, N10_CON_COLS);
++
++	for (uint64_t i = 0; i < (uint64_t)N10_FB_WIDTH * N10_FB_HEIGHT; i++) {
++		n10_con_fb[i] = 0xff000000u;
++	}
++	for (uint32_t r = 0; r < n; r++) {
++		for (uint32_t c = 0; c < N10_CON_COLS; c++) {
++			const unsigned char *g = iso_font + (unsigned char)n10_con_txt[r * N10_CON_COLS + c] * 16u;
++			for (uint32_t gy = 0; gy < 16u; gy++) {
++				for (uint32_t gx = 0; gx < 8u && g[gy] != 0; gx++) {
++					if ((g[gy] & (1u << gx)) == 0) {
++						continue;
++					}
++					uint32_t *p = n10_con_fb + (uint64_t)(r * 32u + gy * 2u) * N10_FB_WIDTH + c * 16u + gx * 2u;
++					p[0] = p[1] = p[N10_FB_WIDTH] = p[N10_FB_WIDTH + 1] = 0xffd0d0d0u;
++				}
++			}
++		}
++	}
++}
++
+ /* v402: one frame: SwapEnd (want = surface id) or timer (tmr 1: newest surface, else once the black row (v409)). */
+ static void
+ n10_disp_frame(uint32_t want, uint32_t tmr)
+@@ -2955,7 +3009,24 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 	IOLockUnlock(n10_surf_lock);
+ 	if (md != NULL) {
+ 		src = (const uint32_t *)md->getBytesNoCopy();
+-	} else if (tmr == 1u && n10_disp_black != NULL && n10_disp_black_sent == 0) {     /* v409: tmr 2 never */
++	}
++	if (n10_con_fb != NULL && n10_disp_ui == 0 && (src == NULL ? tmr == 1u : n10_con_black(src, bpr))) {
++		if (md != NULL) {                       /* v424: black iOS frame -> console */
++			md->release();
++			md = NULL;
++		}
++		if (tmr != 0 || n10_con_frames == 0) {
++			n10_con_render();
++		}
++		n10_con_frames++;
++		src = n10_con_fb;
++		bpr = N10_FB_WIDTH * 4u;
++		how = 4;
++	} else if (md != NULL && n10_disp_ui == 0 && n10_con_fb != NULL) {
++		n10_disp_ui = 1;                        /* v424: iOS draws: console off for good */
++		n10_dsslog_trace("N424U ui surf=%u con_frames=%u", want, n10_con_frames);
++	}
++	if (src == NULL && tmr == 1u && n10_disp_black != NULL && n10_disp_black_sent == 0) {     /* v409: tmr 2 never */
+ 		src = n10_disp_black;                   /* v409 black frame (once): bpr 0 repeats the row */
+ 		how = 3;
+ 		n10_disp_black_sent = 1;                /* single in-flight (n10_disp_busy) */
+@@ -3173,6 +3244,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 			n10_disp_black = row;
+ 		}
+ 	}
++	if (n10_con_fb == NULL) {                       /* v424: panel console buffer (kept) */
++		n10_con_fb = (uint32_t *)IOMallocData((vm_size_t)N10_FB_WIDTH * 4u * N10_FB_HEIGHT);
++	}
+ 	seen = __atomic_load_n(&n10_disp_se_seen, __ATOMIC_RELAXED);
+ 	if (seen == 0) {
+ 		n10_disp_frame(0, 1);
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index 05155e1..be0f3e0 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -238,14 +238,33 @@ n10_dss_append(const char *p, uint32_t len, uint32_t reserve)
+ 	return true;
+ }
+ 
++/*
++ * v424: panel console text (iokit/Kernel/NoteFramebuffer.cpp): the last N10_SCR_ROWS lines, every closed line including
++ * the ones the area drops; final 3 (quiet-phase console text) goes only here.
++ */
++#define N10_SCR_ROWS            95u
++#define N10_SCR_COLS            90u
++static char n10_scr[N10_SCR_ROWS][N10_SCR_COLS];
++static uint32_t n10_scr_n;
++uint32_t n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols);
++
+ /* Close the pending line: "N347L <text>\n" to the ring, or to the early buffer before init. */
+ static void
+ n10_dss_emit(void)
+ {
+-	uint32_t len = 6 + n10_dss_line_len + 1;
++	uint32_t len = 6 + n10_dss_line_len + 1, r = n10_scr_n++ % N10_SCR_ROWS, k;
+ 
+ 	n10_dss_line[len - 1] = '\n';
+ 	n10_dss_line_len = 0;
++	for (k = 0; k < N10_SCR_COLS && k < len - 7; k++) {             /* v424 panel console */
++		n10_scr[r][k] = n10_dss_line[6 + k];
++	}
++	for (; k < N10_SCR_COLS; k++) {
++		n10_scr[r][k] = ' ';
++	}
++	if (n10_dss_final == 3) {
++		return;                                 /* v424: quiet-phase console text: panel only */
++	}
+ 	if (n10_dss_state == N10_DSS_ON) {
+ 		(void)n10_dss_append(n10_dss_line, len, N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
+ 		    N10_DSS_STOP_RESERVE + (n10_dss_final == 1 ? 0u : N10_DSS_LATE_RESERVE)));      /* v421 */
+@@ -280,6 +299,8 @@ n10_dss_char(char c)
+ 	}
+ }
+ 
++static uint32_t n10_dss_pend;                   /* v424: write mode of the pending partial line */
++
+ static void
+ n10_dss_write_mode(const char *s, int n, uint32_t final)
+ {
+@@ -288,10 +309,15 @@ n10_dss_write_mode(const char *s, int n, uint32_t final)
+ 	}
+ 	uint64_t daif = n10_dss_irq_off();
+ 	if (n10_dss_take(N10_DSS_SPIN)) {
++		if (n10_dss_line_len != 0 && n10_dss_pend != final) {
++			n10_dss_final = n10_dss_pend;   /* v424: close another mode's partial line in its own mode */
++			n10_dss_emit();
++		}
+ 		n10_dss_final = final;
+ 		for (int i = 0; i < n; i++) {
+ 			n10_dss_char(s[i]);
+ 		}
++		n10_dss_pend = final;
+ 		n10_dss_final = 0;
+ 		n10_dss_give();
+ 	}
+@@ -322,9 +348,31 @@ n10_dsslog_stop(const char *s, int n)
+ void
+ n10_dsslog_console(const char *s, int n)
+ {
+-	if (n10_dss_quiet == 0) {
+-		n10_dss_write_mode(s, n, 0);
++	n10_dss_write_mode(s, n, n10_dss_quiet == 0 ? 0u : 3u);        /* v424: quiet phase: panel console only */
++}
++
++/* v424: copy the panel console lines (oldest first) into buf[rows][cols]; returns the line count. */
++uint32_t
++n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
++{
++	uint32_t n = 0;
++
++	if (buf == NULL || rows != N10_SCR_ROWS || cols != N10_SCR_COLS) {
++		return 0;
++	}
++	uint64_t daif = n10_dss_irq_off();
++	if (n10_dss_take(N10_DSS_SPIN)) {
++		n = n10_scr_n < N10_SCR_ROWS ? n10_scr_n : N10_SCR_ROWS;
++		for (uint32_t i = 0; i < n; i++) {
++			const char *line = n10_scr[(n10_scr_n - n + i) % N10_SCR_ROWS];
++			for (uint32_t k = 0; k < N10_SCR_COLS; k++) {
++				buf[i * N10_SCR_COLS + k] = line[k];
++			}
++		}
++		n10_dss_give();
+ 	}
++	n10_dss_irq_restore(daif);
++	return n;
+ }
+ 
+ /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */

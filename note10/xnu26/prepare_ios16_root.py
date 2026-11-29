@@ -220,6 +220,9 @@ OVERLAY = (
     ('0089-exynos9825-n10-mediaserverd-virtualaudio.patch',
      '186a6d718e0a1e379d66967022ad0ca4e2cfe61d94af493a16b55bd63f6e6ba7',
      ('bsd/dev/arm/systemcalls.c',)),
+    ('0090-exynos9825-n10-respawn-summary-panel-console.patch',
+     '3b5e1907d00e9c14798e3eb6837ace6498fc3876fbffeea370998a5f45566132',
+     ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_exec.c', 'bsd/kern/kern_exit.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dsslog.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
