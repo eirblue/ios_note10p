@@ -229,6 +229,9 @@ OVERLAY = (
     ('0092-exynos9825-n10-profiled-wait-trace.patch',
      '47b71fa9bb6dcf9177d3943e5f1d9db25d75fa56d646aadcc429f6d0ea3560e1',
      ('bsd/dev/arm/systemcalls.c',)),
+    ('0093-exynos9825-n10-nehelper-wait-trace.patch',
+     'bb43b881eb2e8a3c20b3765ea105832bf0f57ba9c0559cbdee25f2333ec30cce',
+     ('bsd/dev/arm/systemcalls.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
