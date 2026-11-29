@@ -1,0 +1,67 @@
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index ec19ee7..c88b255 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -184,6 +184,15 @@ bsd_startupearly(void)
+ 			if (desiredvnodes > CONFIG_VNODES) {
+ 				desiredvnodes = CONFIG_VNODES;
+ 			}
++#endif
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++			/*
++			 * Note10 (v425): the boot device tree has no /defaults node (iBoot's kern.maxvnodes), so the xsmall
++			 * CONFIG_VNODES 1024 clip applied and v424 daemons were jetsam-killed for vnode-limit (reason 3).
++			 * The iOS 16.7.16 iPhone X (d221ap) DeviceTree /defaults kern.maxvnodes is 10000.
++			 */
++			desiredvnodes = 10000;
++			printf("N425V maxvnodes=%d\n", desiredvnodes);
+ #endif
+ 		}
+ 		vnodes_sized = 1;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 42cbdbe..43a910c 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -202,6 +202,18 @@ static void handle_sme_trap(arm_saved_state_t *state, uint64_t esr);
+ static void handle_watchpoint(vm_offset_t fault_addr) __dead2;
+ 
+ static void handle_abort(arm_saved_state_t *, uint64_t, vm_offset_t, abort_inspector_t, abort_handler_t, expected_fault_handler_t);
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * Note10 (v425): mediaserverd calls through empty OpenGL ES dispatch slots in CoreImage (no GL driver on this port:
++ * v424 r1 SIGSEGV pc 0, lr CoreImage 0x194b3858c = blr x8 with x8 = NULL, w1 = GL_DEPTH_TEST, then more GL calls
++ * through the same table). An EL0 instruction abort at address 0 with pc 0 in mediaserverd only returns to lr with
++ * x0 = 0 (a GL call that does nothing and returns 0), for every such call. N425G for the first N10_NULLCALL_LINES.
++ */
++#define N10_NULLCALL_LINES      16u
++static uint32_t n10_nullcalls;
++extern const char *proc_name_address(void *p);
++extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
++#endif
+ 
+ static void handle_user_trapped_instruction32(arm_saved_state_t *, uint64_t esr) __dead2;
+ 
+@@ -2026,6 +2038,23 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++		if ((fault_type & VM_PROT_EXECUTE) && fault_addr == 0 && get_saved_state_pc(state) == 0) {
++			void *bp = get_bsdtask_info(current_task());
++			const char *nm = bp != NULL ? proc_name_address(bp) : NULL;
++			register_t lr = get_saved_state_lr(state);
++			if (nm != NULL && strncmp(nm, "mediaserverd", 13) == 0 && lr != 0) {
++				uint32_t n = __atomic_add_fetch(&n10_nullcalls, 1u, __ATOMIC_RELAXED);
++				if (n <= N10_NULLCALL_LINES) {
++					n10_dsslog_trace("N425G n=%u lr=0x%llx x1=0x%llx", n, (unsigned long long)lr,
++					    (unsigned long long)get_saved_state_reg(state, 1));
++				}
++				set_saved_state_reg(state, 0, 0);
++				set_saved_state_pc(state, lr);    /* v425: return from the NULL call with 0 */
++				return;
++			}
++		}
++#endif
+ 		codes[0] = result;
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		kern_return_t vmfkr = KERN_SUCCESS;

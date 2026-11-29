@@ -223,6 +223,9 @@ OVERLAY = (
     ('0090-exynos9825-n10-respawn-summary-panel-console.patch',
      '3b5e1907d00e9c14798e3eb6837ace6498fc3876fbffeea370998a5f45566132',
      ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_exec.c', 'bsd/kern/kern_exit.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dsslog.c')),
+    ('0091-exynos9825-n10-maxvnodes-mediaserverd-nullcall.patch',
+     'aceeb02d57661aeb553cecac07a3126a676b285c865acceece2795793240b879',
+     ('bsd/dev/unix_startup.c', 'osfmk/arm64/sleh.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
