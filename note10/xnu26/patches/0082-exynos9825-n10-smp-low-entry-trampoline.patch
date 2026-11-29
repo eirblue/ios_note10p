@@ -1,0 +1,66 @@
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 526e0a1..ecf5209 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -54,6 +54,15 @@
+  *   - one secondary at a time: n10_smp_boot registers (and so CPU_ONs) cpu i, then waits <= N10_SMP_UP_MS for its
+  *     cpu_machine_init (state U); if it does not come up, N415T and no further secondary is started (CPU0 and the
+  *     cores already up continue).
++ * v416 (0082): v415 r1 stopped the same way (N415W c=1 s=...... : no stage byte, no N415T; S-Boot again
++ * TIMA_RKP_VMM_PANIC). Its EL2_BIGDATA_LOG (last_kmsg) decodes as: ESR_EL2 0x82000006 = instruction abort from EL1,
++ * stage-2 translation fault level 2, and the EL1 state holds PC/ELR 0xd7b8f018 = the low 32 bits of the CPU_ON entry
++ * 0xad7b8f018 (PA of n10_smp_entry; XNU RAM is above 4 GiB). The secure side keeps only 32 bits of the entry (Linux
++ * entries on this SoC are always below 4 GiB), so cpu1 started at a wrong address and uH panicked before any XNU
++ * instruction ran. Now the CPU_ON entry is a per-CPU 32-byte trampoline in the Linux-reserved low block (the unused
++ * tail page 0xE20FC000 of the 1 MiB UFS DMA block 0xE2000000; UFS uses its first DMA_SIZE 0x48000 bytes): "ldr x0, ctx;
++ * ldr x1, entry; br x1" with the 64-bit cpu data PA and n10_smp_entry PA as literals (MMU off, PC-relative). N416J logs
++ * the trampoline (written and read back); if the page cannot be mapped or does not read back, no CPU_ON (CPU0-only).
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -125,6 +134,11 @@ static uint32_t n10_smp_ipi_traced[MAX_CPUS];
+ /* v415: per-Aff0 PA of the stage bytes of the core's dss slot line (read with the MMU off by n10_smp_entry) */
+ uint64_t n10_smp_slot[8] __attribute__((aligned(64)));
+ #define N10_SMP_UP_MS           500u            /* v415: bounded wait per secondary */
++/* v416: CPU_ON entry trampolines below 4 GiB: last 16 KiB page of the Linux-reserved UFS DMA block (unused tail) */
++#define N10_SMP_TRAMP_PA        0xE20FC000ull
++#define N10_SMP_TRAMP_BYTES     0x4000u
++#define N10_SMP_TRAMP_STRIDE    0x40u
++static vm_offset_t n10_smp_tramp;
+ extern uint64_t n10_dss_reserve(const char *s, int n);
+ extern void n10_dss_poke(uint64_t pa, char c);
+ void n10_smp_mark(unsigned int cpu, unsigned int stage, char c);
+@@ -270,8 +284,32 @@ n10_smp_cpu_on(cpu_data_t *cdp)
+ 	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || CpuDataEntries[cpu].cpu_data_paddr == NULL) {
+ 		return;
+ 	}
+-	uint64_t entry = ml_static_vtop((vm_offset_t)&n10_smp_entry);
++	uint64_t target = ml_static_vtop((vm_offset_t)&n10_smp_entry);
+ 	uint64_t context = (uint64_t)(uintptr_t)CpuDataEntries[cpu].cpu_data_paddr;
++	/* v416: the secure side keeps 32 bits of the entry: enter through a trampoline below 4 GiB */
++	if (n10_smp_tramp == 0) {
++		n10_smp_tramp = ml_io_map_wcomb((vm_offset_t)N10_SMP_TRAMP_PA, (vm_size_t)N10_SMP_TRAMP_BYTES);
++	}
++	uint64_t entry = N10_SMP_TRAMP_PA + (uint64_t)cpu * N10_SMP_TRAMP_STRIDE;
++	bool tramp_ok = false;
++	if (n10_smp_tramp != 0) {
++		volatile uint32_t *w = (volatile uint32_t *)(n10_smp_tramp + (vm_offset_t)cpu * N10_SMP_TRAMP_STRIDE);
++		volatile uint64_t *q = (volatile uint64_t *)(w + 4);
++		w[0] = 0x58000080u;     /* ldr x0, #16  (ctx) */
++		w[1] = 0x580000a1u;     /* ldr x1, #20  (entry, at +24) */
++		w[2] = 0xd61f0020u;     /* br x1 */
++		w[3] = 0xd503201fu;     /* nop */
++		q[0] = context;
++		q[1] = target;
++		__asm__ volatile ("dsb sy" : : : "memory");
++		tramp_ok = w[0] == 0x58000080u && w[1] == 0x580000a1u && w[2] == 0xd61f0020u && q[0] == context && q[1] == target;
++	}
++	n10_dsslog_trace("N416J cpu=%u tramp=0x%llx entry=0x%llx ctx=0x%llx ok=%d", cpu, (unsigned long long)entry,
++	    (unsigned long long)target, (unsigned long long)context, (int)tramp_ok);
++	if (!tramp_ok) {
++		n10_smp[cpu].state = N10_SMP_FAILED;    /* no CPU_ON: n10_smp_boot logs N415T and continues CPU0-only */
++		return;
++	}
+ 
+ 	/* read with the MMU off by n10_smp_entry / start_cpu; cpu_start already cleaned CpuDataEntries and the cpu data */
+ 	flush_dcache((vm_offset_t)&cpu_ttep, (unsigned)sizeof(cpu_ttep), FALSE);
