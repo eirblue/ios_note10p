@@ -208,6 +208,9 @@ OVERLAY = (
     ('0085-exynos9825-n10-window600.patch',
      '65887a5d95729b41d86f9f06e18f3b154cc8f0eadd4218dec3cc79f5dcecfd98',
      ('iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_wdt.c')),
+    ('0086-exynos9825-n10-launchd-floor-trace.patch',
+     '37fc356d8c821995bae5f0358e47b6b529f5992802b011ffb4ad6a786f8656c5',
+     ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/kern/thread_policy.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

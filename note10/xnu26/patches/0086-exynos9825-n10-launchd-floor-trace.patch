@@ -1,0 +1,233 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index d017468..ea98390 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -294,6 +294,9 @@ n10_sb_who(proc_t p)
+ 	if (strncmp(p->p_comm, "containermanager", 17) == 0) {
+ 		return 4;                               /* v410: containermanagerd (p_comm 16 chars; N410B / N410L) */
+ 	}
++	if (strncmp(p->p_comm, "launchd", 8) == 0 && proc_getpid(p) == 1) {
++		return 5;                               /* v420: launchd (pid 1; N420B / N420L) */
++	}
+ 	return strncmp(p->p_comm, "backboardd", 11) == 0 ? 2 : 0;
+ }
+ 
+@@ -314,11 +317,14 @@ n10_sb_who(proc_t p)
+  * Written with n10_dsslog_write on own caps (outside the shared trace budget, inside the dss area). Observation only:
+  * no argument, return value or state of any call is changed; copyin failures are ignored.
+  */
+-#define N10_SB_SLOTS            96              /* v408: 24 -> 64; backboardd threads from slot N10_SB_BBD_FIRST; v409: 80; v410: 96 */
++#define N10_SB_SLOTS            112             /* v408: 24 -> 64; backboardd threads from slot N10_SB_BBD_FIRST; v409: 80; v410: 96; v420: 112 */
+ #define N10_SB_BBD_FIRST        24
+ #define N10_SB_LSD_FIRST        64              /* v409: lsd threads in slots 64..79 */
+ #define N10_SB_CMD_FIRST        80              /* v410: containermanagerd threads in slots 80..95 */
+ #define N10_CMD_R_MAX           16u             /* v410: N410B cap */
++#define N10_SB_LCH_FIRST        96              /* v420: launchd threads in slots 96..111 */
++#define N10_LCH_R_MAX           24u             /* v420: N420B cap */
++#define N10_SB_RT_MAX           32u             /* v420: N420R cap */
+ #define N10_SB_BT               22              /* v408: user frames per slot (backtrace_user); v409: 10 -> 22 (N409U) */
+ #define N10_BB_R_MAX            16u             /* v408: N408B cap; v409: 64 -> 16 (dss budget) */
+ #define N10_LSD_R_MAX           24u             /* v409: N409B cap */
+@@ -402,6 +408,21 @@ static uint32_t n10_lsd_rl, n10_lsd_rlast;
+  */
+ extern int n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len);
+ static uint32_t n10_cmd_rl, n10_cmd_rlast;
++/*
++ * v420: why do the sync requests to launchd take 20-90 s? v419 r1 at the 600 s deadline: SpringBoard threads (main
++ * thread too) waited 20-35 s in xpc_pipe routines to launchd (send-only msgh_id 0x77303074 'w00t', receiver launchd);
++ * v418 r1: SpringBoard's main thread waited 90 s for one launchd MIG reply (msgh_id 0x5b9171). launchd itself was not
++ * traced. Now:
++ *   launchd (p_comm "launchd", pid 1) joins the table (slots N10_SB_LCH_FIRST..):
++ *   N420B  a launchd call that took >= N10_SB_LONG_MS (as N410B: receiver, ulock operands, user frames 1..6)
++ *   N420L  window-end launchd thread lines (as N410L) (+ N409W / N410P / N408U / N409U)
++ *   N420R  first SpringBoard / backboardd XPC request per distinct (subsystem, routine) without a "name" key: the
++ *          xpc_pipe "subsystem" / "routine" / "handle" ints; the slot name becomes "rt:<subsystem>.<routine>", so
++ *          N406R / N407W / N406X name the launchd routine a waiter needs and any XPC error its reply carries.
++ * Observation only.
++ */
++static uint32_t n10_lch_rl, n10_lch_rlast, n10_rt_l, n10_rt_last, n10_rt_next;
++static uint32_t n10_rt_seen[N10_SB_RT_MAX];
+ /*
+  * v411: who uses CPU0. n10_cpu_sample() runs in the 250 ms watchdog timer interrupt (osfmk/arm64/note10/n10_wdt.c,
+  * after a guarded pet; CPU0 only, so never concurrent with itself or with n10_sb_final) and counts the interrupted
+@@ -542,7 +563,8 @@ n10_sb_slot(uint64_t tid, const void *th, int pid, int alloc)
+ 		}
+ 		if (fr < 0 && n10_sb[i].tid == 0 && ((alloc == 1 && i < N10_SB_LSD_FIRST) ||
+ 		    (alloc == 2 && i >= N10_SB_BBD_FIRST && i < N10_SB_LSD_FIRST) ||
+-		    (alloc == 3 && i >= N10_SB_LSD_FIRST && i < N10_SB_CMD_FIRST) || (alloc == 4 && i >= N10_SB_CMD_FIRST))) {
++		    (alloc == 3 && i >= N10_SB_LSD_FIRST && i < N10_SB_CMD_FIRST) ||
++		    (alloc == 4 && i >= N10_SB_CMD_FIRST && i < N10_SB_LCH_FIRST) || (alloc == 5 && i >= N10_SB_LCH_FIRST))) {
+ 			fr = i;
+ 		}
+ 	}
+@@ -657,6 +679,56 @@ n10_sb_name(const uint8_t *b, int n, char *out, int cap)
+ 	return k;
+ }
+ 
++/* v420: an int64 / uint64 value (type 0x3000 / 0x4000) of a serialized XPC message key, 1 when found. */
++static int
++n10_sb_int(const uint8_t *b, int n, const char *key, int kl, int64_t *v)
++{
++	int o = n10_sb_key(b, n, key, kl);
++	uint32_t type;
++
++	if (o < 0 || o + 12 > n) {
++		return 0;
++	}
++	memcpy(&type, b + o, sizeof(type));
++	if (type != 0x3000u && type != 0x4000u) {
++		return 0;
++	}
++	memcpy(v, b + o + 4, sizeof(*v));
++	return 1;
++}
++
++/* v420: xpc_pipe routine of a request without "name": slot name "rt:<subsystem>.<routine>", first N420R per routine. */
++static void
++n10_sb_routine(int who, int pid, int i, const uint64_t *a, const uint8_t *b, int n)
++{
++	int64_t sub = -1, rt = -1, hd = -1;
++	uint32_t h = 2166136261u;
++	char line[200];
++	int m;
++
++	if (!n10_sb_int(b, n, "routine", 8, &rt)) {
++		return;
++	}
++	(void)n10_sb_int(b, n, "subsystem", 10, &sub);
++	(void)n10_sb_int(b, n, "handle", 7, &hd);
++	if (i >= 0) {
++		(void)snprintf(n10_sb[i].name, sizeof(n10_sb[i].name), "rt:%lld.%lld", sub, rt);
++	}
++	h = (h ^ (uint32_t)sub) * 16777619u;
++	h = (h ^ (uint32_t)rt) * 16777619u;
++	h = (h ^ (uint32_t)who) * 16777619u;
++	h = h != 0 ? h : 1u;
++	for (uint32_t k = 0; k < N10_SB_RT_MAX; k++) {
++		if (n10_rt_seen[k] == h) {
++			return;
++		}
++	}
++	n10_rt_seen[n10_rt_next++ % N10_SB_RT_MAX] = h;
++	m = snprintf(line, sizeof(line), "N420R %s pid=%d id=0x%x r=0x%x sub=%lld routine=%lld handle=%lld",
++	    who == 1 ? "sb" : "bbd", pid, (uint32_t)(a[4] >> 32), (uint32_t)a[3], sub, rt, hd);
++	n10_cap_emit(line, m, (int)sizeof(line), &n10_rt_last, &n10_rt_l, N10_SB_RT_MAX);
++}
++
+ static void
+ n10_sb_msg(int who, int pid, int i, const uint64_t *a)
+ {
+@@ -680,7 +752,11 @@ n10_sb_msg(int who, int pid, int i, const uint64_t *a)
+ 		n10_sb[i].rcv = (opt & N10_M64_RCV) != 0 ? rcv : 0;
+ 		n10_sb[i].rsz = rsz;
+ 	}
+-	if ((opt & N10_M64_SEND) == 0 || (n = n10_sb_copy(msg, ssz, b)) == 0 || n10_sb_name(b, n, nm, (int)sizeof(nm)) == 0) {
++	if ((opt & N10_M64_SEND) == 0 || (n = n10_sb_copy(msg, ssz, b)) == 0) {
++		return;
++	}
++	if (n10_sb_name(b, n, nm, (int)sizeof(nm)) == 0) {
++		n10_sb_routine(who, pid, i, a, b, n);   /* v420 N420R */
+ 		return;
+ 	}
+ 	if (i >= 0) {
+@@ -838,6 +914,12 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+ 				    n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id, n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty,
+ 				    n10_sb[i].uop, n10_sb[i].otid, f[1], f[2], f[3], f[4], f[5], f[6]);
+ 				n10_cap_emit(bl, n, (int)sizeof(bl), &n10_cmd_rlast, &n10_cmd_rl, N10_CMD_R_MAX);
++			} else if (n10_sb[i].who == 5) {        /* v420 N420B */
++				n = snprintf(bl, sizeof(bl), "N420B t=%llx c=%d ret=0x%x ms=%u end=%c o=0x%x r=0x%x id=0x%x p=%d %.16s "
++				    "ty=%u op=0x%x ot=%llx f=%llx,%llx,%llx,%llx,%llx,%llx", n10_sb[i].tid, n10_sb[i].num, ret, dur, end,
++				    n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id, n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty,
++				    n10_sb[i].uop, n10_sb[i].otid, f[1], f[2], f[3], f[4], f[5], f[6]);
++				n10_cap_emit(bl, n, (int)sizeof(bl), &n10_lch_rlast, &n10_lch_rl, N10_LCH_R_MAX);
+ 			} else {
+ 				n10_cap_emit(bl, n, (int)sizeof(bl), &n10_bb_rlast, &n10_bb_rl, N10_BB_R_MAX);
+ 			}
+@@ -1079,7 +1161,7 @@ void
+ n10_sb_final(void)
+ {
+ 	char line[200], ub[320];
+-	uint64_t mt[5] = { 0, 0, 0, 0, 0 };
++	uint64_t mt[6] = { 0, 0, 0, 0, 0, 0 };     /* v420: [5] launchd */
+ 	uint32_t now = n10_sb_now_ms();
+ 	int n, m;
+ 
+@@ -1087,11 +1169,11 @@ n10_sb_final(void)
+ 	n10_cpu_final();                                /* v411 N411C */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+-		if (n10_sb[i].tid != 0 && w >= 1 && w <= 4 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
++		if (n10_sb[i].tid != 0 && w >= 1 && w <= 5 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+ 			mt[w] = n10_sb[i].tid;
+ 		}
+ 	}
+-	for (int w = 1; w <= 4; w++)
++	for (int w = 1; w <= 5; w++)
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		uint64_t tid = n10_sb[i].tid;
+ 		if (tid == 0 || n10_sb[i].who != w) {
+@@ -1109,6 +1191,10 @@ n10_sb_final(void)
+ 			n = snprintf(line, sizeof(line) - 2, "N409L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
+ 			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+ 			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].calls);
++		} else if (w == 5) {                    /* v420 N420L */
++			n = snprintf(line, sizeof(line) - 2, "N420L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
++			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
++			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].calls);
+ 		} else {                                /* v410 N410L */
+ 			n = snprintf(line, sizeof(line) - 2, "N410L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
+ 			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index 06602b1..d932881 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -97,7 +97,7 @@ static uint32_t n10_dss_dropped;
+  * N10_DSS_RESERVE; only n10_dsslog_final (N407G, N407W window-end lines, N376W) may use it. Panic notes
+  * (n10_dsslog_putc) and the N347X/N347R capture are unchanged.
+  */
+-#define N10_DSS_LATE_RESERVE    45056u          /* v408: 6144 -> 28672 (N407W + N408W + N408U window-end lines); v409: 45056 (+ N409W / N409L / N409U) */
++#define N10_DSS_LATE_RESERVE    57344u          /* v408: 6144 -> 28672 (N407W + N408W + N408U window-end lines); v409: 45056 (+ N409W / N409L / N409U); v420: 57344 (+ N420L launchd lines) */
+ uint32_t n10_dss_quiet;
+ static uint32_t n10_dss_final;
+ extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+index 07a5c6c..7495080 100644
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -68,6 +68,15 @@ extern void     rethrottle_thread(void * uthread);
+ #include <string.h>
+ #define N10_PRIO_FLOOR          BASEPRI_USER_INITIATED
+ uint32_t n10_prio_floor_hits;
++/*
++ * v420: launchd (pid 1) threads get a floor of BASEPRI_FOREGROUND (47), workqueue threads included. v418 / v419: every
++ * SpringBoard thread that asked launchd something (xpc_pipe routines 'w00t', MIG 0x5b9171) waited 20-90 s while the
++ * floored lsd / containermanagerd threads (37) and ~100 starting daemons kept CPU0 busy; launchd ran at its default
++ * priority and got ~4 % of the samples. launchd is mostly blocked waiting for requests, so the floor only shortens its
++ * reply latency; it is below the kernel threads (touch / display, 80+) and equal to SpringBoard's UI threads.
++ */
++#define N10_LAUNCHD_FLOOR       BASEPRI_FOREGROUND
++uint32_t n10_launchd_floor_hits;
+ #endif
+ 
+ #define QOS_OVERRIDE_MODE_OVERHANG_PEAK 0
+@@ -1143,14 +1152,18 @@ thread_recompute_priority(
+ 	priority = MAX(priority, thread->user_promotion_basepri);
+ 
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825) && defined(MACH_BSD)
+-	if (priority < N10_PRIO_FLOOR && !wi_priority && thread->t_tro != NULL) {   /* v411 */
++	if (priority < N10_LAUNCHD_FLOOR && thread->t_tro != NULL) {   /* v411; v420: + launchd */
+ 		task_t n10_tk = get_threadtask(thread);
+ 		void *n10_bp = (n10_tk != TASK_NULL && n10_tk != kernel_task) ? get_bsdtask_info(n10_tk) : NULL;
+ 		const char *n10_nm = n10_bp != NULL ? proc_name_address(n10_bp) : NULL;
+ 
+-		if (n10_nm != NULL && (strncmp(n10_nm, "lsd", 4) == 0 || strncmp(n10_nm, "containermanager", 17) == 0)) {
++		if (n10_nm != NULL && priority < N10_PRIO_FLOOR && !wi_priority &&
++		    (strncmp(n10_nm, "lsd", 4) == 0 || strncmp(n10_nm, "containermanager", 17) == 0)) {
+ 			priority = N10_PRIO_FLOOR;
+ 			n10_prio_floor_hits++;
++		} else if (n10_nm != NULL && strncmp(n10_nm, "launchd", 8) == 0) {
++			priority = N10_LAUNCHD_FLOOR;   /* v420 */
++			n10_launchd_floor_hits++;
+ 		}
+ 	}
+ #endif
