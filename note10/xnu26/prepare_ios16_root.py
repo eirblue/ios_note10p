@@ -211,6 +211,9 @@ OVERLAY = (
     ('0086-exynos9825-n10-launchd-floor-trace.patch',
      '37fc356d8c821995bae5f0358e47b6b529f5992802b011ffb4ad6a786f8656c5',
      ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/kern/thread_policy.c')),
+    ('0087-exynos9825-n10-dss-stop-reserve.patch',
+     '2780aa3cadef1b6d4a7f220cc1ec471e663e75e9573bf6a8d3c4e1b85775a261',
+     ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/bsd_arm64.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_wdt.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

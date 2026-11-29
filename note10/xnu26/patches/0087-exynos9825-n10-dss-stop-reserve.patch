@@ -1,0 +1,182 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index ea98390..a97b084 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -360,6 +360,7 @@ static struct {
+ 	int lpp;                /* v409: its receiver pid (-1 unknown) */
+ 	int lkr, ldp;           /* v410: lpp -1: translate kr (0 = send right) / pid holding the in-transit port (N410P) */
+ 	uint32_t lst, lqn;      /* v410: lpp -1: port io_state (0xff none) / queued messages on the destination */
++	uint32_t ldq;           /* v421: queued messages on the port that holds an in-transit destination (N421Q) */
+ 	uint32_t nbt, uop;      /* v408: frames captured at the entry of this call; ulock operation */
+ 	uint64_t ua, uv, otid;  /* v408: ulock address / value, UL_UNFAIR_LOCK owner thread id */
+ 	uint64_t bt[N10_SB_BT]; /* v408: user pc + frame-pointer return addresses */
+@@ -406,7 +407,7 @@ static uint32_t n10_lsd_rl, n10_lsd_rlast;
+  *   N410L  window-end containermanagerd thread lines (as N409L) (+ N409W / N410P / N408U / N409U)
+  * Observation only.
+  */
+-extern int n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len);
++extern int n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len, uint32_t *dqn);
+ static uint32_t n10_cmd_rl, n10_cmd_rlast;
+ /*
+  * v420: why do the sync requests to launchd take 20-90 s? v419 r1 at the 600 s deadline: SpringBoard threads (main
+@@ -582,6 +583,7 @@ n10_sb_slot(uint64_t tid, const void *th, int pid, int alloc)
+ 		n10_sb[fr].ldp = -1;
+ 		n10_sb[fr].lst = 0xffu;
+ 		n10_sb[fr].lqn = 0;
++		n10_sb[fr].ldq = 0;
+ 		n10_sb[fr].ldcomm[0] = '\0';
+ 		n10_sb[fr].tid = tid;
+ 	}
+@@ -844,10 +846,11 @@ n10_sb_peer(int i, int who, uint64_t tid, const uint64_t *a)
+ 		n10_sb[i].ldp = -1;
+ 		n10_sb[i].lst = 0xffu;
+ 		n10_sb[i].lqn = 0;
++		n10_sb[i].ldq = 0;
+ 		n10_sb[i].ldcomm[0] = '\0';
+ 		if (pp == -1) {                         /* v410 N410P */
+ 			n10_sb[i].lkr = n10_port_where(rem, &n10_sb[i].lst, &n10_sb[i].lqn, &n10_sb[i].ldp, n10_sb[i].ldcomm,
+-			    (int)sizeof(n10_sb[i].ldcomm));
++			    (int)sizeof(n10_sb[i].ldcomm), &n10_sb[i].ldq);
+ 		}
+ 		memcpy(n10_sb[i].lcomm, comm, sizeof(comm));
+ 		for (k = 0; k < (int)sizeof(n10_sb[i].lsvc) - 1 && svc[k] != '\0'; k++) {
+@@ -1154,6 +1157,12 @@ n10_sb_whereline(int i, char *buf, int len)
+ 		n = len - 2;
+ 	}
+ 	buf[n++] = '\n';
++	if (n10_sb[i].ldp >= 0 && n < len - 48) {       /* v421 N421Q: backlog of the holding port at the send */
++		int m = snprintf(buf + n, (size_t)(len - n - 1), "N421Q t=%llx dq=%u\n", n10_sb[i].tid, n10_sb[i].ldq);
++		if (m > 0 && m < len - n - 1) {
++			n += m;
++		}
++	}
+ 	return n;
+ }
+ 
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index c13004f..a8469eb 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -116,10 +116,10 @@ n10_port_peer(uint32_t name, int *pid, char *comm, int len, uint32_t *ty)
+  * reference on it; it is only try-locked under the held port lock, never waited for; -3 busy, -2 itself not in a
+  * space). Read only: no right, reference or port state changes.
+  */
+-int n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len);
++int n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len, uint32_t *dqn);
+ 
+ int
+-n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len)
++n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm, int len, uint32_t *dqn)
+ {
+ 	ipc_port_t port = IP_NULL, dest;
+ 	ipc_space_t space;
+@@ -129,9 +129,10 @@ n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm
+ 	kern_return_t kr;
+ 	int k = 0;
+ 
+-	if (st == NULL || qn == NULL || dpid == NULL || dcomm == NULL || len <= 1) {
++	if (st == NULL || qn == NULL || dpid == NULL || dcomm == NULL || len <= 1 || dqn == NULL) {
+ 		return -1;
+ 	}
++	*dqn = 0;
+ 	*st = 0xffu;
+ 	*qn = 0;
+ 	*dpid = -1;
+@@ -147,6 +148,7 @@ n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm
+ 	*qn = port->ip_messages.imq_msgcount;
+ 	dest = ip_in_transit(port) ? ip_get_destination(port) : IP_NULL;
+ 	if (dest != IP_NULL && ip_mq_lock_try(dest)) {
++		*dqn = dest->ip_messages.imq_msgcount;  /* v421: messages queued on the holding port */
+ 		space = ip_get_receiver(dest);
+ 		if (space != NULL) {
+ 			task = space->is_task;
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index d932881..05155e1 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -100,6 +100,16 @@ static uint32_t n10_dss_dropped;
+ #define N10_DSS_LATE_RESERVE    57344u          /* v408: 6144 -> 28672 (N407W + N408W + N408U window-end lines); v409: 45056 (+ N409W / N409L / N409U); v420: 57344 (+ N420L launchd lines) */
+ uint32_t n10_dss_quiet;
+ static uint32_t n10_dss_final;
++/*
++ * v421: v420 r1 ran to ~600 s (window-end lines aged 458 s) but its dss area was only 200079 bytes (the Linux ring
++ * cursor sat later than in v419: 262144) and before the quiet phase lines kept only N10_DSS_RESERVE, so at 120 s
++ * only 7333 bytes were left (< N10_DSS_LATE_RESERVE): the window-end lines used them up and the N376W stop line was
++ * lost (host end_kind 'unexpected'). Now every ordinary line keeps N10_DSS_STOP_RESERVE + N10_DSS_LATE_RESERVE free
++ * from the start, window-end lines (final 1) keep N10_DSS_STOP_RESERVE, and only the stop line / N421H heartbeat
++ * (final 2, n10_dsslog_stop) may use it.
++ */
++#define N10_DSS_STOP_RESERVE    3072u
++void n10_dsslog_stop(const char *s, int n);
+ extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+ void n10_dsslog_quiet(uint32_t t);
+ void n10_dsslog_final(const char *s, int n);
+@@ -237,8 +247,8 @@ n10_dss_emit(void)
+ 	n10_dss_line[len - 1] = '\n';
+ 	n10_dss_line_len = 0;
+ 	if (n10_dss_state == N10_DSS_ON) {
+-		(void)n10_dss_append(n10_dss_line, len,
+-		    N10_DSS_RESERVE + ((n10_dss_quiet != 0 && n10_dss_final == 0) ? N10_DSS_LATE_RESERVE : 0u));
++		(void)n10_dss_append(n10_dss_line, len, N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
++		    N10_DSS_STOP_RESERVE + (n10_dss_final == 1 ? 0u : N10_DSS_LATE_RESERVE)));      /* v421 */
+ 	} else if (n10_dss_state == N10_DSS_EARLY_STATE) {
+ 		if (len <= N10_DSS_EARLY - n10_dss_early_len) {
+ 			for (uint32_t i = 0; i < len; i++) {
+@@ -301,6 +311,13 @@ n10_dsslog_final(const char *s, int n)
+ 	n10_dss_write_mode(s, n, 1);
+ }
+ 
++/* v421: the N376W stop line and the N421H quiet-phase heartbeat; may use the stop reserve. */
++void
++n10_dsslog_stop(const char *s, int n)
++{
++	n10_dss_write_mode(s, n, 2);
++}
++
+ /* v407: console text (osfmk/console/serial_console.c); dropped in the quiet phase. */
+ void
+ n10_dsslog_console(const char *s, int n)
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index 7b5801f..3c13c5b 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -117,6 +117,8 @@ static uint32_t n10_wdt_tick_lines;
+ static uint64_t n10_wdt_quiet_abs, n10_wdt_final_abs;
+ static bool n10_wdt_quiet, n10_wdt_final;
+ extern void n10_dsslog_quiet(uint32_t t);
++extern void n10_dsslog_stop(const char *s, int n);   /* v421 */
++#define N10_WDT_QHB_TICKS       120u                        /* v421: N421H every 120 ticks (30 s) in the quiet phase */
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_sb_final(void);                 /* v407: bsd/dev/arm/systemcalls.c N407W */
+ extern void n10_cpu_sample(void);               /* v411: bsd/dev/arm/systemcalls.c N411C (pid of the interrupted thread) */
+@@ -157,7 +159,7 @@ n10_wdt_note(uint64_t now, const char *stop)
+ 		n = snprintf(line, sizeof(line), "N376W stop t=%llu.%03llu %s\n",
+ 		    ns / NSEC_PER_SEC, (ns % NSEC_PER_SEC) / NSEC_PER_MSEC, stop);
+ 		if (n > 0) {
+-			n10_dsslog_final(line, n < (int)sizeof(line) ? n : (int)sizeof(line) - 1);      /* v407: late reserve */
++			n10_dsslog_stop(line, n < (int)sizeof(line) ? n : (int)sizeof(line) - 1);       /* v421: stop reserve */
+ 		}
+ 		n = 0;
+ 	} else if (brief) {
+@@ -284,6 +286,21 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 		n10_wdt_quiet = true;
+ 		n10_dsslog_quiet(N10_WDT_QUIET_S);
+ 	}
++	if (n10_wdt_quiet && n10_wdt_ticks % N10_WDT_QHB_TICKS == 0) {
++		/* v421: quiet-phase heartbeat N421H (stop reserve): time, interrupted pid / thread id / pc */
++		char hb[128];
++		uint64_t hns = 0, hpc = 0;
++		arm_saved_state_t *hss = (arm_saved_state_t *)getCpuDatap()->cpu_int_state;
++		if (hss != NULL) {
++			hpc = get_saved_state_pc(hss);
++		}
++		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &hns);
++		int hn = snprintf(hb, sizeof(hb), "N421H t=%llu p=%d th=%llx pc=0x%llx\n", hns / NSEC_PER_SEC, proc_selfpid(),
++		    thread_tid(current_thread()), hpc);
++		if (hn > 0) {
++			n10_dsslog_stop(hb, hn < (int)sizeof(hb) ? hn : (int)sizeof(hb) - 1);
++		}
++	}
+ 	if (!n10_wdt_final && now + n10_wdt_final_abs >= n10_wdt_deadline_abs) {
+ 		n10_wdt_final = true;
+ 		n10_sb_final();
