@@ -190,6 +190,9 @@ OVERLAY = (
     ('0079-exynos9825-n10-smp-sgi-selftest-steps.patch',
      '74d10d9bcff35969bd69c6c8f73d02d5430cc0eb6be359ddfd55e6d7bfbe0adc',
      ('osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/start.s', 'pexpert/arm/pe_note10_irq.c')),
+    ('0080-exynos9825-n10-prng-secondary-early-drbg-lock.patch',
+     'e4da999b22ba90648ddd5ae58563b72959b541b93b0c6ed3cbf3fb62ab2e385f',
+     ('osfmk/prng/prng_random.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

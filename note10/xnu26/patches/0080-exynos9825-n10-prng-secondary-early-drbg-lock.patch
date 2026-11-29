@@ -1,0 +1,93 @@
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 2b3b2d0..96899a0 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -282,6 +282,35 @@ early_random(void)
+ static void
+ read_random_generate(uint8_t *buffer, size_t numbytes);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * Note10 (v414): no corecrypto kext ever calls register_and_init_prng() on this kernel (prng_ready stays 0 for the
++ * whole boot; see write_random), so the early DRBG below serves all kernel randomness for the whole run. With the
++ * 0078 secondaries it can be entered from several CPUs at once: one spin flag, taken with IRQ / FIQ masked through
++ * DAIF directly (usable from the first early_random() call, before threads or the lock subsystem exist).
++ */
++static uint32_t n10_erandom_busy;
++
++static inline uint64_t
++n10_erandom_lock(void)
++{
++	uint64_t daif;
++
++	__asm__ volatile ("mrs %0, daif\n\tmsr daifset, #3" : "=r" (daif) : : "memory");
++	while (__atomic_exchange_n(&n10_erandom_busy, 1u, __ATOMIC_ACQUIRE) != 0) {
++		__asm__ volatile ("yield");
++	}
++	return daif;
++}
++
++static inline void
++n10_erandom_unlock(uint64_t daif)
++{
++	__atomic_store_n(&n10_erandom_busy, 0u, __ATOMIC_RELEASE);
++	__asm__ volatile ("msr daif, %0" : : "r" (daif) : "memory");
++}
++#endif
++
+ // This code is used only during early boot (until corecrypto kext is
+ // loaded), so it's better not to inline it.
+ __attribute__((noinline))
+@@ -291,6 +320,9 @@ read_erandom_generate(void * buf, size_t nbytes)
+ 	uint8_t * buffer_bytes = buf;
+ 	size_t n;
+ 	int rc;
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	uint64_t n10_daif = n10_erandom_lock();
++#endif
+ 
+ 	// The DBRG request size is limited, so we break the request into
+ 	// chunks.
+@@ -307,6 +339,9 @@ read_erandom_generate(void * buf, size_t nbytes)
+ 		buffer_bytes += n;
+ 		nbytes -= n;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n10_erandom_unlock(n10_daif);
++#endif
+ }
+ 
+ __static_testable __mockable void
+@@ -359,6 +394,18 @@ random_cpu_init(int cpu)
+ {
+ 	assert3s(cpu, !=, boot_cpu_id);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/*
++	 * Note10 (v414): v413 r1 panicked here on the first secondary (ml_processor_register): the kernel PRNG is never
++	 * installed on this kernel, so there is no per-CPU generator to set up; read_erandom() keeps using the (now
++	 * locked) early DRBG on every CPU. One N414P line per CPU.
++	 */
++	if (!prng_ready) {
++		extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
++		n10_dsslog_trace("N414P cpu=%d prng=0 early-drbg", cpu);
++		return;
++	}
++#endif
+ 	if (!prng_ready) {
+ 		panic("random_cpu_init: kernel prng has not been installed");
+ 	}
+@@ -439,7 +486,13 @@ write_random(void * buffer, u_int numbytes)
+ 		 * writes /dev/random right after launchd "logging initialized")
+ 		 * into that DRBG instead of branching to address 0.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++		uint64_t n10_daif = n10_erandom_lock();         /* v414: shared with read_erandom_generate */
++#endif
+ 		int rc = ccdrbg_reseed(&erandom.drbg_info, (struct ccdrbg_state *)erandom.drbg_state, sizeof(seed), seed, 0, NULL);
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++		n10_erandom_unlock(n10_daif);
++#endif
+ 		if (rc != CCDRBG_STATUS_OK) {
+ 			panic("write_random early ccdrbg_reseed error %d", rc);
+ 		}
