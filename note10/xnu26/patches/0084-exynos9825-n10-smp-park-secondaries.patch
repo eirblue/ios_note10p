@@ -1,0 +1,168 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 4e582be..4710e6f 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -857,6 +857,15 @@ arm_init_cpu(
+ #endif
+ 
+ 	N10_MARK(14, 'K');      /* load_context of the idle thread next */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	{
++		/* v418: GIC / SGI / timer PPI probe on this core, then park it (does not return): no scheduler, no SMR join */
++		extern void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
++		if (cpu_data_ptr != &BootCpuData) {
++			n10_smp_park(cpu_data_ptr->cpu_number);
++		}
++	}
++#endif
+ 	secondary_cpu_main(NULL);
+ }
+ 
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index bf73794..74bd742 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -71,6 +71,13 @@
+  * (n10_smp_slot2) carries stages 6..15: M machine_set_current_thread, W wfe / user TTB / TLB flush, D
+  * cpu_machine_idle_init, C cpu_init, T cpu_timebase_init, P PE_init_cpu, F fiq_context_init, R
+  * timer_resync_deadlines, K before secondary_cpu_main (load_context), J n10_smp_cpu_machine_init entry.
++ * v418 (0084): v417 r1: cpu1..3 started (N415U, slots ELVAI. / MWDCTPFRKJ) but never took an interrupt (N412Q
++ * 1S/2S/3S irq 0 for 80 s: the self-IPI never cleared SIGPdisabled, no timer IRQ); they had already joined the
++ * scheduler and SMR (load_context -> processor_up / smr_cpu_join), threads and per-CPU work queued on them never ran
++ * and the system stopped at ~86 s (S-Boot WATCHDOG RESET). Now each secondary stops in arm_init_cpu before
++ * load_context: n10_smp_park runs the GIC CPU interface init, an SGI self-test and a timer PPI test on that core
++ * (N418P), disables its CPU interface and parks in a masked WFI loop (state Z). It never becomes a scheduler
++ * processor, so CPU0 runs as in v416 (CPU0-only scheduling); N418P says whether interrupt delivery to a secondary works.
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -102,7 +109,7 @@
+ #define N10_SMP_Q_EVERY         40u             /* 250 ms watchdog ticks: N412Q every 10 s */
+ #define N10_SMP_BAD_MAX         16u             /* N412I cap */
+ 
+-enum { N10_SMP_NONE = 0, N10_SMP_PENDING, N10_SMP_FAILED, N10_SMP_UP };
++enum { N10_SMP_NONE = 0, N10_SMP_PENDING, N10_SMP_FAILED, N10_SMP_UP, N10_SMP_PARKED };    /* v418: PARKED */
+ 
+ extern void n10_smp_entry(void);                /* osfmk/arm64/start.s */
+ extern int pe_note10_cpu_init(unsigned int cpu);        /* pexpert/arm/pe_note10_irq.c */
+@@ -261,10 +268,14 @@ n10_smp_boot(void)
+ 		}
+ 		n10_smp_register(&ti->cpus[i]);
+ 		uint32_t waited = 0;
+-		while (n10_smp[i].state != N10_SMP_UP && waited < N10_SMP_UP_MS) {
++		while (n10_smp[i].state != N10_SMP_UP && n10_smp[i].state != N10_SMP_PARKED && waited < N10_SMP_UP_MS) {
+ 			delay(1000);
+ 			waited++;
+ 		}
++		if (n10_smp[i].state == N10_SMP_PARKED) {
++			n10_dsslog_trace("N418Z cpu=%u parked after %u ms (not a scheduler processor)", i, waited);
++			continue;       /* v418: next core */
++		}
+ 		if (n10_smp[i].state != N10_SMP_UP) {
+ 			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c: no further secondary", i, waited, n10_smp_state(i));
+ 			break;
+@@ -273,6 +284,33 @@ n10_smp_boot(void)
+ 	}
+ }
+ 
++/*
++ * v418: secondary cpu, in arm_init_cpu before load_context, interrupts masked: probe and park (never returns). The
++ * core is not a scheduler processor (no processor_up, no SMR join), so no thread or IPI ever targets it.
++ */
++extern void pe_note10_park_probe(unsigned int cpu, uint32_t o[5]);
++void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
++void
++n10_smp_park(unsigned int cpu)
++{
++	uint32_t o[5] = { 0x3fe, 0x3ff, 0x3fe, 0x3ff, 0 };
++	int gic = pe_note10_cpu_init(cpu);
++
++	n10_smp_mark(cpu, 4, gic ? 'I' : 'i');
++	if (gic) {
++		pe_note10_park_probe(cpu, o);
++	}
++	n10_dsslog_trace("N418P cpu=%u gic=%d mask=0x%x sgi_hppir=0x%x sgi_iar=0x%x tmr_hppir=0x%x tmr_iar=0x%x: parked",
++	    cpu, gic, o[4], o[0], o[1], o[2], o[3]);
++	n10_smp_mark(cpu, 5, 'Z');
++	if (cpu < MAX_CPUS) {
++		__atomic_store_n(&n10_smp[cpu].state, (uint32_t)N10_SMP_PARKED, __ATOMIC_SEQ_CST);
++	}
++	for (;;) {
++		__asm__ volatile ("msr daifset, #0xf\n\tdsb sy\n\twfi" : : : "memory");
++	}
++}
++
+ /* v415: stage byte c at index stage (0..5) of cpu's slot line (MMU on: through the dss Device mapping). */
+ void
+ n10_smp_mark(unsigned int cpu, unsigned int stage, char c)
+@@ -332,10 +370,12 @@ n10_smp_cpu_on(cpu_data_t *cdp)
+ 	n10_dsslog_trace("N413C cpu=%u reg=0x%x entry=0x%llx ctx=0x%llx", cpu, ti->cpus[cpu].phys_id,
+ 	    (unsigned long long)entry, (unsigned long long)context);
+ 	n10_smp[cpu].on_abs = mach_absolute_time();
++	n10_smp[cpu].state = N10_SMP_PENDING;   /* v418: before the SMC, so the core's own UP / PARKED is never overwritten */
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ 	int64_t r = n10_smp_psci_on(ti->cpus[cpu].phys_id, entry, context);
+ 	n10_smp[cpu].psci = (int32_t)r;
+-	if (n10_smp[cpu].state != N10_SMP_UP) {
+-		n10_smp[cpu].state = r == 0 ? N10_SMP_PENDING : N10_SMP_FAILED;
++	if (r != 0) {
++		n10_smp[cpu].state = N10_SMP_FAILED;
+ 	}
+ 	n10_dsslog_trace("N412S cpu=%u reg=0x%x psci=%d", cpu, ti->cpus[cpu].phys_id, (int)n10_smp[cpu].psci);
+ }
+@@ -445,6 +485,8 @@ n10_smp_state(unsigned int cpu)
+ 		return 'F';
+ 	case N10_SMP_UP:
+ 		return (cpu_datap((int)cpu)->cpu_signal & SIGPdisabled) ? 'S' : 'U';
++	case N10_SMP_PARKED:
++		return 'Z';     /* v418 */
+ 	default:
+ 		return '-';
+ 	}
+diff --git a/pexpert/arm/pe_note10_irq.c b/pexpert/arm/pe_note10_irq.c
+index b90f103..430a768 100644
+--- a/pexpert/arm/pe_note10_irq.c
++++ b/pexpert/arm/pe_note10_irq.c
+@@ -146,6 +146,42 @@ pe_note10_send_ipi(unsigned int cpu)
+     return 1;
+ }
+ 
++/*
++ * v418: on a secondary that will be parked (interrupts masked): o[0] / o[1] = SGI self-test HPPIR / IAR (as
++ * pe_note10_sgi_selftest), o[2] / o[3] = timer PPI: CNTP armed for a short deadline, GICC_HPPIR polled (bounded) for
++ * note10_timer_intid, acknowledged and completed by hand, CNTP disabled; o[4] = this core's GIC target byte. Then the
++ * core's CPU interface is disabled (GICC_CTLR 0) so nothing can wake it.
++ */
++void pe_note10_park_probe(unsigned int cpu, uint32_t o[5]);
++void
++pe_note10_park_probe(unsigned int cpu, uint32_t o[5])
++{
++    uint32_t hppir=0x3ff, ack=0x3ff;
++    o[0]=0x3fe; o[1]=0x3ff; o[2]=0x3fe; o[3]=0x3ff; o[4]=0;
++    if (!note10_irq_ready || cpu>=N10_SMP_MAX || !note10_gic_mask[cpu]) return;
++    o[4]=note10_gic_mask[cpu];
++    o[0]=pe_note10_sgi_selftest(cpu,&o[1]);
++    __builtin_arm_wsr64("CNTP_TVAL_EL0",240);
++    __builtin_arm_wsr64("CNTP_CTL_EL0",1);
++    __builtin_arm_isb(15);
++    for (uint32_t i=0;i<200000 && (hppir&0x3ff)!=note10_timer_intid;++i) hppir=*note10_gicc(N10_GICC_HPPIR);
++    if ((hppir&0x3ff)==note10_timer_intid) {
++        ack=*note10_gicc(N10_GICC_IAR);
++        __builtin_arm_wsr64("CNTP_CTL_EL0",3);
++        __builtin_arm_isb(15);
++        if ((ack&0x3ff)<1020) {
++            __builtin_arm_dsb(15);
++            *note10_gicc(N10_GICC_EOIR)=ack;
++        }
++    }
++    __builtin_arm_wsr64("CNTP_CTL_EL0",0);
++    __builtin_arm_isb(15);
++    o[2]=hppir; o[3]=ack;
++    __builtin_arm_dsb(15);
++    *note10_gicc(N10_GICC_CTLR)=0;
++    __builtin_arm_dsb(15);
++}
++
+ void
+ pe_note10_handle_irq(void)
+ {
