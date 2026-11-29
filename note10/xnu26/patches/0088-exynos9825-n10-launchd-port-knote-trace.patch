@@ -1,0 +1,366 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index a97b084..9137aaa 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -134,6 +134,9 @@ n10_xpc_note(int trap, int num, int err)
+ #include <pthread/workqueue_internal.h>
+ #include <kern/backtrace.h>                     /* v408: N408U / N408B user frames */
+ #include <sys/ulock.h>                          /* v408: ulock operation / owner name */
++#include <sys/event_private.h>                  /* v422: knote / kqueue state (N422K) */
++#include <sys/eventvar.h>
++#include <kern/cpu_data.h>
+ #define N10_XQ_XPC              8
+ #define N10_XQ_LD               6
+ #define N10_XQ_SLOTS            (N10_XQ_XPC + N10_XQ_LD)
+@@ -361,6 +364,10 @@ static struct {
+ 	int lkr, ldp;           /* v410: lpp -1: translate kr (0 = send right) / pid holding the in-transit port (N410P) */
+ 	uint32_t lst, lqn;      /* v410: lpp -1: port io_state (0xff none) / queued messages on the destination */
+ 	uint32_t ldq;           /* v421: queued messages on the port that holds an in-transit destination (N421Q) */
++	void *kqp;              /* v422: pinned receive port of the last send-only destination (one reference) */
++	uint32_t ks[8], kl[8];  /* v422: its snapshot at the send / at the last resample (N422K / N422L) */
++	uint64_t kos[2], kol[2];        /* v422: workloop owner / bound servicer thread ids (send / last resample) */
++	uint32_t kms, klms;     /* v422: time of the send snapshot / of the last successful resample */
+ 	uint32_t nbt, uop;      /* v408: frames captured at the entry of this call; ulock operation */
+ 	uint64_t ua, uv, otid;  /* v408: ulock address / value, UL_UNFAIR_LOCK owner thread id */
+ 	uint64_t bt[N10_SB_BT]; /* v408: user pc + frame-pointer return addresses */
+@@ -551,6 +558,124 @@ n10_sb_now_ms(void)
+ 	return (uint32_t)(ns / NSEC_PER_MSEC);
+ }
+ 
++/*
++ * v422: why does launchd not dequeue? Per traced thread the receive port its last send-only message waits on is
++ * pinned (osfmk/arm64/bsd_arm64.c n10_port_kq_get) and snapshotted at the send; every N10_KQ_MS any traced call
++ * (thread context) re-reads all pinned ports (try-lock, no wait).
++ *   N422K  window-end, per slot with a pinned port: snapshot at the send (age a=)
++ *   N422L  the same port at the last resample (age a=; none = never re-read)
++ *          fields: n queued, q seqno, l sync link | 0x10 pset | 0x20 active | 0x40 special reply, h head msgh_id,
++ *          k kn_status (ffff = no knote; 1 active 2 queued 4 disabled 8 dropping 0x80 deferdelete 0x800 suppressed),
++ *          f fflags, s kq_state (0x40 workq 0x80 workloop), r thread request state | flags << 8 | qos << 16 |
++ *          knote qos index << 24, o workloop owner tid, v bound servicer tid
++ *   N422W  window-end launchd (pid 1) workqueue: threads, idle, dying, requests, scheduled, constrained, creations,
++ *          fulfilled, flags, and its workq kqueue: queued events and per-bucket thread request states
++ * The pin (slot owner only) and the resample run with preemption disabled under n10_kq_busy. Observation only.
++ */
++#define N10_KQ_MS               1000u
++extern void *n10_port_kq_get(uint32_t name, uint32_t *ks, uint64_t *ow);
++extern int n10_port_kq_read(void *p, uint32_t *ks, uint64_t *ow);
++extern void n10_port_kq_put(void *p);
++void n10_knote_info(void *kn, uint32_t *ks, uint64_t *ow);
++static uint32_t n10_kq_busy, n10_kq_last;
++
++/* Called by n10_port_kq_fill with the port locked (the knote cannot detach). */
++void
++n10_knote_info(void *knp, uint32_t *ks, uint64_t *ow)
++{
++	struct knote *kn = knp;
++	struct kqueue *kq;
++	workq_threadreq_t kqr = NULL;
++
++	ks[0] = 0xffffu;
++	ks[1] = 0;
++	ks[2] = 0;
++	ks[3] = 0;
++	ow[0] = 0;
++	ow[1] = 0;
++	if (kn == NULL) {
++		return;
++	}
++	kq = knote_get_kq(kn);
++	ks[0] = kn->kn_status;
++	ks[1] = kn->kn_sfflags;
++	if (kq == NULL) {
++		return;
++	}
++	ks[2] = kq->kq_state;
++	if (kq->kq_state & KQ_WORKLOOP) {
++		struct kqworkloop *kqwl = (struct kqworkloop *)kq;
++		kqr = &kqwl->kqwl_request;
++		ow[0] = kqwl->kqwl_owner != THREAD_NULL ? thread_tid(kqwl->kqwl_owner) : 0;
++	} else if ((kq->kq_state & KQ_WORKQ) && kn->kn_qos_index >= 1 && kn->kn_qos_index <= KQWQ_NBUCKETS) {
++		kqr = &((struct kqworkq *)kq)->kqwq_request[kn->kn_qos_index - 1];
++	}
++	if (kqr != NULL) {
++		ks[3] = (uint32_t)kqr->tr_state | ((uint32_t)kqr->tr_flags << 8) | ((uint32_t)kqr->tr_qos << 16) |
++		    ((uint32_t)kn->kn_qos_index << 24);
++		if ((kqr->tr_state == WORKQ_TR_STATE_BINDING || kqr->tr_state == WORKQ_TR_STATE_BOUND) &&
++		    kqr->tr_thread != THREAD_NULL) {
++			ow[1] = thread_tid(kqr->tr_thread);
++		}
++	}
++}
++
++/* Slot owner (thread context): replace the pin of slot i; the old pin is dropped after the swap. */
++static void
++n10_kq_set(int i, void *np, const uint32_t *ks, const uint64_t *ow, uint32_t now)
++{
++	void *op;
++
++	disable_preemption();
++	while (__atomic_exchange_n(&n10_kq_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
++	}
++	op = n10_sb[i].kqp;
++	n10_sb[i].kqp = np;
++	for (int k = 0; k < 8; k++) {
++		n10_sb[i].ks[k] = np != NULL ? ks[k] : 0u;
++		n10_sb[i].kl[k] = 0;
++	}
++	n10_sb[i].kos[0] = np != NULL ? ow[0] : 0;
++	n10_sb[i].kos[1] = np != NULL ? ow[1] : 0;
++	n10_sb[i].kol[0] = 0;
++	n10_sb[i].kol[1] = 0;
++	n10_sb[i].kms = now;
++	n10_sb[i].klms = 0;
++	__atomic_store_n(&n10_kq_busy, 0u, __ATOMIC_RELEASE);
++	enable_preemption();
++	n10_port_kq_put(op);
++}
++
++/* Any traced call (thread context): re-read every pinned port at most every N10_KQ_MS. */
++static void
++n10_kq_resample(uint32_t now)
++{
++	uint32_t ks[8];
++	uint64_t ow[2];
++
++	if (now - n10_kq_last < N10_KQ_MS) {
++		return;
++	}
++	n10_kq_last = now;
++	disable_preemption();
++	if (__atomic_exchange_n(&n10_kq_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		enable_preemption();
++		return;
++	}
++	for (int i = 0; i < N10_SB_SLOTS; i++) {
++		if (n10_sb[i].kqp != NULL && n10_port_kq_read(n10_sb[i].kqp, ks, ow)) {
++			for (int k = 0; k < 8; k++) {
++				n10_sb[i].kl[k] = ks[k];
++			}
++			n10_sb[i].kol[0] = ow[0];
++			n10_sb[i].kol[1] = ow[1];
++			n10_sb[i].klms = now != 0 ? now : 1u;
++		}
++	}
++	__atomic_store_n(&n10_kq_busy, 0u, __ATOMIC_RELEASE);
++	enable_preemption();
++}
++
+ /* v408: alloc 0 = lookup only, 1 = SpringBoard (any free slot), 2 = backboardd (free slot >= N10_SB_BBD_FIRST). */
+ /* v409: SpringBoard < N10_SB_LSD_FIRST, backboardd N10_SB_BBD_FIRST..N10_SB_LSD_FIRST-1, 3 = lsd >= N10_SB_LSD_FIRST. */
+ static int
+@@ -585,6 +710,9 @@ n10_sb_slot(uint64_t tid, const void *th, int pid, int alloc)
+ 		n10_sb[fr].lqn = 0;
+ 		n10_sb[fr].ldq = 0;
+ 		n10_sb[fr].ldcomm[0] = '\0';
++		if (n10_sb[fr].kqp != NULL) {
++			n10_kq_set(fr, NULL, NULL, NULL, 0);        /* v422: drop the previous thread's pin */
++		}
+ 		n10_sb[fr].tid = tid;
+ 	}
+ 	return fr;
+@@ -852,6 +980,12 @@ n10_sb_peer(int i, int who, uint64_t tid, const uint64_t *a)
+ 			n10_sb[i].lkr = n10_port_where(rem, &n10_sb[i].lst, &n10_sb[i].lqn, &n10_sb[i].ldp, n10_sb[i].ldcomm,
+ 			    (int)sizeof(n10_sb[i].ldcomm), &n10_sb[i].ldq);
+ 		}
++		{                                       /* v422 N422K: pin + snapshot the port to be dequeued */
++			uint32_t ks[8] = { 0 };
++			uint64_t ow[2] = { 0, 0 };
++			void *np = n10_port_kq_get(rem, ks, ow);
++			n10_kq_set(i, np, ks, ow, n10_sb[i].lms);
++		}
+ 		memcpy(n10_sb[i].lcomm, comm, sizeof(comm));
+ 		for (k = 0; k < (int)sizeof(n10_sb[i].lsvc) - 1 && svc[k] != '\0'; k++) {
+ 			n10_sb[i].lsvc[k] = svc[k];
+@@ -972,6 +1106,8 @@ n10_sb_enter(int num, const uint64_t *a)
+ 		thread_t th = current_thread();
+ 		uint32_t now = n10_sb_now_ms();
+ 
++		n10_kq_resample(now);                   /* v422 N422L */
++
+ 		i = n10_sb_slot(thread_tid(th), th, pid, who);
+ 		if (i >= 0) {
+ 			if (n10_sb[i].in) {
+@@ -1166,6 +1302,67 @@ n10_sb_whereline(int i, char *buf, int len)
+ 	return n;
+ }
+ 
++/* v422: window-end pinned-port lines of slot i (N422K send snapshot, N422L last resample); 0 when no pin. */
++static int
++n10_sb_kqline(int i, uint32_t now, char *buf, int len)
++{
++	int n, m;
++
++	if (n10_sb[i].kqp == NULL) {
++		return 0;
++	}
++	n = snprintf(buf, (size_t)len - 1, "N422K t=%llx n=%u q=%u l=%x h=%x k=%x f=%x s=%x r=%x o=%llx v=%llx a=%u\n",
++	    n10_sb[i].tid, n10_sb[i].ks[0], n10_sb[i].ks[1], n10_sb[i].ks[2], n10_sb[i].ks[3], n10_sb[i].ks[4],
++	    n10_sb[i].ks[5], n10_sb[i].ks[6], n10_sb[i].ks[7], n10_sb[i].kos[0], n10_sb[i].kos[1], now - n10_sb[i].kms);
++	if (n <= 0 || n >= len - 1) {
++		return 0;
++	}
++	if (n10_sb[i].klms == 0) {
++		m = snprintf(buf + n, (size_t)(len - n - 1), "N422L t=%llx none\n", n10_sb[i].tid);
++	} else {
++		m = snprintf(buf + n, (size_t)(len - n - 1),
++		    "N422L t=%llx n=%u q=%u l=%x h=%x k=%x f=%x s=%x r=%x o=%llx v=%llx a=%u\n", n10_sb[i].tid,
++		    n10_sb[i].kl[0], n10_sb[i].kl[1], n10_sb[i].kl[2], n10_sb[i].kl[3], n10_sb[i].kl[4], n10_sb[i].kl[5],
++		    n10_sb[i].kl[6], n10_sb[i].kl[7], n10_sb[i].kol[0], n10_sb[i].kol[1], now - n10_sb[i].klms);
++	}
++	if (m > 0 && m < len - n - 1) {
++		n += m;
++	}
++	return n;
++}
++
++/* v422: window-end launchd workqueue and workq kqueue (N422W); racy reads of counters only. */
++static void
++n10_sb_wqline(void)
++{
++	char ub[240];
++	proc_t ip = initproc;
++	struct workqueue *wq = ip != PROC_NULL ? proc_get_wqptr(ip) : NULL;
++	struct kqworkq *kqwq = ip != PROC_NULL ? ip->p_fd.fd_wqkqueue : NULL;
++	int n, m;
++
++	if (wq == NULL) {
++		n = snprintf(ub, sizeof(ub) - 2, "N422W ld wq=none");
++	} else {
++		n = snprintf(ub, sizeof(ub) - 2, "N422W ld nth=%u idle=%u dying=%u req=%u sch=%u con=%u cre=%u ful=%u fl=%x",
++		    (unsigned)wq->wq_nthreads, (unsigned)wq->wq_thidlecount, (unsigned)wq->wq_thdying_count, wq->wq_reqcount,
++		    (unsigned)wq->wq_threads_scheduled, (unsigned)wq->wq_constrained_threads_scheduled, wq->wq_creations,
++		    wq->wq_fulfilled, (unsigned)wq->wq_flags);
++	}
++	if (n <= 0 || n >= (int)sizeof(ub) - 2) {
++		return;
++	}
++	if (kqwq != NULL) {
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " kqwq=%u:", kqwq->kqwq_count);
++		n += (m > 0 && m < (int)sizeof(ub) - 2 - n) ? m : 0;
++		for (int b = 0; b < KQWQ_NBUCKETS && n < (int)sizeof(ub) - 4; b++) {
++			ub[n++] = (char)('0' + (kqwq->kqwq_request[b].tr_state & 7));
++		}
++	}
++	ub[n++] = '\n';
++	n10_dsslog_final(ub, n);
++}
++
+ void
+ n10_sb_final(void)
+ {
+@@ -1176,6 +1373,7 @@ n10_sb_final(void)
+ 
+ 	n10_smp_final();                                /* v412 N412F */
+ 	n10_cpu_final();                                /* v411 N411C */
++	n10_sb_wqline();                                /* v422 N422W */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+ 		if (n10_sb[i].tid != 0 && w >= 1 && w <= 5 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+@@ -1234,6 +1432,10 @@ n10_sb_final(void)
+ 		if (n > 0) {
+ 			n10_dsslog_final(ub, n);
+ 		}
++		n = n10_sb_kqline(i, now, ub, (int)sizeof(ub));        /* v422 N422K / N422L */
++		if (n > 0) {
++			n10_dsslog_final(ub, n);
++		}
+ 		n = n10_sb_btline(i, ub, (int)sizeof(ub));     /* v408 N408U */
+ 		if (n > 0) {
+ 			n10_dsslog_final(ub, n);
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index a8469eb..9ff7033 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -169,6 +169,92 @@ n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm
+ 	ip_mq_unlock(port);
+ 	return 0;
+ }
++
++/*
++ * v422: does launchd's receive port get a kevent? v421 r1: SpringBoard's xpc_pipe requests to launchd waited up to
++ * 121 s, a launchd port holding an in-transit destination had 2 queued messages (N421Q), launchd's threads were idle
++ * and its workqueue had no thread request (N380W req=0 at ~94 s). n10_port_kq_get pins the receive port a send-only
++ * message waits on (the destination when it has a receiver, else the port holding it in transit) with one reference
++ * and snapshots it; n10_port_kq_read (try-lock, no wait) re-reads a pinned port; n10_port_kq_put drops the pin
++ * (thread context only). Snapshot ks[0..7]: queued messages, seqno, sync link state | 0x10 in a port set | 0x20
++ * active | 0x40 special reply port, msgh_id of the head message, then n10_knote_info (bsd/dev/arm/systemcalls.c) of
++ * the first knote: kn_status (0xffff none), fflags, kq_state, thread request state | flags << 8 | qos << 16 |
++ * knote qos index << 24; ow[0] workloop owner thread id, ow[1] bound servicer thread id. Observation only.
++ */
++#include <ipc/ipc_kmsg.h>
++extern void n10_knote_info(void *kn, uint32_t *ks, uint64_t *ow);
++void *n10_port_kq_get(uint32_t name, uint32_t *ks, uint64_t *ow);
++int n10_port_kq_read(void *p, uint32_t *ks, uint64_t *ow);
++void n10_port_kq_put(void *p);
++
++/* q locked */
++static void
++n10_port_kq_fill(ipc_port_t q, uint32_t *ks, uint64_t *ow)
++{
++	ipc_kmsg_t km = ipc_kmsg_queue_first(&q->ip_messages.imq_messages);
++	bool srp = ip_is_special_reply_port(q);
++	void *kn = NULL;
++
++	ks[0] = q->ip_messages.imq_msgcount;
++	ks[1] = q->ip_messages.imq_seqno;
++	ks[2] = (uint32_t)q->ip_sync_link_state | (ip_in_pset(q) ? 0x10u : 0u) | (ip_active(q) ? 0x20u : 0u) |
++	    (srp ? 0x40u : 0u);
++	ks[3] = km != IKM_NULL ? (uint32_t)ikm_header(km)->msgh_id : 0u;
++	if (!srp && ip_active(q) && q->ip_sync_link_state == PORT_SYNC_LINK_ANY) {
++		kn = SLIST_FIRST(&q->ip_klist);
++	} else if (!srp && ip_active(q) && q->ip_sync_link_state == PORT_SYNC_LINK_WORKLOOP_KNOTE) {
++		kn = q->ip_messages.imq_inheritor_knote;
++	}
++	n10_knote_info(kn, ks + 4, ow);
++}
++
++void *
++n10_port_kq_get(uint32_t name, uint32_t *ks, uint64_t *ow)
++{
++	ipc_port_t port = IP_NULL, q = IP_NULL, dest;
++
++	if (name == 0 || ipc_port_translate_send(current_space(), (mach_port_name_t)name, &port) != KERN_SUCCESS) {
++		return NULL;
++	}
++	if (ip_in_transit(port)) {
++		dest = ip_get_destination(port);
++		if (dest != IP_NULL && ip_mq_lock_try(dest)) {
++			q = dest;
++		}
++	} else if (ip_active(port) && ip_get_receiver(port) != NULL) {
++		q = port;
++	}
++	if (q != IP_NULL) {
++		n10_port_kq_fill(q, ks, ow);
++		ip_reference(q);
++		if (q != port) {
++			ip_mq_unlock(q);
++		}
++	}
++	ip_mq_unlock(port);
++	return q;
++}
++
++int
++n10_port_kq_read(void *p, uint32_t *ks, uint64_t *ow)
++{
++	ipc_port_t q = p;
++
++	if (q == IP_NULL || !ip_mq_lock_try(q)) {
++		return 0;
++	}
++	n10_port_kq_fill(q, ks, ow);
++	ip_mq_unlock(q);
++	return 1;
++}
++
++void
++n10_port_kq_put(void *p)
++{
++	if (p != NULL) {
++		ip_release((ipc_port_t)p);
++	}
++}
+ #endif
+ 
+ extern void throttle_lowpri_io(int);

@@ -214,6 +214,9 @@ OVERLAY = (
     ('0087-exynos9825-n10-dss-stop-reserve.patch',
      '2780aa3cadef1b6d4a7f220cc1ec471e663e75e9573bf6a8d3c4e1b85775a261',
      ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/bsd_arm64.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_wdt.c')),
+    ('0088-exynos9825-n10-launchd-port-knote-trace.patch',
+     'e3171d16ded6a021cf5e6b0eb499fd4045cffbc9361b507292d3939da7ef7d2e',
+     ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/bsd_arm64.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
