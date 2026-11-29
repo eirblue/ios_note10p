@@ -217,6 +217,9 @@ OVERLAY = (
     ('0088-exynos9825-n10-launchd-port-knote-trace.patch',
      'e3171d16ded6a021cf5e6b0eb499fd4045cffbc9361b507292d3939da7ef7d2e',
      ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/bsd_arm64.c')),
+    ('0089-exynos9825-n10-mediaserverd-virtualaudio.patch',
+     '186a6d718e0a1e379d66967022ad0ca4e2cfe61d94af493a16b55bd63f6e6ba7',
+     ('bsd/dev/arm/systemcalls.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
