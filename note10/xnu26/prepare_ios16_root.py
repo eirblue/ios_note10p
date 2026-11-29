@@ -205,6 +205,9 @@ OVERLAY = (
     ('0084-exynos9825-n10-smp-park-secondaries.patch',
      '2ec57dd9dbb0b63806d70449fe4a73783d368e2c4532756db4385e77e96acbba',
      ('osfmk/arm/arm_init.c', 'osfmk/arm64/note10/n10_smp.c', 'pexpert/arm/pe_note10_irq.c')),
+    ('0085-exynos9825-n10-window600.patch',
+     '65887a5d95729b41d86f9f06e18f3b154cc8f0eadd4218dec3cc79f5dcecfd98',
+     ('iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_wdt.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

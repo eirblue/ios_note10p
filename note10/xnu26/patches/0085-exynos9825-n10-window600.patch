@@ -1,0 +1,44 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index fe3f652..9246d46 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -370,7 +370,7 @@ static void n10_disp_frame(uint32_t want, uint32_t tmr);
+ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
+ #define N10_DISP_TMR_FIRST_S    2u              /* v402: first timer tick after publish; v409: 15 -> 2 (black frame) */
+ #define N10_DISP_TMR_NS         2000000000ull   /* then one tick every 2 s */
+-#define N10_DISP_TMR_TICKS      150u            /* v407: through the 300 s window (last tick ~313 s after publish); v403: 50 */
++#define N10_DISP_TMR_TICKS      300u            /* v419: through the 600 s window (last tick ~613 s after publish); v407: 150; v403: 50 */
+ #define N10_DISP_SE_QUIET_NS    4000000000ull   /* v403: timer frame after 4 s without a SwapEnd frame */
+ #define N10_DISP_RETRY_NS       5000000000ull   /* v402 r2: re-probe spacing */
+ #define N10_DISP_RETRIES        3u
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index d0ecffb..7b5801f 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -82,7 +82,7 @@
+ #define N10_WDT_NOTE_EVERY      8u                          /* v381: heartbeat output every 2 s */
+ #define N10_WDT_TICK_LINES      120u                        /* v407: N381K cap (every 4th tick = 1 s, 120 s); v381: 600 */
+ #define N10_WDT_TICK_EVERY      4u                          /* v407: N381K on every 4th tick (v381: every tick) */
+-#define N10_WDT_DEADLINE_S      300u
++#define N10_WDT_DEADLINE_S      600u                        /* v419: 300 -> 600 s (<= N10_WDT_DEADLINE_MAX_S 900) */
+ #define N10_WDT_QUIET_S         120u                        /* v407: dss quiet phase from 120 s (n10_dsslog_quiet) */
+ #define N10_WDT_FINAL_S         3u                          /* v407: N407W window-end lines 3 s before the deadline */
+ #define N10_WDT_DEADLINE_MAX_S  900u
+@@ -103,6 +103,9 @@ static uint32_t n10_wdt2_reload;
+ static vm_offset_t n10_wdt2_page;       /* v381: cl2 mapping for the N381K WTCNT read */
+ static uint32_t n10_wdt_tick_lines;
+ /*
++ * v419: 600 s window (v418 r1: SpringBoard's first launchd round trip took 90 s on the single CPU and it was still
++ * bringing up its UI at the 300 s deadline). Same guarded petting, same cl0 / cl2 accesses, same planned cl0 reset;
++ * only the time at which petting stops moves (the design maximum stays 900 s).
+  * v407: 300 s window. The reused v399 loader's compiled command line still carries n10wdt_deadline=120; the boot-arg
+  * is no longer read: petting stops at N10_WDT_DEADLINE_S (300 s) and the planned cl0 WDT reset follows (guards and
+  * cl0/cl2 register accesses unchanged). The 256 KiB dss area held the v406 120 s run (~251 KiB), so from
+@@ -386,6 +389,7 @@ n10_wdt_start(void)
+ 	/* First timer-path pet as soon as timer interrupts are delivered. */
+ 	timer_call_enter(&n10_wdt_call, start, TIMER_CALL_SYS_CRITICAL);
+ 	printf("Note10 WDT: petting every 250 ms until %u s\n", deadline_s);
++	printf("N419W window=%u s frames=%u\n", deadline_s, 300u);     /* v419 marker (0085) */
+ }
+ 
+ STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, n10_wdt_start);
