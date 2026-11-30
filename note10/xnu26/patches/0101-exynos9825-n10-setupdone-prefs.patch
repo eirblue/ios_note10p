@@ -1,0 +1,329 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 28e4e40..eee4500 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -464,6 +464,9 @@ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_
+ extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
+ extern void n10_setup_final(void);              /* v433: bsd/vfs/vfs_lookup.c N433H */
+ extern void n10_ufs_final(void);                /* v434: bsd/dev/n10_ufs.c N434U */
++extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c N435B */
++extern void n10_buddy_lookup_final(void);       /* v435: bsd/vfs/vfs_lookup.c N435R */
++extern void n10_abort_final(void);              /* v435: bsd/kern/kern_exit.c N435A */
+ void n10_cpu_sample(void);
+ 
+ void
+@@ -1830,6 +1833,9 @@ n10_sb_final(void)
+ 	n10_fs_final();                                 /* v430 N430F */
+ 	n10_setup_final();                              /* v433 N433H (bsd/vfs/vfs_lookup.c) */
+ 	n10_ufs_final();                                /* v434 N434U (bsd/dev/n10_ufs.c) */
++	n10_buddy_final();                              /* v435 N435B (bsd/vfs/vfs_syscalls.c) */
++	n10_buddy_lookup_final();                       /* v435 N435R (bsd/vfs/vfs_lookup.c) */
++	n10_abort_final();                              /* v435 N435A (bsd/kern/kern_exit.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
+ 	n10_ss_final();                                 /* v431 N431S */
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 5959054..b91690a 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -220,6 +220,36 @@ static const uint32_t n10_crash_info_off[] = {
+ static char n10_abort_name[N10_ABORT_NAMES][MAXCOMLEN + 1];
+ static uint8_t n10_abort_count[N10_ABORT_NAMES];
+ static uint32_t n10_abort_uuid_done;
++/*
++ * v435 (F18): N389C lines are trace lines, dropped after the quiet phase starts. The first annotation text of the first
++ * SpringBoard abort exit is kept and printed at the window end as up to two N435A lines (nothing if none).
++ */
++extern void n10_dsslog_final(const char *s, int n);
++static char n10_sba_text[241];
++static int n10_sba_pid;
++static uint32_t n10_sba_claim, n10_sba_ready;
++void n10_abort_final(void);
++
++void
++n10_abort_final(void)
++{
++	char ub[200];
++	size_t len;
++	int n;
++
++	if (__atomic_load_n(&n10_sba_ready, __ATOMIC_ACQUIRE) == 0) {
++		return;
++	}
++	len = strlen(n10_sba_text);
++	for (size_t at = 0; at < len && at < 240; at += 150) {
++		n = snprintf(ub, sizeof(ub) - 2, "N435A pid=%d p=%u %.150s", n10_sba_pid, (unsigned int)(at / 150),
++		    n10_sba_text + at);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			ub[n++] = '\n';
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
+ 
+ static bool
+ n10_abort_note_ok(const char *comm)
+@@ -285,6 +315,12 @@ n10_crash_messages(proc_t p, mach_vm_offset_t sc)
+ 				}
+ 			}
+ 			size_t len = strlen(text);
++			if (len != 0 && strncmp(p->p_comm, "SpringBoard", sizeof("SpringBoard")) == 0 &&
++			    __atomic_exchange_n(&n10_sba_claim, 1u, __ATOMIC_RELAXED) == 0) {         /* v435 F18 */
++				strlcpy(n10_sba_text, text, sizeof(n10_sba_text));
++				n10_sba_pid = proc_getpid(p);
++				__atomic_store_n(&n10_sba_ready, 1u, __ATOMIC_RELEASE);
++			}
+ 			for (size_t at = 0; at < len && at < 240; at += 120) {
+ 				if (lines++ >= N10_ABORT_LINES) {
+ 					return;
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index dcbaf95..a06679c 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -247,6 +247,81 @@ extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c:
+ extern void n10_dsslog_final(const char *s, int n);
+ void n10_setup_final(void);
+ 
++/*
++ * v435 (F17): the namei refusal above also covers exactly these two daemon binaries, which have no hardware driver
++ * and only crash-loop (counted in N433H).
++ */
++static const char *volatile n10_hide_cc = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter";
++static const char *volatile n10_hide_bt = "/usr/sbin/bluetoothd";
++
++/*
++ * v435 (F16): count the lookups of the purplebuddy preference file after XNU wrote it (/var or /private/var form;
++ * compare only, nothing refused). N435R (window end): count and the first N10_SETUP_PIDS distinct pid:p_comm.
++ */
++static const char *volatile n10_buddy_path = "/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
++extern uint32_t n10_buddy_done;                 /* bsd/vfs/vfs_syscalls.c */
++static uint32_t n10_buddy_reads, n10_buddy_pids;
++static struct {
++	int pid;
++	char comm[17];
++} n10_buddy_hit[N10_SETUP_PIDS];
++void n10_buddy_lookup_final(void);
++
++static void
++n10_buddy_lookup(const char *path)
++{
++	uint32_t k, n;
++	proc_t p;
++	int pid;
++
++	if (strncmp(path, "/private/", 9) == 0) {
++		path += 8;
++	}
++	if (strcmp(path, n10_buddy_path) != 0 || __atomic_load_n(&n10_buddy_done, __ATOMIC_ACQUIRE) == 0) {
++		return;
++	}
++	p = current_proc();
++	pid = proc_getpid(p);
++	disable_preemption();
++	__atomic_fetch_add(&n10_buddy_reads, 1u, __ATOMIC_RELAXED);
++	n = n10_buddy_pids;
++	for (k = 0; k < n && k < N10_SETUP_PIDS; k++) {
++		if (n10_buddy_hit[k].pid == pid) {
++			break;
++		}
++	}
++	if (k == n && n < N10_SETUP_PIDS) {
++		n10_buddy_hit[n].pid = pid;
++		memcpy(n10_buddy_hit[n].comm, p->p_comm, 16);
++		n10_buddy_hit[n].comm[16] = '\0';
++		n10_buddy_pids = n + 1u;
++	}
++	enable_preemption();
++}
++
++/* v435: window-end N435R line (n10_sb_final, timer interrupt): plain loads. */
++void
++n10_buddy_lookup_final(void)
++{
++	char ub[200];
++	int n, m;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N435R n=%u p=", __atomic_load_n(&n10_buddy_reads, __ATOMIC_RELAXED));
++	if (n <= 0 || n >= (int)sizeof(ub) - 2) {
++		return;
++	}
++	for (uint32_t k = 0; k < n10_buddy_pids && k < N10_SETUP_PIDS; k++) {
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, "%s%d:%.16s", k != 0 ? "," : "", n10_buddy_hit[k].pid,
++		    n10_buddy_hit[k].comm);
++		if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++			break;
++		}
++		n += m;
++	}
++	ub[n++] = '\n';
++	n10_dsslog_final(ub, n);
++}
++
+ static bool
+ n10_setup_hidden(const char *path)
+ {
+@@ -256,8 +331,9 @@ n10_setup_hidden(const char *path)
+ 	proc_t p;
+ 	int pid;
+ 
+-	if (strncmp(path, want, N10_SETUP_LEN) != 0 ||
+-	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) {
++	if ((strncmp(path, want, N10_SETUP_LEN) != 0 ||
++	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) &&
++	    strcmp(path, n10_hide_cc) != 0 && strcmp(path, n10_hide_bt) != 0) {       /* v435 F17 */
+ 		return false;
+ 	}
+ 	p = current_proc();
+@@ -630,6 +706,7 @@ retry_copy:
+ 		error = ENOENT;
+ 		goto error_out;
+ 	}
++	n10_buddy_lookup(cnp->cn_pnbuf);                /* v435 N435R: compare and count only */
+ 
+ 	if (ndp->ni_flag & NAMEI_ATFD && !(cnp->cn_flags & USEDVP)) {
+ 		error = namei_setup_at_dir(ndp, cnp, &put_usedvp);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 942dc24..edc166e 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -104,6 +104,9 @@
+ #include <sys/ubc_internal.h>
+ #include <sys/disk.h>
+ #include <sys/content_protection.h>
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#include <kern/clock.h>                 /* v435: N435B mount time */
++#endif
+ #include <sys/clonefile.h>
+ #include <sys/snapshot.h>
+ #include <sys/priv.h>
+@@ -1136,6 +1139,118 @@ out:
+ 	return error;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * v435 (F16 / F16b): the data volume is restaged before every boot and has no com.apple.purplebuddy preferences, so
++ * SpringBoard stays in setup mode and aborts when its hand-off to the hidden Setup app fails. Once, after the first
++ * read-write mount at /private/var, two static XML preference files are written for mobile (uid / gid 501, 0600)
++ * through the normal VFS path of that volume: Setup done, and Reduce Transparency + Reduce Motion. A failure is only
++ * recorded (no retry, no panic). Window-end N435B: s = stage of the purplebuddy file (0 no mount seen, 1 open failed
++ * or running, 2 open, 3 written, 4 owner set and closed), e = errno, w = bytes written, t = N421H second of the
++ * mount, s2 / e2 = the same for the accessibility file.
++ */
++#define N10_BUDDY_DIR           "/private/var/mobile/Library/Preferences/"
++#define N10_BUDDY_HEAD          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" \
++	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" \
++	"<plist version=\"1.0\">\n<dict>\n"
++static const char n10_buddy_plist[] = N10_BUDDY_HEAD
++    "<key>SetupDone</key><true/>\n"
++    "<key>SetupFinishedAllSteps</key><true/>\n"
++    "<key>UserChoseLanguage</key><true/>\n"
++    "<key>ForceNoBuddy</key><true/>\n"
++    "<key>SetupVersion</key><integer>99</integer>\n"
++    "<key>SetupLastExit</key><date>2026-01-01T00:00:00Z</date>\n"
++    "</dict>\n</plist>\n";
++static const char n10_access_plist[] = N10_BUDDY_HEAD
++    "<key>EnhancedBackgroundContrastEnabled</key><true/>\n"
++    "<key>ReduceMotionEnabled</key><true/>\n"
++    "</dict>\n</plist>\n";
++extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern void n10_dsslog_final(const char *s, int n);
++extern uint32_t n10_buddy_done;                 /* read by bsd/vfs/vfs_lookup.c (N435R) */
++uint32_t n10_buddy_done;
++static uint32_t n10_buddy_once, n10_buddy_t, n10_buddy_w;
++static struct {
++	int stage, err;
++} n10_buddy_r[2];
++void n10_buddy_final(void);
++
++static uint32_t
++n10_buddy_write(const char *path, const char *data, int len, uint32_t idx)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	struct vnode_attr va;
++	vnode_t vp = NULLVP;
++	int resid = len, error, cerr;
++
++	n10_buddy_r[idx].stage = 1;
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0600, 0, &vp, ctx);
++	if (error != 0) {
++		n10_buddy_r[idx].err = error;
++		return 0;
++	}
++	n10_buddy_r[idx].stage = 2;
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, len, 0, UIO_SYSSPACE, IO_SYNC | IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (error == 0 && resid != 0) {
++		error = EIO;
++	}
++	if (error == 0) {
++		n10_buddy_r[idx].stage = 3;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, 501);
++		VATTR_SET(&va, va_gid, 501);
++		VATTR_SET(&va, va_mode, 0600);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	cerr = vnode_close(vp, FWRITE, ctx);
++	if (error == 0) {
++		error = cerr;
++		if (error == 0) {
++			n10_buddy_r[idx].stage = 4;
++		}
++	}
++	n10_buddy_r[idx].err = error;
++	return (uint32_t)(len - resid);
++}
++
++/* v435: tail of a successful new mount in mount_common (mount lock and MNT_LMOUNT released). */
++static void
++n10_buddy_mounted(mount_t mp)
++{
++	uint64_t ns = 0;
++
++	if (strcmp(mp->mnt_vfsstat.f_mntonname, "/private/var") != 0 || (mp->mnt_flag & MNT_RDONLY) != 0) {
++		return;
++	}
++	if (__atomic_exchange_n(&n10_buddy_once, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_buddy_t = (uint32_t)(ns / NSEC_PER_SEC);
++	n10_buddy_w = n10_buddy_write(N10_BUDDY_DIR "com.apple.purplebuddy.plist", n10_buddy_plist,
++	    (int)(sizeof(n10_buddy_plist) - 1), 0);
++	(void)n10_buddy_write(N10_BUDDY_DIR "com.apple.Accessibility.plist", n10_access_plist,
++	    (int)(sizeof(n10_access_plist) - 1), 1);
++	__atomic_store_n(&n10_buddy_done, 1u, __ATOMIC_RELEASE);
++}
++
++/* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
++void
++n10_buddy_final(void)
++{
++	char ub[128];
++	int n;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N435B s=%d e=%d w=%u t=%u s2=%d e2=%d", n10_buddy_r[0].stage,
++	    n10_buddy_r[0].err, n10_buddy_w, n10_buddy_t, n10_buddy_r[1].stage, n10_buddy_r[1].err);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ /*
+  * common mount implementation (final stage of mounting)
+  *
+@@ -2014,6 +2129,11 @@ exit:
+ 		mount_unlock(mp);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	if (error == 0 && (flags & MNT_UPDATE) == 0) {
++		n10_buddy_mounted(mp);                  /* v435 F16 */
++	}
++#endif
+ 	return error;
+ 
+ /* Error condition exits */
