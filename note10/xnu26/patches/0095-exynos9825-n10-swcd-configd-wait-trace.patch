@@ -1,0 +1,60 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 69b50c4..0610863 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -300,7 +300,8 @@ n10_sb_who(proc_t p)
+ 	if (strncmp(p->p_comm, "mediaserverd", 13) == 0) {
+ 		return 6;                               /* v423: mediaserverd (N423L) */
+ 	}
+-	if (strncmp(p->p_comm, "profiled", 9) == 0 || strncmp(p->p_comm, "nehelper", 9) == 0) {      /* v427: + nehelper */
++	if (strncmp(p->p_comm, "profiled", 9) == 0 || strncmp(p->p_comm, "nehelper", 9) == 0 ||     /* v427: + nehelper */
++	    strncmp(p->p_comm, "swcd", 5) == 0 || strncmp(p->p_comm, "configd", 8) == 0) {   /* v429: + swcd, configd */
+ 		return 7;                               /* v426: profiled (N426L) */
+ 	}
+ 	if (strncmp(p->p_comm, "launchd", 8) == 0 && proc_getpid(p) == 1) {
+@@ -326,14 +327,14 @@ n10_sb_who(proc_t p)
+  * Written with n10_dsslog_write on own caps (outside the shared trace budget, inside the dss area). Observation only:
+  * no argument, return value or state of any call is changed; copyin failures are ignored.
+  */
+-#define N10_SB_SLOTS            160             /* v408: 24 -> 64; backboardd threads from slot N10_SB_BBD_FIRST; v409: 80; v410: 96; v420: 112; v423: 128; v426: 144; v427: 160 */
++#define N10_SB_SLOTS            192             /* v408: 24 -> 64; backboardd threads from slot N10_SB_BBD_FIRST; v409: 80; v410: 96; v420: 112; v423: 128; v426: 144; v427: 160; v429: 192 */
+ #define N10_SB_BBD_FIRST        24
+ #define N10_SB_LSD_FIRST        64              /* v409: lsd threads in slots 64..79 */
+ #define N10_SB_CMD_FIRST        80              /* v410: containermanagerd threads in slots 80..95 */
+ #define N10_CMD_R_MAX           16u             /* v410: N410B cap */
+ #define N10_SB_LCH_FIRST        96              /* v420: launchd threads in slots 96..111 */
+ #define N10_SB_MSD_FIRST        112             /* v423: mediaserverd threads in slots 112..127 */
+-#define N10_SB_PRF_FIRST        128             /* v426: profiled threads in slots 128..143; v427: + nehelper, 128..159 */
++#define N10_SB_PRF_FIRST        128             /* v426: profiled threads in slots 128..143; v427: + nehelper, 128..159; v429: + swcd, configd, 128..191 */
+ #define N10_LCH_R_MAX           24u             /* v420: N420B cap */
+ #define N10_SB_RT_MAX           32u             /* v420: N420R cap */
+ #define N10_SB_BT               22              /* v408: user frames per slot (backtrace_user); v409: 10 -> 22 (N409U) */
+@@ -1236,7 +1237,9 @@ n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char
+ static void
+ n10_churn_final(void)
+ {
+-	static const char *const first[] = { "mediaserverd", "profiled", "SpringBoard", "backboardd", "nehelper" };  /* v426; v427 */
++	static const char *const first[] = { "mediaserverd", "profiled", "SpringBoard", "backboardd", "nehelper",
++		                             "swcd", "configd" };  /* v426; v427; v429 */
++	const int names = (int)(sizeof(first) / sizeof(first[0]));
+ 	char ub[240];
+ 	int n, lines = 0;
+ 	uint32_t seen = 0;
+@@ -1244,7 +1247,7 @@ n10_churn_final(void)
+ 	for (int pass = 0; pass < 2; pass++) {          /* pass 0: the names above, so the line cap cannot drop them */
+ 		for (int i = 0; i < N10_CHURN_SLOTS && n10_churn[i].comm[0] != '\0' && lines < N10_CHURN_LINES; i++) {
+ 			int msd = 0;
+-			for (int k = 0; k < 5; k++) {
++			for (int k = 0; k < names; k++) {
+ 				if (strncmp(n10_churn[i].comm, first[k], 16) == 0) {
+ 					msd = 1;
+ 					seen |= pass == 0 ? 1u << k : 0u;
+@@ -1264,7 +1267,7 @@ n10_churn_final(void)
+ 			}
+ 		}
+ 	}
+-	for (int k = 0; k < 5; k++) {
++	for (int k = 0; k < names; k++) {
+ 		if ((seen & (1u << k)) == 0) {
+ 			n = snprintf(ub, sizeof(ub) - 2, "N426A %s none\n", first[k]);  /* v426: never exec'd */
+ 			if (n > 0 && n < (int)sizeof(ub) - 2) {
