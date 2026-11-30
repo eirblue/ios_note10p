@@ -253,6 +253,10 @@ OVERLAY = (
      'fdce5647369e414a97676f515ab768a48b2e82dc57085dbb058cd1cd3139f36a',
      ('bsd/dev/arm/systemcalls.c', 'bsd/vfs/vfs_lookup.c',
       'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_wdt.c')),
+    ('0100-exynos9825-n10-fbsel-thumb-ufsfinal.patch',
+     '15ac3e852d3344377846b6564b55a612712ed1feae77d40a965959e7f5b5f258',
+     ('bsd/dev/arm/systemcalls.c', 'bsd/dev/n10_ufs.c',
+      'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

@@ -1,0 +1,247 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index b3d263d..28e4e40 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -463,6 +463,7 @@ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
+ extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
+ extern void n10_setup_final(void);              /* v433: bsd/vfs/vfs_lookup.c N433H */
++extern void n10_ufs_final(void);                /* v434: bsd/dev/n10_ufs.c N434U */
+ void n10_cpu_sample(void);
+ 
+ void
+@@ -1828,6 +1829,7 @@ n10_sb_final(void)
+ 	n10_churn_final();                              /* v424 N424C / N424V */
+ 	n10_fs_final();                                 /* v430 N430F */
+ 	n10_setup_final();                              /* v433 N433H (bsd/vfs/vfs_lookup.c) */
++	n10_ufs_final();                                /* v434 N434U (bsd/dev/n10_ufs.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
+ 	n10_ss_final();                                 /* v431 N431S */
+diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
+index ea23464..c951fd8 100644
+--- a/bsd/dev/n10_ufs.c
++++ b/bsd/dev/n10_ufs.c
+@@ -111,6 +111,7 @@ extern void n10_wdt_kick(void);
+ extern uint32_t n10_wdt_ticks;
+ /* osfmk/arm64/note10/n10_dsslog.c (v347): lock-free dss append, masks DAIF itself */
+ extern void n10_dsslog_write(const char *s, int n);
++extern void n10_dsslog_final(const char *s, int n);     /* v434: window-end N434U */
+ 
+ #define REG_IS          0x20
+ #define REG_IE          0x24
+@@ -206,6 +207,12 @@ static struct {
+ static uint32_t n10_ufs_writes, n10_ufs_syncs;
+ static uint64_t n10_ufs_written;
+ static bool n10_ufs_root_write_logged;
++/*
++ * v434 (F15): whole-window evidence only (no check changes): lowest / highest device block of every issued WRITE(10),
++ * refused data-volume writes (EIO) and refused n10ufs0 writes (EROFS). Printed once by n10_ufs_final.
++ */
++static uint64_t n10_ufs_wlo = UINT64_MAX, n10_ufs_whi;
++static uint32_t n10_ufs_wref, n10_ufs_rorej;
+ 
+ static LCK_GRP_DECLARE(n10_ufs_grp, "n10_ufs");
+ static LCK_MTX_DECLARE(n10_ufs_lock, &n10_ufs_grp);
+@@ -504,9 +511,16 @@ n10_ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	if (!n10_ufs_write_inside(lba, count)) {
+ 		printf("Note10 UFS: write refused: device block 0x%llx count %u outside data 0x%llx..0x%llx\n",
+ 		    lba, count, nu.first_block + N10_UFS_DATA_OFF, nu.first_block + N10_UFS_DATA_OFF + N10_UFS_DATA_BLOCKS - 1);
++		n10_ufs_wref++;                         /* v434 F15 */
+ 		return EIO;
+ 	}
+ 	n10_ufs_command(SCSI_WRITE10, lba, count);
++	if (lba < n10_ufs_wlo) {                        /* v434 F15: issued (inside, count != 0) */
++		n10_ufs_wlo = lba;
++	}
++	if (lba + count - 1 > n10_ufs_whi) {
++		n10_ufs_whi = lba + count - 1;
++	}
+ 	n10_ufs_written += count;
+ 	if (!(++n10_ufs_writes & (n10_ufs_writes - 1))) {
+ 		printf("Note10 UFS: WRITE(10) %u commands, %llu blocks (device block 0x%llx count %u)\n",
+@@ -515,6 +529,24 @@ n10_ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	return 0;
+ }
+ 
++/* v434 (F15): window-end whole-window write summary (n10_sb_final, timer interrupt): plain loads, no lock. */
++void n10_ufs_final(void);
++
++void
++n10_ufs_final(void)
++{
++	char ub[200];
++	uint64_t dfirst = nu.first_block + N10_UFS_DATA_OFF;
++	int n = snprintf(ub, sizeof(ub) - 2,
++	    "N434U w=%u b=%llu lo=0x%llx hi=0x%llx s=%u ref=%u ro=%u in=0x%llx..0x%llx\n", n10_ufs_writes,
++	    n10_ufs_written, n10_ufs_wlo, n10_ufs_whi, n10_ufs_syncs, n10_ufs_wref, n10_ufs_rorej, dfirst,
++	    dfirst + N10_UFS_DATA_BLOCKS - 1);
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ /* v372: SYNCHRONIZE CACHE(10) from the data volume first block to the end (no data). Caller holds n10_ufs_lock. */
+ static void
+ n10_ufs_sync(void)
+@@ -673,6 +705,7 @@ n10_ufs_strategy(buf_t bp)
+ 	}
+ 	if (!(buf_flags(bp) & B_READ) && unit != 1) {
+ 		/* v372: n10ufs0 (root image) is read-only; nothing is issued. */
++		__atomic_fetch_add(&n10_ufs_rorej, 1u, __ATOMIC_RELAXED);      /* v434 F15 (no lock held) */
+ 		if (!n10_ufs_root_write_logged) {
+ 			n10_ufs_root_write_logged = true;
+ 			printf("Note10 UFS: n10ufs0 is read-only: write at offset 0x%llx count %u refused (EROFS)\n", off, count);
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 1716fe9..db25c97 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -457,6 +457,49 @@ n10_iomfb_counts(char *buf, int len)
+ 	    __atomic_load_n(&n10_fb_calls[N10_FB_C_OTHER], __ATOMIC_RELAXED), last);
+ }
+ 
++/*
++ * v434 (F13): IOMFB selector table of the default path (not the surface / touch clients): up to N10_FB_SEL distinct
++ * selectors with call count, N421H second of the first and of the last call, and the last call's scalar input count and
++ * scalarInput[0]. Plain stores, no lock (concurrent callers may lose an update or an entry; the index stays bounded).
++ * A full table adds no selector and keeps counting those it holds. Window-end N434F lines (n10_disp_final).
++ */
++#define N10_FB_SEL              24u
++static struct {
++	uint64_t in0;
++	uint32_t sel, n, t0, t1, nin;
++} n10_fb_sel[N10_FB_SEL];
++static uint32_t n10_fb_sel_used;
++
++static void
++n10_fb_sel_note(uint32_t selector, const IOExternalMethodArguments *args)
++{
++	uint64_t ns = 0;
++	uint32_t k, t, used = n10_fb_sel_used;
++
++	for (k = 0; k < used && k < N10_FB_SEL; k++) {
++		if (n10_fb_sel[k].sel == selector) {
++			break;
++		}
++	}
++	if (k >= N10_FB_SEL) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	t = (uint32_t)(ns / NSEC_PER_SEC);
++	if (k == used) {
++		n10_fb_sel[k].sel = selector;
++		n10_fb_sel[k].n = 0;
++		n10_fb_sel[k].t0 = t;
++	}
++	n10_fb_sel[k].n++;
++	n10_fb_sel[k].t1 = t;
++	n10_fb_sel[k].nin = args->scalarInputCount;
++	n10_fb_sel[k].in0 = args->scalarInputCount != 0 && args->scalarInput != NULL ? args->scalarInput[0] : 0;
++	if (k == used) {
++		n10_fb_sel_used = used + 1u;
++	}
++}
++
+ static bool
+ n10_fb_trace_ok(uint32_t selector)
+ {
+@@ -1955,6 +1998,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		}
+ 		n10_disp_swap(args);
+ 	}	n10_fb_count(selector);
++	n10_fb_sel_note(selector, args);                /* v434 F13 */
+ 	if (n10_fb_trace_ok(selector)) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+@@ -2882,8 +2926,8 @@ static uint64_t n10_disp_bb_at;
+ /*
+  * v433 (F11): luma thumbnail of the scanned iOS frame, from the same samples as the bounding box: the maximum of
+  * (r + 2 g + b) / 4 per 40x40-pixel block (36 x 76), one character per block (' ' < 16, '.' < 64, '+' < 160, else '#').
+- * [1] = the last scan; [0] = a copy of the first scan whose frame hash differs from the first scanned frame (the boot
+- * logo). Printed by n10_disp_final as N433T lines. Single in-flight writer (n10_disp_busy).
++ * [1] = the last scan; [0] = (v434 F14) a copy of the scan with the most non-blank cells (ties keep the earlier one).
++ * Printed by n10_disp_final as N433T lines, non-blank rows only. Single in-flight writer (n10_disp_busy).
+  */
+ #define N10_THUMB_PX            40u
+ #define N10_THUMB_COLS          (N10_FB_WIDTH / N10_THUMB_PX)           /* 36 */
+@@ -2892,45 +2936,53 @@ static_assert(N10_THUMB_COLS == 36u && N10_THUMB_ROWS == 76u && N10_FB_WIDTH % N
+     N10_FB_HEIGHT % N10_THUMB_PX == 0, "n10 thumbnail blocks");
+ static uint8_t n10_thumb_max[N10_THUMB_ROWS][N10_THUMB_COLS];
+ static char n10_thumb[2][N10_THUMB_ROWS][N10_THUMB_COLS + 1u];          /* the NUL column is never written */
+-static uint32_t n10_thumb_h[2], n10_thumb_t[2], n10_thumb_have[2], n10_thumb_h0;
++static uint32_t n10_thumb_h[2], n10_thumb_t[2], n10_thumb_c[2];        /* v434: c = non-blank cells */
+ 
+ static void
+ n10_thumb_store(uint32_t hash, uint64_t now)
+ {
+ 	uint64_t ns = 0;
++	uint32_t cells = 0;
+ 
+ 	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
+ 	for (uint32_t r = 0; r < N10_THUMB_ROWS; r++) {
+ 		for (uint32_t c = 0; c < N10_THUMB_COLS; c++) {
+ 			uint32_t m = n10_thumb_max[r][c];
+ 			n10_thumb[1][r][c] = m < 16u ? ' ' : m < 64u ? '.' : m < 160u ? '+' : '#';
++			cells += m >= 16u ? 1u : 0u;
+ 		}
+ 	}
+ 	n10_thumb_h[1] = hash;
+ 	n10_thumb_t[1] = (uint32_t)(ns / NSEC_PER_SEC);
+-	if (n10_thumb_have[1] == 0) {
+-		n10_thumb_have[1] = 1;
+-		n10_thumb_h0 = hash;
+-	} else if (n10_thumb_have[0] == 0 && hash != n10_thumb_h0) {
++	n10_thumb_c[1] = cells;
++	if (cells > n10_thumb_c[0]) {                  /* v434 F14: the fullest scan */
+ 		memcpy(n10_thumb[0], n10_thumb[1], sizeof(n10_thumb[0]));
+ 		n10_thumb_h[0] = hash;
+ 		n10_thumb_t[0] = n10_thumb_t[1];
+-		n10_thumb_have[0] = 1;
++		n10_thumb_c[0] = cells;
+ 	}
+ }
+ 
+-/* v433: one "N433T k=" header and, when captured, N10_THUMB_ROWS row lines (window end, timer interrupt). */
++/* v433/v434: one "N433T k=" header and the non-blank row lines of that thumbnail (window end, timer interrupt). */
+ static void
+ n10_thumb_print(uint32_t k)
+ {
+ 	char ub[64];
+-	char tag = k == 0 ? 'F' : 'L';
+-	int n = snprintf(ub, sizeof(ub) - 2, "N433T k=%c h=%08x t=%u\n", tag, n10_thumb_h[k], n10_thumb_t[k]);
++	char tag = k == 0 ? 'M' : 'L';
++	int n = snprintf(ub, sizeof(ub) - 2, "N433T k=%c h=%08x t=%u c=%u\n", tag, n10_thumb_h[k], n10_thumb_t[k],
++	    n10_thumb_c[k]);
+ 
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	for (uint32_t r = 0; n10_thumb_have[k] != 0 && r < N10_THUMB_ROWS; r++) {
++	for (uint32_t r = 0; n10_thumb_c[k] != 0 && r < N10_THUMB_ROWS; r++) {
++		uint32_t c = 0;
++		while (c < N10_THUMB_COLS && n10_thumb[k][r][c] == ' ') {
++			c++;
++		}
++		if (c == N10_THUMB_COLS) {              /* v434 F14: blank rows are implied */
++			continue;
++		}
+ 		n = snprintf(ub, sizeof(ub) - 2, "N433T %c%02u %.36s\n", tag, r, n10_thumb[k][r]);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+@@ -3271,6 +3323,14 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	for (uint32_t k = 0; k < n10_fb_sel_used && k < N10_FB_SEL; k++) {     /* v434 F13 N434F */
++		n = snprintf(ub, sizeof(ub) - 2, "N434F s=%u n=%u t=%u..%u in=%u v=%llx\n", n10_fb_sel[k].sel,
++		    n10_fb_sel[k].n, n10_fb_sel[k].t0, n10_fb_sel[k].t1, n10_fb_sel[k].nin,
++		    (unsigned long long)n10_fb_sel[k].in0);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
+ 	n10_thumb_print(0);                             /* v433 F11 N433T */
+ 	n10_thumb_print(1);
+ }
