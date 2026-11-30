@@ -1,0 +1,164 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index f28bb2b..0766876 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1119,26 +1119,53 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  * v432 (F6): the same one-byte rewrite for com.apple.powerlog.plxpclogger.xpc in SpringBoard, backboardd and
+  * mediaserverd: v431 r1 each had a thread blocked 346-584 s in a PowerLog sync send to that launchd-held port
+  * (aggregated never checks it in). Only power logging is lost.
++ * v442 (F37): v441 r1 SpringBoard's main thread (and two more) sat in synchronous CoreTelephony XPC calls that nothing
++ * answers (CommCenter is hidden, 0101 F17). The same rewrite for the 12 MachServices of the CommCenter jobs (exact
++ * names; CommCenterMobileHelper's other names are not listed) in every process except launchd, only on an xpc_pipe send
++ * (msgh_id 'w00t'), so launchd answers "unknown service" and CoreTelephony gets an error at once.
++ *   N442C  once at the window end, after N430W end: rewrites, pids, rewrites from SpringBoard / Setup
++ * Bookkeeping is CPU0 only (preemption disabled): atomics are needed before SMP.
+  */
+-#define N10_SWC_PIDS            8u
++#define N10_SWC_PIDS            32u
++#define N10_SWC_END             16u             /* N430W end lines */
+ #define N10_CUT_SWC             0               /* nehelper */
+ #define N10_CUT_PLOG            1               /* v432: SpringBoard, backboardd, mediaserverd */
+-static const char *volatile n10_swc_name[2] = { "com.apple.SharedWebCredentials",
+-	                                        "com.apple.powerlog.plxpclogger.xpc" };
++#define N10_CUT_CC              2               /* v442: first CommCenter name */
++#define N10_CUT_NAMES           14
++#define N10_XPC_PIPE_ID         0x77303074u     /* msgh_id of an xpc_pipe routine */
++static const char *volatile n10_swc_name[N10_CUT_NAMES] = {
++	"com.apple.SharedWebCredentials",
++	"com.apple.powerlog.plxpclogger.xpc",
++	"com.apple.CellularPlanDaemon.xpc",
++	"com.apple.aps.CommCenter",
++	"com.apple.basebandd.xpc",
++	"com.apple.commcenter.ari.rt.xpc",
++	"com.apple.commcenter.atcs.xpc",
++	"com.apple.commcenter.carrierspace.xpc",
++	"com.apple.commcenter.coretelephony.xpc",
++	"com.apple.commcenter.cupolicy.xpc",
++	"com.apple.commcenter.mobile-helper-cbupdateservice",
++	"com.apple.commcenter.xpc",
++	"com.apple.ipTelephony",
++	"com.apple.usernotifications.delegate.com.apple.SIMSetupUIService",
++};
+ static int n10_swc_pid[N10_SWC_PIDS], n10_swc_ok[N10_SWC_PIDS], n10_swc_which[N10_SWC_PIDS];
++static uint8_t n10_swc_cc[N10_SWC_PIDS];        /* v442: pid already counted in n10_cc_pids */
+ static uint32_t n10_swc_pids;
++static uint32_t n10_cc_cuts, n10_cc_pids, n10_cc_sb, n10_cc_setup;
+ 
++/* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
+ static void
+-n10_swc_cut(int pid, const uint64_t *a, int which)
++n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ {
+ 	uint64_t opt = a[1], msg = a[0], v[3];
+ 	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
+-	const char *want = n10_swc_name[which];
+-	size_t len = strlen(want);
++	const char *want;
++	size_t len;
+ 	uint8_t b[N10_SB_BUF];
+-	char nm[48];
++	char nm[80];                                    /* longest listed name: 64 characters */
+ 	const char cut = '_';
+-	int n, o, ok, first = 0;
++	int n, o, ok, which = -1, first = 0;
+ 
+ 	if ((opt & N10_M64_VECTOR) != 0) {
+ 		if (copyin((user_addr_t)a[0], v, sizeof(v)) != 0) {
+@@ -1148,9 +1175,22 @@ n10_swc_cut(int pid, const uint64_t *a, int which)
+ 		ssz = (uint32_t)v[2];
+ 	}
+ 	if ((opt & N10_M64_SEND) == 0 || (n = n10_sb_copy(msg, ssz, b)) == 0 ||
+-	    n10_sb_name(b, n, nm, (int)sizeof(nm)) == 0 || strncmp(nm, want, sizeof(nm)) != 0) {
++	    n10_sb_name(b, n, nm, (int)sizeof(nm)) == 0) {
+ 		return;
+ 	}
++	if (extra >= 0 && strncmp(nm, n10_swc_name[extra], sizeof(nm)) == 0) {
++		which = extra;
++	}
++	for (int w = N10_CUT_CC; cc && which < 0 && w < N10_CUT_NAMES; w++) {
++		if (strncmp(nm, n10_swc_name[w], sizeof(nm)) == 0) {
++			which = w;
++		}
++	}
++	if (which < 0) {
++		return;
++	}
++	want = n10_swc_name[which];
++	len = strlen(want);
+ 	o = n10_sb_key(b, n, "name", 5) + 8;            /* the string bytes of the "name" value */
+ 	if (o + (int)len + 1 > n || memcmp(b + o, want, len + 1) != 0) {
+ 		return;
+@@ -1169,6 +1209,18 @@ n10_swc_cut(int pid, const uint64_t *a, int which)
+ 		n10_swc_pids = k + 1u;
+ 		first = 1;
+ 	}
++	if (which >= N10_CUT_CC && ok) {                /* v442 N442C */
++		n10_cc_cuts++;
++		if (strncmp(p->p_comm, "SpringBoard", 12) == 0) {
++			n10_cc_sb++;
++		} else if (strncmp(p->p_comm, "Setup", 6) == 0) {
++			n10_cc_setup++;
++		}
++		if (k < N10_SWC_PIDS && n10_swc_cc[k] == 0) {
++			n10_swc_cc[k] = 1;
++			n10_cc_pids++;
++		}
++	}
+ 	enable_preemption();
+ 	if (first) {
+ 		n10_dsslog_trace("N430W pid=%d %.40s rewritten=%d", pid, nm, ok);
+@@ -1181,22 +1233,33 @@ n10_swc_final(void)
+ 	char ub[160];
+ 	int n;
+ 
+-	for (uint32_t k = 0; k < n10_swc_pids && k < N10_SWC_PIDS; k++) {
++	for (uint32_t k = 0; k < n10_swc_pids && k < N10_SWC_END; k++) {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N430W end pid=%d %.40s rewritten=%d\n", n10_swc_pid[k],
+ 		    n10_swc_name[n10_swc_which[k]], n10_swc_ok[k]);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N442C n=%u pids=%u sb=%u setup=%u\n", n10_cc_cuts, n10_cc_pids, n10_cc_sb,
++	    n10_cc_setup);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ }
+ 
+ void
+ n10_sb_enter(int num, const uint64_t *a)
+ {
+ 	proc_t p = current_proc();
+-	int who = n10_sb_who(p), i = -1, pid;
++	int who = n10_sb_who(p), i = -1, pid, cc;
+ 
++	/* v442 F37: an xpc_pipe send of any process but launchd; other calls cost no copy-in */
++	cc = num == N10_XQ_MSG2 && a != NULL && (a[1] & N10_M64_SEND) != 0 &&
++	    (uint32_t)(a[4] >> 32) == N10_XPC_PIPE_ID && p != PROC_NULL && proc_getpid(p) != 1;
+ 	if (who == 0) {
++		if (cc) {
++			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
++		}
+ 		return;
+ 	}
+ 	pid = proc_getpid(p);
+@@ -1233,11 +1296,16 @@ n10_sb_enter(int num, const uint64_t *a)
+ 		}
+ 	}
+ 	if (num == N10_XQ_MSG2 && a != NULL) {
++		int extra = -1;
++
+ 		n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
+ 		if (who == 7 && strncmp(p->p_comm, "nehelper", 9) == 0) {
+-			n10_swc_cut(pid, a, N10_CUT_SWC);       /* v430 F4 */
++			extra = N10_CUT_SWC;                    /* v430 F4 */
+ 		} else if (who == 1 || who == 2 || who == 6) {
+-			n10_swc_cut(pid, a, N10_CUT_PLOG);      /* v432 F6 */
++			extra = N10_CUT_PLOG;                   /* v432 F6 */
++		}
++		if (extra >= 0 || cc) {
++			n10_swc_cut(p, pid, a, extra, cc);      /* v442 F37 */
+ 		}
+ 		if (who < 3) {                          /* v409: no N406N / reply parsing for lsd; v410: nor containermanagerd */
+ 			n10_sb_msg(who, pid, i, a);
