@@ -1,0 +1,239 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index db25c97..5449c9d 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -470,6 +470,33 @@ static struct {
+ } n10_fb_sel[N10_FB_SEL];
+ static uint32_t n10_fb_sel_used;
+ 
++/*
++ * v436 (F19 / F20): display power as iOS last asked for it (IOMFB selector 12, scalarInput[0]; 0 = off) and the first
++ * N10_DISP_PWR_LOG calls with their N421H second (window-end N436P). The selector itself is unchanged.
++ */
++#define N10_FB_SEL_POWER        12u
++#define N10_DISP_PWR_LOG        16u
++static uint64_t n10_disp_pwr;
++static uint32_t n10_disp_pwr_seen, n10_disp_pwr_n;
++static struct {
++	uint32_t t, in0;
++} n10_disp_pwr_log[N10_DISP_PWR_LOG];
++
++static void
++n10_disp_pwr_note(uint64_t in0)
++{
++	uint64_t ns = 0;
++	uint32_t k = __atomic_fetch_add(&n10_disp_pwr_n, 1u, __ATOMIC_RELAXED);
++
++	if (k < N10_DISP_PWR_LOG) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		n10_disp_pwr_log[k].t = (uint32_t)(ns / NSEC_PER_SEC);
++		n10_disp_pwr_log[k].in0 = (uint32_t)in0;
++	}
++	__atomic_store_n(&n10_disp_pwr, in0, __ATOMIC_RELAXED);
++	__atomic_store_n(&n10_disp_pwr_seen, 1u, __ATOMIC_RELEASE);
++}
++
+ static void
+ n10_fb_sel_note(uint32_t selector, const IOExternalMethodArguments *args)
+ {
+@@ -1086,6 +1113,9 @@ IOMobileFramebufferUserClient::n10SurfRelease(void *p1, __unused void *p2, __unu
+ #define N10_TS_U_MAX            96u
+ #define N10_TS_Q_LINES          64u
+ #define N10_TS_S_LINES          16u
++#define N10_TS_KEY_REC          0x20u           /* v436: keyboard event record (iOS 16.7.16 IOKit event size table, type 3) */
++#define N10_TS_WAKE_GAP_NS      5000000000ull   /* v436: between two wake presses */
++#define N10_TS_WAKE_MAX         24u             /* v436: wake presses per boot */
+ static const uint32_t n10_ts_fs[3] = { 0x1f0ff00u, 0x30003e0u, 0x210000u };    /* Linux 400 kHz FS1..FS3 */
+ 
+ struct n10_ts_slot {
+@@ -1100,6 +1130,9 @@ static uint32_t n10_ts_fails, n10_ts_errs, n10_ts_blines;   /* v405: fails = fai
+ static uint32_t n10_ts_sv_trail, n10_ts_skip, n10_ts_resets, n10_ts_retried, n10_ts_badticks, n10_ts_recov, n10_ts_rlines;
+ static uint32_t n10_ts_ticks, n10_ts_reads, n10_ts_events, n10_ts_status, n10_ts_gesture, n10_ts_tlines, n10_ts_slines;
+ static uint32_t n10_ts_press;                   /* v432: accepted presses (act 'P') */
++static uint32_t n10_ts_wk_n, n10_ts_wk_q, n10_ts_wk_f, n10_ts_wk_t0, n10_ts_wk_t1;     /* v436 N436K */
++static uint32_t n10_ts_wk_up;                   /* v436: a queued key down still waits for its key up */
++static uint64_t n10_ts_wk_at;
+ static uint32_t n10_ts_frames, n10_ts_noclient, n10_ts_full, n10_ts_qlines, n10_ts_qlast;
+ static uint64_t n10_ts_q_at;
+ static uint32_t n10_ts_max_x = 4095u, n10_ts_max_y = 4095u;
+@@ -1422,6 +1455,92 @@ n10_ts_emit(void)
+ 	}
+ }
+ 
++/*
++ * v436 (F19): one lock-button event (Consumer page 0x0C, usage 0x30) as one queue entry; the caller holds n10_ts_lock
++ * and checked opened / owner. Record from iOS 16.7.16 IOKit IOHIDEventCreateKeyboardEvent and
++ * IOHIDEventGetIntegerValue (emulated): +0 size, +4 type 3, +8 options (bit0 absolute), +0xc depth, +0x10 u16 usage
++ * page, +0x12 u16 usage, +0x14 u32 down, +0x1c byte 1 (set by the creator).
++ */
++static bool
++n10_ts_key(uint32_t down)
++{
++	uint8_t e[N10_TS_HDR + N10_TS_KEY_REC];
++	uint8_t *r = e + N10_TS_HDR;
++	uint64_t now = mach_absolute_time(), sender = n10_ts_svc != NULL ? n10_ts_svc->getRegistryEntryID() : 0;
++	uint16_t page = 0x0c, usage = 0x30;
++
++	bzero(e, sizeof(e));
++	memcpy(e, &now, sizeof(now));
++	memcpy(e + 8, &sender, sizeof(sender));
++	n10_ts_put32(e, 0x18, 1u);
++	n10_ts_put32(r, 0x00, N10_TS_KEY_REC);
++	n10_ts_put32(r, 0x04, 3u);
++	n10_ts_put32(r, 0x08, 1u);
++	memcpy(r + 0x10, &page, sizeof(page));
++	memcpy(r + 0x12, &usage, sizeof(usage));
++	n10_ts_put32(r, 0x14, down);
++	r[0x1c] = 1;
++	return n10_ts_q->enqueue(e, (UInt32)sizeof(e));
++}
++
++/*
++ * v436 (F19): a finger press while iOS has the display off sends one short lock-button press, at least
++ * N10_TS_WAKE_GAP_NS apart and at most N10_TS_WAKE_MAX per boot. Poll thread call only. A key up that did not fit
++ * after its key down is sent again by the next ticks (no key is left held).
++ */
++static void
++n10_ts_wake(void)
++{
++	uint64_t now = mach_absolute_time(), gap, ns = 0;
++	bool down = false, up = false;
++	uint32_t t;
++
++	if (__atomic_load_n(&n10_disp_pwr_seen, __ATOMIC_ACQUIRE) == 0 ||
++	    __atomic_load_n(&n10_disp_pwr, __ATOMIC_RELAXED) != 0 || n10_ts_wk_up != 0 || n10_ts_wk_n >= N10_TS_WAKE_MAX) {
++		return;
++	}
++	nanoseconds_to_absolutetime(N10_TS_WAKE_GAP_NS, &gap);
++	if (n10_ts_wk_n != 0 && now - n10_ts_wk_at < gap) {
++		return;
++	}
++	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
++	t = (uint32_t)(ns / NSEC_PER_SEC);
++	if (n10_ts_wk_n == 0) {
++		n10_ts_wk_t0 = t;
++	}
++	n10_ts_wk_t1 = t;
++	n10_ts_wk_at = now;
++	n10_ts_wk_n++;
++	IOLockLock(n10_ts_lock);
++	if (n10_ts_opened != 0 && n10_ts_owner != NULL) {
++		down = n10_ts_key(1u);
++		up = down && n10_ts_key(0u);
++	}
++	IOLockUnlock(n10_ts_lock);
++	if (up) {
++		n10_ts_wk_q++;
++	} else {
++		n10_ts_wk_f++;
++		n10_ts_wk_up = down ? 1u : 0u;
++	}
++}
++
++static void
++n10_ts_wake_release(void)
++{
++	bool up = false;
++
++	IOLockLock(n10_ts_lock);
++	if (n10_ts_opened != 0 && n10_ts_owner != NULL) {
++		up = n10_ts_key(0u);
++	}
++	IOLockUnlock(n10_ts_lock);
++	if (up) {
++		n10_ts_wk_up = 0;
++		n10_ts_wk_q++;
++	}
++}
++
+ /* One 16-byte event (Linux sec_ts_read_event semantics; coordinates as the reviewed note10_y771d_decode). */
+ static void
+ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -1460,6 +1579,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 		sl->y = (uint16_t)y;
+ 		act = 'P';
+ 		n10_ts_press++;                         /* v432 F7 */
++		n10_ts_wake();                          /* v436 F19 */
+ 	} else if (a == 2u) {
+ 		sl->x = (uint16_t)x;
+ 		sl->y = (uint16_t)y;
+@@ -1645,6 +1765,9 @@ n10_ts_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 
+ 	(void)p0;
+ 	(void)p1;
++	if (n10_ts_wk_up != 0) {                        /* v436 F19 */
++		n10_ts_wake_release();
++	}
+ 	if (n10_ts_state == 0) {
+ 		n10_ts_init();
+ 	}
+@@ -1776,9 +1899,11 @@ n10_ts_publish(IOService *resources)
+ {
+ 	bool ok = false;
+ 	IOService *svc = OSTypeAlloc(IOService);
+-	OSArray *pairs = OSArray::withCapacity(1);
++	OSArray *pairs = OSArray::withCapacity(2);
+ 	OSDictionary *pair = OSDictionary::withCapacity(2);
+ 	OSNumber *page = OSNumber::withNumber(0x0dull, 32), *usage = OSNumber::withNumber(0x04ull, 32);
++	OSDictionary *kpair = OSDictionary::withCapacity(2);   /* v436 F19: Consumer / Consumer Control */
++	OSNumber *kpage = OSNumber::withNumber(0x0cull, 32), *kusage = OSNumber::withNumber(0x01ull, 32);
+ 
+ 	n10_ts_lock = IOLockAlloc();
+ 	n10_ts_q = IOSharedDataQueue::withCapacity(N10_TS_QUEUE);
+@@ -1787,6 +1912,11 @@ n10_ts_publish(IOService *resources)
+ 		pair->setObject("DeviceUsagePage", page);
+ 		pair->setObject("DeviceUsage", usage);
+ 		pairs->setObject(pair);
++		if (kpair != NULL && kpage != NULL && kusage != NULL) {
++			kpair->setObject("DeviceUsagePage", kpage);
++			kpair->setObject("DeviceUsage", kusage);
++			pairs->setObject(kpair);
++		}
+ 		svc->setName("NoteTouchHIDEventService");
+ 		svc->setProperty("HIDServiceSupport", true);
+ 		svc->setProperty("PrimaryUsagePage", 0x0du, 32);
+@@ -1810,6 +1940,9 @@ n10_ts_publish(IOService *resources)
+ 	OSSafeReleaseNULL(pair);
+ 	OSSafeReleaseNULL(page);
+ 	OSSafeReleaseNULL(usage);
++	OSSafeReleaseNULL(kpair);
++	OSSafeReleaseNULL(kpage);
++	OSSafeReleaseNULL(kusage);
+ 	if (ok) {
+ 		n10_ts_tmr = thread_call_allocate_with_priority(n10_ts_tick, NULL, THREAD_CALL_PRIORITY_KERNEL);
+ 		if (n10_ts_tmr != NULL) {
+@@ -1999,6 +2132,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		n10_disp_swap(args);
+ 	}	n10_fb_count(selector);
+ 	n10_fb_sel_note(selector, args);                /* v434 F13 */
++	if (selector == N10_FB_SEL_POWER && args->scalarInputCount >= 1 && args->scalarInput != NULL) {
++		n10_disp_pwr_note(args->scalarInput[0]);        /* v436 F19 */
++	}
+ 	if (n10_fb_trace_ok(selector)) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+@@ -3331,6 +3467,24 @@ n10_disp_final(void)
+ 			n10_dsslog_final(ub, n);
+ 		}
+ 	}
++	uint32_t pn = __atomic_load_n(&n10_disp_pwr_n, __ATOMIC_RELAXED);      /* v436 F20 N436P */
++	n = snprintf(ub, sizeof(ub) - 2, "N436P n=%u", pn);
++	for (uint32_t k = 0; k < pn && k < N10_DISP_PWR_LOG && n > 0 && n < (int)sizeof(ub) - 2; k++) {
++		n += snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %u:%u", n10_disp_pwr_log[k].t,
++		    n10_disp_pwr_log[k].in0);
++	}
++	if (n > 0) {
++		if (n > (int)sizeof(ub) - 3) {
++			n = (int)sizeof(ub) - 3;
++		}
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N436K w=%u q=%u f=%u t=%u..%u\n", n10_ts_wk_n, n10_ts_wk_q, n10_ts_wk_f,
++	    n10_ts_wk_t0, n10_ts_wk_t1);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	n10_thumb_print(0);                             /* v433 F11 N433T */
+ 	n10_thumb_print(1);
+ }
