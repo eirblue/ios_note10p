@@ -1,0 +1,280 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 3dd53be..a143725 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -468,6 +468,8 @@ extern void n10_buddy_lookup_final(void);       /* v435: bsd/vfs/vfs_lookup.c N4
+ extern void n10_abort_final(void);              /* v435: bsd/kern/kern_exit.c N435A */
+ extern void n10_skill_final(void);              /* v439: bsd/kern/kern_sig.c N439W */
+ void n10_cpu_sample(void);
++#define N10_445_M_TICKS         40u             /* v445 N445M: every 10 s of 250 ms ticks */
++static void n10_445_main_sample(void);
+ 
+ void
+ n10_cpu_sample(void)
+@@ -476,7 +478,9 @@ n10_cpu_sample(void)
+ 	int pid = p != PROC_NULL ? proc_getpid(p) : -1;
+ 	int fr = -1;
+ 
+-	n10_cpu_n++;
++	if (++n10_cpu_n % N10_445_M_TICKS == 0) {
++		n10_445_main_sample();                  /* v445 N445M */
++	}
+ 	for (int i = 0; i < N10_CPU_SLOTS; i++) {
+ 		if (n10_cpu[i].n != 0 && n10_cpu[i].pid == pid) {
+ 			n10_cpu[i].n++;
+@@ -1145,6 +1149,16 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  *   N444Q  up to 16 of SpringBoard's send rights to launchd-held ports with queued messages
+  *   N444L  first 96 distinct names SpringBoard looked up (pipe routines), N444R the last 8 with the cut flag
+  *          (both written last, after N441)
++ * v445 (F42): v444 r1, the F40 rewrite made BT clients retry at once (386433 rewrites, boot ~210 s later). The 12
++ * bluetoothd names are now count-only (N444B = matches): no byte is rewritten, no N430W entry, launchd holds them.
++ * v445 (F43), SpringBoard's UIKitServices vend gate (Setup's initialization request stays unanswered):
++ *   N445V  at most once a second from a SpringBoard syscall (its own thread and map, copyin only, nothing written):
++ *          startService's dispatch_once token, the delegate instance, its service (+8), then the service's
++ *          finishedLaunching (+0x39), +0x3c and pending array (+0x30). e = first failed read (0 none, -1 never
++ *          sampled), t / n second and count of samples. Printed at the window end (last sample).
++ * v445 (F44), at the window end:
++ *   N445C  matches per bluetoothd name; N445P the 4 pids with most matches of 16 first-come (oth: table full)
++ *   N445M  SpringBoard main thread every 10 s from the WDT tick (ring of 16): state, call, destination pid, call age
+  * Bookkeeping is CPU0 only (preemption disabled): atomics are needed before SMP.
+  */
+ #define N10_SWC_PIDS            32u
+@@ -1309,6 +1323,110 @@ n10_sbf_notify(const uint64_t *a)
+ 	enable_preemption();
+ }
+ 
++/* v445 F42 / F44: count-only bluetoothd matches */
++#define N10_BT_NAMES            (N10_CUT_NAMES - N10_CUT_BT)
++#define N10_BT_PIDS             16u
++#define N10_BT_TOP              4
++static uint32_t n10_bt_name_n[N10_BT_NAMES], n10_bt_pids, n10_bt_oth;
++static struct {
++	int pid;
++	uint32_t n;
++	char comm[17];
++} n10_bt_pid[N10_BT_PIDS];
++
++static void
++n10_bt_note(proc_t p, int pid, int name)
++{
++	uint32_t k;
++
++	disable_preemption();
++	n10_bt_cut++;
++	n10_bt_name_n[name]++;
++	for (k = 0; k < n10_bt_pids && n10_bt_pid[k].pid != pid; k++) {
++	}
++	if (k == n10_bt_pids && k < N10_BT_PIDS) {
++		n10_bt_pid[k].pid = pid;
++		strlcpy(n10_bt_pid[k].comm, p->p_comm, sizeof(n10_bt_pid[k].comm));
++		n10_bt_pids = k + 1u;
++	}
++	if (k < N10_BT_PIDS) {
++		n10_bt_pid[k].n++;
++	} else {
++		n10_bt_oth++;
++	}
++	enable_preemption();
++}
++
++/*
++ * v445 F43: unslid addresses in the iOS 16.7.16 shared cache 8f970452... (the N389U uuid): SpringBoard
++ * +[SBApplicationSupportServiceDelegate startService] token / instance (-init stores the service at +8);
++ * UISApplicationSupportService +0x30 pending array, +0x39 finishedLaunching, +0x3c.
++ */
++#define N10_VG_BASE             0x180000000ull
++#define N10_VG_TOKEN            0x1e2850150ull
++#define N10_VG_INSTANCE         0x1e2850148ull
++#define N10_VG_MS               1000u
++struct vm_shared_region;
++extern struct vm_shared_region *vm_shared_region_get(struct task *task);
++extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region,
++    mach_vm_offset_t *start_address);
++extern void vm_shared_region_deallocate(struct vm_shared_region *shared_region);
++struct n10_vg {
++	uint64_t tok, ins, svc, pd;
++	uint32_t t, n;
++	int e;
++	uint8_t fl, av;
++};
++static struct n10_vg n10_vg = { .e = -1 };
++static uint32_t n10_vg_ms, n10_vg_n;
++
++/* A SpringBoard syscall entry (thread context, its own map): copyin only, stops at the first failed read. */
++static void
++n10_vg_sample(uint32_t now)
++{
++	struct n10_vg v = { 0 };
++	struct vm_shared_region *sr;
++	mach_vm_offset_t sc = 0;
++	uint64_t slide;
++	int due;
++
++	disable_preemption();
++	due = now - n10_vg_ms >= N10_VG_MS;
++	if (due) {
++		n10_vg_ms = now;
++	}
++	enable_preemption();
++	if (!due || (sr = vm_shared_region_get(current_task())) == NULL) {
++		return;
++	}
++	if (vm_shared_region_start_address(sr, &sc) != KERN_SUCCESS) {
++		sc = 0;
++	}
++	vm_shared_region_deallocate(sr);
++	if (sc == 0) {
++		return;
++	}
++	slide = (uint64_t)sc - N10_VG_BASE;
++	if (copyin((user_addr_t)(N10_VG_TOKEN + slide), &v.tok, sizeof(v.tok)) != 0) {
++		v.e = 1;
++	} else if (copyin((user_addr_t)(N10_VG_INSTANCE + slide), &v.ins, sizeof(v.ins)) != 0) {
++		v.e = 2;
++	} else if (v.ins != 0 && copyin((user_addr_t)(v.ins + 8), &v.svc, sizeof(v.svc)) != 0) {
++		v.e = 3;
++	} else if (v.svc != 0 && copyin((user_addr_t)(v.svc + 0x39), &v.fl, sizeof(v.fl)) != 0) {
++		v.e = 4;
++	} else if (v.svc != 0 && copyin((user_addr_t)(v.svc + 0x3c), &v.av, sizeof(v.av)) != 0) {
++		v.e = 5;
++	} else if (v.svc != 0 && copyin((user_addr_t)(v.svc + 0x30), &v.pd, sizeof(v.pd)) != 0) {
++		v.e = 6;
++	}
++	v.t = now / 1000u;
++	disable_preemption();
++	v.n = ++n10_vg_n;
++	n10_vg = v;
++	enable_preemption();
++}
++
+ /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
+ static void
+ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1362,6 +1480,13 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 	if (o + (int)len + 1 > n || memcmp(b + o, want, len + 1) != 0) {
+ 		return;
+ 	}
++	if (which >= N10_CUT_BT) {                      /* v445 F42: count only, launchd gets the name unchanged */
++		n10_bt_note(p, pid, which - N10_CUT_BT);
++		if (sb) {
++			n10_sbf_look(nm, 0);
++		}
++		return;
++	}
+ 	ok = copyout(&cut, (user_addr_t)(msg + (uint64_t)o + len - 1), sizeof(cut)) == 0 ? 1 : 0;
+ 	if (sb) {
+ 		n10_sbf_look(nm, ok);                   /* v444 N444R */
+@@ -1379,9 +1504,7 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		n10_swc_pids = k + 1u;
+ 		first = 1;
+ 	}
+-	if (which >= N10_CUT_BT && ok) {                /* v444 N444B */
+-		n10_bt_cut++;
+-	} else if (which >= N10_CUT_CC && ok) {         /* v442 N442C */
++	if (which >= N10_CUT_CC && ok) {                /* v442 N442C */
+ 		if (n10_cc_cuts++ == 0) {
+ 			n10_cc_id = (uint32_t)(a[4] >> 32);     /* v443 N443F */
+ 		}
+@@ -1459,6 +1582,9 @@ n10_sb_enter(int num, const uint64_t *a)
+ 		uint32_t now = n10_sb_now_ms();
+ 
+ 		n10_kq_resample(now);                   /* v422 N422L */
++		if (who == 1) {
++			n10_vg_sample(now);             /* v445 N445V */
++		}
+ 
+ 		i = n10_sb_slot(thread_tid(th), th, pid, who);
+ 		if (i >= 0) {
+@@ -2196,6 +2322,84 @@ n10_ow_slot(int i)
+ 	return (thread_t)(uintptr_t)n10_sb[i].th;
+ }
+ 
++static void n10_sbf_line(const char *ub, int n, int cap);
++
++/* v445 F44: SpringBoard main thread (lowest tracked id) ring; written and read in the WDT timer only (CPU0). */
++#define N10_445_M               16u
++static struct {
++	uint32_t t, st, age;
++	int c, lp;
++} n10_445_m[N10_445_M];
++static uint32_t n10_445_mn;
++
++static void
++n10_445_main_sample(void)
++{
++	uint64_t tid, we, pc;
++	uint32_t st, k, now = n10_sb_now_ms();
++	thread_t th;
++	int pri, s = -1;
++
++	for (int i = 0; i < N10_SB_SLOTS; i++) {
++		if (n10_sb[i].who == 1 && n10_sb[i].tid != 0 && (s < 0 || n10_sb[i].tid < n10_sb[s].tid)) {
++			s = i;
++		}
++	}
++	if (s < 0 || (th = n10_ow_slot(s)) == THREAD_NULL) {
++		return;
++	}
++	n10_thread_info(th, &tid, &st, &pri, &we, &pc);
++	k = n10_445_mn++ % N10_445_M;
++	n10_445_m[k].t = now / 1000u;
++	n10_445_m[k].st = st;
++	n10_445_m[k].c = n10_sb[s].in ? n10_sb[s].num : 0;
++	n10_445_m[k].lp = !n10_sb[s].in ? -1 : n10_sb[s].ppid >= 0 ? n10_sb[s].ppid :
++	    n10_sb[s].num == N10_XQ_MSG2 ? n10_sb[s].lpp : -1;
++	n10_445_m[k].age = n10_sb[s].in ? now - n10_sb[s].ms : 0u;
++}
++
++/* v445: window end (timer interrupt, plain loads): N445V, N445C, N445P, N445M. */
++static void
++n10_445_final(void)
++{
++	char ub[200];
++	uint32_t used = 0, seen = n10_445_mn;
++	int n;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N445V tok=%llx ins=%llx svc=%llx fl=%u av=%u pd=%llx e=%d t=%u n=%u\n",
++	    (unsigned long long)n10_vg.tok, (unsigned long long)n10_vg.ins, (unsigned long long)n10_vg.svc,
++	    (uint32_t)n10_vg.fl, (uint32_t)n10_vg.av, (unsigned long long)n10_vg.pd, n10_vg.e, n10_vg.t, n10_vg.n);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (int k = 0; k < N10_BT_NAMES; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N445C i=%u n=%u %.48s\n", (uint32_t)k, n10_bt_name_n[k],
++		    n10_swc_name[N10_CUT_BT + k]);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	for (int top = 0; top < N10_BT_TOP; top++) {
++		int best = -1;
++		for (uint32_t k = 0; k < n10_bt_pids && k < N10_BT_PIDS; k++) {
++			if ((used & (1u << k)) == 0 && (best < 0 || n10_bt_pid[k].n > n10_bt_pid[best].n)) {
++				best = (int)k;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		used |= 1u << best;
++		n = snprintf(ub, sizeof(ub) - 2, "N445P pid=%u n=%u %.16s\n", (uint32_t)n10_bt_pid[best].pid,
++		    n10_bt_pid[best].n, n10_bt_pid[best].comm);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N445P oth=%u\n", n10_bt_oth);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (uint32_t j = seen > N10_445_M ? seen - N10_445_M : 0u; j < seen; j++) {   /* oldest first */
++		uint32_t k = j % N10_445_M;
++		n = snprintf(ub, sizeof(ub) - 2, "N445M t=%u st=%u c=%d lp=%d age=%u\n", n10_445_m[k].t, n10_445_m[k].st,
++		    n10_445_m[k].c, n10_445_m[k].lp, n10_445_m[k].age);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++}
++
+ static void
+ n10_ow_final(uint64_t sbmain)
+ {
+@@ -2351,6 +2555,7 @@ n10_sb_final(void)
+ 	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
++	n10_445_final();                                /* v445 N445V / N445C / N445P / N445M */
+ 	n10_sbf_final();                                /* v444 N444B / N444S / N444Q */
+ 	n10_ss_final();                                 /* v431 N431S */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
