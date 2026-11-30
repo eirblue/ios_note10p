@@ -1,0 +1,244 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index eee4500..c7c94be 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -467,6 +467,7 @@ extern void n10_ufs_final(void);                /* v434: bsd/dev/n10_ufs.c N434U
+ extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c N435B */
+ extern void n10_buddy_lookup_final(void);       /* v435: bsd/vfs/vfs_lookup.c N435R */
+ extern void n10_abort_final(void);              /* v435: bsd/kern/kern_exit.c N435A */
++extern void n10_skill_final(void);              /* v439: bsd/kern/kern_sig.c N439W */
+ void n10_cpu_sample(void);
+ 
+ void
+@@ -1836,6 +1837,7 @@ n10_sb_final(void)
+ 	n10_buddy_final();                              /* v435 N435B (bsd/vfs/vfs_syscalls.c) */
+ 	n10_buddy_lookup_final();                       /* v435 N435R (bsd/vfs/vfs_lookup.c) */
+ 	n10_abort_final();                              /* v435 N435A (bsd/kern/kern_exit.c) */
++	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
+ 	n10_ss_final();                                 /* v431 N431S */
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index c25ed3f..2998e76 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -105,6 +105,7 @@
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <kern/thread_call.h>
++#include <kern/clock.h>
+ #include <kern/policy_internal.h>
+ #include <kern/sync_sema.h>
+ 
+@@ -1559,6 +1560,80 @@ out_failed_copyin:
+ 	return exit_reason;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * v439 (F30): the SpringBoard launch watchdog (namespace OS_REASON_SPRINGBOARD, code 0x8badf00d) kills Setup before it
++ * is up on one CPU; exactly that kill by another process is refused. Every terminate aimed at Setup is counted, the
++ * first N10_SKILL_LOG are kept for the window-end N439W line (R refused, K passed on).
++ */
++#define N10_SKILL_LOG           4u
++#define N10_SKILL_CODE          0x8badf00dULL
++extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern void n10_dsslog_final(const char *s, int n);
++static uint32_t n10_skill_n, n10_skill_refused;
++static struct {
++	uint64_t code;
++	uint32_t t, ns;
++	char comm[MAXCOMLEN + 1];
++	char act;                               /* 0 = record not complete */
++} n10_skill[N10_SKILL_LOG];
++void n10_skill_final(void);
++
++static bool
++n10_skill_refuse(proc_t cur, proc_t target, uint32_t reason_namespace, uint64_t reason_code)
++{
++	uint64_t ns = 0;
++	uint32_t k;
++	bool refuse;
++
++	if (strcmp(target->p_comm, "Setup") != 0) {
++		return false;
++	}
++	refuse = cur != target && reason_namespace == OS_REASON_SPRINGBOARD && reason_code == N10_SKILL_CODE;
++	if (refuse) {
++		__atomic_fetch_add(&n10_skill_refused, 1u, __ATOMIC_RELAXED);
++	}
++	k = __atomic_fetch_add(&n10_skill_n, 1u, __ATOMIC_RELAXED);
++	if (k < N10_SKILL_LOG) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		n10_skill[k].t = (uint32_t)(ns / NSEC_PER_SEC);
++		n10_skill[k].ns = reason_namespace;
++		n10_skill[k].code = reason_code;
++		strlcpy(n10_skill[k].comm, cur->p_comm, sizeof(n10_skill[k].comm));
++		__atomic_store_n(&n10_skill[k].act, (char)(refuse ? 'R' : 'K'), __ATOMIC_RELEASE);
++	}
++	return refuse;
++}
++
++/* v439: window-end N439W line (n10_sb_final, timer interrupt): plain loads. */
++void
++n10_skill_final(void)
++{
++	char ub[240];
++	int n, m;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N439W n=%u r=%u k=", __atomic_load_n(&n10_skill_n, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n10_skill_refused, __ATOMIC_RELAXED));
++	if (n <= 0 || n >= (int)sizeof(ub) - 2) {
++		return;
++	}
++	for (uint32_t k = 0; k < N10_SKILL_LOG; k++) {
++		char act = __atomic_load_n(&n10_skill[k].act, __ATOMIC_ACQUIRE);
++		if (act == 0) {
++			continue;
++		}
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, "%s%u:%u:%llx:%.16s:%c", ub[n - 1] != '=' ? "," : "",
++		    n10_skill[k].t, n10_skill[k].ns, (unsigned long long)n10_skill[k].code, n10_skill[k].comm, act);
++		if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++			break;
++		}
++		n += m;
++	}
++	ub[n++] = '\n';
++	n10_dsslog_final(ub, n);
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ static int
+ terminate_with_payload_internal(struct proc *cur_proc, int target_pid, uint32_t reason_namespace,
+     uint64_t reason_code, user_addr_t payload, uint32_t payload_size,
+@@ -1586,6 +1661,13 @@ terminate_with_payload_internal(struct proc *cur_proc, int target_pid, uint32_t
+ 		return EPERM;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	if (n10_skill_refuse(cur_proc, target_proc, reason_namespace, reason_code)) {     /* v439 F30 */
++		proc_rele(target_proc);
++		return 0;
++	}
++#endif
++
+ 	if (target_pid != proc_getpid(cur_proc)) {
+ 		/*
+ 		 * FLAG_ABORT should only be set on terminate_with_reason(getpid()) that
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index a06679c..7811f77 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -239,6 +239,7 @@ __typed_allocators_ignore_pop
+ #define N10_SETUP_PIDS          4u
+ static const char *volatile n10_setup_app = N10_SETUP_APP;     /* volatile: the literal stays in __cstring */
+ static uint32_t n10_setup_hide, n10_setup_t0, n10_setup_pids;
++static const volatile uint32_t n10_setup_hide_on = 0;  /* v439 F29: 0 = Setup.app visible; code kept */
+ static struct {
+ 	int pid;
+ 	char comm[17];
+@@ -331,7 +332,7 @@ n10_setup_hidden(const char *path)
+ 	proc_t p;
+ 	int pid;
+ 
+-	if ((strncmp(path, want, N10_SETUP_LEN) != 0 ||
++	if ((n10_setup_hide_on == 0 || strncmp(path, want, N10_SETUP_LEN) != 0 ||
+ 	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) &&
+ 	    strcmp(path, n10_hide_cc) != 0 && strcmp(path, n10_hide_bt) != 0) {       /* v435 F17 */
+ 		return false;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index edc166e..d366769 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -1170,6 +1170,7 @@ extern void n10_dsslog_final(const char *s, int n);
+ extern uint32_t n10_buddy_done;                 /* read by bsd/vfs/vfs_lookup.c (N435R) */
+ uint32_t n10_buddy_done;
+ static uint32_t n10_buddy_once, n10_buddy_t, n10_buddy_w;
++static const volatile uint32_t n10_buddy_force = 0;    /* v439 F28: 0 = no SetupDone write (Setup mode); code kept */
+ static struct {
+ 	int stage, err;
+ } n10_buddy_r[2];
+@@ -1228,8 +1229,10 @@ n10_buddy_mounted(mount_t mp)
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+ 	n10_buddy_t = (uint32_t)(ns / NSEC_PER_SEC);
+-	n10_buddy_w = n10_buddy_write(N10_BUDDY_DIR "com.apple.purplebuddy.plist", n10_buddy_plist,
+-	    (int)(sizeof(n10_buddy_plist) - 1), 0);
++	if (n10_buddy_force != 0) {                     /* v439 F28 */
++		n10_buddy_w = n10_buddy_write(N10_BUDDY_DIR "com.apple.purplebuddy.plist", n10_buddy_plist,
++		    (int)(sizeof(n10_buddy_plist) - 1), 0);
++	}
+ 	(void)n10_buddy_write(N10_BUDDY_DIR "com.apple.Accessibility.plist", n10_access_plist,
+ 	    (int)(sizeof(n10_access_plist) - 1), 1);
+ 	__atomic_store_n(&n10_buddy_done, 1u, __ATOMIC_RELEASE);
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 428abb8..613a233 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -1179,7 +1179,7 @@ IOMobileFramebufferUserClient::n10SurfRelease(void *p1, __unused void *p2, __unu
+ #define N10_TS_KEY_REC          0x20u           /* v436: keyboard event record (iOS 16.7.16 IOKit event size table, type 3) */
+ #define N10_TS_WAKE_GAP_NS      5000000000ull   /* v436: between two wake presses */
+ #define N10_TS_WAKE_MAX         24u             /* v436: wake presses per boot */
+-#define N10_BT_AUTO_NS          20000000000ull  /* v438: automatic presses this far apart, the first after the first off */
++#define N10_BT_AUTO_NS          20000000000ull  /* v438: automatic presses this far apart (v439: first at 3 x) */
+ #define N10_BT_AUTO_MAX         12u             /* v438: automatic presses per boot */
+ #define N10_BT_HOLD_NS          100000000ull    /* v438: an automatic press is held at least this long */
+ #define N10_BT_CHECK_NS         1000000000ull   /* v438 F26: consumption test this long after the key up */
+@@ -1626,7 +1626,8 @@ n10_ts_wake_release(void)
+ }
+ 
+ /*
+- * v438 (F25): automatic press k (1..N10_BT_AUTO_MAX) is due k * N10_BT_AUTO_NS after the first display off, with the
++ * v438 (F25), v439 (F32): automatic press k (1..N10_BT_AUTO_MAX) is due (k + 2) * N10_BT_AUTO_NS after the first
++ * display off, with the
+  * same gates as a touch wake (a gate that is closed only for now is tried again by the next tick) and the key held
+  * N10_BT_HOLD_NS. No further press after the first display on that follows the off. Poll thread call only.
+  */
+@@ -1641,7 +1642,7 @@ n10_bt_auto_press(void)
+ 	}
+ 	nanoseconds_to_absolutetime(N10_BT_AUTO_NS, &wait);
+ 	now = mach_absolute_time();
+-	if (now - off < wait * (k + 1u)) {
++	if (now - off < wait * (k + 3u)) {              /* v439 F32: first press 60 s after the off (backup wake) */
+ 		return;
+ 	}
+ 	nanoseconds_to_absolutetime(N10_BT_HOLD_NS, &hold);
+@@ -2892,6 +2893,7 @@ static struct {
+ /* Armed state: set once by n10_disp_arm, frames by n10_disp_swap. */
+ static uint32_t n10_disp_armed, n10_disp_busy, n10_disp_swap_rb, n10_disp_trig0;
+ static uint32_t n10_disp_frames, n10_disp_skips, n10_disp_fails, n10_disp_rec_once;
++static uint32_t n10_disp_bhold, n10_disp_bhold_t0, n10_disp_bhold_t1;   /* v439 F31: black iOS frames not copied */
+ #define N10_DISP_RUNS           512u            /* v400: kept write-combined runs of the scanned rows */
+ #define N10_WIMG_WCOMB          0x6u            /* osfmk/arm/memory_types.h VM_WIMG_WCOMB */
+ static struct {
+@@ -3667,6 +3669,18 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 		n10_disp_ui = 1;                        /* v424: iOS draws: console off for good */
+ 		n10_dsslog_trace("N424U ui surf=%u con_frames=%u", want, n10_con_frames);
+ 	}
++	if (n10_disp_ui != 0 && md != NULL && src != NULL && n10_con_black(src, bpr)) {
++		/* v439 F31: after the first UI frame a black iOS frame is not copied: the panel keeps the last one */
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
++		n10_disp_bhold_t1 = (uint32_t)(ns / NSEC_PER_SEC);      /* single in-flight (n10_disp_busy) */
++		if (n10_disp_bhold++ == 0) {
++			n10_disp_bhold_t0 = n10_disp_bhold_t1;
++		}
++		md->release();
++		__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
++		return;
++	}
+ 	if (src == NULL && tmr == 1u && n10_disp_black != NULL && n10_disp_black_sent == 0) {     /* v409: tmr 2 never */
+ 		src = n10_disp_black;                   /* v409 black frame (once): bpr 0 repeats the row */
+ 		how = 3;
+@@ -3840,6 +3854,11 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N439H n=%u t=%u..%u\n", n10_disp_bhold, n10_disp_bhold_t0,   /* v439 */
++	    n10_disp_bhold_t1);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	n10_thumb_print(0);                             /* v433 F11 N433T */
+ 	n10_thumb_print(1);
+ }

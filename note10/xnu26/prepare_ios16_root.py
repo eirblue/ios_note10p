@@ -270,6 +270,10 @@ OVERLAY = (
     ('0104-exynos9825-n10-wake-retry.patch',
      'eb4bcefdfac1f0ac3b9e41101b8b99267d8d2d3da95a62d6503c414911038df2',
      ('iokit/Kernel/NoteFramebuffer.cpp',)),
+    ('0105-exynos9825-n10-setup-mode.patch',
+     '24cb2c61354b5c5b57024f7d889d68cfec5008f6470147bac9100a84971efef5',
+     ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_sig.c', 'bsd/vfs/vfs_lookup.c',
+      'bsd/vfs/vfs_syscalls.c', 'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
