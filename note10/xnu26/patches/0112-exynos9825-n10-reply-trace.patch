@@ -1,0 +1,308 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index a143725..09156b2 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1047,6 +1047,63 @@ n10_sb_peer(int i, int who, uint64_t tid, const uint64_t *a)
+ 	n10_cap_emit(line, n, (int)sizeof(line), &n10_sb_qlast, &n10_sb_ql, N10_SB_Q_MAX);
+ }
+ 
++/* v446 F45 */
++#define N10_446_E               32u
++#define N10_446_RT              4
++static int n10_446_pid[2];                      /* [0] SpringBoard, [1] Setup: latest to make a call */
++static struct {
++	uint64_t tid;
++	uint32_t t, id, size, kr;
++	char k;
++	uint8_t kq;
++} n10_446_e[N10_446_E];
++static uint32_t n10_446_n, n10_446_r, n10_446_s, n10_446_p;
++static uint64_t n10_446_rt[N10_446_RT];         /* latest distinct R threads, newest first */
++
++int n10_ipc_role(int pid);
++void n10_ipc_note(int kind, uint32_t id, uint32_t size, uint32_t kr, int kq);
++
++/* 1 SpringBoard, 2 Setup, 0 other. */
++int
++n10_ipc_role(int pid)
++{
++	return pid <= 0 ? 0 : pid == n10_446_pid[0] ? 1 : pid == n10_446_pid[1] ? 2 : 0;
++}
++
++/* Thread context, nothing locked. */
++void
++n10_ipc_note(int kind, uint32_t id, uint32_t size, uint32_t kr, int kq)
++{
++	uint64_t tid = thread_tid(current_thread());
++	uint32_t k, now = n10_sb_now_ms();
++
++	disable_preemption();
++	k = n10_446_n++ % N10_446_E;
++	n10_446_e[k].k = (char)kind;
++	n10_446_e[k].t = now;
++	n10_446_e[k].tid = tid;
++	n10_446_e[k].id = id;
++	n10_446_e[k].size = size;
++	n10_446_e[k].kr = kr;
++	n10_446_e[k].kq = kq != 0;
++	if (kind == 'R') {
++		int j;
++
++		n10_446_r++;
++		for (j = 0; j < N10_446_RT - 1 && n10_446_rt[j] != tid; j++) {
++		}
++		for (; j > 0; j--) {
++			n10_446_rt[j] = n10_446_rt[j - 1];
++		}
++		n10_446_rt[0] = tid;
++	} else if (kind == 'S') {
++		n10_446_s++;
++	} else {
++		n10_446_p++;
++	}
++	enable_preemption();
++}
++
+ /* A tracked call ended (end 'r' return, 'c' next call after a continuation return): long-wait and reply lines. */
+ static void
+ n10_sb_end(int i, uint32_t dur, int ret, char end)
+@@ -1159,6 +1216,12 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  * v445 (F44), at the window end:
+  *   N445C  matches per bluetoothd name; N445P the 4 pids with most matches of 16 first-come (oth: table full)
+  *   N445M  SpringBoard main thread every 10 s from the WDT tick (ring of 16): state, call, destination pid, call age
++ * v446 (F45), SpringBoard <-> Setup mach messages (osfmk/ipc/mach_msg.c hooks, headers / trailer only, nothing
++ * changed): R SpringBoard dequeued Setup's message, S Setup dequeued SpringBoard's, P SpringBoard sent to a port Setup
++ * receives (kr = send result). Ring of 32, oldest dropped. At the window end:
++ *   N446N  R / S / P counts and dropped events; N446E the ring, oldest first (t ms, kq = received through a kevent)
++ *   N446Q  up to 4 tracked Setup threads in a mach_msg2 receive: special reply port (n10_srp_read)
++ *   N446T  the last 4 distinct R threads still in SpringBoard: state, call, call age, pc, frames at the call entry
+  * Bookkeeping is CPU0 only (preemption disabled): atomics are needed before SMP.
+  */
+ #define N10_SWC_PIDS            32u
+@@ -1577,6 +1640,11 @@ n10_sb_enter(int num, const uint64_t *a)
+ 		return;
+ 	}
+ 	pid = proc_getpid(p);
++	if (who == 1) {
++		n10_446_pid[0] = pid;                   /* v446 F45 */
++	} else if (who == 7 && strncmp(p->p_comm, "Setup", 6) == 0) {
++		n10_446_pid[1] = pid;
++	}
+ 	{                                               /* v408: SpringBoard and backboardd threads */
+ 		thread_t th = current_thread();
+ 		uint32_t now = n10_sb_now_ms();
+@@ -2400,6 +2468,88 @@ n10_445_final(void)
+ 	}
+ }
+ 
++/* v446: window end (timer interrupt, plain loads and try-locks): N446N, N446E, N446Q, N446T. */
++#define N10_446_Q               4
++#define N10_446_TH              64
++extern int n10_srp_read(thread_t th, uint32_t *qn, uint32_t *sp, uint32_t *ls, uint32_t *ik);
++
++static void
++n10_446_final(void)
++{
++	static thread_t list[N10_446_TH];
++	char ub[320];
++	uint32_t seen = n10_446_n, first = seen > N10_446_E ? seen - N10_446_E : 0u, now = n10_sb_now_ms();
++	thread_t th, sb = THREAD_NULL;
++	proc_t p;
++	int n, q = 0, count;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N446N r=%u s=%u p=%u drop=%u\n", n10_446_r, n10_446_s, n10_446_p, first);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (uint32_t j = first; j < seen; j++) {       /* oldest first */
++		uint32_t k = j % N10_446_E;
++		n = snprintf(ub, sizeof(ub) - 2, "N446E k=%c t=%u tid=%llx id=%x sz=%u kq=%u kr=%x\n", n10_446_e[k].k,
++		    n10_446_e[k].t, n10_446_e[k].tid, n10_446_e[k].id, n10_446_e[k].size, (uint32_t)n10_446_e[k].kq,
++		    n10_446_e[k].kr);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	for (int i = 0; i < N10_SB_SLOTS; i++) {
++		uint32_t qn, sp, ls, ik;
++		int r;
++
++		if (n10_sb[i].who == 1) {
++			if (sb == THREAD_NULL && n10_sb[i].pid == n10_446_pid[0]) {
++				sb = n10_ow_slot(i);
++			}
++			continue;
++		}
++		if (q >= N10_446_Q || n10_sb[i].who != 7 || n10_sb[i].pid != n10_446_pid[1] || !n10_sb[i].in ||
++		    n10_sb[i].num != N10_XQ_MSG2 || (n10_sb[i].opt & N10_M64_RCV) == 0 ||
++		    (th = n10_ow_slot(i)) == THREAD_NULL || (p = (proc_t)get_bsdthreadtask_info(th)) == PROC_NULL ||
++		    proc_getpid(p) != n10_446_pid[1]) {
++			continue;
++		}
++		q++;
++		r = n10_srp_read(th, &qn, &sp, &ls, &ik);
++		if (r < 0) {
++			n = snprintf(ub, sizeof(ub) - 2, "N446Q t=%llx busy\n", n10_sb[i].tid);
++		} else {
++			n = snprintf(ub, sizeof(ub) - 2, "N446Q t=%llx sr=%u qn=%u sp=%u ls=%u ik=%u\n", n10_sb[i].tid,
++			    (uint32_t)r, qn, sp, ls, ik);
++		}
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	count = sb != THREAD_NULL ? n10_task_threads(sb, list, N10_446_TH) : -1;
++	if (count < 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N446T busy\n");     /* no live SpringBoard thread or task lock held */
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++		return;
++	}
++	for (int r = 0; r < N10_446_RT && n10_446_rt[r] != 0; r++) {
++		for (int k = 0; k < count && k < N10_446_TH; k++) {
++			uint64_t tid, we, pc, f[10] = { 0 };
++			uint32_t st, age = 0;
++			int pri, i, c = 0;
++
++			if (thread_tid(list[k]) != n10_446_rt[r]) {
++				continue;
++			}
++			n10_thread_info(list[k], &tid, &st, &pri, &we, &pc);
++			i = n10_sb_slot(tid, NULL, 0, 0);       /* untracked or in no call: c = 0, no frames */
++			if (i >= 0 && n10_sb[i].in) {
++				c = n10_sb[i].num;
++				age = now - n10_sb[i].ms;
++				for (int j = 0; j < 10 && j < (int)n10_sb[i].nbt; j++) {
++					f[j] = n10_sb[i].bt[j];
++				}
++			}
++			n = snprintf(ub, sizeof(ub) - 2, "N446T t=%llx st=%u c=%d age=%u f=%llx,%llx,%llx,%llx,%llx,%llx,%llx,"
++			    "%llx,%llx,%llx,%llx\n", tid, st, c, age, pc, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
++			n10_sbf_line(ub, n, (int)sizeof(ub));
++			break;
++		}
++	}
++}
++
+ static void
+ n10_ow_final(uint64_t sbmain)
+ {
+@@ -2555,6 +2705,7 @@ n10_sb_final(void)
+ 	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
++	n10_446_final();                                /* v446 N446N / N446E / N446Q / N446T */
+ 	n10_445_final();                                /* v445 N445V / N445C / N445P / N445M */
+ 	n10_sbf_final();                                /* v444 N444B / N444S / N444Q */
+ 	n10_ss_final();                                 /* v431 N431S */
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index 905d4fa..f6165c1 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -219,6 +219,39 @@ n10_task_stuck(thread_t th, uint32_t *name, uint32_t *qn, int max)
+ 	return n;
+ }
+ 
++/*
++ * v446 N446Q (bsd/dev/arm/systemcalls.c, window end, timer interrupt): th's special reply port. The thread holds a
++ * reference on it; the lock is only tried. 0 = none, -1 = locked, 1 = read: queued messages, special reply flag, sync
++ * link state and the inheritor kind (0 none, 1 port, 2 workloop knote, 3 stashed turnstile, 4 receiving thread).
++ */
++int n10_srp_read(thread_t th, uint32_t *qn, uint32_t *sp, uint32_t *ls, uint32_t *ik);
++
++int
++n10_srp_read(thread_t th, uint32_t *qn, uint32_t *sp, uint32_t *ls, uint32_t *ik)
++{
++	ipc_port_t port = th->ith_special_reply_port;
++
++	*qn = *sp = *ls = *ik = 0;
++	if (port == IP_NULL) {
++		return 0;
++	}
++	if (!ip_mq_lock_try(port)) {
++		return -1;
++	}
++	*qn = port->ip_messages.imq_msgcount;
++	*sp = ip_is_special_reply_port(port) ? 1u : 0u;
++	*ls = (uint32_t)port->ip_sync_link_state;
++	if (*sp && ((*ls == PORT_SYNC_LINK_PORT && port->ip_sync_inheritor_port != IP_NULL) ||
++	    (*ls == PORT_SYNC_LINK_WORKLOOP_KNOTE && port->ip_sync_inheritor_knote != NULL) ||
++	    (*ls == PORT_SYNC_LINK_WORKLOOP_STASH && port->ip_sync_inheritor_ts != NULL))) {
++		*ik = *ls;
++	} else if (*sp && *ls == PORT_SYNC_LINK_RCV_THREAD) {
++		*ik = 4;
++	}
++	ip_mq_unlock(port);
++	return 1;
++}
++
+ /*
+  * v422: does launchd's receive port get a kevent? v421 r1: SpringBoard's xpc_pipe requests to launchd waited up to
+  * 121 s, a launchd port holding an in-transit destination had 2 queued messages (N421Q), launchd's threads were idle
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index afaaf38..f13af24 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -130,6 +130,12 @@ mach_msg_rcv_link_special_reply_port(
+ void
+ mach_msg_receive_results_complete(ipc_object_t object);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/* Note10 (v446, F45): bsd/dev/arm/systemcalls.c, SpringBoard <-> Setup message trace (N446). */
++extern int n10_ipc_role(int pid);
++extern void n10_ipc_note(int kind, uint32_t id, uint32_t size, uint32_t kr, int kq);
++#endif
++
+ const security_token_t KERNEL_SECURITY_TOKEN = KERNEL_SECURITY_TOKEN_VALUE;
+ const audit_token_t KERNEL_AUDIT_TOKEN = KERNEL_AUDIT_TOKEN_VALUE;
+ 
+@@ -347,6 +353,19 @@ mach_msg_receive_results(
+ 	/* auto redeem the voucher in the message */
+ 	ipc_voucher_receive_postprocessing(kmsg, options);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	{       /* v446 F45 R / S: dequeued message, header and trailer read only (before the copyout) */
++		int n10_to = n10_ipc_role(task_pid(current_task()));
++		int n10_from = n10_to != 0 ?
++		    n10_ipc_role((int)ipc_kmsg_get_trailer(kmsg)->msgh_audit.val[5]) : 0;
++
++		if (n10_from != 0 && n10_from != n10_to) {
++			n10_ipc_note(n10_to == 1 ? 'R' : 'S', (uint32_t)ikm_header(kmsg)->msgh_id,
++			    ikm_header(kmsg)->msgh_size, 0, (options & MACH64_RCV_LINEAR_VECTOR) != 0);
++		}
++	}
++#endif
++
+ 	/* Save destination port context for the trailer before copyout */
+ 	msgr.msgr_context = ikm_header(kmsg)->msgh_remote_port->ip_context;
+ 
+@@ -721,8 +740,36 @@ mach_msg_trap_send(
+ 		return mr;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/* v446 F45 P: SpringBoard to a port Setup receives; read before the send consumes the kmsg */
++	uint32_t n10_id = 0, n10_size = 0;
++	bool n10_p = false;
++
++	if (n10_ipc_role(task_pid(current_task())) == 1) {
++		ipc_port_t n10_port = ikm_header(kmsg)->msgh_remote_port;
++
++		if (IP_VALID(n10_port)) {
++			ip_mq_lock(n10_port);
++			ipc_space_t n10_rs = ip_active(n10_port) ? ip_get_receiver(n10_port) : NULL;
++			n10_p = n10_rs != NULL && n10_rs->is_task != TASK_NULL &&
++			    n10_ipc_role(task_pid(n10_rs->is_task)) == 2;
++			ip_mq_unlock(n10_port);
++		}
++		if (n10_p) {
++			n10_id = (uint32_t)ikm_header(kmsg)->msgh_id;
++			n10_size = ikm_header(kmsg)->msgh_size;
++		}
++	}
++#endif
++
+ 	mr = ipc_kmsg_send(kmsg, options, msg_timeout);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	if (n10_p) {
++		n10_ipc_note('P', n10_id, n10_size, (uint32_t)mr, 0);
++	}
++#endif
++
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		mr |= mach_msg_receive_pseudo(kmsg, send_uctx, options, space, map);
+ 		/* kmsg is freed */

@@ -293,6 +293,9 @@ OVERLAY = (
     ('0111-exynos9825-n10-vend-gate.patch',
      '21bbeafa4e9256f69d7e64fbe77d4cf7654016f64e62bc6829a75a579e268e99',
      ('bsd/dev/arm/systemcalls.c',)),
+    ('0112-exynos9825-n10-reply-trace.patch',
+     '6d6384c8f65a6b52dc6543aaf7d7f9f424a72714e555a8c064ee735eed064f5a',
+     ('bsd/dev/arm/systemcalls.c', 'osfmk/arm64/bsd_arm64.c', 'osfmk/ipc/mach_msg.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
