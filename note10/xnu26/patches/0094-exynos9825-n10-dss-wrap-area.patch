@@ -1,0 +1,96 @@
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index be0f3e0..7f70feb 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -70,6 +70,7 @@
+ #define N10_DSS_WINDOW          0x20000000ull   /* XNU window (Linux N311_WINDOW_BYTES, v382) */
+ #define N10_DSS_LOG_MAX         0x400000ull
+ #define N10_DSS_CAPTURE_MIN     512u            /* Linux N347_CAPTURE_BYTES */
++#define N10_DSS_WRAP_GAP        0x4000u         /* v428: wrapped area ends at least 16 KiB below the Linux record */
+ #define N10_DSS_AREA_MAX        0x40000u        /* 256 KiB of log text at most */
+ #define N10_DSS_RESERVE         1280u           /* kept free for N347X + N347R */
+ #define N10_DSS_EARLY           4096u
+@@ -514,17 +515,24 @@ n10_dss_init(void)
+ 		goto off;
+ 	}
+ 	volatile uint32_t *word = (volatile uint32_t *)(page + (vm_offset_t)(cursor & PAGE_MASK));
+-	uint64_t c0 = *word;
+-	if (c0 < base + 8 || c0 + N10_DSS_CAPTURE_MIN > base + bytes - 8) {
++	uint64_t c0 = *word, end = base + bytes - 8;
++	if (c0 < base + 8 || c0 > end) {
+ 		goto off;
+ 	}
+-	uint64_t hi = MIN(base + bytes - 8, c0 + N10_DSS_AREA_MAX);
+-	uint64_t map_pa = trunc_page(c0 - 8);
+-	vm_offset_t map = ml_io_map((vm_offset_t)map_pa, (vm_size_t)(round_page(hi) - map_pa));
+-	if (!map) {
++	/* v428: wrap to the ring start when less than N10_DSS_AREA_MAX is left after c0 (v427 r1: no line captured). */
++	bool wrap = end - c0 < N10_DSS_AREA_MAX && base + 8 + N10_DSS_AREA_MAX + N10_DSS_WRAP_GAP <= c0;
++	if (!wrap && c0 + N10_DSS_CAPTURE_MIN > end) {
+ 		goto off;
+ 	}
+-	volatile const uint8_t *crumb = (volatile const uint8_t *)(map + (vm_offset_t)(c0 - 8 - map_pa));
++	uint64_t lo = wrap ? base + 8 : c0, hi = wrap ? lo + N10_DSS_AREA_MAX : MIN(end, c0 + N10_DSS_AREA_MAX);
++	uint64_t cmap_pa = trunc_page(c0 - 8), map_pa = trunc_page(lo);
++	vm_offset_t cmap = ml_io_map((vm_offset_t)cmap_pa, (vm_size_t)(round_page(wrap ? end : hi) - cmap_pa));
++	vm_offset_t map = wrap ? ml_io_map((vm_offset_t)map_pa, (vm_size_t)(round_page(hi) - map_pa)) : cmap;
++	map_pa = wrap ? map_pa : cmap_pa;
++	if (!cmap || !map) {
++		goto off;
++	}
++	volatile const uint8_t *crumb = (volatile const uint8_t *)(cmap + (vm_offset_t)(c0 - 8 - cmap_pa));
+ 	static const char m3[8] = { 'N', '3', '1', '5', 'M', '3', '-', '\n' };
+ 	for (unsigned i = 0; i < 8; i++) {
+ 		if (crumb[i] != (uint8_t)m3[i]) {
+@@ -535,24 +543,46 @@ n10_dss_init(void)
+ 	uint64_t ctr;
+ 	__asm__ volatile ("mrs %0, ctr_el0" : "=r" (ctr));
+ 	uint64_t line = 4ull << ((ctr >> 16) & 0xf);
+-	for (uint64_t pa = c0 & ~(line - 1); pa < hi; pa += line) {
++	for (uint64_t pa = c0 & ~(line - 1); wrap && pa < end; pa += line) {
++		__asm__ volatile ("dc civac, %0" : : "r" (cmap + (vm_offset_t)(pa - cmap_pa)) : "memory");
++	}
++	for (uint64_t pa = lo & ~(line - 1); pa < hi; pa += line) {
+ 		__asm__ volatile ("dc civac, %0" : : "r" (map + (vm_offset_t)(pa - map_pa)) : "memory");
+ 	}
+ 	__asm__ volatile ("dsb sy" : : : "memory");
+ 
+ 	daif = n10_dss_irq_off();
++	if (wrap) {                                     /* v428: LF over [c0, end), then the cursor at lo */
++		if (*word != (uint32_t)c0) {
++			n10_dss_irq_restore(daif);
++			goto off;
++		}
++		volatile uint8_t *pad = (volatile uint8_t *)(cmap + (vm_offset_t)(c0 - cmap_pa));
++		for (uint64_t i = 0; i < end - c0; i++) {
++			pad[i] = '\n';
++		}
++		__asm__ volatile ("dsb sy" : : : "memory");
++		*word = (uint32_t)lo;
++		__asm__ volatile ("dsb sy" : : : "memory");
++	}
+ 	n10_dss_cursor = word;
+ 	n10_dss_map = map;
+ 	n10_dss_map_pa = map_pa;
+-	n10_dss_lo = c0;
++	n10_dss_lo = lo;
+ 	n10_dss_hi = hi;
+-	n10_dss_pos = c0;
++	n10_dss_pos = lo;
+ 	n10_dss_state = N10_DSS_ON;
+-	char head[48];
++	char head[64];
+ 	uint32_t at = n10_str(head, 0, "N347L dss-log v347 cap=");
+-	at = n10_hex(head, at, hi - c0, 8);
++	at = n10_hex(head, at, hi - lo, 8);
+ 	head[at++] = '\n';
+ 	(void)n10_dss_append(head, at, N10_DSS_RESERVE);
++	if (wrap) {
++		at = n10_str(head, 0, "N347L N428W wrap pad=");
++		at = n10_hex(head, at, end - c0, 8);
++		head[at++] = '\n';
++		(void)n10_dss_append(head, at, N10_DSS_RESERVE);
++	}
+ 	if (n10_dss_early_len) {
+ 		(void)n10_dss_append(n10_dss_early, n10_dss_early_len, N10_DSS_RESERVE);
+ 	}

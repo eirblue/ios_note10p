@@ -232,6 +232,9 @@ OVERLAY = (
     ('0093-exynos9825-n10-nehelper-wait-trace.patch',
      'bb43b881eb2e8a3c20b3765ea105832bf0f57ba9c0559cbdee25f2333ec30cce',
      ('bsd/dev/arm/systemcalls.c',)),
+    ('0094-exynos9825-n10-dss-wrap-area.patch',
+     '6ae11e72e14e151569c1826b7dfff450ff9473c750e2fedac18c63e46a79554b',
+     ('osfmk/arm64/note10/n10_dsslog.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
