@@ -1,0 +1,133 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0766876..318c096 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1124,6 +1124,12 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  * names; CommCenterMobileHelper's other names are not listed) in every process except launchd, only on an xpc_pipe send
+  * (msgh_id 'w00t'), so launchd answers "unknown service" and CoreTelephony gets an error at once.
+  *   N442C  once at the window end, after N430W end: rewrites, pids, rewrites from SpringBoard / Setup
++ * v443 (F38): v442 r1 N442C n=0: a lookup by name is an xpc_pipe routine with msgh_id 0x40000000 | routine (N406N
++ * 0x400000cf / 0x40000324 ...); 'w00t' is the first message on a new XPC channel and has no "name". The prefilter now
++ * takes the routine ids.
++ * v443 (F39), at the window end after N442C:
++ *   N443F  routine sends seen (not launchd), those with a "name", msgh_id of the first CommCenter rewrite
++ *   N443U  first 8 distinct unlisted names in those sends that look like telephony, with the first sender pid
+  * Bookkeeping is CPU0 only (preemption disabled): atomics are needed before SMP.
+  */
+ #define N10_SWC_PIDS            32u
+@@ -1132,7 +1138,9 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+ #define N10_CUT_PLOG            1               /* v432: SpringBoard, backboardd, mediaserverd */
+ #define N10_CUT_CC              2               /* v442: first CommCenter name */
+ #define N10_CUT_NAMES           14
+-#define N10_XPC_PIPE_ID         0x77303074u     /* msgh_id of an xpc_pipe routine */
++#define N10_PIPE_ID_MASK        0xfffff000u     /* v443: msgh_id of an xpc_pipe routine = base | routine (!= 0) */
++#define N10_PIPE_ID_BASE        0x40000000u
++#define N10_SUSP_NAMES          8u
+ static const char *volatile n10_swc_name[N10_CUT_NAMES] = {
+ 	"com.apple.SharedWebCredentials",
+ 	"com.apple.powerlog.plxpclogger.xpc",
+@@ -1153,6 +1161,33 @@ static int n10_swc_pid[N10_SWC_PIDS], n10_swc_ok[N10_SWC_PIDS], n10_swc_which[N1
+ static uint8_t n10_swc_cc[N10_SWC_PIDS];        /* v442: pid already counted in n10_cc_pids */
+ static uint32_t n10_swc_pids;
+ static uint32_t n10_cc_cuts, n10_cc_pids, n10_cc_sb, n10_cc_setup;
++static uint32_t n10_pipe_seen, n10_pipe_named, n10_cc_id, n10_susp_n;  /* v443 F39 */
++static int n10_susp_pid[N10_SUSP_NAMES];
++static char n10_susp_name[N10_SUSP_NAMES][64];
++
++/* v443 F39: remember an unlisted telephony-looking name */
++static void
++n10_cc_suspect(int pid, const char *nm, size_t cap)
++{
++	uint32_t k;
++
++	if (strnstr(nm, "ommcenter", cap) == NULL && strnstr(nm, "ommCenter", cap) == NULL &&
++	    strnstr(nm, "elephony", cap) == NULL && strnstr(nm, "aseband", cap) == NULL) {
++		return;
++	}
++	disable_preemption();
++	for (k = 0; k < n10_susp_n && k < N10_SUSP_NAMES; k++) {
++		if (strncmp(n10_susp_name[k], nm, sizeof(n10_susp_name[k]) - 1) == 0) {
++			break;
++		}
++	}
++	if (k == n10_susp_n && k < N10_SUSP_NAMES) {
++		n10_susp_pid[k] = pid;
++		strlcpy(n10_susp_name[k], nm, sizeof(n10_susp_name[k]));
++		n10_susp_n = k + 1u;
++	}
++	enable_preemption();
++}
+ 
+ /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
+ static void
+@@ -1178,6 +1213,11 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 	    n10_sb_name(b, n, nm, (int)sizeof(nm)) == 0) {
+ 		return;
+ 	}
++	if (cc) {                                       /* v443 N443F */
++		disable_preemption();
++		n10_pipe_named++;
++		enable_preemption();
++	}
+ 	if (extra >= 0 && strncmp(nm, n10_swc_name[extra], sizeof(nm)) == 0) {
+ 		which = extra;
+ 	}
+@@ -1187,6 +1227,9 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		}
+ 	}
+ 	if (which < 0) {
++		if (cc) {
++			n10_cc_suspect(pid, nm, sizeof(nm));    /* v443 N443U */
++		}
+ 		return;
+ 	}
+ 	want = n10_swc_name[which];
+@@ -1210,7 +1253,9 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		first = 1;
+ 	}
+ 	if (which >= N10_CUT_CC && ok) {                /* v442 N442C */
+-		n10_cc_cuts++;
++		if (n10_cc_cuts++ == 0) {
++			n10_cc_id = (uint32_t)(a[4] >> 32);     /* v443 N443F */
++		}
+ 		if (strncmp(p->p_comm, "SpringBoard", 12) == 0) {
+ 			n10_cc_sb++;
+ 		} else if (strncmp(p->p_comm, "Setup", 6) == 0) {
+@@ -1245,6 +1290,16 @@ n10_swc_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N443F seen=%u nm=%u cid=%x\n", n10_pipe_seen, n10_pipe_named, n10_cc_id);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	for (uint32_t k = 0; k < n10_susp_n && k < N10_SUSP_NAMES; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N443U pid=%d %.60s\n", n10_susp_pid[k], n10_susp_name[k]);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
+ }
+ 
+ void
+@@ -1252,10 +1307,17 @@ n10_sb_enter(int num, const uint64_t *a)
+ {
+ 	proc_t p = current_proc();
+ 	int who = n10_sb_who(p), i = -1, pid, cc;
++	uint32_t id;
+ 
+-	/* v442 F37: an xpc_pipe send of any process but launchd; other calls cost no copy-in */
+-	cc = num == N10_XQ_MSG2 && a != NULL && (a[1] & N10_M64_SEND) != 0 &&
+-	    (uint32_t)(a[4] >> 32) == N10_XPC_PIPE_ID && p != PROC_NULL && proc_getpid(p) != 1;
++	/* v442 F37 / v443 F38: an xpc_pipe routine send of any process but launchd; other calls cost no copy-in */
++	id = num == N10_XQ_MSG2 && a != NULL ? (uint32_t)(a[4] >> 32) : 0u;
++	cc = (id & N10_PIPE_ID_MASK) == N10_PIPE_ID_BASE && (id & ~N10_PIPE_ID_MASK) != 0u &&
++	    (a[1] & N10_M64_SEND) != 0 && p != PROC_NULL && proc_getpid(p) != 1;
++	if (cc) {                                       /* v443 N443F */
++		disable_preemption();
++		n10_pipe_seen++;
++		enable_preemption();
++	}
+ 	if (who == 0) {
+ 		if (cc) {
+ 			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
