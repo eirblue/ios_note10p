@@ -1,0 +1,183 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index c7c94be..cd91091 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -301,9 +301,8 @@ n10_sb_who(proc_t p)
+ 		return 6;                               /* v423: mediaserverd (N423L) */
+ 	}
+ 	if (strncmp(p->p_comm, "profiled", 9) == 0 || strncmp(p->p_comm, "nehelper", 9) == 0 ||     /* v427: + nehelper */
+-	    strncmp(p->p_comm, "configd", 8) == 0 ||       /* v429: + swcd, configd; v432: swcd -> the three below */
+-	    strncmp(p->p_comm, "aggregated", 11) == 0 || strncmp(p->p_comm, "callservicesd", 14) == 0 ||
+-	    strncmp(p->p_comm, "misagent", 9) == 0) {
++	    strncmp(p->p_comm, "configd", 8) == 0 ||       /* v429: + swcd, configd; v440: swcd and the v432 names out */
++	    strncmp(p->p_comm, "Setup", 6) == 0) {          /* v440 F34 */
+ 		return 7;                               /* v426: profiled (N426L) */
+ 	}
+ 	if (strncmp(p->p_comm, "launchd", 8) == 0 && proc_getpid(p) == 1) {
+@@ -1332,7 +1331,7 @@ static void
+ n10_churn_final(void)
+ {
+ 	static const char *const first[] = { "mediaserverd", "profiled", "SpringBoard", "backboardd", "nehelper",
+-		                             "configd", "aggregated", "callservicesd", "misagent" };  /* v426; v427; v429; v432 */
++		                             "configd", "Setup" };  /* v426; v427; v429; v440 F34 */
+ 	const int names = (int)(sizeof(first) / sizeof(first[0]));
+ 	char ub[240];
+ 	int n, lines = 0;
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 613a233..8980b4a 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -3669,8 +3669,12 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 		n10_disp_ui = 1;                        /* v424: iOS draws: console off for good */
+ 		n10_dsslog_trace("N424U ui surf=%u con_frames=%u", want, n10_con_frames);
+ 	}
++	uint32_t held = 0, hash = 0, bad = 0;
+ 	if (n10_disp_ui != 0 && md != NULL && src != NULL && n10_con_black(src, bpr)) {
+-		/* v439 F31: after the first UI frame a black iOS frame is not copied: the panel keeps the last one */
++		/*
++		 * v439 F31: after the first UI frame a black iOS frame is not copied: the panel keeps the last one.
++		 * v440 F31b: no copy, but the DECON update below still runs.
++		 */
+ 		uint64_t ns = 0;
+ 		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
+ 		n10_disp_bhold_t1 = (uint32_t)(ns / NSEC_PER_SEC);      /* single in-flight (n10_disp_busy) */
+@@ -3678,55 +3682,58 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 			n10_disp_bhold_t0 = n10_disp_bhold_t1;
+ 		}
+ 		md->release();
+-		__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
+-		return;
++		md = NULL;
++		src = NULL;
++		held = 1;
+ 	}
+-	if (src == NULL && tmr == 1u && n10_disp_black != NULL && n10_disp_black_sent == 0) {     /* v409: tmr 2 never */
++	if (held == 0 && src == NULL && tmr == 1u && n10_disp_black != NULL && n10_disp_black_sent == 0) {     /* v409: tmr 2 never */
+ 		src = n10_disp_black;                   /* v409 black frame (once): bpr 0 repeats the row */
+ 		how = 3;
+ 		n10_disp_black_sent = 1;                /* single in-flight (n10_disp_busy) */
+ 	}
+-	if (src == NULL) {
++	if (held == 0 && src == NULL) {
+ 		__atomic_fetch_add(&n10_disp_skips, 1u, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+-	uint32_t hash = n10_disp_sample((const uint8_t *)src, bpr), bad = 0;
+-	if (n10_disp_otf) {                             /* v400 map=otf */
+-		bad = n10_disp_copy_otf(src, bpr);
+-	} else {                                        /* v400 map=wc_runs */
+-		for (uint32_t i = 0; i < n10_disp_nrun; i++) {
+-			uint64_t end = (uint64_t)n10_disp_run[i].off + n10_disp_run[i].len;
+-			n10_disp_put(n10_disp_run[i].off, end < n10_disp_len ? end : n10_disp_len, n10_disp_run[i].va, src, bpr);
++	if (held == 0) {                                /* v440 F31b: copy, hash and dumps only */
++		hash = n10_disp_sample((const uint8_t *)src, bpr);
++		if (n10_disp_otf) {                             /* v400 map=otf */
++			bad = n10_disp_copy_otf(src, bpr);
++		} else {                                        /* v400 map=wc_runs */
++			for (uint32_t i = 0; i < n10_disp_nrun; i++) {
++				uint64_t end = (uint64_t)n10_disp_run[i].off + n10_disp_run[i].len;
++				n10_disp_put(n10_disp_run[i].off, end < n10_disp_len ? end : n10_disp_len, n10_disp_run[i].va, src, bpr);
++			}
+ 		}
+-	}
+-	n = ++n10_disp_copies;                          /* single in-flight (n10_disp_busy) */
+-	if (n == 1 || (n & 63u) == 0 || bad != 0) {
+-		n10_dsslog_trace("N400F copies=%u runs=%u pages=%u bad=%u hash=0x%08x", n, n10_disp_nrun, n10_disp_pages, bad,
+-		    hash);
+-	}
+-	if (bad != 0) {                                 /* page changed under the walk: disable before any DECON write */
+-		__atomic_fetch_add(&n10_disp_fails, 1u, __ATOMIC_RELAXED);
+-		__atomic_store_n(&n10_disp_armed, 0u, __ATOMIC_RELEASE);
+-		__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
+-		if (md != NULL) {
++		n = ++n10_disp_copies;                          /* single in-flight (n10_disp_busy) */
++		if (n == 1 || (n & 63u) == 0 || bad != 0) {
++			n10_dsslog_trace("N400F copies=%u runs=%u pages=%u bad=%u hash=0x%08x", n, n10_disp_nrun, n10_disp_pages, bad,
++			    hash);
++		}
++		if (bad != 0) {                                 /* page changed under the walk: disable before any DECON write */
++			__atomic_fetch_add(&n10_disp_fails, 1u, __ATOMIC_RELAXED);
++			__atomic_store_n(&n10_disp_armed, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
++			if (md != NULL) {
++				md->release();
++			}
++			return;
++		}
++		__builtin_arm_dsb(0xf);
++		if (hash != n10_disp_hlast) {                   /* v432 F7: every copied frame (single in-flight) */
++			n10_disp_hlast = hash;
++			n10_disp_hchg++;
++			n10_disp_hchg_abs = mach_absolute_time();
++		}
++		if (how == 1u || how == 2u) {
++			n10_disp_dump(src, bpr, how);           /* v404 N404D content proof */
++			n10_disp_col(src, bpr, how, hash);      /* v405 N405C centre column */
++			n10_disp_bbox(src, bpr, hash);          /* v406 N406B non-black box */
++		}
++		if (md != NULL) {                               /* v432: retained until the source reads above are done */
+ 			md->release();
+ 		}
+-		return;
+-	}
+-	__builtin_arm_dsb(0xf);
+-	if (hash != n10_disp_hlast) {                   /* v432 F7: every copied frame (single in-flight) */
+-		n10_disp_hlast = hash;
+-		n10_disp_hchg++;
+-		n10_disp_hchg_abs = mach_absolute_time();
+-	}
+-	if (how == 1u || how == 2u) {
+-		n10_disp_dump(src, bpr, how);           /* v404 N404D content proof */
+-		n10_disp_col(src, bpr, how, hash);      /* v405 N405C centre column */
+-		n10_disp_bbox(src, bpr, hash);          /* v406 N406B non-black box */
+-	}
+-	if (md != NULL) {                               /* v432: retained until the source reads above are done */
+-		md->release();
+ 	}
+ 
+ 	/* one frame: same order as Linux decon_reg_update_req_and_unmask / decon_reg_wait_update_done_and_mask */
+@@ -3859,6 +3866,27 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	{                                               /* v440 N440P: scanout state, reads only */
++		vm_offset_t pmu = n10_disp_va[N10_DISP_MAP_PMU], dec = n10_disp_va[N10_DISP_MAP_DECON];
++		uint32_t map = pmu != 0 && dec != 0 ? 1u : 0u, st = 0, trig = 0, sur = 0;
++		uint64_t last = n10_disp_last, lns = 0;
++		if (map != 0) {
++			st = n10_disp_rd(pmu, 4);
++			if ((st & 1u) != 0) {           /* DECON is read only while its power domain is on */
++				trig = n10_disp_rd(dec, N10_DECON_TRIG);
++				sur = n10_disp_rd(dec, N10_DECON_SHADOW_REQ);
++			}
++		}
++		if (last != 0) {
++			absolutetime_to_nanoseconds(last - n10_wdt_start_abs, &lns);
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N440P pmu=%x trig=%x t0=%x shadow=%x armed=%u last=%u map=%u\n", st, trig,
++		    n10_disp_trig0, sur, __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED),
++		    (uint32_t)(lns / NSEC_PER_SEC), map);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
+ 	n10_thumb_print(0);                             /* v433 F11 N433T */
+ 	n10_thumb_print(1);
+ }
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+index 04036c9..523fae2 100644
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -1171,8 +1171,9 @@ thread_recompute_priority(
+ 			priority = N10_LAUNCHD_FLOOR;   /* v420 */
+ 			n10_launchd_floor_hits++;
+ 		} else if (n10_nm != NULL && !wi_priority && (thread_get_tag(thread) & THREAD_TAG_WORKQUEUE) == 0 &&
+-		    (strncmp(n10_nm, "backboardd", 11) == 0 || strncmp(n10_nm, "SpringBoard", 12) == 0)) {
+-			priority = N10_LAUNCHD_FLOOR;   /* v432 */
++		    (strncmp(n10_nm, "backboardd", 11) == 0 || strncmp(n10_nm, "SpringBoard", 12) == 0 ||
++		    strncmp(n10_nm, "Setup", 6) == 0)) {
++			priority = N10_LAUNCHD_FLOOR;   /* v432; v440 F33: + Setup */
+ 			n10_ui_floor_hits++;
+ 		}
+ 	}

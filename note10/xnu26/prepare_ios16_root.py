@@ -274,6 +274,10 @@ OVERLAY = (
      '24cb2c61354b5c5b57024f7d889d68cfec5008f6470147bac9100a84971efef5',
      ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_sig.c', 'bsd/vfs/vfs_lookup.c',
       'bsd/vfs/vfs_syscalls.c', 'iokit/Kernel/NoteFramebuffer.cpp')),
+    ('0106-exynos9825-n10-setup-floor.patch',
+     '1d6e738e2c4807a16f4d8492eb8ed7b91035d1dfbcb65439e983a020e4f98bfc',
+     ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/kern/thread_policy.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
