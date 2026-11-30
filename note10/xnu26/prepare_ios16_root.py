@@ -249,6 +249,10 @@ OVERLAY = (
      '5f22d77e91e9f4fdb63dbc97f733a874022cad99739a7351501d38426eebe8fa',
      ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/arm64/note10/n10_wdt.c', 'osfmk/kern/thread_policy.c')),
+    ('0099-exynos9825-n10-setuphide-thumb-touch.patch',
+     'fdce5647369e414a97676f515ab768a48b2e82dc57085dbb058cd1cd3139f36a',
+     ('bsd/dev/arm/systemcalls.c', 'bsd/vfs/vfs_lookup.c',
+      'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_wdt.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

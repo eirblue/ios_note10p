@@ -1,0 +1,302 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7f1c810..b3d263d 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -462,6 +462,7 @@ extern uint32_t n10_prio_floor_hits;
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
+ extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
++extern void n10_setup_final(void);              /* v433: bsd/vfs/vfs_lookup.c N433H */
+ void n10_cpu_sample(void);
+ 
+ void
+@@ -1826,6 +1827,7 @@ n10_sb_final(void)
+ 	n10_sb_wqline();                                /* v422 N422W */
+ 	n10_churn_final();                              /* v424 N424C / N424V */
+ 	n10_fs_final();                                 /* v430 N430F */
++	n10_setup_final();                              /* v433 N433H (bsd/vfs/vfs_lookup.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
+ 	n10_ss_final();                                 /* v431 N431S */
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index b897c9c..dcbaf95 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -94,6 +94,8 @@
+ #include <security/mac_framework.h>
+ #endif
+ #include <os/atomic_private.h>
++#include <kern/clock.h>                 /* v433: N433H first-hit time */
++#include <kern/cpu_data.h>              /* v433: disable_preemption */
+ 
+ #include <sys/paths.h>
+ 
+@@ -226,6 +228,85 @@ namei_free(void *addr, size_t size)
+ 
+ __typed_allocators_ignore_pop
+ 
++/*
++ * v433 (F10): every namei of "/Applications/Setup.app" (or a path below it) fails with ENOENT, so the app is never
++ * registered or spawned and SpringBoard skips Setup Assistant. Same effect as a root volume without the bundle; the
++ * volume is not written. Absolute paths only (a dirfd-relative lookup is not covered). N433H (window end): hits, N421H
++ * second of the first hit and the first N10_SETUP_PIDS distinct pid:p_comm.
++ */
++#define N10_SETUP_APP           "/Applications/Setup.app"
++#define N10_SETUP_LEN           (sizeof(N10_SETUP_APP) - 1)
++#define N10_SETUP_PIDS          4u
++static const char *volatile n10_setup_app = N10_SETUP_APP;     /* volatile: the literal stays in __cstring */
++static uint32_t n10_setup_hide, n10_setup_t0, n10_setup_pids;
++static struct {
++	int pid;
++	char comm[17];
++} n10_setup_hit[N10_SETUP_PIDS];
++extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern void n10_dsslog_final(const char *s, int n);
++void n10_setup_final(void);
++
++static bool
++n10_setup_hidden(const char *path)
++{
++	const char *want = n10_setup_app;
++	uint64_t ns = 0;
++	uint32_t k, n;
++	proc_t p;
++	int pid;
++
++	if (strncmp(path, want, N10_SETUP_LEN) != 0 ||
++	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) {
++		return false;
++	}
++	p = current_proc();
++	pid = proc_getpid(p);
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	disable_preemption();
++	if (__atomic_fetch_add(&n10_setup_hide, 1u, __ATOMIC_RELAXED) == 0) {
++		n10_setup_t0 = (uint32_t)(ns / NSEC_PER_SEC);
++	}
++	n = n10_setup_pids;
++	for (k = 0; k < n && k < N10_SETUP_PIDS; k++) {
++		if (n10_setup_hit[k].pid == pid) {
++			break;
++		}
++	}
++	if (k == n && n < N10_SETUP_PIDS) {
++		n10_setup_hit[n].pid = pid;
++		memcpy(n10_setup_hit[n].comm, p->p_comm, 16);
++		n10_setup_hit[n].comm[16] = '\0';
++		n10_setup_pids = n + 1u;
++	}
++	enable_preemption();
++	return true;
++}
++
++/* v433: window-end N433H line (n10_sb_final, timer interrupt): plain loads. */
++void
++n10_setup_final(void)
++{
++	char ub[200];
++	int n, m;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N433H hide=%u t0=%u p=", __atomic_load_n(&n10_setup_hide, __ATOMIC_RELAXED),
++	    n10_setup_t0);
++	if (n <= 0 || n >= (int)sizeof(ub) - 2) {
++		return;
++	}
++	for (uint32_t k = 0; k < n10_setup_pids && k < N10_SETUP_PIDS; k++) {
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, "%s%d:%.16s", k != 0 ? "," : "", n10_setup_hit[k].pid,
++		    n10_setup_hit[k].comm);
++		if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++			break;
++		}
++		n += m;
++	}
++	ub[n++] = '\n';
++	n10_dsslog_final(ub, n);
++}
++
+ /*
+  * Convert a pathname into a pointer to a locked inode.
+  *
+@@ -545,6 +626,10 @@ retry_copy:
+ 		error = ENOENT;
+ 		goto error_out;
+ 	}
++	if (n10_setup_hidden(cnp->cn_pnbuf)) {          /* v433 F10: no directory reference or lock held yet */
++		error = ENOENT;
++		goto error_out;
++	}
+ 
+ 	if (ndp->ni_flag & NAMEI_ATFD && !(cnp->cn_flags & USEDVP)) {
+ 		error = namei_setup_at_dir(ndp, cnp, &put_usedvp);
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 1ce5199..1716fe9 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -354,7 +354,7 @@ extern "C" void n10_iomfb_publish(void);
+ extern "C" void n10_dsslog_final(const char *s, int n);
+ extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
+ extern "C" uint32_t n10_ui_floor_hits;          /* osfmk/kern/thread_policy.c (v432 F8) */
+-extern "C" void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events);
++extern "C" void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
+ extern "C" void n10_disp_final(void);
+ 
+ #define N10_FB_WIDTH            1440u
+@@ -2879,6 +2879,64 @@ n10_disp_col(const uint32_t *src, uint32_t bpr, uint32_t how, uint32_t hash)
+ static uint32_t n10_disp_blines, n10_disp_bhash;
+ static uint32_t n10_disp_bb[5];                 /* v432: last scan: cnt, x0, x1, y0, y1 */
+ static uint64_t n10_disp_bb_at;
++/*
++ * v433 (F11): luma thumbnail of the scanned iOS frame, from the same samples as the bounding box: the maximum of
++ * (r + 2 g + b) / 4 per 40x40-pixel block (36 x 76), one character per block (' ' < 16, '.' < 64, '+' < 160, else '#').
++ * [1] = the last scan; [0] = a copy of the first scan whose frame hash differs from the first scanned frame (the boot
++ * logo). Printed by n10_disp_final as N433T lines. Single in-flight writer (n10_disp_busy).
++ */
++#define N10_THUMB_PX            40u
++#define N10_THUMB_COLS          (N10_FB_WIDTH / N10_THUMB_PX)           /* 36 */
++#define N10_THUMB_ROWS          (N10_FB_HEIGHT / N10_THUMB_PX)          /* 76 */
++static_assert(N10_THUMB_COLS == 36u && N10_THUMB_ROWS == 76u && N10_FB_WIDTH % N10_THUMB_PX == 0 &&
++    N10_FB_HEIGHT % N10_THUMB_PX == 0, "n10 thumbnail blocks");
++static uint8_t n10_thumb_max[N10_THUMB_ROWS][N10_THUMB_COLS];
++static char n10_thumb[2][N10_THUMB_ROWS][N10_THUMB_COLS + 1u];          /* the NUL column is never written */
++static uint32_t n10_thumb_h[2], n10_thumb_t[2], n10_thumb_have[2], n10_thumb_h0;
++
++static void
++n10_thumb_store(uint32_t hash, uint64_t now)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
++	for (uint32_t r = 0; r < N10_THUMB_ROWS; r++) {
++		for (uint32_t c = 0; c < N10_THUMB_COLS; c++) {
++			uint32_t m = n10_thumb_max[r][c];
++			n10_thumb[1][r][c] = m < 16u ? ' ' : m < 64u ? '.' : m < 160u ? '+' : '#';
++		}
++	}
++	n10_thumb_h[1] = hash;
++	n10_thumb_t[1] = (uint32_t)(ns / NSEC_PER_SEC);
++	if (n10_thumb_have[1] == 0) {
++		n10_thumb_have[1] = 1;
++		n10_thumb_h0 = hash;
++	} else if (n10_thumb_have[0] == 0 && hash != n10_thumb_h0) {
++		memcpy(n10_thumb[0], n10_thumb[1], sizeof(n10_thumb[0]));
++		n10_thumb_h[0] = hash;
++		n10_thumb_t[0] = n10_thumb_t[1];
++		n10_thumb_have[0] = 1;
++	}
++}
++
++/* v433: one "N433T k=" header and, when captured, N10_THUMB_ROWS row lines (window end, timer interrupt). */
++static void
++n10_thumb_print(uint32_t k)
++{
++	char ub[64];
++	char tag = k == 0 ? 'F' : 'L';
++	int n = snprintf(ub, sizeof(ub) - 2, "N433T k=%c h=%08x t=%u\n", tag, n10_thumb_h[k], n10_thumb_t[k]);
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	for (uint32_t r = 0; n10_thumb_have[k] != 0 && r < N10_THUMB_ROWS; r++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N433T %c%02u %.36s\n", tag, r, n10_thumb[k][r]);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
+ 
+ static void
+ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+@@ -2892,10 +2950,17 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 		return;
+ 	}
+ 	n10_disp_bb_at = now;
++	bzero(n10_thumb_max, sizeof(n10_thumb_max));                  /* v433 F11 */
+ 	for (uint32_t y = 0; y < N10_FB_HEIGHT; y += 4u) {
+ 		const uint32_t *row = src + (uint64_t)y * (bpr / 4u);
+ 		for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
+-			if ((row[x] & 0x00ffffffu) != 0) {
++			uint32_t v = row[x];
++			uint32_t luma = (((v >> 16) & 0xffu) + 2u * ((v >> 8) & 0xffu) + (v & 0xffu)) / 4u;
++			uint8_t *m = &n10_thumb_max[y / N10_THUMB_PX][x / N10_THUMB_PX];
++			if (luma > *m) {
++				*m = (uint8_t)luma;
++			}
++			if ((v & 0x00ffffffu) != 0) {
+ 				cnt++;
+ 				x0 = x < x0 ? x : x0;
+ 				x1 = x > x1 ? x : x1;
+@@ -2909,6 +2974,7 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 	n10_disp_bb[2] = x1;
+ 	n10_disp_bb[3] = y0;
+ 	n10_disp_bb[4] = y1;
++	n10_thumb_store(hash, now);                                    /* v433 F11 */
+ 	if (!line) {
+ 		return;
+ 	}
+@@ -3174,12 +3240,17 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 
+ /* v432: plain loads only (the N421H heartbeat runs in timer interrupt context). */
+ extern "C" void
+-n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events)
++n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts)
+ {
+ 	*hash = n10_disp_hlast;
+ 	*hchg = n10_disp_hchg;
+ 	*press = n10_ts_press;
+ 	*events = n10_ts_events;
++	ts[0] = n10_ts_reads;                           /* v433 F12: tr ter trs tst tf */
++	ts[1] = n10_ts_errs;
++	ts[2] = n10_ts_resets;
++	ts[3] = n10_ts_state;
++	ts[4] = n10_ts_frames;
+ }
+ 
+ /* v432: window-end line (n10_sb_final, timer interrupt); ht = N421H-clock second of the last hash change, 0 = none. */
+@@ -3200,6 +3271,8 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n10_thumb_print(0);                             /* v433 F11 N433T */
++	n10_thumb_print(1);
+ }
+ 
+ /*
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index bace3cc..3ef4737 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -120,7 +120,8 @@ extern void n10_dsslog_quiet(uint32_t t);
+ extern void n10_dsslog_stop(const char *s, int n);   /* v421 */
+ #define N10_WDT_QHB_TICKS       120u                        /* v421: N421H every 120 ticks (30 s) in the quiet phase */
+ extern void n10_dsslog_final(const char *s, int n);
+-extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events);   /* v432 */
++extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events,
++    uint32_t *ts);                                                      /* v432; v433: + ts[5] */
+ extern void n10_sb_final(void);                 /* v407: bsd/dev/arm/systemcalls.c N407W */
+ extern void n10_cpu_sample(void);               /* v411: bsd/dev/arm/systemcalls.c N411C (pid of the interrupted thread) */
+ extern void n10_smp_tick(bool quiet);           /* v412: osfmk/arm64/note10/n10_smp.c N412Q / N412T */
+@@ -289,17 +290,19 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 	}
+ 	if (n10_wdt_quiet && n10_wdt_ticks % N10_WDT_QHB_TICKS == 0) {
+ 		/* v421: quiet-phase heartbeat N421H (stop reserve): time, interrupted pid / thread id / pc */
+-		char hb[160];
+-		uint32_t fh = 0, hc = 0, tp = 0, te = 0;
++		char hb[240];
++		uint32_t fh = 0, hc = 0, tp = 0, te = 0, ts[5] = { 0, 0, 0, 0, 0 };
+ 		uint64_t hns = 0, hpc = 0;
+ 		arm_saved_state_t *hss = (arm_saved_state_t *)getCpuDatap()->cpu_int_state;
+ 		if (hss != NULL) {
+ 			hpc = get_saved_state_pc(hss);
+ 		}
+ 		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &hns);
+-		n10_disp_hbq(&fh, &hc, &tp, &te);       /* v432 F7: frame hash / changes, touch presses / events */
+-		int hn = snprintf(hb, sizeof(hb), "N421H t=%llu p=%d th=%llx pc=0x%llx fh=%08x hc=%u tp=%u te=%u\n",
+-		    hns / NSEC_PER_SEC, proc_selfpid(), thread_tid(current_thread()), hpc, fh, hc, tp, te);
++		n10_disp_hbq(&fh, &hc, &tp, &te, ts);   /* v432 F7: frame hash / changes, touch presses / events; v433 F12 */
++		int hn = snprintf(hb, sizeof(hb),
++		    "N421H t=%llu p=%d th=%llx pc=0x%llx fh=%08x hc=%u tp=%u te=%u tr=%u ter=%u trs=%u tst=%u tf=%u\n",
++		    hns / NSEC_PER_SEC, proc_selfpid(), thread_tid(current_thread()), hpc, fh, hc, tp, te, ts[0], ts[1], ts[2],
++		    ts[3], ts[4]);
+ 		if (hn > 0) {
+ 			n10_dsslog_stop(hb, hn < (int)sizeof(hb) ? hn : (int)sizeof(hb) - 1);
+ 		}
