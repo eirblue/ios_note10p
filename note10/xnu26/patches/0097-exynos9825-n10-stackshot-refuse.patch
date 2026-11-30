@@ -1,0 +1,83 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index b74742a..8a886cb 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1742,6 +1742,60 @@ n10_fs_final(void)
+ 	}
+ }
+ 
++/*
++ * Note10 (v431, F5): stack_snapshot_with_config (491) enters the debugger trap, which nothing services on this port
++ * (v430 r1: kernel exception with IRQs masked at t~365, watchdog reset). unix_syscall refuses it for every process
++ * with ENOTSUP (what a kernel without stackshot returns). N431S names each caller: at its first call (shared trace,
++ * dropped from 120 s on) and with its call count at the window end. First N10_SS_PIDS pids; later ones are refused
++ * without a line. CPU0 only (preemption disabled around the table).
++ */
++#define N10_SS_PIDS             8
++static struct {
++	int pid;
++	uint32_t n;                     /* 0 = free */
++	char comm[17];
++} n10_ss[N10_SS_PIDS];
++
++static void
++n10_ss_note(proc_t p)
++{
++	int pid = proc_getpid(p), first = 0, k;
++
++	disable_preemption();
++	for (k = 0; k < N10_SS_PIDS; k++) {
++		if (n10_ss[k].n == 0 || n10_ss[k].pid == pid) {
++			break;
++		}
++	}
++	if (k < N10_SS_PIDS) {
++		first = n10_ss[k].n++ == 0;
++		if (first) {
++			n10_ss[k].pid = pid;
++			memcpy(n10_ss[k].comm, p->p_comm, 16);
++			n10_ss[k].comm[16] = '\0';
++		}
++	}
++	enable_preemption();
++	if (first) {
++		n10_dsslog_trace("N431S pid=%d %.16s", pid, n10_ss[k].comm);
++	}
++}
++
++static void
++n10_ss_final(void)
++{
++	char ub[160];
++	int n;
++
++	for (int i = 0; i < N10_SS_PIDS && n10_ss[i].n != 0; i++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N431S end pid=%d %.16s n=%u\n", n10_ss[i].pid, n10_ss[i].comm,
++		    n10_ss[i].n);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++
+ void
+ n10_sb_final(void)
+ {
+@@ -1756,6 +1810,7 @@ n10_sb_final(void)
+ 	n10_churn_final();                              /* v424 N424C / N424V */
+ 	n10_fs_final();                                 /* v430 N430F */
+ 	n10_swc_final();                                /* v430 N430W */
++	n10_ss_final();                                 /* v431 N431S */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+ 		if (n10_sb[i].tid != 0 && w >= 1 && w <= 7 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+@@ -2021,6 +2076,9 @@ unix_syscall(
+ 		error = ENOENT;                         /* v423: VirtualAudio plugin not loaded by mediaserverd */
+ 	} else if (__improbable(n10_fs_take(code, (const uint64_t *)&uthread->uu_arg[0]))) {
+ 		error = ETIMEDOUT;                      /* v430: armed fsck / mount / backboardd sleep skipped */
++	} else if (__improbable(code == SYS_stack_snapshot_with_config)) {
++		n10_ss_note(proc);
++		error = ENOTSUP;                        /* v431: the stackshot debugger trap is not serviced */
+ 	} else
+ #endif
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));

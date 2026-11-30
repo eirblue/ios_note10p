@@ -242,6 +242,9 @@ OVERLAY = (
      '4f2fb442487e3edfcff012156f3027acf9b0f44e3e6d998839b1c89aa689e17f',
      ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
+    ('0097-exynos9825-n10-stackshot-refuse.patch',
+     '7e493fd4d68dd30c5742699804ee2b5bd503a816467af429d0d918233d1c0a9d',
+     ('bsd/dev/arm/systemcalls.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
