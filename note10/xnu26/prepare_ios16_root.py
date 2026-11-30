@@ -267,6 +267,9 @@ OVERLAY = (
     ('0103-exynos9825-n10-button-service.patch',
      'd0fb2c62fc3a6a132518e4813ffd888a38f72ce859dd42674b2ec7a0daf0e955',
      ('iokit/Kernel/NoteFramebuffer.cpp',)),
+    ('0104-exynos9825-n10-wake-retry.patch',
+     'eb4bcefdfac1f0ac3b9e41101b8b99267d8d2d3da95a62d6503c414911038df2',
+     ('iokit/Kernel/NoteFramebuffer.cpp',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

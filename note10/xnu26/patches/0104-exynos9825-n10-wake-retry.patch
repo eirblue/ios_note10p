@@ -1,0 +1,270 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index f86f5e0..428abb8 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -353,6 +353,7 @@ extern "C" void n10_iomfb_publish(void);
+  */
+ extern "C" void n10_dsslog_final(const char *s, int n);
+ extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern "C" int darkboot;                        /* v438 F27: bsd/kern/bsd_init.c (CONFIG_DARKBOOT), read only */
+ extern "C" uint32_t n10_ui_floor_hits;          /* osfmk/kern/thread_policy.c (v432 F8) */
+ extern "C" void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
+ extern "C" void n10_disp_final(void);
+@@ -479,6 +480,7 @@ static uint32_t n10_fb_sel_used;
+ static uint64_t n10_disp_pwr;
+ static uint32_t n10_disp_pwr_seen, n10_disp_pwr_n;
+ static uint64_t n10_disp_off_abs;               /* v437 F21: first selector 12 with in0 == 0 (0 = none yet) */
++static uint32_t n10_disp_on_t;                  /* v438 F25: N421H second of the first on after that off (0 = none) */
+ static struct {
+ 	uint32_t t, in0;
+ } n10_disp_pwr_log[N10_DISP_PWR_LOG];
+@@ -500,6 +502,12 @@ n10_disp_pwr_note(uint64_t in0)
+ 		uint64_t none = 0;
+ 		(void)__atomic_compare_exchange_n(&n10_disp_off_abs, &none, mach_absolute_time(), false,
+ 		    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++	} else if (__atomic_load_n(&n10_disp_off_abs, __ATOMIC_RELAXED) != 0) {         /* v438 F25 */
++		uint32_t none = 0, t;
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		t = (uint32_t)(ns / NSEC_PER_SEC);
++		(void)__atomic_compare_exchange_n(&n10_disp_on_t, &none, t != 0 ? t : 1u, false, __ATOMIC_RELEASE,
++		    __ATOMIC_RELAXED);
+ 	}
+ }
+ 
+@@ -1171,7 +1179,11 @@ IOMobileFramebufferUserClient::n10SurfRelease(void *p1, __unused void *p2, __unu
+ #define N10_TS_KEY_REC          0x20u           /* v436: keyboard event record (iOS 16.7.16 IOKit event size table, type 3) */
+ #define N10_TS_WAKE_GAP_NS      5000000000ull   /* v436: between two wake presses */
+ #define N10_TS_WAKE_MAX         24u             /* v436: wake presses per boot */
+-#define N10_BT_AUTO_NS          10000000000ull  /* v437: automatic press this long after the first display off */
++#define N10_BT_AUTO_NS          20000000000ull  /* v438: automatic presses this far apart, the first after the first off */
++#define N10_BT_AUTO_MAX         12u             /* v438: automatic presses per boot */
++#define N10_BT_HOLD_NS          100000000ull    /* v438: an automatic press is held at least this long */
++#define N10_BT_CHECK_NS         1000000000ull   /* v438 F26: consumption test this long after the key up */
++#define N10_PB_TICKS            625u            /* v438 F27: PosterBoard sample period in poll ticks (~10 s) */
+ static const uint32_t n10_ts_fs[3] = { 0x1f0ff00u, 0x30003e0u, 0x210000u };    /* Linux 400 kHz FS1..FS3 */
+ 
+ struct n10_ts_slot {
+@@ -1201,7 +1213,13 @@ static uint32_t n10_ts_opened, n10_ts_ulines, n10_ts_useen[2];
+ static IOSharedDataQueue *n10_bt_q;             /* v437 F21: button service queue; owner / opened under n10_bt_lock */
+ static IOLock *n10_bt_lock;
+ static void *n10_bt_owner;
+-static uint32_t n10_bt_opened, n10_bt_opens, n10_bt_auto, n10_bt_auto_done, n10_bt_useen;
++static uint32_t n10_bt_opened, n10_bt_opens, n10_bt_auto, n10_bt_useen;
++static uint64_t n10_bt_up_at;                   /* v438 F25: earliest time of a pending key up (0 = next tick) */
++static uint64_t n10_bt_check_at;                /* v438 F26: consumption test time of the last automatic press */
++static uint32_t n10_bt_wait_up, n10_bt_used_n, n10_bt_failed, n10_bt_t0, n10_bt_t1;
++static char n10_bt_p[N10_BT_AUTO_MAX + 1u];     /* v438: per automatic press: c consumed, q queued, f failed */
++static int n10_pb_pid;                          /* v438 F27: PosterBoard pid of the last sample (0 = none) */
++static uint32_t n10_pb_t;                       /* v438 F27: N421H second of that sample (0 = never sampled) */
+ static uint8_t n10_ts_ev[N10_TS_EV * N10_TS_EVS];
+ static uint8_t n10_ts_last[8];                  /* v406: last READ_ONE_EVENT bytes 0..7 */
+ static uint32_t n10_ts_nz, n10_ts_drop, n10_ts_elines, n10_ts_dlines;
+@@ -1547,9 +1565,11 @@ n10_bt_key(uint32_t down)
+  * v436 (F19): a finger press while iOS has the display off sends one short lock-button press, at least
+  * N10_TS_WAKE_GAP_NS apart and at most N10_TS_WAKE_MAX per boot. Poll thread call only. A key up that did not fit
+  * after its key down is sent again by the next ticks (no key is left held).
++ * v438 (F25): with hold != 0 only the key down is queued; the key up follows through the same pending path no earlier
++ * than hold later.
+  */
+ static bool
+-n10_ts_wake(void)
++n10_ts_wake(uint64_t hold)
+ {
+ 	uint64_t now = mach_absolute_time(), gap, ns = 0;
+ 	bool down = false, up = false;
+@@ -1574,13 +1594,16 @@ n10_ts_wake(void)
+ 	IOLockLock(n10_bt_lock);
+ 	if (n10_bt_opened != 0 && n10_bt_owner != NULL) {
+ 		down = n10_bt_key(1u);
+-		up = down && n10_bt_key(0u);
++		up = down && hold == 0 && n10_bt_key(0u);
+ 	}
+ 	IOLockUnlock(n10_bt_lock);
+ 	if (up) {
+ 		n10_ts_wk_q++;
+ 	} else {
+-		n10_ts_wk_f++;
++		if (!down || hold == 0) {
++			n10_ts_wk_f++;
++		}
++		n10_bt_up_at = down && hold != 0 ? mach_absolute_time() + hold : 0;
+ 		n10_ts_wk_up = down ? 1u : 0u;
+ 	}
+ 	return true;
+@@ -1603,30 +1626,111 @@ n10_ts_wake_release(void)
+ }
+ 
+ /*
+- * v437 (F21): one automatic press per boot N10_BT_AUTO_NS after the first display off, with the same gates as a touch
+- * wake (a gate that is closed only for now is tried again by the next tick). If the display is on again at that time,
+- * none is sent. Poll thread call only.
++ * v438 (F25): automatic press k (1..N10_BT_AUTO_MAX) is due k * N10_BT_AUTO_NS after the first display off, with the
++ * same gates as a touch wake (a gate that is closed only for now is tried again by the next tick) and the key held
++ * N10_BT_HOLD_NS. No further press after the first display on that follows the off. Poll thread call only.
+  */
+ static void
+ n10_bt_auto_press(void)
+ {
+-	uint64_t off = __atomic_load_n(&n10_disp_off_abs, __ATOMIC_ACQUIRE), wait;
++	uint64_t off = __atomic_load_n(&n10_disp_off_abs, __ATOMIC_ACQUIRE), now, wait, hold, ns = 0;
++	uint32_t k = n10_bt_auto, f, t;
+ 
+-	if (n10_bt_auto_done != 0 || off == 0) {
++	if (off == 0 || k >= N10_BT_AUTO_MAX || __atomic_load_n(&n10_disp_on_t, __ATOMIC_ACQUIRE) != 0) {
+ 		return;
+ 	}
+ 	nanoseconds_to_absolutetime(N10_BT_AUTO_NS, &wait);
+-	if (mach_absolute_time() - off < wait) {
++	now = mach_absolute_time();
++	if (now - off < wait * (k + 1u)) {
+ 		return;
+ 	}
+-	if (__atomic_load_n(&n10_disp_pwr, __ATOMIC_RELAXED) != 0) {
+-		n10_bt_auto_done = 1;
++	nanoseconds_to_absolutetime(N10_BT_HOLD_NS, &hold);
++	f = n10_ts_wk_f;
++	if (!n10_ts_wake(hold)) {
+ 		return;
+ 	}
+-	if (n10_ts_wake()) {
+-		n10_bt_auto_done = 1;
+-		n10_bt_auto++;
++	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
++	t = (uint32_t)(ns / NSEC_PER_SEC);
++	if (k == 0) {
++		n10_bt_t0 = t;
++	}
++	n10_bt_t1 = t;
++	if (n10_ts_wk_f != f) {                         /* no key down queued */
++		n10_bt_p[k] = 'f';
++		n10_bt_failed++;
++	} else {
++		n10_bt_p[k] = 'q';
++		n10_bt_wait_up = 1;
+ 	}
++	n10_bt_check_at = 0;
++	n10_bt_auto = k + 1u;
++}
++
++/*
++ * v438 (F26): N10_BT_CHECK_NS after the key up of an automatic press, an empty button queue means the client took it.
++ * Poll thread call only.
++ */
++static void
++n10_bt_consumed_check(void)
++{
++	uint64_t now = mach_absolute_time(), wait;
++	bool empty;
++
++	if (n10_bt_wait_up != 0 && n10_ts_wk_up == 0) {
++		nanoseconds_to_absolutetime(N10_BT_CHECK_NS, &wait);
++		n10_bt_wait_up = 0;
++		n10_bt_check_at = now + wait;
++		return;
++	}
++	if (n10_bt_check_at == 0 || now < n10_bt_check_at || n10_bt_auto == 0) {
++		return;
++	}
++	n10_bt_check_at = 0;
++	IOLockLock(n10_bt_lock);
++	empty = n10_bt_q->peek() == NULL;
++	IOLockUnlock(n10_bt_lock);
++	if (empty) {
++		n10_bt_p[n10_bt_auto - 1u] = 'c';
++		n10_bt_used_n++;
++	}
++}
++
++/*
++ * v438 (F27, log only): is a process named PosterBoard alive? Read-only process walk from the poll thread call (it
++ * takes the process list lock and allocates, so it cannot run in the window-end timer interrupt); no wait for exec /
++ * exit transitions; every reference is returned to proc_iterate.
++ */
++extern "C" void proc_iterate(unsigned int flags, int (*callout)(proc_t, void *), void *arg,
++    int (*filterfn)(proc_t, void *), void *filterarg);        /* bsd/kern/kern_proc.c (sys/proc_internal.h) */
++#define N10_PROC_ALLPROCLIST    (1u << 0)
++#define N10_PROC_NOWAITTRANS    (1u << 2)
++#define N10_PROC_RETURNED       0
++#define N10_PROC_RETURNED_DONE  1
++
++static int
++n10_pb_visit(proc_t p, void *arg)
++{
++	char name[32];
++	int pid = proc_pid(p);
++
++	proc_name(pid, name, (int)sizeof(name));
++	if (strncmp(name, "PosterBoard", sizeof("PosterBoard")) == 0) {
++		*(int *)arg = pid;
++		return N10_PROC_RETURNED_DONE;
++	}
++	return N10_PROC_RETURNED;
++}
++
++static void
++n10_pb_sample(void)
++{
++	uint64_t ns = 0;
++	int pid = 0;
++
++	proc_iterate(N10_PROC_ALLPROCLIST | N10_PROC_NOWAITTRANS, n10_pb_visit, &pid, NULL, NULL);
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_pb_pid = pid;
++	n10_pb_t = (uint32_t)(ns / NSEC_PER_SEC);
+ }
+ 
+ /* One 16-byte event (Linux sec_ts_read_event semantics; coordinates as the reviewed note10_y771d_decode). */
+@@ -1667,7 +1771,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 		sl->y = (uint16_t)y;
+ 		act = 'P';
+ 		n10_ts_press++;                         /* v432 F7 */
+-		n10_ts_wake();                          /* v436 F19 */
++		n10_ts_wake(0);                         /* v436 F19 */
+ 	} else if (a == 2u) {
+ 		sl->x = (uint16_t)x;
+ 		sl->y = (uint16_t)y;
+@@ -1853,10 +1957,16 @@ n10_ts_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 
+ 	(void)p0;
+ 	(void)p1;
+-	if (n10_ts_wk_up != 0) {                        /* v436 F19 */
++	if (n10_ts_wk_up != 0 && mach_absolute_time() >= n10_bt_up_at) {        /* v436 F19, v438 F25 hold */
+ 		n10_ts_wake_release();
+ 	}
+-	n10_bt_auto_press();                            /* v437 F21 */
++	if (n10_bt_svc != NULL) {
++		n10_bt_consumed_check();                /* v438 F26 */
++	}
++	n10_bt_auto_press();                            /* v437 F21, v438 F25 */
++	if (t % N10_PB_TICKS == 0) {
++		n10_pb_sample();                        /* v438 F27 */
++	}
+ 	if (n10_ts_state == 0) {
+ 		n10_ts_init();
+ 	}
+@@ -1881,7 +1991,7 @@ n10_ts_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 		    n10_ts_drop, n10_ts_last[0], n10_ts_last[1], n10_ts_last[2], n10_ts_last[3], n10_ts_last[4],
+ 		    n10_ts_last[5], n10_ts_last[6], n10_ts_last[7]);
+ 	}
+-	if (n10_ts_state != 2) {
++	if (n10_ts_state != 2 || n10_ts_wk_up != 0) {   /* v438: a held key is released even after a touch stop */
+ 		nanoseconds_to_absolutetime(N10_TS_PERIOD_NS, &d);
+ 		thread_call_enter_delayed(n10_ts_tmr, mach_absolute_time() + d);
+ 	}
+@@ -3720,6 +3830,16 @@ n10_disp_final(void)
+ 		ub[n++] = '\n';
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N438B n=%u c=%u f=%u on=%u t=%u..%u p=%.12s\n", n10_bt_auto,    /* v438 */
++	    n10_bt_used_n, n10_bt_failed, __atomic_load_n(&n10_disp_on_t, __ATOMIC_RELAXED), n10_bt_t0, n10_bt_t1,
++	    n10_bt_p);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N438D dk=%d pb=%d t=%u\n", darkboot, n10_pb_pid, n10_pb_t);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	n10_thumb_print(0);                             /* v433 F11 N433T */
+ 	n10_thumb_print(1);
+ }
