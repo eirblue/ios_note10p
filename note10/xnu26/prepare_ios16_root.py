@@ -245,6 +245,10 @@ OVERLAY = (
     ('0097-exynos9825-n10-stackshot-refuse.patch',
      '7e493fd4d68dd30c5742699804ee2b5bd503a816467af429d0d918233d1c0a9d',
      ('bsd/dev/arm/systemcalls.c',)),
+    ('0098-exynos9825-n10-uistate-plog-uiprio.patch',
+     '5f22d77e91e9f4fdb63dbc97f733a874022cad99739a7351501d38426eebe8fa',
+     ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/arm64/note10/n10_wdt.c', 'osfmk/kern/thread_policy.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

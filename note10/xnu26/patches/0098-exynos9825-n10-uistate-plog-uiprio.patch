@@ -1,0 +1,360 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 8a886cb..7f1c810 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -301,7 +301,9 @@ n10_sb_who(proc_t p)
+ 		return 6;                               /* v423: mediaserverd (N423L) */
+ 	}
+ 	if (strncmp(p->p_comm, "profiled", 9) == 0 || strncmp(p->p_comm, "nehelper", 9) == 0 ||     /* v427: + nehelper */
+-	    strncmp(p->p_comm, "swcd", 5) == 0 || strncmp(p->p_comm, "configd", 8) == 0) {   /* v429: + swcd, configd */
++	    strncmp(p->p_comm, "configd", 8) == 0 ||       /* v429: + swcd, configd; v432: swcd -> the three below */
++	    strncmp(p->p_comm, "aggregated", 11) == 0 || strncmp(p->p_comm, "callservicesd", 14) == 0 ||
++	    strncmp(p->p_comm, "misagent", 9) == 0) {
+ 		return 7;                               /* v426: profiled (N426L) */
+ 	}
+ 	if (strncmp(p->p_comm, "launchd", 8) == 0 && proc_getpid(p) == 1) {
+@@ -459,6 +461,7 @@ static uint32_t n10_cpu_n, n10_cpu_o;
+ extern uint32_t n10_prio_floor_hits;
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
++extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
+ void n10_cpu_sample(void);
+ 
+ void
+@@ -1108,23 +1111,29 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  * replaced ('_') in its send buffer before the trap copies it in, so launchd answers it as an unknown service. Only
+  * processes named "nehelper", only a request whose XPC "name" is exactly that string; one byte. N430W once per pid, at
+  * the first rewrite and again at the window end (the shared trace is dropped from 120 s on).
++ * v432 (F6): the same one-byte rewrite for com.apple.powerlog.plxpclogger.xpc in SpringBoard, backboardd and
++ * mediaserverd: v431 r1 each had a thread blocked 346-584 s in a PowerLog sync send to that launchd-held port
++ * (aggregated never checks it in). Only power logging is lost.
+  */
+ #define N10_SWC_PIDS            8u
+-static const char *volatile n10_swc_name = "com.apple.SharedWebCredentials";
+-static int n10_swc_pid[N10_SWC_PIDS], n10_swc_ok[N10_SWC_PIDS];
++#define N10_CUT_SWC             0               /* nehelper */
++#define N10_CUT_PLOG            1               /* v432: SpringBoard, backboardd, mediaserverd */
++static const char *volatile n10_swc_name[2] = { "com.apple.SharedWebCredentials",
++	                                        "com.apple.powerlog.plxpclogger.xpc" };
++static int n10_swc_pid[N10_SWC_PIDS], n10_swc_ok[N10_SWC_PIDS], n10_swc_which[N10_SWC_PIDS];
+ static uint32_t n10_swc_pids;
+ 
+ static void
+-n10_swc_cut(int pid, const uint64_t *a)
++n10_swc_cut(int pid, const uint64_t *a, int which)
+ {
+ 	uint64_t opt = a[1], msg = a[0], v[3];
+ 	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
+-	const char *want = n10_swc_name;
++	const char *want = n10_swc_name[which];
+ 	size_t len = strlen(want);
+ 	uint8_t b[N10_SB_BUF];
+ 	char nm[48];
+ 	const char cut = '_';
+-	int n, o, ok;
++	int n, o, ok, first = 0;
+ 
+ 	if ((opt & N10_M64_VECTOR) != 0) {
+ 		if (copyin((user_addr_t)a[0], v, sizeof(v)) != 0) {
+@@ -1142,15 +1151,21 @@ n10_swc_cut(int pid, const uint64_t *a)
+ 		return;
+ 	}
+ 	ok = copyout(&cut, (user_addr_t)(msg + (uint64_t)o + len - 1), sizeof(cut)) == 0 ? 1 : 0;
++	disable_preemption();                           /* v432: several threads per process; CPU0 only */
+ 	for (k = 0; k < n10_swc_pids; k++) {
+ 		if (n10_swc_pid[k] == pid) {
+-			return;
++			break;
+ 		}
+ 	}
+-	if (k < N10_SWC_PIDS) {
++	if (k == n10_swc_pids && k < N10_SWC_PIDS) {
+ 		n10_swc_pid[k] = pid;
+ 		n10_swc_ok[k] = ok;
++		n10_swc_which[k] = which;
+ 		n10_swc_pids = k + 1u;
++		first = 1;
++	}
++	enable_preemption();
++	if (first) {
+ 		n10_dsslog_trace("N430W pid=%d %.40s rewritten=%d", pid, nm, ok);
+ 	}
+ }
+@@ -1162,8 +1177,8 @@ n10_swc_final(void)
+ 	int n;
+ 
+ 	for (uint32_t k = 0; k < n10_swc_pids && k < N10_SWC_PIDS; k++) {
+-		n = snprintf(ub, sizeof(ub) - 2, "N430W end pid=%d %.40s rewritten=%d\n", n10_swc_pid[k], n10_swc_name,
+-		    n10_swc_ok[k]);
++		n = snprintf(ub, sizeof(ub) - 2, "N430W end pid=%d %.40s rewritten=%d\n", n10_swc_pid[k],
++		    n10_swc_name[n10_swc_which[k]], n10_swc_ok[k]);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
+@@ -1215,7 +1230,9 @@ n10_sb_enter(int num, const uint64_t *a)
+ 	if (num == N10_XQ_MSG2 && a != NULL) {
+ 		n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
+ 		if (who == 7 && strncmp(p->p_comm, "nehelper", 9) == 0) {
+-			n10_swc_cut(pid, a);            /* v430 F4 */
++			n10_swc_cut(pid, a, N10_CUT_SWC);       /* v430 F4 */
++		} else if (who == 1 || who == 2 || who == 6) {
++			n10_swc_cut(pid, a, N10_CUT_PLOG);      /* v432 F6 */
+ 		}
+ 		if (who < 3) {                          /* v409: no N406N / reply parsing for lsd; v410: nor containermanagerd */
+ 			n10_sb_msg(who, pid, i, a);
+@@ -1309,7 +1326,7 @@ static void
+ n10_churn_final(void)
+ {
+ 	static const char *const first[] = { "mediaserverd", "profiled", "SpringBoard", "backboardd", "nehelper",
+-		                             "swcd", "configd" };  /* v426; v427; v429 */
++		                             "configd", "aggregated", "callservicesd", "misagent" };  /* v426; v427; v429; v432 */
+ 	const int names = (int)(sizeof(first) / sizeof(first[0]));
+ 	char ub[240];
+ 	int n, lines = 0;
+@@ -1809,6 +1826,7 @@ n10_sb_final(void)
+ 	n10_sb_wqline();                                /* v422 N422W */
+ 	n10_churn_final();                              /* v424 N424C / N424V */
+ 	n10_fs_final();                                 /* v430 N430F */
++	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
+ 	n10_ss_final();                                 /* v431 N431S */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 3cc5352..1ce5199 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -345,6 +345,17 @@
+ /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
+ extern "C" void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
+ extern "C" void n10_iomfb_publish(void);
++/*
++ * v432 (F7): UI state after the quiet point. Every copied frame stores its sample hash (n10_disp_hlast; changes counted
++ * with the time of the last one); the non-black bounding box of iOS frames is kept as a stored value too (scan at most
++ * once a second beyond the capped N406B lines). Touch presses and swaps are counted without a cap. n10_disp_hbq feeds
++ * the N421H heartbeat, n10_disp_final writes the window-end N432D line. Reads and log text only; no register change.
++ */
++extern "C" void n10_dsslog_final(const char *s, int n);
++extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern "C" uint32_t n10_ui_floor_hits;          /* osfmk/kern/thread_policy.c (v432 F8) */
++extern "C" void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events);
++extern "C" void n10_disp_final(void);
+ 
+ #define N10_FB_WIDTH            1440u
+ #define N10_FB_HEIGHT           3040u
+@@ -1045,6 +1056,7 @@ static uint32_t n10_ts_state;                   /* 0 init pending, 1 polling, 2
+ static uint32_t n10_ts_fails, n10_ts_errs, n10_ts_blines;   /* v405: fails = failed ticks in a row */
+ static uint32_t n10_ts_sv_trail, n10_ts_skip, n10_ts_resets, n10_ts_retried, n10_ts_badticks, n10_ts_recov, n10_ts_rlines;
+ static uint32_t n10_ts_ticks, n10_ts_reads, n10_ts_events, n10_ts_status, n10_ts_gesture, n10_ts_tlines, n10_ts_slines;
++static uint32_t n10_ts_press;                   /* v432: accepted presses (act 'P') */
+ static uint32_t n10_ts_frames, n10_ts_noclient, n10_ts_full, n10_ts_qlines, n10_ts_qlast;
+ static uint64_t n10_ts_q_at;
+ static uint32_t n10_ts_max_x = 4095u, n10_ts_max_y = 4095u;
+@@ -1404,6 +1416,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 		sl->x = (uint16_t)x;
+ 		sl->y = (uint16_t)y;
+ 		act = 'P';
++		n10_ts_press++;                         /* v432 F7 */
+ 	} else if (a == 2u) {
+ 		sl->x = (uint16_t)x;
+ 		sl->y = (uint16_t)y;
+@@ -2864,17 +2877,21 @@ n10_disp_col(const uint32_t *src, uint32_t bpr, uint32_t how, uint32_t hash)
+  * first two iOS frames and on every frame-hash change, at most 16 lines.
+  */
+ static uint32_t n10_disp_blines, n10_disp_bhash;
++static uint32_t n10_disp_bb[5];                 /* v432: last scan: cnt, x0, x1, y0, y1 */
++static uint64_t n10_disp_bb_at;
+ 
+ static void
+ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ {
+ 	uint32_t x0 = N10_FB_WIDTH, x1 = 0, y0 = N10_FB_HEIGHT, y1 = 0, cnt = 0;
++	uint64_t now = mach_absolute_time(), sec = 0;
++	bool line = !(n10_disp_blines >= 16u || (n10_disp_blines >= 2u && hash == n10_disp_bhash));
+ 
+-	if (n10_disp_blines >= 16u || (n10_disp_blines >= 2u && hash == n10_disp_bhash)) {
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec);
++	if (!line && n10_disp_bb_at != 0 && now - n10_disp_bb_at < sec) {     /* v432: stored value, one scan a second */
+ 		return;
+ 	}
+-	n10_disp_blines++;
+-	n10_disp_bhash = hash;
++	n10_disp_bb_at = now;
+ 	for (uint32_t y = 0; y < N10_FB_HEIGHT; y += 4u) {
+ 		const uint32_t *row = src + (uint64_t)y * (bpr / 4u);
+ 		for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
+@@ -2887,18 +2904,31 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 			}
+ 		}
+ 	}
++	n10_disp_bb[0] = cnt;
++	n10_disp_bb[1] = x0;
++	n10_disp_bb[2] = x1;
++	n10_disp_bb[3] = y0;
++	n10_disp_bb[4] = y1;
++	if (!line) {
++		return;
++	}
++	n10_disp_blines++;
++	n10_disp_bhash = hash;
+ 	n10_dsslog_trace("N406B n=%u hash=0x%08x cnt=%u of %u x=%u..%u y=%u..%u", n10_disp_blines, hash, cnt,
+ 	    (N10_FB_WIDTH / 4u) * (N10_FB_HEIGHT / 4u), x0, x1, y0, y1);
+ }
+ 
+ /* v406 N406W / N406L: per-swap surface trace (first 32 swaps; record head words for the first two). */
+-static uint32_t n10_disp_wlines;
++static uint32_t n10_disp_wlines, n10_disp_swaps;       /* v432: + swaps */
++static uint32_t n10_disp_hlast, n10_disp_hchg;          /* v432: last copied frame hash, changes */
++static uint64_t n10_disp_hchg_abs;
+ 
+ static void
+ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
+ {
+ 	uint32_t n = ++n10_disp_wlines, w50, k = N10_SURF_MAX, sw = 0, sh = 0, sb = 0, pf = 0, al = 0, h[16];
+ 
++	n10_disp_swaps++;                               /* v432 F7 */
+ 	if (n > 32u) {
+ 		return;
+ 	}
+@@ -3076,9 +3106,6 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 			n10_disp_put(n10_disp_run[i].off, end < n10_disp_len ? end : n10_disp_len, n10_disp_run[i].va, src, bpr);
+ 		}
+ 	}
+-	if (md != NULL) {
+-		md->release();
+-	}
+ 	n = ++n10_disp_copies;                          /* single in-flight (n10_disp_busy) */
+ 	if (n == 1 || (n & 63u) == 0 || bad != 0) {
+ 		n10_dsslog_trace("N400F copies=%u runs=%u pages=%u bad=%u hash=0x%08x", n, n10_disp_nrun, n10_disp_pages, bad,
+@@ -3088,14 +3115,25 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 		__atomic_fetch_add(&n10_disp_fails, 1u, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n10_disp_armed, 0u, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
++		if (md != NULL) {
++			md->release();
++		}
+ 		return;
+ 	}
+ 	__builtin_arm_dsb(0xf);
++	if (hash != n10_disp_hlast) {                   /* v432 F7: every copied frame (single in-flight) */
++		n10_disp_hlast = hash;
++		n10_disp_hchg++;
++		n10_disp_hchg_abs = mach_absolute_time();
++	}
+ 	if (how == 1u || how == 2u) {
+ 		n10_disp_dump(src, bpr, how);           /* v404 N404D content proof */
+ 		n10_disp_col(src, bpr, how, hash);      /* v405 N405C centre column */
+ 		n10_disp_bbox(src, bpr, hash);          /* v406 N406B non-black box */
+ 	}
++	if (md != NULL) {                               /* v432: retained until the source reads above are done */
++		md->release();
++	}
+ 
+ 	/* one frame: same order as Linux decon_reg_update_req_and_unmask / decon_reg_wait_update_done_and_mask */
+ 	vm_offset_t pmu = n10_disp_va[N10_DISP_MAP_PMU], dec = n10_disp_va[N10_DISP_MAP_DECON];
+@@ -3134,6 +3172,36 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 	__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
+ }
+ 
++/* v432: plain loads only (the N421H heartbeat runs in timer interrupt context). */
++extern "C" void
++n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events)
++{
++	*hash = n10_disp_hlast;
++	*hchg = n10_disp_hchg;
++	*press = n10_ts_press;
++	*events = n10_ts_events;
++}
++
++/* v432: window-end line (n10_sb_final, timer interrupt); ht = N421H-clock second of the last hash change, 0 = none. */
++extern "C" void
++n10_disp_final(void)
++{
++	char ub[240];
++	uint64_t at = n10_disp_hchg_abs, ns = 0;
++
++	if (at != 0) {
++		absolutetime_to_nanoseconds(at - n10_wdt_start_abs, &ns);
++	}
++	int n = snprintf(ub, sizeof(ub) - 2,
++	    "N432D frames=%u hchg=%u hlast=0x%08x ht=%llu bb=%u,%u..%u,%u..%u swaps=%u te=%u tp=%u uf=%u\n",
++	    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), n10_disp_hchg, n10_disp_hlast,
++	    (unsigned long long)(ns / NSEC_PER_SEC), n10_disp_bb[0], n10_disp_bb[1], n10_disp_bb[2], n10_disp_bb[3],
++	    n10_disp_bb[4], n10_disp_swaps, n10_ts_events, n10_ts_press, n10_ui_floor_hits);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ /*
+  * Called once from IOKitBSDInit: the v395 device-tree entries, the v397
+  * /chosen display properties, the display-subsystem node under IODeviceTree:/arm-io (arm-io itself only when
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index 3c13c5b..bace3cc 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -97,7 +97,7 @@ static uint64_t n10_wdt_period_abs, n10_wdt_deadline_abs;
+ static bool n10_wdt_stopped, n10_wdt_running;
+ uint32_t n10_wdt_ticks;         /* timer-path pets (exported for n10_ufs) */
+ void n10_wdt_kick(void);
+-static uint64_t n10_wdt_start_abs;
++uint64_t n10_wdt_start_abs;     /* v432: exported for N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ static vm_offset_t n10_wdt2_regs;       /* v380: cl2 multistage WDT, 0 = not reloaded */
+ static uint32_t n10_wdt2_reload;
+ static vm_offset_t n10_wdt2_page;       /* v381: cl2 mapping for the N381K WTCNT read */
+@@ -120,6 +120,7 @@ extern void n10_dsslog_quiet(uint32_t t);
+ extern void n10_dsslog_stop(const char *s, int n);   /* v421 */
+ #define N10_WDT_QHB_TICKS       120u                        /* v421: N421H every 120 ticks (30 s) in the quiet phase */
+ extern void n10_dsslog_final(const char *s, int n);
++extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events);   /* v432 */
+ extern void n10_sb_final(void);                 /* v407: bsd/dev/arm/systemcalls.c N407W */
+ extern void n10_cpu_sample(void);               /* v411: bsd/dev/arm/systemcalls.c N411C (pid of the interrupted thread) */
+ extern void n10_smp_tick(bool quiet);           /* v412: osfmk/arm64/note10/n10_smp.c N412Q / N412T */
+@@ -288,15 +289,17 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 	}
+ 	if (n10_wdt_quiet && n10_wdt_ticks % N10_WDT_QHB_TICKS == 0) {
+ 		/* v421: quiet-phase heartbeat N421H (stop reserve): time, interrupted pid / thread id / pc */
+-		char hb[128];
++		char hb[160];
++		uint32_t fh = 0, hc = 0, tp = 0, te = 0;
+ 		uint64_t hns = 0, hpc = 0;
+ 		arm_saved_state_t *hss = (arm_saved_state_t *)getCpuDatap()->cpu_int_state;
+ 		if (hss != NULL) {
+ 			hpc = get_saved_state_pc(hss);
+ 		}
+ 		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &hns);
+-		int hn = snprintf(hb, sizeof(hb), "N421H t=%llu p=%d th=%llx pc=0x%llx\n", hns / NSEC_PER_SEC, proc_selfpid(),
+-		    thread_tid(current_thread()), hpc);
++		n10_disp_hbq(&fh, &hc, &tp, &te);       /* v432 F7: frame hash / changes, touch presses / events */
++		int hn = snprintf(hb, sizeof(hb), "N421H t=%llu p=%d th=%llx pc=0x%llx fh=%08x hc=%u tp=%u te=%u\n",
++		    hns / NSEC_PER_SEC, proc_selfpid(), thread_tid(current_thread()), hpc, fh, hc, tp, te);
+ 		if (hn > 0) {
+ 			n10_dsslog_stop(hb, hn < (int)sizeof(hb) ? hn : (int)sizeof(hb) - 1);
+ 		}
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+index 7495080..04036c9 100644
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -77,6 +77,12 @@ uint32_t n10_prio_floor_hits;
+  */
+ #define N10_LAUNCHD_FLOOR       BASEPRI_FOREGROUND
+ uint32_t n10_launchd_floor_hits;
++/*
++ * v432 (F8): backboardd and SpringBoard threads get the same floor, workqueue threads (and work-interval priorities)
++ * excluded. v431 r1: backboardd was CPU-starved for ~20 s between CARenderServer and the logo (main thread pri 31,
++ * run queue 102-155, lsd / containermanagerd floored at 37). n10_ui_floor_hits is printed in N432D.
++ */
++uint32_t n10_ui_floor_hits;
+ #endif
+ 
+ #define QOS_OVERRIDE_MODE_OVERHANG_PEAK 0
+@@ -1164,6 +1170,10 @@ thread_recompute_priority(
+ 		} else if (n10_nm != NULL && strncmp(n10_nm, "launchd", 8) == 0) {
+ 			priority = N10_LAUNCHD_FLOOR;   /* v420 */
+ 			n10_launchd_floor_hits++;
++		} else if (n10_nm != NULL && !wi_priority && (thread_get_tag(thread) & THREAD_TAG_WORKQUEUE) == 0 &&
++		    (strncmp(n10_nm, "backboardd", 11) == 0 || strncmp(n10_nm, "SpringBoard", 12) == 0)) {
++			priority = N10_LAUNCHD_FLOOR;   /* v432 */
++			n10_ui_floor_hits++;
+ 		}
+ 	}
+ #endif
