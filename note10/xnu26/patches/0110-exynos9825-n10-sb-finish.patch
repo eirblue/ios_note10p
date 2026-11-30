@@ -1,0 +1,380 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 318c096..3dd53be 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -960,6 +960,8 @@ n10_sb_svc_note(const uint8_t *b, int n, const char *svc)
+ }
+ 
+ /* v407: receiver of a SpringBoard send+receive mach_msg2 (N407Q); stored in the slot for N407W. */
++static void n10_sbf_notify(const uint64_t *a);
++
+ static void
+ n10_sb_peer(int i, int who, uint64_t tid, const uint64_t *a)
+ {
+@@ -983,6 +985,9 @@ n10_sb_peer(int i, int who, uint64_t tid, const uint64_t *a)
+ 		comm[0] = '-';
+ 		comm[1] = '\0';
+ 	}
++	if (who == 1 && pp >= 0 && strncmp(comm, "notifyd", 8) == 0) {
++		n10_sbf_notify(a);                      /* v444 N444S */
++	}
+ 	if ((opt & N10_M64_RCV) == 0) {                 /* v409: SpringBoard / lsd send-only (N409W at the window end) */
+ 		n10_sb[i].lrem = rem;
+ 		n10_sb[i].lid = id;
+@@ -1130,6 +1135,16 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  * v443 (F39), at the window end after N442C:
+  *   N443F  routine sends seen (not launchd), those with a "name", msgh_id of the first CommCenter rewrite
+  *   N443U  first 8 distinct unlisted names in those sends that look like telephony, with the first sender pid
++ * v444 (F40): v443 r1 SpringBoard main free, Setup pended until SpringBoard finishes launching. bluetoothd is hidden by
++ * the same F17, so its names stay launchd-held and never error: the same rewrite for 12 of its 13 MachServices (the
++ * 84-character ExposureNotification notification-delegate name does not fit the name copy and is not listed).
++ * v444 (F41), SpringBoard launch progress, at the window end:
++ *   N444B  rewrites of bluetoothd names
++ *   N444S  first 8 distinct "com.apple.springboard." names in SpringBoard's sends to notifyd (at most 256 bytes read),
++ *          second of first sight; com.apple.springboard.finishedstartup takes the last entry when the table is full
++ *   N444Q  up to 16 of SpringBoard's send rights to launchd-held ports with queued messages
++ *   N444L  first 96 distinct names SpringBoard looked up (pipe routines), N444R the last 8 with the cut flag
++ *          (both written last, after N441)
+  * Bookkeeping is CPU0 only (preemption disabled): atomics are needed before SMP.
+  */
+ #define N10_SWC_PIDS            32u
+@@ -1137,7 +1152,8 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+ #define N10_CUT_SWC             0               /* nehelper */
+ #define N10_CUT_PLOG            1               /* v432: SpringBoard, backboardd, mediaserverd */
+ #define N10_CUT_CC              2               /* v442: first CommCenter name */
+-#define N10_CUT_NAMES           14
++#define N10_CUT_BT              14              /* v444: first bluetoothd name */
++#define N10_CUT_NAMES           26
+ #define N10_PIPE_ID_MASK        0xfffff000u     /* v443: msgh_id of an xpc_pipe routine = base | routine (!= 0) */
+ #define N10_PIPE_ID_BASE        0x40000000u
+ #define N10_SUSP_NAMES          8u
+@@ -1156,6 +1172,18 @@ static const char *volatile n10_swc_name[N10_CUT_NAMES] = {
+ 	"com.apple.commcenter.xpc",
+ 	"com.apple.ipTelephony",
+ 	"com.apple.usernotifications.delegate.com.apple.SIMSetupUIService",
++	"com.apple.BTAudioHALPlugin.xpc",
++	"com.apple.ExposureNotification",
++	"com.apple.bluetooth.BTPacketLogger",
++	"com.apple.bluetooth.cloudkit.xpc",
++	"com.apple.bluetooth.xpc",
++	"com.apple.server.bluetooth",
++	"com.apple.server.bluetooth.bbprovider.xpc",
++	"com.apple.server.bluetooth.classic.xpc",
++	"com.apple.server.bluetooth.general.xpc",
++	"com.apple.server.bluetooth.le.att.xpc",
++	"com.apple.server.bluetooth.le.pipe.xpc",
++	"com.apple.wirelessproxd",
+ };
+ static int n10_swc_pid[N10_SWC_PIDS], n10_swc_ok[N10_SWC_PIDS], n10_swc_which[N10_SWC_PIDS];
+ static uint8_t n10_swc_cc[N10_SWC_PIDS];        /* v442: pid already counted in n10_cc_pids */
+@@ -1189,6 +1217,98 @@ n10_cc_suspect(int pid, const char *nm, size_t cap)
+ 	enable_preemption();
+ }
+ 
++/* v444 F41 */
++#define N10_SBF_S               8u
++#define N10_SBF_L               96u
++#define N10_SBF_R               8u
++#define N10_SBF_Q               16
++#define N10_SBF_MSG             256
++#define N10_SBF_PREFIX          "com.apple.springboard."
++#define N10_SBF_DONE            "com.apple.springboard.finishedstartup"
++struct n10_sbf_name {
++	uint32_t t, cut;
++	char name[64];
++};
++static struct n10_sbf_name n10_sbf_s[N10_SBF_S], n10_sbf_l[N10_SBF_L], n10_sbf_r[N10_SBF_R];
++static uint32_t n10_sbf_sn, n10_sbf_ln, n10_sbf_rn, n10_bt_cut;
++
++/* preemption disabled: add nm to a first-come table of distinct names; false when it is full and nm is new */
++static bool
++n10_sbf_add(struct n10_sbf_name *tab, uint32_t *used, uint32_t max, const char *nm, uint32_t t)
++{
++	uint32_t k;
++
++	for (k = 0; k < *used && k < max; k++) {
++		if (strncmp(tab[k].name, nm, sizeof(tab[k].name) - 1) == 0) {
++			return true;
++		}
++	}
++	if (k >= max) {
++		return false;
++	}
++	tab[k].t = t;
++	strlcpy(tab[k].name, nm, sizeof(tab[k].name));
++	*used = k + 1u;
++	return true;
++}
++
++/* N444L / N444R: a name SpringBoard looked up */
++static void
++n10_sbf_look(const char *nm, int cut)
++{
++	uint32_t t = n10_sb_now_ms() / 1000u;
++	struct n10_sbf_name *r;
++
++	disable_preemption();
++	(void)n10_sbf_add(n10_sbf_l, &n10_sbf_ln, N10_SBF_L, nm, t);
++	r = &n10_sbf_r[n10_sbf_rn++ % N10_SBF_R];
++	r->t = t;
++	r->cut = (uint32_t)cut;
++	strlcpy(r->name, nm, sizeof(r->name));
++	enable_preemption();
++}
++
++/* N444S: SpringBoard's mach_msg2 to notifyd; the first com.apple.springboard. name in its first 256 bytes */
++static void
++n10_sbf_notify(const uint64_t *a)
++{
++	uint64_t msg = a[0], v[3];
++	uint32_t ssz = (uint32_t)(a[2] >> 32), t;
++	const int pl = (int)sizeof(N10_SBF_PREFIX) - 1;
++	uint8_t b[N10_SBF_MSG];
++	char nm[64];
++	int i, k, n;
++
++	if ((a[1] & N10_M64_VECTOR) != 0) {
++		if (copyin((user_addr_t)a[0], v, sizeof(v)) != 0) {
++			return;
++		}
++		msg = v[0];
++		ssz = (uint32_t)v[2];
++	}
++	if (ssz > N10_SBF_MSG) {
++		ssz = N10_SBF_MSG;
++	}
++	n = n10_sb_copy(msg, ssz, b);
++	for (i = 0; i + pl <= n && memcmp(b + i, N10_SBF_PREFIX, (size_t)pl) != 0; i++) {
++	}
++	if (i + pl > n) {
++		return;
++	}
++	for (k = 0; k < (int)sizeof(nm) - 1 && i + k < n && b[i + k] != 0; k++) {
++		nm[k] = (b[i + k] >= 0x20 && b[i + k] < 0x7f) ? (char)b[i + k] : '?';
++	}
++	nm[k] = '\0';
++	t = n10_sb_now_ms() / 1000u;
++	disable_preemption();
++	if (!n10_sbf_add(n10_sbf_s, &n10_sbf_sn, N10_SBF_S, nm, t) &&
++	    strncmp(nm, N10_SBF_DONE, sizeof(N10_SBF_DONE)) == 0) {
++		n10_sbf_s[N10_SBF_S - 1u].t = t;
++		strlcpy(n10_sbf_s[N10_SBF_S - 1u].name, nm, sizeof(n10_sbf_s[0].name));
++	}
++	enable_preemption();
++}
++
+ /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
+ static void
+ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1200,7 +1320,7 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 	uint8_t b[N10_SB_BUF];
+ 	char nm[80];                                    /* longest listed name: 64 characters */
+ 	const char cut = '_';
+-	int n, o, ok, which = -1, first = 0;
++	int n, o, ok, which = -1, first = 0, sb;
+ 
+ 	if ((opt & N10_M64_VECTOR) != 0) {
+ 		if (copyin((user_addr_t)a[0], v, sizeof(v)) != 0) {
+@@ -1218,6 +1338,7 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		n10_pipe_named++;
+ 		enable_preemption();
+ 	}
++	sb = cc && strncmp(p->p_comm, "SpringBoard", 12) == 0;  /* v444 N444L */
+ 	if (extra >= 0 && strncmp(nm, n10_swc_name[extra], sizeof(nm)) == 0) {
+ 		which = extra;
+ 	}
+@@ -1230,6 +1351,9 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		if (cc) {
+ 			n10_cc_suspect(pid, nm, sizeof(nm));    /* v443 N443U */
+ 		}
++		if (sb) {
++			n10_sbf_look(nm, 0);
++		}
+ 		return;
+ 	}
+ 	want = n10_swc_name[which];
+@@ -1239,6 +1363,9 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		return;
+ 	}
+ 	ok = copyout(&cut, (user_addr_t)(msg + (uint64_t)o + len - 1), sizeof(cut)) == 0 ? 1 : 0;
++	if (sb) {
++		n10_sbf_look(nm, ok);                   /* v444 N444R */
++	}
+ 	disable_preemption();                           /* v432: several threads per process; CPU0 only */
+ 	for (k = 0; k < n10_swc_pids; k++) {
+ 		if (n10_swc_pid[k] == pid) {
+@@ -1252,7 +1379,9 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		n10_swc_pids = k + 1u;
+ 		first = 1;
+ 	}
+-	if (which >= N10_CUT_CC && ok) {                /* v442 N442C */
++	if (which >= N10_CUT_BT && ok) {                /* v444 N444B */
++		n10_bt_cut++;
++	} else if (which >= N10_CUT_CC && ok) {         /* v442 N442C */
+ 		if (n10_cc_cuts++ == 0) {
+ 			n10_cc_id = (uint32_t)(a[4] >> 32);     /* v443 N443F */
+ 		}
+@@ -2127,6 +2256,80 @@ n10_ow_final(uint64_t sbmain)
+ 	}
+ }
+ 
++/* v444: window end (timer interrupt, plain loads): N444B, N444S, then N444Q (try-locks only). */
++extern int n10_task_stuck(thread_t th, uint32_t *name, uint32_t *qn, int max);
++
++static void
++n10_sbf_line(const char *ub, int n, int cap)
++{
++	if (n > 0 && n < cap - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++static void
++n10_sbf_final(void)
++{
++	char ub[160];
++	uint32_t name[N10_SBF_Q], qn[N10_SBF_Q];
++	thread_t th = THREAD_NULL;
++	int n, count;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N444B bt=%u\n", n10_bt_cut);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	n = snprintf(ub, sizeof(ub) - 2, "N444S n=%u\n", n10_sbf_sn);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (uint32_t k = 0; k < n10_sbf_sn && k < N10_SBF_S; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N444S t=%u %.60s\n", n10_sbf_s[k].t, n10_sbf_s[k].name);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	for (int i = 0; i < N10_SB_SLOTS && th == THREAD_NULL; i++) {
++		if (n10_sb[i].who == 1) {
++			th = n10_ow_slot(i);
++		}
++	}
++	count = th != THREAD_NULL ? n10_task_stuck(th, name, qn, N10_SBF_Q) : -1;
++	if (count < 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N444Q busy\n");     /* no live SpringBoard thread or space lock held */
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++		return;
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N444Q n=%u\n", (uint32_t)count);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (int q = 0; q < count && q < N10_SBF_Q; q++) {
++		const char *svc = "";
++		for (int k = 0; k < N10_SVC_MAX; k++) {
++			if (n10_svc[k].name == name[q]) {
++				svc = n10_svc[k].svc;
++				break;
++			}
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N444Q p=0x%x qn=%u ls=%.48s\n", name[q], qn[q], svc);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++}
++
++/* v444: the long lists go last (lines that no longer fit are dropped, no earlier evidence is displaced). */
++static void
++n10_sbf_final_names(void)
++{
++	char ub[160];
++	uint32_t seen = n10_sbf_rn, first = seen > N10_SBF_R ? seen - N10_SBF_R : 0u;
++	int n;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N444L n=%u\n", n10_sbf_ln);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (uint32_t k = first; k < seen; k++) {       /* the ring before the long list, oldest first */
++		const struct n10_sbf_name *r = &n10_sbf_r[k % N10_SBF_R];
++		n = snprintf(ub, sizeof(ub) - 2, "N444R t=%u c=%u %.60s\n", r->t, r->cut, r->name);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	for (uint32_t k = 0; k < n10_sbf_ln && k < N10_SBF_L; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N444L t=%u %.60s\n", n10_sbf_l[k].t, n10_sbf_l[k].name);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++}
++
+ void
+ n10_sb_final(void)
+ {
+@@ -2148,6 +2351,7 @@ n10_sb_final(void)
+ 	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
++	n10_sbf_final();                                /* v444 N444B / N444S / N444Q */
+ 	n10_ss_final();                                 /* v431 N431S */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+@@ -2229,6 +2433,7 @@ n10_sb_final(void)
+ 		}
+ 	}
+ 	n10_ow_final(mt[1]);                            /* v441 N441T / N441S / N441O / N441X */
++	n10_sbf_final_names();                          /* v444 N444L / N444R */
+ }
+ 
+ void
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index 9ff7033..905d4fa 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -46,6 +46,7 @@
+ #include <kern/syscall_sw.h>
+ #include <ipc/ipc_port.h>
+ #include <ipc/ipc_space.h>
++#include <ipc/ipc_entry.h>
+ #include <vm/vm_kern.h>
+ #include <mach/thread_status.h>
+ #include <vm/pmap.h>
+@@ -170,6 +171,54 @@ n10_port_where(uint32_t name, uint32_t *st, uint32_t *qn, int *dpid, char *dcomm
+ 	return 0;
+ }
+ 
++/*
++ * v444 N444Q (bsd/dev/arm/systemcalls.c, window end, timer interrupt): send rights of th's task whose port is received
++ * by launchd (pid 1) and has queued messages. Locks are only tried (the interrupted thread may hold one): -1 = the space
++ * lock is held, a held port is skipped. Stores at most max names / message counts, returns how many. Read only.
++ */
++int n10_task_stuck(thread_t th, uint32_t *name, uint32_t *qn, int max);
++
++int
++n10_task_stuck(thread_t th, uint32_t *name, uint32_t *qn, int max)
++{
++	task_t task = get_threadtask(th);
++	ipc_space_t space = task != TASK_NULL ? task->itk_space : IS_NULL;
++	int n = 0;
++
++	if (space == IS_NULL || !lck_ticket_lock_try(&space->is_lock, &ipc_lck_grp)) {
++		return -1;
++	}
++	if (is_active(space)) {
++		ipc_entry_table_t table = is_active_table(space);
++		ipc_entry_num_t size = ipc_entry_table_count(table);
++
++		for (ipc_entry_num_t index = 1; index < size && n < max; index++) {
++			ipc_entry_t entry = ipc_entry_table_get_nocheck(table, index);
++			ipc_entry_bits_t bits = entry->ie_bits;
++			ipc_port_t port;
++			ipc_space_t rs;
++
++			if ((IE_BITS_TYPE(bits) & MACH_PORT_TYPE_SEND) == 0) {
++				continue;
++			}
++			port = entry->ie_port;
++			if (port == IP_NULL || !ip_mq_lock_try(port)) {
++				continue;
++			}
++			rs = ip_active(port) ? ip_get_receiver(port) : NULL;
++			if (rs != NULL && rs->is_task != TASK_NULL && task_pid(rs->is_task) == 1 &&
++			    port->ip_messages.imq_msgcount > 0) {
++				name[n] = (uint32_t)MACH_PORT_MAKE(index, IE_BITS_GEN(bits));
++				qn[n] = (uint32_t)port->ip_messages.imq_msgcount;
++				n++;
++			}
++			ip_mq_unlock(port);
++		}
++	}
++	is_read_unlock(space);
++	return n;
++}
++
+ /*
+  * v422: does launchd's receive port get a kevent? v421 r1: SpringBoard's xpc_pipe requests to launchd waited up to
+  * 121 s, a launchd port holding an in-transit destination had 2 queued messages (N421Q), launchd's threads were idle
