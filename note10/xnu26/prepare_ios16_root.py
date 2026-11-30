@@ -264,6 +264,9 @@ OVERLAY = (
     ('0102-exynos9825-n10-touch-wake.patch',
      'eeb74acc5b941086efc7fc4e51aaf810aa8634d3d120bd1681409ef16d6105a1',
      ('iokit/Kernel/NoteFramebuffer.cpp',)),
+    ('0103-exynos9825-n10-button-service.patch',
+     'd0fb2c62fc3a6a132518e4813ffd888a38f72ce859dd42674b2ec7a0daf0e955',
+     ('iokit/Kernel/NoteFramebuffer.cpp',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
