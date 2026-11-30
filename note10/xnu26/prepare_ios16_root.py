@@ -238,6 +238,10 @@ OVERLAY = (
     ('0095-exynos9825-n10-swcd-configd-wait-trace.patch',
      '0638b1e5c4ecb4c420b551e7f0ec9217d0be07280c71c868cf58f18315fe57b8',
      ('bsd/dev/arm/systemcalls.c',)),
+    ('0096-exynos9825-n10-bootspeed-uuid-swc.patch',
+     '4f2fb442487e3edfcff012156f3027acf9b0f44e3e6d998839b1c89aa689e17f',
+     ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/IOUserClient.cpp',
+      'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
