@@ -1,0 +1,364 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index cd91091..f28bb2b 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1818,6 +1818,185 @@ n10_ss_final(void)
+ 	}
+ }
+ 
++/*
++ * v441 F35 / F36: who holds each window-end sync wait (v440: SpringBoard's main thread and every Setup thread sat in
++ * IPC / lock waits from t~237 with an idle CPU). Written after all other window-end lines (n10_dsslog_final: lines that
++ * do not fit are dropped, nothing earlier is displaced), in the order that keeps the goal-1 evidence under the caps:
++ *   N441T  turnstile walk of a waiting thread (n10_ts_owner): f STACKSHOT_TURNSTILE_STATUS_*, h level, o owner thread
++ *          (0 = task / workqueue / unknown), op owner pid and name; no line without a turnstile
++ *   N441S  every thread of the live Setup task: state, priority, unslid wait event, user pc ("busy": task lock held)
++ *   N441O  each distinct owner thread once, then its own N441T (one more level only)
++ *   N441X  once, only when a cap was passed: lines written and the total dropped
++ * SpringBoard main thread, the Setup threads and their owners come first, then every other tracked slot and its owner.
++ * Observation only.
++ */
++#define N10_OW_T                64u
++#define N10_OW_S                24
++#define N10_OW_O                16u
++extern int n10_ts_owner(thread_t th, uint32_t *flags, uint8_t *hops, uint64_t *otid, thread_t *oth, int *opid,
++    char *ocomm, int len);
++extern int n10_task_threads(thread_t th, thread_t *out, int max);
++extern void n10_thread_info(thread_t th, uint64_t *tid, uint32_t *st, int *pri, uint64_t *we, uint64_t *pc);
++extern void *get_bsdthreadtask_info(thread_t);
++int n10_wq_pid(void *wq, char *comm, int len);
++static uint64_t n10_ow_done[N10_OW_T];
++static struct {
++	uint64_t tid;
++	thread_t th;
++	int pid;
++	char comm[17];
++} n10_ow_own[N10_OW_O];
++static uint32_t n10_ow_nt, n10_ow_ns, n10_ow_no, n10_ow_printed_o, n10_ow_drop;
++
++int
++n10_wq_pid(void *wqp, char *comm, int len)
++{
++	struct workqueue *wq = wqp;
++	proc_t p = wq->wq_proc;
++
++	if (p == PROC_NULL) {
++		return -1;
++	}
++	strlcpy(comm, p->p_comm, (size_t)len);
++	return proc_getpid(p);
++}
++
++static void
++n10_ow_line(thread_t th, uint64_t tid, int add_owner)
++{
++	char ub[128], comm[17];
++	uint32_t flags = 0, k;
++	uint8_t hops = 0;
++	uint64_t otid = 0;
++	thread_t oth = THREAD_NULL;
++	int opid = -1, n;
++
++	if (!n10_ts_owner(th, &flags, &hops, &otid, &oth, &opid, comm, (int)sizeof(comm))) {
++		return;
++	}
++	if (add_owner && oth != THREAD_NULL) {
++		for (k = 0; k < n10_ow_no && n10_ow_own[k].tid != otid; k++) {
++		}
++		if (k == n10_ow_no && k < N10_OW_O) {
++			n10_ow_own[k].tid = otid;
++			n10_ow_own[k].th = oth;
++			n10_ow_own[k].pid = opid;
++			strlcpy(n10_ow_own[k].comm, comm, sizeof(n10_ow_own[k].comm));
++			n10_ow_no++;
++		} else if (k == n10_ow_no) {
++			n10_ow_drop++;
++		}
++	}
++	for (k = 0; k < n10_ow_nt; k++) {
++		if (n10_ow_done[k] == tid) {
++			return;
++		}
++	}
++	if (n10_ow_nt >= N10_OW_T) {
++		n10_ow_drop++;
++		return;
++	}
++	n10_ow_done[n10_ow_nt++] = tid;
++	n = snprintf(ub, sizeof(ub) - 2, "N441T t=%llx f=%x h=%u o=%llx op=%d %.16s\n", tid, flags, hops, otid, opid, comm);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/* The owners added since the last call. */
++static void
++n10_ow_owners(void)
++{
++	char ub[160];
++	uint64_t tid, we, pc;
++	uint32_t st;
++	int pri, n;
++
++	for (; n10_ow_printed_o < n10_ow_no; n10_ow_printed_o++) {
++		uint32_t k = n10_ow_printed_o;
++
++		n10_thread_info(n10_ow_own[k].th, &tid, &st, &pri, &we, &pc);
++		n = snprintf(ub, sizeof(ub) - 2, "N441O t=%llx pid=%d %.16s st=%x pri=%d we=%llx pc=%llx\n", tid,
++		    n10_ow_own[k].pid, n10_ow_own[k].comm, st, pri, we, pc);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++		n10_ow_line(n10_ow_own[k].th, tid, 0);
++	}
++}
++
++/* Slot i still names a live thread (n10_thread_peek checks the thread id): that thread, else THREAD_NULL. */
++static thread_t
++n10_ow_slot(int i)
++{
++	char pk[160];
++
++	if (n10_sb[i].tid == 0 || n10_thread_peek(n10_sb[i].th, n10_sb[i].tid, pk, (int)sizeof(pk)) <= 0) {
++		return THREAD_NULL;
++	}
++	return (thread_t)(uintptr_t)n10_sb[i].th;
++}
++
++static void
++n10_ow_final(uint64_t sbmain)
++{
++	thread_t list[N10_OW_S], th;
++	char ub[128];
++	uint64_t tid, we, pc;
++	uint32_t st;
++	int pri, n, count;
++
++	for (int i = 0; i < N10_SB_SLOTS; i++) {
++		if (n10_sb[i].who == 1 && n10_sb[i].tid == sbmain && (th = n10_ow_slot(i)) != THREAD_NULL) {
++			n10_ow_line(th, sbmain, 1);
++		}
++	}
++	for (int i = 0; i < N10_SB_SLOTS; i++) {        /* N424C has a pid only after an exit: Setup by its slot */
++		proc_t p;
++
++		if (n10_sb[i].who != 7 || (th = n10_ow_slot(i)) == THREAD_NULL ||
++		    (p = (proc_t)get_bsdthreadtask_info(th)) == PROC_NULL || strncmp(p->p_comm, "Setup", 6) != 0) {
++			continue;
++		}
++		count = n10_task_threads(th, list, N10_OW_S);
++		if (count < 0) {
++			n = snprintf(ub, sizeof(ub) - 2, "N441S busy\n");
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
++		for (int k = 0; k < count && k < N10_OW_S; k++) {
++			n10_thread_info(list[k], &tid, &st, &pri, &we, &pc);
++			n = snprintf(ub, sizeof(ub) - 2, "N441S t=%llx st=%x pri=%d we=%llx pc=%llx\n", tid, st, pri, we, pc);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++				n10_ow_ns++;
++			}
++			n10_ow_line(list[k], tid, 1);
++		}
++		if (count > N10_OW_S) {
++			n10_ow_drop += (uint32_t)(count - N10_OW_S);
++		}
++		break;
++	}
++	n10_ow_owners();
++	for (int w = 1; w <= 7; w++) {
++		for (int i = 0; i < N10_SB_SLOTS; i++) {
++			if (n10_sb[i].who == w && (th = n10_ow_slot(i)) != THREAD_NULL) {
++				n10_ow_line(th, n10_sb[i].tid, 1);
++			}
++		}
++	}
++	n10_ow_owners();
++	if (n10_ow_drop != 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N441X t=%u s=%u o=%u drop=%u\n", n10_ow_nt, n10_ow_ns, n10_ow_no,
++		    n10_ow_drop);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++
+ void
+ n10_sb_final(void)
+ {
+@@ -1919,6 +2098,7 @@ n10_sb_final(void)
+ 			n10_dsslog_final(ub, n);
+ 		}
+ 	}
++	n10_ow_final(mt[1]);                            /* v441 N441T / N441S / N441O / N441X */
+ }
+ 
+ void
+diff --git a/osfmk/kern/turnstile.c b/osfmk/kern/turnstile.c
+index e1175ab..9fb5bf9 100644
+--- a/osfmk/kern/turnstile.c
++++ b/osfmk/kern/turnstile.c
+@@ -3430,6 +3430,161 @@ kdp_turnstile_fill_tsinfo(struct turnstile *ts, thread_turnstileinfo_v2_t *tsinf
+ 	tsinfo->turnstile_context = final_inheritor;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * Note10 (v441, F35 / F36): window-end owner walk for bsd/dev/arm/systemcalls.c N441T / N441S / N441O. Called from the
++ * n10_wdt timer on CPU0. Reads only; no lock is taken (a held waitq / port / task lock is reported, never waited
++ * for). Safe without the thread / turnstile / task locks only because CPU0 is the only scheduler CPU: before SMP
++ * (goal 2) these walks must take the locks or run with the other CPUs quiesced.
++ * kdp_turnstile_fill_tsinfo is not used: its turnstile_is_send_turnstile / _receive_turnstile panic outside the
++ * kernel debugger, so the same inheritor chain is walked here with the same STACKSHOT_TURNSTILE_STATUS_* answers
++ * (the furthest level that names a thread, workqueue or task wins).
++ */
++#include <string.h>
++
++extern const char *proc_name_address(void *p);
++extern int n10_wq_pid(void *wq, char *comm, int len);   /* bsd/dev/arm/systemcalls.c */
++int n10_ts_owner(thread_t th, uint32_t *flags, uint8_t *hops, uint64_t *otid, thread_t *oth, int *opid, char *ocomm,
++    int len);
++int n10_task_threads(thread_t th, thread_t *out, int max);
++void n10_thread_info(thread_t th, uint64_t *tid, uint32_t *st, int *pri, uint64_t *we, uint64_t *pc);
++
++static void
++n10_ts_comm(task_t task, char *comm, int len)
++{
++	void *bp = task != TASK_NULL ? get_bsdtask_info(task) : NULL;
++
++	strlcpy(comm, bp != NULL ? proc_name_address(bp) : "-", (size_t)len);
++}
++
++/*
++ * 0: th is not waiting on a turnstile. 1: *flags = status of the walk, *hops = level that answered; *otid / *oth /
++ * *opid / ocomm = the owner (thread owner: all four; task: pid and name; workqueue: its process).
++ */
++int
++n10_ts_owner(thread_t th, uint32_t *flags, uint8_t *hops, uint64_t *otid, thread_t *oth, int *opid, char *ocomm,
++    int len)
++{
++	struct turnstile *chain[TURNSTILE_MAX_HOP_DEFAULT], *ts;
++	uint32_t f = 0;
++	int n = 0, at = 0;
++	spl_t s;
++
++	*flags = 0;
++	*hops = 0;
++	*otid = 0;
++	*oth = THREAD_NULL;
++	*opid = -1;
++	strlcpy(ocomm, "-", (size_t)len);
++	s = splsched();
++	disable_preemption();
++	ts = (th->state & TH_WAIT) != 0 ? thread_get_waiting_turnstile(th) : TURNSTILE_NULL;
++	while (ts != TURNSTILE_NULL && n < TURNSTILE_MAX_HOP_DEFAULT) {
++		if (waitq_held(&ts->ts_waitq)) {
++			f = STACKSHOT_TURNSTILE_STATUS_LOCKED_WAITQ;
++			at = n + 1;
++			break;
++		}
++		chain[n++] = ts;
++		ts = (ts->ts_inheritor_flags & TURNSTILE_INHERITOR_TURNSTILE) != 0 ?
++		    (struct turnstile *)ts->ts_inheritor : TURNSTILE_NULL;
++	}
++	for (int i = n - 1; i >= 0 && f == 0; i--) {
++		ts = chain[i];
++		at = i + 1;
++		if (ts->ts_inheritor != NULL && (ts->ts_inheritor_flags & TURNSTILE_INHERITOR_THREAD) != 0) {
++			thread_t o = (thread_t)ts->ts_inheritor;
++			task_t task = get_threadtask(o);
++
++			f = STACKSHOT_TURNSTILE_STATUS_THREAD;
++			*oth = o;
++			*otid = thread_tid(o);
++			*opid = pid_from_task(task);
++			n10_ts_comm(task, ocomm, len);
++		} else if (ts->ts_inheritor != NULL && (ts->ts_inheritor_flags & TURNSTILE_INHERITOR_WORKQ) != 0) {
++			f = STACKSHOT_TURNSTILE_STATUS_WORKQUEUE;
++			*opid = n10_wq_pid(ts->ts_inheritor, ocomm, len);
++		} else if (turnstile_get_type(ts) == TURNSTILE_SYNC_IPC) {
++			ipc_port_t port = (ipc_port_t)ts->ts_proprietor;
++
++			if (port != IP_NULL && ip_active(port)) {
++				bool snd = port_send_turnstile(port) == ts;
++				bool rcv = *port_rcv_turnstile_address(port) == ts;
++
++				if ((snd || rcv) && ip_mq_lock_held_kdp(port)) {
++					f = STACKSHOT_TURNSTILE_STATUS_HELD_IPLOCK;
++				} else if (snd && port->ip_receiver_name != 0 && port->ip_receiver) {
++					ipc_space_t space = (ipc_space_t)port->ip_receiver;
++					task_t task = space->is_task;
++
++					if (task != TASK_NULL) {
++						f = STACKSHOT_TURNSTILE_STATUS_BLOCKED_ON_TASK;
++						*opid = pid_from_task(task);
++						n10_ts_comm(task, ocomm, len);
++					}
++				} else if (rcv && ip_is_special_reply_port(port)) {
++					int pid = (int)ipc_special_reply_get_pid_locked(port);
++
++					if (pid != 0) {
++						f = STACKSHOT_TURNSTILE_STATUS_BLOCKED_ON_TASK;
++						*opid = pid;
++					}
++				}
++			}
++		}
++	}
++	if (n > 0 && f == 0) {
++		f = STACKSHOT_TURNSTILE_STATUS_UNKNOWN;
++		at = n;
++	}
++	enable_preemption();
++	splx(s);
++	*flags = f;
++	*hops = (uint8_t)at;
++	return f != 0;
++}
++
++/* Threads of th's task: stores at most max, returns how many there are; -1 = the task lock is held. */
++int
++n10_task_threads(thread_t th, thread_t *out, int max)
++{
++	task_t task = get_threadtask(th);
++	thread_t t;
++	int n = 0;
++	spl_t s = splsched();
++
++	disable_preemption();
++	/* a mutex cannot be taken from the timer interrupt: read its state as kdp_task_is_locked does */
++	lck_mtx_state_t state = os_atomic_load(&task->lock.lck_mtx, relaxed);
++	if (state.owner != 0 || state.ilocked != 0) {
++		n = -1;
++	} else {
++		queue_iterate(&task->threads, t, thread_t, task_threads) {
++			if (n < max) {
++				out[n] = t;
++			}
++			n++;
++		}
++	}
++	enable_preemption();
++	splx(s);
++	return n;
++}
++
++/* id, state, priority, unslid wait event (0 unless waiting on a kernel image address) and saved user pc. */
++void
++n10_thread_info(thread_t th, uint64_t *tid, uint32_t *st, int *pri, uint64_t *we, uint64_t *pc)
++{
++	struct arm_saved_state *ss = get_user_regs(th);
++
++	*tid = thread_tid(th);
++	*st = (uint32_t)th->state;
++	*pri = th->sched_pri;
++	*we = (th->state & TH_WAIT) != 0 ? (uint64_t)VM_KERNEL_UNSLIDE(th->wait_event) : 0;
++	*pc = ss != NULL ? (uint64_t)get_saved_state_pc(ss) : 0;
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ #if DEVELOPMENT || DEBUG
+ 
+ int sysctl_io_opaque(void *req, void *pValue, size_t valueSize, int *changed);

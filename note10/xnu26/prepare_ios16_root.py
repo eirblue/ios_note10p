@@ -278,6 +278,9 @@ OVERLAY = (
      '1d6e738e2c4807a16f4d8492eb8ed7b91035d1dfbcb65439e983a020e4f98bfc',
      ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/kern/thread_policy.c')),
+    ('0107-exynos9825-n10-ipc-owner.patch',
+     '3cb62880b66268d867e4fb9afe4bd766b8e7e07513ef0f1ee252b9ea39cb77af',
+     ('bsd/dev/arm/systemcalls.c', 'osfmk/kern/turnstile.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
