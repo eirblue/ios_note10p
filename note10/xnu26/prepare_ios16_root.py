@@ -314,6 +314,9 @@ OVERLAY = (
     ('0118-exynos9825-n10-memcrypt.patch',
      'f538456f724df539cac7b67788dfa09e63badec8e83f89710091ece04ee9f700',
      ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_memorystatus.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c')),
+    ('0119-exynos9825-n10-ram1g-speed.patch',
+     '337c00ee04606b7f1721ada1b22be477a3d3543d8efb2694e2aa4dd1f6da066a',
+     ('bsd/dev/arm/systemcalls.c', 'bsd/dev/n10_ufs.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/arm_vm_init.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c', 'osfmk/arm64/start.s')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

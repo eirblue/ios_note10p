@@ -526,8 +526,8 @@ def build(work, output, *, leaf=False, checked=False, storage=False, memdev=Fals
         kernel = output / 'current-native.macho'
         undefined = bootstrap.run(['xcrun', 'nm', '-u', kernel], ROOT, output / 'kernel-undefined.log').decode()
         symbols = bootstrap.run(['xcrun', 'nm', kernel], ROOT, output / 'kernel-symbols.log').decode()
-        # v382: OVERLAY 0049 sets the Exynos bootstrap pool to 36 pages (512 MiB window); other scopes keep 10.
-        state.update(intrinsic_kernel_result(kernel, symbols, undefined,leaf=leaf,pool_bytes=589824 if ios16_root else 163840))
+        # v454: OVERLAY 0119 sets the Exynos bootstrap pool to 68 pages (1 GiB window; v382: 36); other scopes keep 10.
+        state.update(intrinsic_kernel_result(kernel, symbols, undefined,leaf=leaf,pool_bytes=1114112 if ios16_root else 163840))
         if storage:
             if memdev:
                 state['memdev'].update(stage='storage-final-symbols', failure_code='storage_final_symbols_failed')

@@ -1,0 +1,464 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index a57f13e..5730c6a 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -150,6 +150,14 @@ void n10_xpc_leave(int num, int ret);
+ void n10_xpc_dump(void);
+ /* v386: N386B crumb ring (osfmk/arm64/note10/n10_dsslog.c). */
+ extern void n10_dss_crumb(char kind, int num, int pid, uint64_t tid, uint32_t a, uint32_t b);
++/*
++ * v454 (F72): 0 = the per-syscall / per-trap observation (crumb ring, N380 / N406..N445 wait-state collectors) is off.
++ * The name rewrites (CommCenter / SWC / PLOG cuts) and the SpringBoard / Setup pids stay on. volatile: read at run time
++ * (LTO must not fold it), so the collectors and their format strings stay in the kernel.
++ */
++extern volatile uint32_t n10_hot_obs;
++volatile uint32_t n10_hot_obs = 0;
++extern uint64_t n10_wdt_start_abs;              /* v454 (F73): osfmk/arm64/note10/n10_wdt.c, the N421H clock */
+ static struct {
+ 	uint64_t tid;
+ 	const void *th;
+@@ -218,6 +226,9 @@ n10_xpc_slot(int alloc)
+ void
+ n10_xpc_enter(int num, uint64_t opt, uint64_t rem_loc, uint64_t vou_id)
+ {
++	if (!n10_hot_obs) {                             /* v454 (F72) */
++		return;
++	}
+ 	proc_t p = current_proc();
+ 
+ 	n10_dss_crumb('E', num, p == PROC_NULL ? -1 : proc_getpid(p), thread_tid(current_thread()),
+@@ -241,6 +252,9 @@ n10_xpc_enter(int num, uint64_t opt, uint64_t rem_loc, uint64_t vou_id)
+ void
+ n10_xpc_leave(int num, int ret)
+ {
++	if (!n10_hot_obs) {                             /* v454 (F72) */
++		return;
++	}
+ 	proc_t p = current_proc();
+ 
+ 	n10_dss_crumb('X', num, p == PROC_NULL ? -1 : proc_getpid(p), thread_tid(current_thread()), (uint32_t)ret, 0);
+@@ -1704,7 +1718,7 @@ n10_sb_enter(int num, const uint64_t *a)
+ 	} else if (who == 7 && strncmp(p->p_comm, "Setup", 6) == 0) {
+ 		n10_446_pid[1] = pid;
+ 	}
+-	{                                               /* v408: SpringBoard and backboardd threads */
++	if (n10_hot_obs) {      /* v454 (F72); v408: SpringBoard and backboardd threads */
+ 		thread_t th = current_thread();
+ 		uint32_t now = n10_sb_now_ms();
+ 
+@@ -1742,7 +1756,9 @@ n10_sb_enter(int num, const uint64_t *a)
+ 	if (num == N10_XQ_MSG2 && a != NULL) {
+ 		int extra = -1;
+ 
+-		n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
++		if (n10_hot_obs) {                      /* v454 (F72) */
++			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
++		}
+ 		if (who == 7 && strncmp(p->p_comm, "nehelper", 9) == 0) {
+ 			extra = N10_CUT_SWC;                    /* v430 F4 */
+ 		} else if (who == 1 || who == 2 || who == 6) {
+@@ -1751,7 +1767,7 @@ n10_sb_enter(int num, const uint64_t *a)
+ 		if (extra >= 0 || cc) {
+ 			n10_swc_cut(p, pid, a, extra, cc);      /* v442 F37 */
+ 		}
+-		if (who < 3) {                          /* v409: no N406N / reply parsing for lsd; v410: nor containermanagerd */
++		if (n10_hot_obs && who < 3) {           /* v409: no N406N / reply parsing for lsd; v410: nor containermanagerd */
+ 			n10_sb_msg(who, pid, i, a);
+ 		}
+ 	}
+@@ -1786,6 +1802,7 @@ static struct {
+ 	uint32_t ns;
+ 	uint64_t code;
+ 	char pc[48], lr[48];
++	uint32_t t0;                    /* v454 (F73): first exec, ms on the N421H clock (0 = no exec) */
+ } n10_churn[N10_CHURN_SLOTS];
+ void n10_churn_exec(proc_t p);
+ void n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char *pc, const char *lr);
+@@ -1813,7 +1830,11 @@ n10_churn_exec(proc_t p)
+ 
+ 	boolean_t n10_bk = n10_book_take();
+ 	if ((i = n10_churn_slot(p)) >= 0) {
+-		n10_churn[i].execs++;
++		if (n10_churn[i].execs++ == 0) {        /* v454 (F73) */
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++			n10_churn[i].t0 = (uint32_t)(ns / NSEC_PER_MSEC);
++		}
+ 	}
+ 	n10_book_give(n10_bk);
+ }
+@@ -1843,9 +1864,11 @@ static void
+ n10_churn_final(void)
+ {
+ 	static const char *const first[] = { "mediaserverd", "profiled", "SpringBoard", "backboardd", "nehelper",
+-		                             "configd", "Setup" };  /* v426; v427; v429; v440 F34 */
++		                             "configd", "Setup",  /* v426; v427; v429; v440 F34 */
++		                             "liveactivitiesd", "fairplayd.H2", "ScreenTimeWidget", "AppStoreWidgetsE",
++		                             "LockScreenPeople" };       /* v454 (F73): p_comm (<= 16); seen: 12 bits */
+ 	const int names = (int)(sizeof(first) / sizeof(first[0]));
+-	char ub[240];
++	char ub[256];
+ 	int n, lines = 0;
+ 	uint32_t seen = 0;
+ 
+@@ -1861,10 +1884,10 @@ n10_churn_final(void)
+ 			if ((pass == 0) != msd || (n10_churn[i].exits == 0 && n10_churn[i].execs < 2 && !msd)) {
+ 				continue;
+ 			}
+-			n = snprintf(ub, sizeof(ub) - 2, "N424C %.16s e=%u x=%u p=%d s=%d st=%d ns=%u c=0x%llx pc=%.40s lr=%.40s",
++			n = snprintf(ub, sizeof(ub) - 2, "N424C %.16s e=%u x=%u p=%d s=%d st=%d ns=%u c=0x%llx pc=%.40s lr=%.40s t=%u",
+ 			    n10_churn[i].comm, n10_churn[i].execs, n10_churn[i].exits, n10_churn[i].pid, n10_churn[i].sig,
+ 			    n10_churn[i].st, n10_churn[i].ns, (unsigned long long)n10_churn[i].code, n10_churn[i].pc,
+-			    n10_churn[i].lr);
++			    n10_churn[i].lr, n10_churn[i].t0 / 1000u);
+ 			if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 				ub[n++] = '\n';
+ 				n10_dsslog_final(ub, n);
+@@ -1922,6 +1945,9 @@ n10_sb_leave(int num, int ret)
+ 	int i;
+ 
+ 	(void)num;
++	if (!n10_hot_obs) {                             /* v454 (F72) */
++		return;
++	}
+ 	if (n10_sb_who(current_proc()) == 0 || (i = n10_sb_slot(thread_tid(current_thread()), NULL, 0, 0)) < 0 ||
+ 	    !n10_sb[i].in) {
+ 		return;
+diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
+index c951fd8..ea8cb6d 100644
+--- a/bsd/dev/n10_ufs.c
++++ b/bsd/dev/n10_ufs.c
+@@ -214,6 +214,18 @@ static bool n10_ufs_root_write_logged;
+ static uint64_t n10_ufs_wlo = UINT64_MAX, n10_ufs_whi;
+ static uint32_t n10_ufs_wref, n10_ufs_rorej;
+ 
++/*
++ * v454 (F71): command timing per op (0 READ, 1 WRITE, 2 SYNC): doorbell -> completion in absolute time, count, device
++ * blocks, longest; lw = n10_ufs_strategy lock wait. Updated under n10_ufs_lock; racy plain reads at the window end.
++ * n10_ufs_snap copies them once (N421H heartbeat at 150 s). N454U: one line for that copy, one at the window end.
++ */
++struct n10_ufs_stat {
++	uint64_t t[3], mx[3], blk[3], lw;
++	uint32_t n[3];
++};
++static struct n10_ufs_stat n10_ufs_st, n10_ufs_sn;
++void n10_ufs_snap(void);
++
+ static LCK_GRP_DECLARE(n10_ufs_grp, "n10_ufs");
+ static LCK_MTX_DECLARE(n10_ufs_lock, &n10_ufs_grp);
+ 
+@@ -366,9 +378,11 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
+ 		n10_ufs_stop(6, n10_ufs_ticks() | 6);
+ 	}
+ 	/* v388: WRITE(10) FUA=1 (byte 1 bit 3): write-through, so a completed write survives a WDT/WTSR reset and the
+-	 * HFS journal's write order holds on media (v385 reset left catalog/bitmap out of step on the data volume). */
++	 * HFS journal's write order holds on media (v385 reset left catalog/bitmap out of step on the data volume).
++	 * v454: FUA off; SYNCHRONIZE CACHE(10) on B_FUA / DKIOCSYNCHRONIZE unchanged. Writes lost in the device cache at
++	 * a reset stay inside the data volume region, which the host restages from the image before every run. */
+ 	uint8_t cdb[10] = {
+-		op, wr ? 0x08 : 0,
++		op, 0,
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(count >> 8), (uint8_t)count, 0
+ 	};
+@@ -419,6 +433,7 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
+ 	uint32_t pre = (rd32(vs, VS_FORCE_HCS) & CORECLK_STOP_EN ? 0x40u : 0) |
+ 	    (rd32(vs, VS_CLKSTOP_CTRL) & CLK_STOP_ALL ? 0x80u : 0);
+ 	n10_wdt_kick();
++	uint64_t t0 = mach_absolute_time();     /* v454 (F71) */
+ 	wr32(nu.regs, REG_UTRLDBR, 1);
+ 
+ 	uint64_t deadline;
+@@ -439,6 +454,14 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
+ 		}
+ 		delay(1);
+ 	}
++	uint64_t dt = mach_absolute_time() - t0;        /* v454 (F71) */
++	unsigned int k = wr ? 1u : sync ? 2u : 0u;
++	n10_ufs_st.t[k] += dt;
++	n10_ufs_st.n[k]++;
++	n10_ufs_st.blk[k] += count;
++	if (dt > n10_ufs_st.mx[k]) {
++		n10_ufs_st.mx[k] = dt;
++	}
+ 	__builtin_arm_dsb(0xf);
+ 	wr32(nu.regs, REG_IS, rd32(nu.regs, REG_IS));   /* acknowledge completion status */
+ 
+@@ -529,6 +552,36 @@ n10_ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	return 0;
+ }
+ 
++/* v454 (F71): one copy of the timing counters (n10_wdt.c, CPU0 timer; plain loads). */
++void
++n10_ufs_snap(void)
++{
++	n10_ufs_sn = n10_ufs_st;
++}
++
++static void
++n10_ufs_stat_line(const char *key, const struct n10_ufs_stat *s)
++{
++	char ub[240];
++	uint64_t ms[3], us[3], lw = 0;
++
++	for (int i = 0; i < 3; i++) {
++		absolutetime_to_nanoseconds(s->t[i], &ms[i]);
++		ms[i] /= NSEC_PER_MSEC;
++		absolutetime_to_nanoseconds(s->mx[i], &us[i]);
++		us[i] /= NSEC_PER_USEC;
++	}
++	absolutetime_to_nanoseconds(s->lw, &lw);
++	int n = snprintf(ub, sizeof(ub) - 2,
++	    "N454U k=%s r=%u/%llu/%llu/%llu w=%u/%llu/%llu/%llu s=%u/%llu/%llu lw=%llu\n", key,
++	    s->n[0], s->blk[0], ms[0], us[0], s->n[1], s->blk[1], ms[1], us[1], s->n[2], ms[2], us[2],
++	    lw / NSEC_PER_MSEC);
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ /* v434 (F15): window-end whole-window write summary (n10_sb_final, timer interrupt): plain loads, no lock. */
+ void n10_ufs_final(void);
+ 
+@@ -545,6 +598,8 @@ n10_ufs_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n10_ufs_stat_line("150", &n10_ufs_sn);          /* v454 N454U */
++	n10_ufs_stat_line("end", &n10_ufs_st);
+ }
+ 
+ /* v372: SYNCHRONIZE CACHE(10) from the data volume first block to the end (no data). Caller holds n10_ufs_lock. */
+@@ -721,7 +776,9 @@ n10_ufs_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 
++	uint64_t lw0 = mach_absolute_time();            /* v454 (F71) */
+ 	lck_mtx_lock(&n10_ufs_lock);
++	n10_ufs_st.lw += mach_absolute_time() - lw0;
+ 	if (!(buf_flags(bp) & B_READ)) {
+ 		/* v372: n10ufs1 writes go to the data volume region (n10_ufs_write_blocks bounds every command). */
+ 		for (uint32_t done = 0; done < count;) {
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index ba182ff..54e699c 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2903,7 +2903,7 @@ n10_chosen_publish(void)
+ #define N10_DISP_POLLS          500u            /* 50 ms */
+ #define N10_DISP_FRAME_LINES    24u             /* v403: was 8 */
+ /* ranges the buffer must not overlap (public exynos9820.dts reserved-memory / v382 loader contract) */
+-#define N10_DISP_XNU_WINDOW     0x20000000ull   /* XNU window [gPhysBase, +512 MiB) (Linux N311_WINDOW_BYTES) */
++#define N10_DISP_XNU_WINDOW     0x40000000ull   /* XNU window [gPhysBase, +1 GiB) (Linux N311_WINDOW_BYTES, v454) */
+ #define N10_DISP_UFS_DMA        0xe2000000ull   /* N382_DMA_BASE, 1 MiB */
+ #define N10_DISP_UFS_DMA_SIZE   0x100000ull
+ #define N10_DISP_PSTORE         0xeb308000ull   /* log_pstore (ramoops) .. log_s2d .. log_arraydump end 0xed210000 */
+@@ -3616,6 +3616,7 @@ static uint32_t n10_disp_wlines, n10_disp_swaps;       /* v432: + swaps */
+ static uint32_t n10_disp_hlast, n10_disp_hchg;          /* v432: last copied frame hash, changes */
+ static uint64_t n10_disp_hchg_abs;
+ static uint32_t n10_disp_hchg300;                       /* v448: changes from N10_HCHG_FROM_S on */
++static uint32_t n10_hms[8];     /* v454 (F73): N421H ms of hash change 1, 2, 4 .. 128 (0 = not reached) */
+ 
+ static void
+ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
+@@ -3840,6 +3841,10 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 			uint64_t cns = 0;                       /* v448 F49 N448G */
+ 			absolutetime_to_nanoseconds(n10_disp_hchg_abs - n10_wdt_start_abs, &cns);
+ 			n10_disp_hchg300 += cns >= N10_HCHG_FROM_S * (uint64_t)NSEC_PER_SEC ? 1u : 0u;
++			if (n10_disp_hchg != 0 && n10_disp_hchg <= 128u && (n10_disp_hchg & (n10_disp_hchg - 1u)) == 0) {
++				uint32_t ms = (uint32_t)(cns / NSEC_PER_MSEC);          /* v454 N454H */
++				n10_hms[__builtin_ctz(n10_disp_hchg)] = ms != 0 ? ms : 1u;
++			}
+ 		}
+ 		if (how == 1u || how == 2u) {
+ 			n10_disp_dump(src, bpr, how);           /* v404 N404D content proof */
+@@ -3925,6 +3930,11 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N454H 1:%u 2:%u 4:%u 8:%u 16:%u 32:%u 64:%u 128:%u\n", n10_hms[0], n10_hms[1],
++	    n10_hms[2], n10_hms[3], n10_hms[4], n10_hms[5], n10_hms[6], n10_hms[7]);                    /* v454 (ms) */
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	for (uint32_t k = 0; k < n10_fb_sel_used && k < N10_FB_SEL; k++) {     /* v434 F13 N434F */
+ 		n = snprintf(ub, sizeof(ub) - 2, "N434F s=%u n=%u t=%u..%u in=%u v=%llx\n", n10_fb_sel[k].sel,
+ 		    n10_fb_sel[k].n, n10_fb_sel[k].t0, n10_fb_sel[k].t1, n10_fb_sel[k].nin,
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index c89116b..06b2d22 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -85,11 +85,11 @@ extern vm_offset_t physmap_vtop;
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ #include "note10/exynos_leaf_mapper.h"
+-/* Note10 (v382): 36-page bootstrap pool for the 512 MiB window (start.s uses the same value). */
++/* Note10 (v454): 68-page bootstrap pool for the 1 GiB window (start.s uses the same value). */
+ #undef N10_MAP_POOL_PAGES
+-#define N10_MAP_POOL_PAGES 36
++#define N10_MAP_POOL_PAGES 68
+ #undef BOOTSTRAP_TABLE_SIZE
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 36)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 68)
+ uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE]
+     __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
+ _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index f7eb7a8..828c075 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -67,7 +67,7 @@
+ 
+ #define N10_DSS_RAM_LO          0x80000000ull
+ #define N10_DSS_RAM_HI          0x100000000ull
+-#define N10_DSS_WINDOW          0x20000000ull   /* XNU window (Linux N311_WINDOW_BYTES, v382) */
++#define N10_DSS_WINDOW          0x40000000ull   /* XNU window (Linux N311_WINDOW_BYTES, v454) */
+ #define N10_DSS_LOG_MAX         0x400000ull
+ #define N10_DSS_CAPTURE_MIN     512u            /* Linux N347_CAPTURE_BYTES */
+ #define N10_DSS_WRAP_GAP        0x4000u         /* v428: wrapped area ends at least 16 KiB below the Linux record */
+@@ -818,6 +818,7 @@ n10_panic_with_state(const char *msg, arm_saved_state_t *ss)
+ #define N10_CRUMB_SLOTS         32u
+ #define N10_CRUMB_LEN           77u
+ void n10_dss_crumb(char kind, int num, int pid, uint64_t tid, uint32_t a, uint32_t b);
++extern volatile uint32_t n10_hot_obs;   /* v454 (F72): bsd/dev/arm/systemcalls.c, 0 = no per-call observation */
+ static uint64_t n10_crumb_pa;           /* PA of slot 0, 0 = not reserved */
+ static uint32_t n10_crumb_seq, n10_crumb_off;
+ 
+@@ -851,6 +852,9 @@ n10_dss_crumb(char kind, int num, int pid, uint64_t tid, uint32_t a, uint32_t b)
+ 	char r[N10_CRUMB_LEN];
+ 	uint64_t ns = 0;
+ 
++	if (!n10_hot_obs) {                             /* v454 (F72) */
++		return;
++	}
+ 	if (n10_dss_state != N10_DSS_ON || n10_crumb_off) {
+ 		return;
+ 	}
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index d194d0c..320804d 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -292,6 +292,25 @@ n10_smp_wait(unsigned int cpu, uint32_t also)
+ 	return waited;
+ }
+ 
++static uint32_t n10_mhz_v[8];   /* v454 (F74): per core at its bring-up */
++
++/* v454 (F74): clock estimate, IRQs off: 4096 x 64 dependent adds (262144 cycles at 1 add / cycle). No register access. */
++static uint32_t
++n10_mhz(void)
++{
++	uint64_t ns = 0;
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	uint64_t t0 = mach_absolute_time();
++
++	for (uint32_t i = 0; i < 4096u; i++) {
++		__asm__ volatile (".rept 64\n\tadd x9, x9, #1\n\t.endr" : : : "x9", "memory");
++	}
++	uint64_t t1 = mach_absolute_time();
++	(void)ml_set_interrupts_enabled(intr);
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	return ns != 0 ? (uint32_t)(4096ull * 64ull * 1000ull / ns) : 0u;
++}
++
+ static uint32_t
+ n10_smp_ms(uint64_t abs)
+ {
+@@ -393,6 +412,9 @@ n10_smp_boot(void)
+ 	ml_set_interrupts_enabled(intr);
+ 	n10_dsslog_trace("N413B cpu=%u signals on flags=0x%x sig=0x%x", boot, (uint32_t)os_atomic_load(&cdp->cpu_flags, relaxed),
+ 	    (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed));
++	if (boot < 8u) {
++		n10_mhz_v[boot] = n10_mhz();                    /* v454 (F74): before the first CPU_ON */
++	}
+ 	__asm__ volatile ("mrs %0, vbar_el1" : "=r" (n10_smp_vbar0));           /* v449 */
+ 	__asm__ volatile ("mrs %0, sctlr_el1" : "=r" (n10_smp_sctlr0));
+ 	uint32_t held = 0;                      /* v452: cores READY at the end of their phase-1 wait */
+@@ -675,6 +697,9 @@ n10_smp_cpu_machine_init(unsigned int cpu, boolean_t boot)
+ 	(void)pe_note10_send_ipi(cpu);
+ 	n10_dsslog_trace("N412O cpu=%u mpidr=0x%x gic=%d first=%d up_ms=%u", cpu, (uint32_t)mpidr, gic, (int)boot,
+ 	    n10_smp[cpu].on_abs ? n10_smp_ms(n10_smp[cpu].up_abs - n10_smp[cpu].on_abs) : 0u);
++	if (cpu < 8u) {
++		n10_mhz_v[cpu] = n10_mhz();                     /* v454 (F74) */
++	}
+ }
+ 
+ void
+@@ -868,6 +893,12 @@ n10_smp_final(void)
+ 	}
+ 	ub[n++] = '\n';
+ 	n10_dsslog_final(ub, n);
++	n = snprintf(ub, sizeof(ub) - 2, "N454F mhz=0:%u,1:%u,2:%u,3:%u,4:%u,5:%u,6:%u,7:%u end0=%u\n", n10_mhz_v[0],
++	    n10_mhz_v[1], n10_mhz_v[2], n10_mhz_v[3], n10_mhz_v[4], n10_mhz_v[5], n10_mhz_v[6], n10_mhz_v[7],
++	    n10_mhz());                                     /* v454 (F74): end0 = this CPU0 now */
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ }
+ 
+ void
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index 4202ce3..471101f 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -125,6 +125,8 @@ extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32
+ extern void n10_sb_final(void);                 /* v407: bsd/dev/arm/systemcalls.c N407W */
+ extern void n10_cpu_sample(void);               /* v411: bsd/dev/arm/systemcalls.c N411C (pid of the interrupted thread) */
+ extern void n10_smp_tick(bool quiet);           /* v412: osfmk/arm64/note10/n10_smp.c N412Q / N412T */
++extern void n10_ufs_snap(void);                 /* v454 (F71): bsd/dev/n10_ufs.c, one copy at 150 s */
++static bool n10_wdt_ufs_snapped;
+ 
+ /*
+  * v376: one "N376H" line per timer-path pet into the dss ring
+@@ -348,6 +350,10 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 			hpc = get_saved_state_pc(hss);
+ 		}
+ 		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &hns);
++		if (!n10_wdt_ufs_snapped && hns >= 150ull * NSEC_PER_SEC) {     /* v454 (F71) */
++			n10_wdt_ufs_snapped = true;
++			n10_ufs_snap();
++		}
+ 		n10_disp_hbq(&fh, &hc, &tp, &te, ts);   /* v432 F7: frame hash / changes, touch presses / events; v433 F12 */
+ 		int hn = snprintf(hb, sizeof(hb),
+ 		    "N421H t=%llu p=%d th=%llx pc=0x%llx fh=%08x hc=%u tp=%u te=%u tr=%u ter=%u trs=%u tst=%u tf=%u\n",
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index f10901d..eb2462f 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -32,12 +32,12 @@
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ #include "note10/exynos_leaf_mapper.h"
+ /*
+- * Note10 (v382): 512 MiB XNU window above 4 GiB. The bootstrap map covers
+- * memSize - 0x1004000 = 0x1EFFC000 bytes; exact table preflight
+- * 1 + 16 + 1 + 16 + 2 roots = 36 pages. The pinned header stays unchanged.
++ * Note10 (v454; v382: 512 MiB): 1 GiB XNU window above 4 GiB. The bootstrap map
++ * covers memSize - 0x1004000 = 0x3EFFC000 bytes; exact table preflight
++ * 1 + 32 + 1 + 32 + 2 roots = 68 pages. The pinned header stays unchanged.
+  */
+ #undef N10_MAP_POOL_PAGES
+-#define N10_MAP_POOL_PAGES 36
++#define N10_MAP_POOL_PAGES 68
+ #endif
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/board_config.h>
+@@ -977,14 +977,14 @@ arm_init_tramp:
+ 
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ /*
+- * Note10 (v382): the loader passes boot_args memSize 0x20000000 (the whole
+- * 512 MiB window above 4 GiB), so the bootstrap map covers memSize - 0x1004000
+- * = 0x1EFFC000 bytes from the image. Mapper size bound 0x1F000000 (one movz;
++ * Note10 (v454): the loader passes boot_args memSize 0x40000000 (the whole
++ * 1 GiB window above 4 GiB), so the bootstrap map covers memSize - 0x1004000
++ * = 0x3EFFC000 bytes from the image. Mapper size bound 0x3F000000 (one movz;
+  * the pinned exynos_leaf_mapper.h/.S are unchanged). Table preflight:
+- * 1 + 16 + 1 + 16 + 2 roots = 36 = N10_MAP_POOL_PAGES (set above).
++ * 1 + 32 + 1 + 32 + 2 roots = 68 = N10_MAP_POOL_PAGES (set above).
+  */
+ #undef N10_MAP_MAX_BYTES
+-#define N10_MAP_MAX_BYTES 520093696
++#define N10_MAP_MAX_BYTES 1056964608
+ #include "note10/exynos_leaf_mapper.S"
+ #endif
+ 
