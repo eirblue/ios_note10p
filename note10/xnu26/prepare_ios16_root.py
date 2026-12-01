@@ -318,7 +318,7 @@ OVERLAY = (
      '70f5dba63b1996b6b496c3f832172755b66844961ce4f2334a93fd11491de59c',
      ('bsd/dev/arm/systemcalls.c', 'bsd/dev/n10_ufs.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/arm_vm_init.c', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c', 'osfmk/arm64/start.s')),
     ('0120-exynos9825-n10-dvfs-items.patch',
-     '90d4b9a45d898842a2d6b4e03ff98e8f87edc7280524e972a7dd1bb73725e404',
+     'e305fd62f4b7a6f52ec0c44805adb7d61e6debd28a69dc398e2856afba8eacc8',
      ('bsd/dev/arm/systemcalls.c', 'bsd/dev/n10_ufs.c', 'bsd/kern/kern_exec.c', 'bsd/sys/imgact.h', 'osfmk/arm64/note10/n10_dvfs.c', 'osfmk/arm64/note10/n10_dvfs.h', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c', 'osfmk/conf/files.arm64')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
