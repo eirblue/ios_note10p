@@ -1,0 +1,406 @@
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index cb37b98..3a013e4 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -84,6 +84,12 @@
+  * to secondary_cpu_main and joins the scheduler; any other parks (reason l late, g GIC, v VBAR, i ISR, k not taken,
+  * m join mask), GIC CPU interface left on. A core not up after the bound no longer stops the loop. Bookkeeping of the
+  * observation hooks is under n10_book_take; lock-free walks of other threads run only while n10_smp_joined() is 0.
++ * v450 (0116): v449 r1: every secondary printed N449V and no N449P: it died or livelocked in its first IRQ. The gate
++ * handler is now bounded (F53: IRQ left masked in the saved state at the 16th entry of one take window, reason s) and
++ * each step stores a crumb in a third slot line "N450G c=<cpu> s=................" (F54, stages 16..31: a probe,
++ * f / F first FP use, S SGI pending, R ISR.I, M acked by hand, Z / z ISR.I after it, S pending again, U unmasked, X
++ * first handler entry, T / t SGI taken, u timer unmasked, Q / q taken, B breaker, D probe returned, P N450P printed;
++ * e / n / h / r = that step failed). N450V / N450P replace N449V / N449P; N450T on CPU0 for a core not up.
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -163,6 +169,7 @@ static uint32_t n10_smp_ipi_traced[MAX_CPUS];
+ /* v415: per-Aff0 PA of the stage bytes of the core's dss slot line (read with the MMU off by n10_smp_entry) */
+ uint64_t n10_smp_slot[8] __attribute__((aligned(64)));
+ static uint64_t n10_smp_slot2[8];      /* v417: PA of stage bytes 6..15 (MMU on only) */
++static uint64_t n10_smp_slot3[8];      /* v450: PA of stage bytes 16..31 (MMU on only) */
+ #define N10_SMP_UP_MS           500u            /* v415: bounded wait per secondary */
+ /* v416: CPU_ON entry trampolines below 4 GiB: last 16 KiB page of the Linux-reserved UFS DMA block (unused tail) */
+ #define N10_SMP_TRAMP_PA        0xE20FC000ull
+@@ -325,6 +332,8 @@ n10_smp_register(const ml_topology_cpu_t *c)
+ 	n10_dsslog_trace("N413R cpu=%u kr=%d t=%u", c->cpu_id, kr, n10_smp_ms(mach_absolute_time()));
+ }
+ 
++extern void pe_note10_gate_rec(unsigned int cpu, uint64_t r[7]);       /* v450 */
++
+ void
+ n10_smp_boot(void)
+ {
+@@ -379,6 +388,10 @@ n10_smp_boot(void)
+ 			n = snprintf(line, sizeof(line), "N347L N417W c=%u s=..........\n", i);
+ 			pa = n > 0 && n < (int)sizeof(line) ? n10_dss_reserve(line, n) : 0;
+ 			n10_smp_slot2[aff0] = pa != 0 ? pa + (uint64_t)(n - 11) : 0;
++			/* v450: stages 16..31 */
++			n = snprintf(line, sizeof(line), "N347L N450G c=%u s=................\n", i);
++			pa = n > 0 && n < (int)sizeof(line) ? n10_dss_reserve(line, n) : 0;
++			n10_smp_slot3[aff0] = pa != 0 ? pa + (uint64_t)(n - 17) : 0;
+ 		}
+ 		n10_smp_register(&ti->cpus[i]);
+ 		uint32_t waited = n10_smp_wait(i);
+@@ -394,6 +407,10 @@ n10_smp_boot(void)
+ 			n10_dsslog_trace("N415U cpu=%u up after %u ms", i, waited);
+ 		} else {
+ 			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c", i, waited, st);
++			uint64_t r[7];                                  /* v450: did it reach the IRQ handler? */
++			pe_note10_gate_rec(i, r);
++			n10_dsslog_trace("N450T cpu=%u n=%llu spur=%llu iar=0x%llx/0x%llx hisr=0x%llx elr=0x%llx broke=%llu", i,
++			    r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+ 		}
+ 	}
+ }
+@@ -403,7 +420,8 @@ n10_smp_boot(void)
+  * Returns only when this core may join the scheduler (secondary_cpu_main); otherwise it parks and never returns. The
+  * take tests need istackptr below the running frames: the IRQ handler's stack starts there.
+  */
+-extern void pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[3]);
++extern void pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[5]);
++extern void pe_note10_gate_regs(uint32_t g[7]);
+ extern void pe_note10_gate_park(unsigned int cpu);
+ void n10_smp_gate(unsigned int cpu);
+ static void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
+@@ -424,8 +442,8 @@ n10_smp_park(unsigned int cpu)
+ void
+ n10_smp_gate(unsigned int cpu)
+ {
+-	uint32_t o[3] = { 0x3fe, 0, 0 };
+-	uint64_t midr, mpidr, vbar, sctlr, tpidr, cntkctl, ticks = 0;
++	uint32_t o[5] = { 0x3fe, 0, 0, 0, 0x3fe }, g[7];
++	uint64_t midr, mpidr, vbar, sctlr, cpacr, el, spsel, spv, daif, r[7], ticks = 0;
+ 	bool waited_for = cpu < MAX_CPUS && n10_smp_cas(cpu, N10_SMP_PENDING, N10_SMP_GATE);
+ 	int gic = pe_note10_cpu_init(cpu);
+ 	char reason = '-';
+@@ -435,10 +453,18 @@ n10_smp_gate(unsigned int cpu)
+ 	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+ 	__asm__ volatile ("mrs %0, vbar_el1" : "=r" (vbar));
+ 	__asm__ volatile ("mrs %0, sctlr_el1" : "=r" (sctlr));
+-	__asm__ volatile ("mrs %0, tpidr_el1" : "=r" (tpidr));
+-	__asm__ volatile ("mrs %0, cntkctl_el1" : "=r" (cntkctl));
+-	n10_dsslog_trace("N449V cpu=%u midr=%llx mpidr=%llx vbar=%llx vbar0=%llx sctlr=%llx sctlr0=%llx tp=%llx ck=%llx",
+-	    cpu, midr, mpidr, vbar, n10_smp_vbar0, sctlr, n10_smp_sctlr0, tpidr, cntkctl);
++	__asm__ volatile ("mrs %0, cpacr_el1" : "=r" (cpacr));
++	__asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
++	__asm__ volatile ("mrs %0, SPSel" : "=r" (spsel));
++	__asm__ volatile ("mov %0, sp" : "=r" (spv));
++	__asm__ volatile ("mrs %0, DAIF" : "=r" (daif));
++	pe_note10_gate_regs(g);
++	/* v450: three lines (a trace line holds < 160 characters) */
++	n10_dsslog_trace("N450V cpu=%u midr=%llx mpidr=%llx vbar=%llx vbar0=%llx sctlr=%llx", cpu, midr, mpidr, vbar,
++	    n10_smp_vbar0, sctlr);
++	n10_dsslog_trace("N450V cpu=%u cpacr=%llx el=%llx spsel=%llx sp=%llx daif=%llx", cpu, cpacr, el, spsel, spv, daif);
++	n10_dsslog_trace("N450V cpu=%u igrp0=%x isen0=%x ispend0=%x isact0=%x cctlr=%x pmr=%x rpr=%x", cpu, g[0], g[1], g[2],
++	    g[3], g[4], g[5], g[6]);
+ 	if (!waited_for) {
+ 		reason = 'l';
+ 	} else if (!gic) {
+@@ -458,35 +484,46 @@ n10_smp_gate(unsigned int cpu)
+ 		pe_note10_gate_probe(cpu, ticks, o);
+ 		cdp->istackptr = istack;
+ 		enable_preemption();
++		n10_smp_mark(cpu, 30, 'D');
++		pe_note10_gate_rec(cpu, r);
+ 		if (!(o[1] & (1u << 7))) {
+ 			reason = 'i';
++		} else if (r[6] != 0) {
++			reason = 's';           /* v450: the handler breaker fired */
+ 		} else if (o[2] != 3u) {
+ 			reason = 'k';
+ 		} else if (!((N10_SMP_JOIN_MASK >> cpu) & 1u)) {
+ 			reason = 'm';
+ 		}
+ 	}
+-	n10_dsslog_trace("N449P cpu=%u gic=%d hppir=0x%x isr=0x%x took=%x reason=%c", cpu, gic, o[0], o[1], o[2], reason);
++	pe_note10_gate_rec(cpu, r);
++	n10_dsslog_trace("N450P cpu=%u gic=%d hppir=0x%x isr1=0x%x isr2=0x%x hppir2=0x%x took=%x reason=%c", cpu, gic, o[0],
++	    o[1], o[3], o[4], o[2], reason);
++	n10_dsslog_trace("N450P cpu=%u n=%llu spur=%llu iar=0x%llx/0x%llx hisr=0x%llx elr=0x%llx broke=%llu", cpu, r[0],
++	    r[1], r[2], r[3], r[4], r[5], r[6]);
++	n10_smp_mark(cpu, 31, 'P');
+ 	if (reason == '-' && n10_smp_cas(cpu, N10_SMP_GATE, N10_SMP_JOIN)) {
+ 		return;
+ 	}
+ 	n10_smp_park(cpu);
+ }
+ 
+-/* v415: stage byte c at index stage (0..5) of cpu's slot line (MMU on: through the dss Device mapping). */
++/* v415: stage byte c at index stage (0..5; v417 6..15; v450 16..31) of cpu's slot line (MMU on: through the dss Device mapping). */
+ void
+ n10_smp_mark(unsigned int cpu, unsigned int stage, char c)
+ {
+ 	const ml_topology_info_t *ti = ml_get_topology_info();
+ 
+-	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || stage > 15) {
++	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || stage > 31) {
+ 		return;
+ 	}
+ 	uint32_t aff0 = n10_smp_idx(ti->cpus[cpu].phys_id);
+ 	if (aff0 < 8 && stage <= 5 && n10_smp_slot[aff0] != 0) {
+ 		n10_dss_poke(n10_smp_slot[aff0] + stage, c);
+-	} else if (aff0 < 8 && stage >= 6 && n10_smp_slot2[aff0] != 0) {
++	} else if (aff0 < 8 && stage >= 6 && stage <= 15 && n10_smp_slot2[aff0] != 0) {
+ 		n10_dss_poke(n10_smp_slot2[aff0] + (stage - 6), c);     /* v417 */
++	} else if (aff0 < 8 && stage >= 16 && n10_smp_slot3[aff0] != 0) {
++		n10_dss_poke(n10_smp_slot3[aff0] + (stage - 16), c);    /* v450 */
+ 	}
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e4d4812..60fe165 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3060,7 +3060,7 @@ sleh_irq(arm_saved_state_t *state)
+ #if MACH_ASSERT
+ 	int preemption_level = sleh_get_preemption_level();
+ #endif
+-	{ extern int pe_note10_probe_irq(void); if (pe_note10_probe_irq()) { return; } }      /* v449 gate */
++	{ extern int pe_note10_probe_irq(uint32_t *, uint64_t); if (pe_note10_probe_irq(&saved_state64(state)->cpsr, saved_state64(state)->pc)) { return; } }      /* v449 / v450 gate */
+ 
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+diff --git a/pexpert/arm/pe_note10_irq.c b/pexpert/arm/pe_note10_irq.c
+index 3a67ad2..a26f4f8 100644
+--- a/pexpert/arm/pe_note10_irq.c
++++ b/pexpert/arm/pe_note10_irq.c
+@@ -153,19 +153,88 @@ pe_note10_send_ipi(unsigned int cpu)
+  * (SIGPdisabled must stay set), no rtclock_intr, no scheduler / recount bookkeeping.
+  */
+ #include <kern/cpu_number.h>
++#define N10_GICD_IGROUPR0       0x080u
+ #define N10_GICD_ICENABLER0     0x180u
++#define N10_GICD_ISPENDR0       0x200u
++#define N10_GICD_ISACTIVER0     0x300u
++#define N10_GICC_RPR            0x014u
+ #define N10_ISR_I               (1U<<7)
+-static uint32_t note10_probe[N10_SMP_MAX], note10_took[N10_SMP_MAX];
++#define N10_PSR_I               0x80u   /* saved CPSR: IRQ masked */
++#define N10_GATE_BREAK          16u     /* v450 (F53): handler entries in one take window before IRQ stays masked */
++static uint32_t note10_probe[N10_SMP_MAX], note10_took[N10_SMP_MAX], note10_win[N10_SMP_MAX];
++/* v450: per core, written by that core (also from the handler), read by CPU0 for N450T (relaxed atomics) */
++static struct note10_gate_rec {
++    uint32_t n, nspur, iar_first, iar_last, isr, broke;
++    uint64_t elr;
++} note10_gate_rec[N10_SMP_MAX];
++extern void n10_smp_mark(unsigned int cpu, unsigned int stage, char c);  /* v450 (F54): N450G stages 16..31 */
++#define N10_REC(f)              __atomic_load_n(&note10_gate_rec[cpu].f,__ATOMIC_RELAXED)
++#define N10_REC_SET(f, v)       __atomic_store_n(&note10_gate_rec[cpu].f,(v),__ATOMIC_RELAXED)
+ 
+-int pe_note10_probe_irq(void);
++static inline uint32_t
++note10_isr(void)
++{
++    uint64_t isr;
++    __asm__ volatile ("isb\n\tmrs %0, isr_el1" : "=r" (isr));
++    return (uint32_t)isr;
++}
++
++/* r[0..6] = entries, spurious entries, first IAR, last IAR, handler ISR_EL1, saved pc, breaker fired */
++void pe_note10_gate_rec(unsigned int cpu, uint64_t r[7]);
++void
++pe_note10_gate_rec(unsigned int cpu, uint64_t r[7])
++{
++    for (uint32_t i=0;i<7;++i) r[i]=0;
++    if (cpu>=N10_SMP_MAX) return;
++    r[0]=N10_REC(n); r[1]=N10_REC(nspur); r[2]=N10_REC(iar_first); r[3]=N10_REC(iar_last);
++    r[4]=N10_REC(isr); r[5]=N10_REC(elr); r[6]=N10_REC(broke);
++}
++
++/* the calling core's banked distributor / CPU interface registers (reads only; IAR is not read) */
++void pe_note10_gate_regs(uint32_t g[7]);
++void
++pe_note10_gate_regs(uint32_t g[7])
++{
++    for (uint32_t i=0;i<7;++i) g[i]=0;
++    if (!note10_irq_ready) return;
++    g[0]=*note10_gicd(N10_GICD_IGROUPR0);
++    g[1]=*note10_gicd(N10_GICD_ISENABLER0);
++    g[2]=*note10_gicd(N10_GICD_ISPENDR0);
++    g[3]=*note10_gicd(N10_GICD_ISACTIVER0);
++    g[4]=*note10_gicc(N10_GICC_CTLR);
++    g[5]=*note10_gicc(N10_GICC_PMR);
++    g[6]=*note10_gicc(N10_GICC_RPR);
++}
++
++/*
++ * v449 gate handler; v450 (F53) bounded: the N10_GATE_BREAK-th entry of one take window sets I in the saved CPSR, so
++ * the eret resumes the gate loop with IRQ masked whatever keeps ISR_EL1.I set.
++ */
++int pe_note10_probe_irq(uint32_t *cpsr, uint64_t pc);
+ int
+-pe_note10_probe_irq(void)
++pe_note10_probe_irq(uint32_t *cpsr, uint64_t pc)
+ {
+     unsigned int cpu=(unsigned int)cpu_number();
+     if (cpu>=N10_SMP_MAX || !__atomic_load_n(&note10_probe[cpu],__ATOMIC_RELAXED)) return 0;
++    uint32_t n=__atomic_add_fetch(&note10_gate_rec[cpu].n,1U,__ATOMIC_RELAXED);
++    N10_REC_SET(isr,note10_isr());
++    N10_REC_SET(elr,pc);
++    if (n==1) n10_smp_mark(cpu,25,'X');
++    if (__atomic_add_fetch(&note10_win[cpu],1U,__ATOMIC_RELAXED)>=N10_GATE_BREAK) {
++        *cpsr|=N10_PSR_I;
++        N10_REC_SET(broke,1U);
++        n10_smp_mark(cpu,29,'B');
++        return 1;
++    }
+     struct n10_gic_irq irq;
+     enum n10_gic_result status=n10_gic_take(&note10_io,note10_irq_count,&irq);
+-    if (status==N10_GIC_SPECIAL) return 1;
++    uint32_t iar=status==N10_GIC_OK ? irq.iar : status==N10_GIC_SPECIAL ? 0x3ffU : 0xffffffffU;
++    if (n==1) N10_REC_SET(iar_first,iar);
++    N10_REC_SET(iar_last,iar);
++    if (status==N10_GIC_SPECIAL) {
++        (void)__atomic_add_fetch(&note10_gate_rec[cpu].nspur,1U,__ATOMIC_RELAXED);
++        return 1;
++    }
+     if (status==N10_GIC_OK) {
+         if (irq.intid==note10_timer_intid) {
+             __builtin_arm_wsr64("CNTP_CTL_EL0",0);
+@@ -183,55 +252,106 @@ pe_note10_probe_irq(void)
+     return 1;
+ }
+ 
++/* one SGI 0 to the calling core, GICC_HPPIR polled (bounded) until it names it; returns the last HPPIR */
++static uint32_t
++note10_gate_pend(unsigned int cpu)
++{
++    uint32_t hppir=0x3ff;
++    __builtin_arm_dsb(14);
++    *note10_gicd(N10_GICD_SGIR)=((uint32_t)note10_gic_mask[cpu]<<16)|N10_IPI_SGI;
++    __builtin_arm_dsb(15);
++    for (uint32_t i=0;i<100000 && (hppir&0x3ff)!=N10_IPI_SGI;++i) hppir=*note10_gicc(N10_GICC_HPPIR);
++    return hppir;
++}
++
++/* acknowledge + EOI by hand what HPPIR names if it is SGI 0 or the timer PPI; 0 = neither */
++static int
++note10_gate_ack(void)
++{
++    uint32_t id=*note10_gicc(N10_GICC_HPPIR)&0x3ff;
++    if (id!=N10_IPI_SGI && id!=note10_timer_intid) return 0;
++    uint32_t ack=*note10_gicc(N10_GICC_IAR);
++    if ((ack&0x3ff)<1020) {
++        __builtin_arm_dsb(15);
++        *note10_gicc(N10_GICC_EOIR)=ack;
++        __builtin_arm_dsb(15);
++    }
++    return 1;
++}
++
+ /*
+- * o[0] = GICC_HPPIR after a self-SGI, o[1] = ISR_EL1 then, o[2] = taken (bit0 SGI 0, bit1 timer PPI). Each take test
+- * unmasks IRQ for at most `ticks` timebase ticks. CNTP_CTL / CNTP_CVAL are restored; an interrupt not taken is
+- * acknowledged and completed by hand.
++ * o[0] = GICC_HPPIR after a self-SGI, o[1] = ISR_EL1 then, o[2] = taken (bit0 SGI 0, bit1 timer PPI), o[3] / o[4] =
++ * ISR_EL1 / HPPIR after that SGI was acknowledged by hand. Each take test unmasks IRQ for at most `ticks` timebase
++ * ticks and N10_GATE_BREAK handler entries. CNTP_CTL / CNTP_CVAL are restored; an interrupt not taken is acknowledged
++ * and completed by hand. v450 (F54): an N450G crumb is stored around each step.
+  */
+-void pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[3]);
++void pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[5]);
+ void
+-pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[3])
++pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[5])
+ {
+-    uint32_t hppir=0x3ff;
+-    uint64_t isr=0;
+-    o[0]=0x3fe; o[1]=0; o[2]=0;
+-    if (!note10_irq_ready || cpu>=N10_SMP_MAX || !note10_gic_mask[cpu]) return;
++    uint64_t cpacr, fp[4] __attribute__((aligned(16)));
++    o[0]=0x3fe; o[1]=0; o[2]=0; o[3]=0; o[4]=0x3fe;
++    if (!note10_irq_ready || cpu>=N10_SMP_MAX || !note10_gic_mask[cpu]) {
++        n10_smp_mark(cpu,16,'e');
++        return;
++    }
++    n10_smp_mark(cpu,16,'a');
++    /* an FP trap taken to EL1 would panic the whole system: require CPACR_EL1.FPEN = 3 (set by common_start) */
++    __asm__ volatile ("mrs %0, cpacr_el1" : "=r" (cpacr));
++    if (((cpacr>>20)&3)!=3) {
++        n10_smp_mark(cpu,17,'n');
++        return;
++    }
++    /*
++     * First FP/SIMD use of this core, IRQ masked (the IRQ entry saves q0..q31, FPSR, FPCR). The core holds no FP state
++     * yet. Encodings: mrs x9, fpcr; mrs x10, fpsr; fmov d0, x9; fmov x10, d0; stp q0, q1, [x11].
++     */
++    n10_smp_mark(cpu,17,'f');
++    __asm__ volatile ("mov x11, %0\n\t.inst 0xd53b4409\n\t.inst 0xd53b442a\n\t.inst 0x9e670120\n\t"
++        ".inst 0x9e66000a\n\t.inst 0xad000560\n\tdsb sy" : : "r" (fp) : "x9", "x10", "x11", "v0", "memory");
++    n10_smp_mark(cpu,18,'F');
+     uint64_t ctl=__builtin_arm_rsr64("CNTP_CTL_EL0"), cval=__builtin_arm_rsr64("CNTP_CVAL_EL0");
+     __builtin_arm_wsr64("CNTP_CTL_EL0",0);
+     __builtin_arm_isb(15);
+-    __builtin_arm_dsb(14);
+-    *note10_gicd(N10_GICD_SGIR)=((uint32_t)note10_gic_mask[cpu]<<16)|N10_IPI_SGI;
+-    __builtin_arm_dsb(15);
+-    for (uint32_t i=0;i<100000 && (hppir&0x3ff)!=N10_IPI_SGI;++i) hppir=*note10_gicc(N10_GICC_HPPIR);
+-    __asm__ volatile ("isb\n\tmrs %0, isr_el1" : "=r" (isr));
+-    o[0]=hppir; o[1]=(uint32_t)isr;
+-    if ((hppir&0x3ff)==N10_IPI_SGI && (isr&N10_ISR_I)) {
+-        __atomic_store_n(&note10_probe[cpu],1U,__ATOMIC_SEQ_CST);
+-        for (uint32_t bit=1;bit<=2;bit<<=1) {
+-            if (bit==2) {
+-                __builtin_arm_wsr64("CNTP_TVAL_EL0",240);
+-                __builtin_arm_wsr64("CNTP_CTL_EL0",1);
+-                __builtin_arm_isb(15);
+-            }
+-            uint64_t end=ml_get_timebase()+ticks;
+-            __asm__ volatile ("msr daifclr, #2\n\tisb" : : : "memory");
+-            while (!(__atomic_load_n(&note10_took[cpu],__ATOMIC_ACQUIRE)&bit) && ml_get_timebase()<end) {
++    uint32_t hppir=note10_gate_pend(cpu);
++    o[0]=hppir;
++    n10_smp_mark(cpu,19,(hppir&0x3ff)==N10_IPI_SGI ? 'S' : 'h');
++    o[1]=note10_isr();
++    n10_smp_mark(cpu,20,(o[1]&N10_ISR_I) ? 'R' : 'r');
++    if ((hppir&0x3ff)==N10_IPI_SGI && (o[1]&N10_ISR_I)) {
++        /* v450: does ISR_EL1.I fall once the physical SGI is gone? then pend it again for the take test */
++        if (note10_gate_ack()) n10_smp_mark(cpu,21,'M');
++        o[3]=note10_isr();
++        o[4]=*note10_gicc(N10_GICC_HPPIR);
++        n10_smp_mark(cpu,22,(o[3]&N10_ISR_I) ? 'z' : 'Z');
++        hppir=note10_gate_pend(cpu);
++        int ok=(hppir&0x3ff)==N10_IPI_SGI && (note10_isr()&N10_ISR_I);
++        n10_smp_mark(cpu,23,ok ? 'S' : 'h');
++        if (ok) {
++            __atomic_store_n(&note10_probe[cpu],1U,__ATOMIC_SEQ_CST);
++            for (uint32_t bit=1;bit<=2 && !N10_REC(broke);bit<<=1) {
++                if (bit==2) {
++                    __builtin_arm_wsr64("CNTP_TVAL_EL0",240);
++                    __builtin_arm_wsr64("CNTP_CTL_EL0",1);
++                    __builtin_arm_isb(15);
++                }
++                __atomic_store_n(&note10_win[cpu],0U,__ATOMIC_RELAXED);
++                n10_smp_mark(cpu,bit==1 ? 24 : 27,bit==1 ? 'U' : 'u');
++                uint64_t end=ml_get_timebase()+ticks;
++                __asm__ volatile ("msr daifclr, #2\n\tisb" : : : "memory");
++                while (!(__atomic_load_n(&note10_took[cpu],__ATOMIC_ACQUIRE)&bit) && ml_get_timebase()<end) {
++                }
++                __asm__ volatile ("msr daifset, #2\n\tisb" : : : "memory");
++                int got=(__atomic_load_n(&note10_took[cpu],__ATOMIC_ACQUIRE)&bit)!=0;
++                n10_smp_mark(cpu,bit==1 ? 26 : 28,bit==1 ? (got ? 'T' : 't') : (got ? 'Q' : 'q'));
+             }
+-            __asm__ volatile ("msr daifset, #2\n\tisb" : : : "memory");
++            __builtin_arm_wsr64("CNTP_CTL_EL0",0);
++            __builtin_arm_isb(15);
++            __atomic_store_n(&note10_probe[cpu],0U,__ATOMIC_SEQ_CST);
+         }
+-        __builtin_arm_wsr64("CNTP_CTL_EL0",0);
+-        __builtin_arm_isb(15);
+-        __atomic_store_n(&note10_probe[cpu],0U,__ATOMIC_SEQ_CST);
+     }
+     for (uint32_t i=0;i<2;++i) {
+-        uint32_t id=*note10_gicc(N10_GICC_HPPIR)&0x3ff;
+-        if (id!=N10_IPI_SGI && id!=note10_timer_intid) break;
+-        uint32_t ack=*note10_gicc(N10_GICC_IAR);
+-        if ((ack&0x3ff)<1020) {
+-            __builtin_arm_dsb(15);
+-            *note10_gicc(N10_GICC_EOIR)=ack;
+-            __builtin_arm_dsb(15);
+-        }
++        if (!note10_gate_ack()) break;
+     }
+     __builtin_arm_wsr64("CNTP_CVAL_EL0",cval);
+     __builtin_arm_wsr64("CNTP_CTL_EL0",ctl&3);

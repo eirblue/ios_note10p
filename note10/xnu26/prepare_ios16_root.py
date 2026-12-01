@@ -305,6 +305,9 @@ OVERLAY = (
     ('0115-exynos9825-n10-smp8.patch',
      'd9182cd61be12cf9607921489dfb6eb76dfc00dedf1044b1f4b976bbb278442e',
      ('bsd/dev/arm/systemcalls.c', 'bsd/vfs/vfs_lookup.c', 'osfmk/arm/arm_init.c', 'osfmk/arm64/machine_routines.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c', 'osfmk/arm64/sleh.c', 'osfmk/arm64/start.s', 'pexpert/arm/pe_note10_irq.c', 'pexpert/pexpert/arm64/EXYNOS9825.h')),
+    ('0116-exynos9825-n10-irqtake.patch',
+     '7c3742368df998989d52bf1288368b64378af63882455d66c5f1f5354ef459fe',
+     ('osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/sleh.c', 'pexpert/arm/pe_note10_irq.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
