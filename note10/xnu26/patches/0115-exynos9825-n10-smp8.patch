@@ -1,0 +1,1012 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 92f1e12..488b32e 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -460,6 +460,21 @@ static uint32_t n10_cpu_n, n10_cpu_o;
+ extern uint32_t n10_prio_floor_hits;
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
++extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
++extern void n10_book_give(boolean_t intr);
++extern boolean_t n10_book_try(boolean_t *intr);
++extern void n10_book_busy(const char *what);
++extern uint32_t n10_smp_joined(void);           /* v449: lock-free walks of other threads only while 0 */
++/* v449: a window-end reader of the booked tables (CPU0 timer): try only, else one N449K line */
++#define N10_BOOKED(f) do { \
++	boolean_t n10_bt_intr; \
++	if (n10_book_try(&n10_bt_intr)) { \
++		f(); \
++		n10_book_give(n10_bt_intr); \
++	} else { \
++		n10_book_busy(#f); \
++	} \
++} while (0)
+ extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
+ extern void n10_disp_contrast_final(void);      /* v448: iokit/Kernel/NoteFramebuffer.cpp N448C */
+ extern void n10_setup_final(void);              /* v433: bsd/vfs/vfs_lookup.c N433H */
+@@ -1078,7 +1093,7 @@ n10_ipc_note(int kind, uint32_t id, uint32_t size, uint32_t kr, int kq)
+ 	uint64_t tid = thread_tid(current_thread());
+ 	uint32_t k, now = n10_sb_now_ms();
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	k = n10_446_n++ % N10_446_E;
+ 	n10_446_e[k].k = (char)kind;
+ 	n10_446_e[k].t = now;
+@@ -1102,7 +1117,7 @@ n10_ipc_note(int kind, uint32_t id, uint32_t size, uint32_t kr, int kq)
+ 	} else {
+ 		n10_446_p++;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* v447 F48: Setup's task holds / releases (osfmk/kern/task.c), N447. */
+@@ -1125,7 +1140,7 @@ n10_447_note(int kind, int mode, uint32_t usc, int skip, kern_return_t kr)
+ 	proc_t p = current_proc();
+ 	uint32_t k, now = n10_sb_now_ms();
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	k = n10_447_n++ % N10_447_E;
+ 	n10_447_e[k].k = (char)kind;
+ 	n10_447_e[k].t = now;
+@@ -1135,7 +1150,7 @@ n10_447_note(int kind, int mode, uint32_t usc, int skip, kern_return_t kr)
+ 	n10_447_e[k].skip = skip != 0;
+ 	n10_447_e[k].kr = (uint32_t)kr;
+ 	strlcpy(n10_447_e[k].comm, p != PROC_NULL ? p->p_comm : "-", sizeof(n10_447_e[k].comm));
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* A tracked call ended (end 'r' return, 'c' next call after a continuation return): long-wait and reply lines. */
+@@ -1256,7 +1271,7 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  *   N446N  R / S / P counts and dropped events; N446E the ring, oldest first (t ms, kq = received through a kevent)
+  *   N446Q  up to 4 tracked Setup threads in a mach_msg2 receive: special reply port (n10_srp_read)
+  *   N446T  the last 4 distinct R threads still in SpringBoard: state, call, call age, pc, frames at the call entry
+- * Bookkeeping is CPU0 only (preemption disabled): atomics are needed before SMP.
++ * Bookkeeping is under n10_book_take (v449).
+  */
+ #define N10_SWC_PIDS            32u
+ #define N10_SWC_END             16u             /* N430W end lines */
+@@ -1314,7 +1329,7 @@ n10_cc_suspect(int pid, const char *nm, size_t cap)
+ 	    strnstr(nm, "elephony", cap) == NULL && strnstr(nm, "aseband", cap) == NULL) {
+ 		return;
+ 	}
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	for (k = 0; k < n10_susp_n && k < N10_SUSP_NAMES; k++) {
+ 		if (strncmp(n10_susp_name[k], nm, sizeof(n10_susp_name[k]) - 1) == 0) {
+ 			break;
+@@ -1325,7 +1340,7 @@ n10_cc_suspect(int pid, const char *nm, size_t cap)
+ 		strlcpy(n10_susp_name[k], nm, sizeof(n10_susp_name[k]));
+ 		n10_susp_n = k + 1u;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* v444 F41 */
+@@ -1370,13 +1385,13 @@ n10_sbf_look(const char *nm, int cut)
+ 	uint32_t t = n10_sb_now_ms() / 1000u;
+ 	struct n10_sbf_name *r;
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	(void)n10_sbf_add(n10_sbf_l, &n10_sbf_ln, N10_SBF_L, nm, t);
+ 	r = &n10_sbf_r[n10_sbf_rn++ % N10_SBF_R];
+ 	r->t = t;
+ 	r->cut = (uint32_t)cut;
+ 	strlcpy(r->name, nm, sizeof(r->name));
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* N444S: SpringBoard's mach_msg2 to notifyd; the first com.apple.springboard. name in its first 256 bytes */
+@@ -1411,13 +1426,13 @@ n10_sbf_notify(const uint64_t *a)
+ 	}
+ 	nm[k] = '\0';
+ 	t = n10_sb_now_ms() / 1000u;
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	if (!n10_sbf_add(n10_sbf_s, &n10_sbf_sn, N10_SBF_S, nm, t) &&
+ 	    strncmp(nm, N10_SBF_DONE, sizeof(N10_SBF_DONE)) == 0) {
+ 		n10_sbf_s[N10_SBF_S - 1u].t = t;
+ 		strlcpy(n10_sbf_s[N10_SBF_S - 1u].name, nm, sizeof(n10_sbf_s[0].name));
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* v445 F42 / F44: count-only bluetoothd matches */
+@@ -1436,7 +1451,7 @@ n10_bt_note(proc_t p, int pid, int name)
+ {
+ 	uint32_t k;
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	n10_bt_cut++;
+ 	n10_bt_name_n[name]++;
+ 	for (k = 0; k < n10_bt_pids && n10_bt_pid[k].pid != pid; k++) {
+@@ -1451,7 +1466,7 @@ n10_bt_note(proc_t p, int pid, int name)
+ 	} else {
+ 		n10_bt_oth++;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /*
+@@ -1487,12 +1502,12 @@ n10_vg_sample(uint32_t now)
+ 	uint64_t slide;
+ 	int due;
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	due = now - n10_vg_ms >= N10_VG_MS;
+ 	if (due) {
+ 		n10_vg_ms = now;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ 	if (!due || (sr = vm_shared_region_get(current_task())) == NULL) {
+ 		return;
+ 	}
+@@ -1518,10 +1533,10 @@ n10_vg_sample(uint32_t now)
+ 		v.e = 6;
+ 	}
+ 	v.t = now / 1000u;
+-	disable_preemption();
++	n10_bk = n10_book_take();
+ 	v.n = ++n10_vg_n;
+ 	n10_vg = v;
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
+@@ -1549,9 +1564,9 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 		return;
+ 	}
+ 	if (cc) {                                       /* v443 N443F */
+-		disable_preemption();
++		boolean_t n10_bk = n10_book_take();
+ 		n10_pipe_named++;
+-		enable_preemption();
++		n10_book_give(n10_bk);
+ 	}
+ 	sb = cc && strncmp(p->p_comm, "SpringBoard", 12) == 0;  /* v444 N444L */
+ 	if (extra >= 0 && strncmp(nm, n10_swc_name[extra], sizeof(nm)) == 0) {
+@@ -1588,7 +1603,7 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 	if (sb) {
+ 		n10_sbf_look(nm, ok);                   /* v444 N444R */
+ 	}
+-	disable_preemption();                           /* v432: several threads per process; CPU0 only */
++	boolean_t n10_bk = n10_book_take();
+ 	for (k = 0; k < n10_swc_pids; k++) {
+ 		if (n10_swc_pid[k] == pid) {
+ 			break;
+@@ -1615,7 +1630,7 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+ 			n10_cc_pids++;
+ 		}
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ 	if (first) {
+ 		n10_dsslog_trace("N430W pid=%d %.40s rewritten=%d", pid, nm, ok);
+ 	}
+@@ -1663,9 +1678,9 @@ n10_sb_enter(int num, const uint64_t *a)
+ 	cc = (id & N10_PIPE_ID_MASK) == N10_PIPE_ID_BASE && (id & ~N10_PIPE_ID_MASK) != 0u &&
+ 	    (a[1] & N10_M64_SEND) != 0 && p != PROC_NULL && proc_getpid(p) != 1;
+ 	if (cc) {                                       /* v443 N443F */
+-		disable_preemption();
++		boolean_t n10_bk = n10_book_take();
+ 		n10_pipe_seen++;
+-		enable_preemption();
++		n10_book_give(n10_bk);
+ 	}
+ 	if (who == 0) {
+ 		if (cc) {
+@@ -1786,11 +1801,11 @@ n10_churn_exec(proc_t p)
+ {
+ 	int i;
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	if ((i = n10_churn_slot(p)) >= 0) {
+ 		n10_churn[i].execs++;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* sig -1: fault frame only (n10_fault_note, before the exit line). */
+@@ -1799,7 +1814,7 @@ n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char
+ {
+ 	int i;
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	if ((i = n10_churn_slot(p)) >= 0 && sig < 0) {
+ 		strlcpy(n10_churn[i].pc, pc, sizeof(n10_churn[i].pc));
+ 		strlcpy(n10_churn[i].lr, lr, sizeof(n10_churn[i].lr));
+@@ -1811,7 +1826,7 @@ n10_churn_exit(proc_t p, int sig, int st, uint32_t ns, uint64_t code, const char
+ 		n10_churn[i].ns = ns;
+ 		n10_churn[i].code = code;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ static void
+@@ -2166,7 +2181,7 @@ n10_fs_arm(const char *cls)
+ 	}
+ 	tid = thread_tid(current_thread());
+ 	pid = proc_getpid(p);
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	for (int i = 0; i < N10_FS_SLOTS; i++) {
+ 		if (n10_fs[i].tid == tid) {
+ 			s = i;
+@@ -2198,7 +2213,7 @@ n10_fs_arm(const char *cls)
+ 			n10_fs[s].tid = tid;
+ 		}
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* 1: skip the handler, the sleep is over (a[] = cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec). */
+@@ -2213,7 +2228,7 @@ n10_fs_take(int code, const uint64_t *a)
+ 		return 0;
+ 	}
+ 	tid = thread_tid(current_thread());
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	for (int i = 0; i < N10_FS_SLOTS; i++) {
+ 		if (n10_fs[i].tid != tid) {
+ 			continue;
+@@ -2228,7 +2243,7 @@ n10_fs_take(int code, const uint64_t *a)
+ 		}
+ 		break;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ 	if (first) {
+ 		n10_dsslog_trace("N430F pid=%d %.16s c=%.20s sec=%llu nsec=%u", n10_fsp[q].pid, n10_fsp[q].comm,
+ 		    n10_fsp[q].bbd ? n10_fs_accel : n10_fs_apfs, (unsigned long long)a[4], (uint32_t)a[5]);
+@@ -2270,7 +2285,7 @@ n10_ss_note(proc_t p)
+ {
+ 	int pid = proc_getpid(p), first = 0, k;
+ 
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	for (k = 0; k < N10_SS_PIDS; k++) {
+ 		if (n10_ss[k].n == 0 || n10_ss[k].pid == pid) {
+ 			break;
+@@ -2284,7 +2299,7 @@ n10_ss_note(proc_t p)
+ 			n10_ss[k].comm[16] = '\0';
+ 		}
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ 	if (first) {
+ 		n10_dsslog_trace("N431S pid=%d %.16s", pid, n10_ss[k].comm);
+ 	}
+@@ -2447,7 +2462,7 @@ n10_445_main_sample(void)
+ 			s = i;
+ 		}
+ 	}
+-	if (s < 0 || (th = n10_ow_slot(s)) == THREAD_NULL) {
++	if (n10_smp_joined() != 0 || s < 0 || (th = n10_ow_slot(s)) == THREAD_NULL) {    /* v449 */
+ 		return;
+ 	}
+ 	n10_thread_info(th, &tid, &st, &pri, &we, &pc);
+@@ -2526,6 +2541,9 @@ n10_446_final(void)
+ 		    n10_446_e[k].kr);
+ 		n10_sbf_line(ub, n, (int)sizeof(ub));
+ 	}
++	if (n10_smp_joined() != 0) {
++		return;                                 /* v449: no N446Q / N446T walk (N449K) */
++	}
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		uint32_t qn, sp, ls, ik;
+ 		int r;
+@@ -2630,6 +2648,9 @@ n10_ow_final(uint64_t sbmain)
+ 	uint32_t st;
+ 	int pri, n, count;
+ 
++	if (n10_smp_joined() != 0) {
++		return;                                 /* v449: no N441 walk (N449K) */
++	}
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		if (n10_sb[i].who == 1 && n10_sb[i].tid == sbmain && (th = n10_ow_slot(i)) != THREAD_NULL) {
+ 			n10_ow_line(th, sbmain, 1);
+@@ -2708,6 +2729,9 @@ n10_sbf_final(void)
+ 		n = snprintf(ub, sizeof(ub) - 2, "N444S t=%u %.60s\n", n10_sbf_s[k].t, n10_sbf_s[k].name);
+ 		n10_sbf_line(ub, n, (int)sizeof(ub));
+ 	}
++	if (n10_smp_joined() != 0) {
++		return;                                 /* v449: no N444Q walk (N449K) */
++	}
+ 	for (int i = 0; i < N10_SB_SLOTS && th == THREAD_NULL; i++) {
+ 		if (n10_sb[i].who == 1) {
+ 			th = n10_ow_slot(i);
+@@ -2764,23 +2788,28 @@ n10_sb_final(void)
+ 	int n, m;
+ 
+ 	n10_smp_final();                                /* v412 N412F */
++	const uint32_t smp = n10_smp_joined();          /* v449 */
++	if (smp != 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N449K walks off smp=%u\n", smp);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
+ 	n10_cpu_final();                                /* v411 N411C */
+ 	n10_sb_wqline();                                /* v422 N422W */
+-	n10_churn_final();                              /* v424 N424C / N424V */
+-	n10_fs_final();                                 /* v430 N430F */
+-	n10_setup_final();                              /* v433 N433H (bsd/vfs/vfs_lookup.c) */
++	N10_BOOKED(n10_churn_final);                              /* v424 N424C / N424V */
++	N10_BOOKED(n10_fs_final);                                 /* v430 N430F */
++	N10_BOOKED(n10_setup_final);                              /* v433 N433H (bsd/vfs/vfs_lookup.c) */
+ 	n10_ufs_final();                                /* v434 N434U (bsd/dev/n10_ufs.c) */
+ 	n10_buddy_final();                              /* v435 N435B (bsd/vfs/vfs_syscalls.c) */
+-	n10_buddy_lookup_final();                       /* v435 N435R (bsd/vfs/vfs_lookup.c) */
++	N10_BOOKED(n10_buddy_lookup_final);                       /* v435 N435R (bsd/vfs/vfs_lookup.c) */
+ 	n10_abort_final();                              /* v435 N435A (bsd/kern/kern_exit.c) */
+ 	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+-	n10_swc_final();                                /* v430 N430W */
+-	n10_446_final();                                /* v446 N446N / N446E / N446Q / N446T */
+-	n10_447_final();                                /* v447 N447H / N447E / N447S */
+-	n10_445_final();                                /* v445 N445V / N445C / N445P / N445M */
+-	n10_sbf_final();                                /* v444 N444B / N444S / N444Q */
+-	n10_ss_final();                                 /* v431 N431S */
++	N10_BOOKED(n10_swc_final);                                /* v430 N430W */
++	N10_BOOKED(n10_446_final);                                /* v446 N446N / N446E / N446Q / N446T */
++	N10_BOOKED(n10_447_final);                                /* v447 N447H / N447E / N447S */
++	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
++	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
++	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {
+ 		int w = n10_sb[i].who;
+ 		if (n10_sb[i].tid != 0 && w >= 1 && w <= 7 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+@@ -2825,9 +2854,9 @@ n10_sb_final(void)
+ 		if (n <= 0 || n >= (int)sizeof(line) - 2) {
+ 			continue;
+ 		}
+-		m = n10_thread_peek(n10_sb[i].th, tid, line + n, (int)sizeof(line) - 2 - n);
+-		if (m <= 0) {
+-			m = snprintf(line + n, sizeof(line) - 2 - (size_t)n, " gone");
++		m = smp != 0 ? 0 : n10_thread_peek(n10_sb[i].th, tid, line + n, (int)sizeof(line) - 2 - n);
++		if (m <= 0) {                           /* v449: no thread walk with secondaries ("smp") */
++			m = snprintf(line + n, sizeof(line) - 2 - (size_t)n, smp != 0 ? " smp" : " gone");
+ 		}
+ 		n += m > 0 ? m : 0;
+ 		if (n < (int)sizeof(line) - 2) {
+@@ -2861,7 +2890,7 @@ n10_sb_final(void)
+ 		}
+ 	}
+ 	n10_ow_final(mt[1]);                            /* v441 N441T / N441S / N441O / N441X */
+-	n10_sbf_final_names();                          /* v444 N444L / N444R */
++	N10_BOOKED(n10_sbf_final_names);                          /* v444 N444L / N444R */
+ 	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
+ }
+ 
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index 7811f77..4967c16 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -246,6 +246,8 @@ static struct {
+ } n10_setup_hit[N10_SETUP_PIDS];
+ extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
+ extern void n10_dsslog_final(const char *s, int n);
++extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
++extern void n10_book_give(boolean_t intr);
+ void n10_setup_final(void);
+ 
+ /*
+@@ -283,7 +285,7 @@ n10_buddy_lookup(const char *path)
+ 	}
+ 	p = current_proc();
+ 	pid = proc_getpid(p);
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	__atomic_fetch_add(&n10_buddy_reads, 1u, __ATOMIC_RELAXED);
+ 	n = n10_buddy_pids;
+ 	for (k = 0; k < n && k < N10_SETUP_PIDS; k++) {
+@@ -297,7 +299,7 @@ n10_buddy_lookup(const char *path)
+ 		n10_buddy_hit[n].comm[16] = '\0';
+ 		n10_buddy_pids = n + 1u;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ }
+ 
+ /* v435: window-end N435R line (n10_sb_final, timer interrupt): plain loads. */
+@@ -340,7 +342,7 @@ n10_setup_hidden(const char *path)
+ 	p = current_proc();
+ 	pid = proc_getpid(p);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+-	disable_preemption();
++	boolean_t n10_bk = n10_book_take();
+ 	if (__atomic_fetch_add(&n10_setup_hide, 1u, __ATOMIC_RELAXED) == 0) {
+ 		n10_setup_t0 = (uint32_t)(ns / NSEC_PER_SEC);
+ 	}
+@@ -356,7 +358,7 @@ n10_setup_hidden(const char *path)
+ 		n10_setup_hit[n].comm[16] = '\0';
+ 		n10_setup_pids = n + 1u;
+ 	}
+-	enable_preemption();
++	n10_book_give(n10_bk);
+ 	return true;
+ }
+ 
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 4710e6f..4b1abb1 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -859,10 +859,10 @@ arm_init_cpu(
+ 	N10_MARK(14, 'K');      /* load_context of the idle thread next */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 	{
+-		/* v418: GIC / SGI / timer PPI probe on this core, then park it (does not return): no scheduler, no SMR join */
+-		extern void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
++		/* v449: per-core gate (VBAR, SGI + timer PPI really taken); returns only to join, else the core parks here */
++		extern void n10_smp_gate(unsigned int cpu);
+ 		if (cpu_data_ptr != &BootCpuData) {
+-			n10_smp_park(cpu_data_ptr->cpu_number);
++			n10_smp_gate(cpu_data_ptr->cpu_number);
+ 		}
+ 	}
+ #endif
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index b96dbd3..9015280 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1420,7 +1420,8 @@ ml_get_cpu_number(uint32_t phys_id)
+ 	 * while the ADT / PSCI reg is the core index (1). Map an MT MPIDR to its Aff1 so secondaries resolve.
+ 	 */
+ 	if (phys_id & (1u << 24)) {
+-		phys_id = (phys_id >> 8) & 0xffu;
++		/* v449: + the MT cluster number (Aff2, 0 on the DSU cores) as the ADT reg's Aff1 */
++		phys_id = ((phys_id >> 8) & 0xffu) | (((phys_id >> 16) & 0xffu) << 8);
+ 	}
+ #endif
+ 	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 74bd742..cb37b98 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -78,6 +78,12 @@
+  * load_context: n10_smp_park runs the GIC CPU interface init, an SGI self-test and a timer PPI test on that core
+  * (N418P), disables its CPU interface and parks in a masked WFI loop (state Z). It never becomes a scheduler
+  * processor, so CPU0 runs as in v416 (CPU0-only scheduling); N418P says whether interrupt delivery to a secondary works.
++ * v449 (0115): all eight cores (MAX_CPUS 8; N10_SMP_START_MASK / N10_SMP_JOIN_MASK), one at a time. At the 0084 park
++ * point every secondary now runs a gate (n10_smp_gate: N449V registers; VBAR as CPU0's; self-SGI visible in ISR_EL1;
++ * SGI 0 and the timer PPI really taken by this core; N449P). Only a core that passes and is still waited for returns
++ * to secondary_cpu_main and joins the scheduler; any other parks (reason l late, g GIC, v VBAR, i ISR, k not taken,
++ * m join mask), GIC CPU interface left on. A core not up after the bound no longer stops the loop. Bookkeeping of the
++ * observation hooks is under n10_book_take; lock-free walks of other threads run only while n10_smp_joined() is 0.
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -90,6 +96,7 @@
+ #include <mach/vm_types.h>
+ #include <machine/machine_routines.h>
+ #include <kern/clock.h>
++#include <kern/cpu_data.h>
+ #include <kern/cpu_number.h>
+ #include <kern/processor.h>
+ #include <kern/sched.h>
+@@ -109,7 +116,14 @@
+ #define N10_SMP_Q_EVERY         40u             /* 250 ms watchdog ticks: N412Q every 10 s */
+ #define N10_SMP_BAD_MAX         16u             /* N412I cap */
+ 
+-enum { N10_SMP_NONE = 0, N10_SMP_PENDING, N10_SMP_FAILED, N10_SMP_UP, N10_SMP_PARKED };    /* v418: PARKED */
++/* v418: PARKED; v449: GATE (in the gate), JOIN (passed, joining), GONE (CPU0 stopped waiting: it must park) */
++enum { N10_SMP_NONE = 0, N10_SMP_PENDING, N10_SMP_FAILED, N10_SMP_UP, N10_SMP_PARKED, N10_SMP_GATE, N10_SMP_JOIN,
++       N10_SMP_GONE };
++#define N10_SMP_START_MASK      0xfeu           /* v449: cores given a CPU_ON (bit = XNU cpu) */
++#define N10_SMP_JOIN_MASK       0xfeu           /* v449: cores that may join after passing the gate */
++#define N10_SMP_TAKE_NS         2000000ull      /* v449: IRQ unmasked per take test */
++#define N10_SMP_IRQ_GAP         4096u           /* v449: gate IRQ stack top below the running frames */
++#define N10_BOOK_TRIES          100000u         /* v449: window-end try-lock bound */
+ 
+ extern void n10_smp_entry(void);                /* osfmk/arm64/start.s */
+ extern int pe_note10_cpu_init(unsigned int cpu);        /* pexpert/arm/pe_note10_irq.c */
+@@ -160,10 +174,108 @@ extern void n10_dss_poke(uint64_t pa, char c);
+ void n10_smp_mark(unsigned int cpu, unsigned int stage, char c);
+ static uint32_t n10_smp_marked_u;
+ static char n10_smp_state(unsigned int cpu);
+-#define N10_SMP_IPI_TRACE       4u              /* v413: N413S / N413T for the first IPIs of each CPU */
++#define N10_SMP_IPI_TRACE       1u              /* v413: N413S / N413T for the first IPIs of each CPU (v449: 1) */
+ extern uint32_t pe_note10_sgi_selftest(unsigned int cpu, uint32_t *iar);
+ void n10_smp_ipi_step(uint32_t iar, uint32_t stage);
+ 
++static uint64_t n10_smp_vbar0, n10_smp_sctlr0; /* v449: CPU0's, before the first CPU_ON */
++static uint32_t n10_book;
++boolean_t n10_book_take(void);
++void n10_book_give(boolean_t intr);
++boolean_t n10_book_try(boolean_t *intr);
++void n10_book_busy(const char *what);
++uint32_t n10_smp_joined(void);
++
++/*
++ * v449 (F52): one lock for the observation tables of the syscall / vfs hooks (they were CPU0-only). A leaf lock taken
++ * with interrupts masked; the window-end readers (CPU0 timer) only try.
++ */
++boolean_t
++n10_book_take(void)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++
++	while (__atomic_exchange_n(&n10_book, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		__asm__ volatile ("yield");
++	}
++	return intr;
++}
++
++void
++n10_book_give(boolean_t intr)
++{
++	__atomic_store_n(&n10_book, 0u, __ATOMIC_RELEASE);
++	(void)ml_set_interrupts_enabled(intr);
++}
++
++boolean_t
++n10_book_try(boolean_t *intr)
++{
++	*intr = ml_set_interrupts_enabled(FALSE);
++	for (uint32_t i = 0; i < N10_BOOK_TRIES; i++) {
++		if (__atomic_exchange_n(&n10_book, 1u, __ATOMIC_ACQUIRE) == 0u) {
++			return TRUE;
++		}
++		__asm__ volatile ("yield");
++	}
++	(void)ml_set_interrupts_enabled(*intr);
++	return FALSE;
++}
++
++void
++n10_book_busy(const char *what)
++{
++	char ub[80];
++	int n = snprintf(ub, sizeof(ub), "N449K busy %s\n", what);
++
++	if (n > 0 && n < (int)sizeof(ub)) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/* v449: secondaries that are, or are about to be, scheduler processors */
++uint32_t
++n10_smp_joined(void)
++{
++	unsigned int boot = (unsigned int)ml_get_boot_cpu_number();
++	uint32_t n = 0;
++
++	for (unsigned int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		uint32_t s = __atomic_load_n(&n10_smp[cpu].state, __ATOMIC_ACQUIRE);
++		n += cpu != boot && (s == N10_SMP_UP || s == N10_SMP_JOIN) ? 1u : 0u;
++	}
++	return n;
++}
++
++/* v449: breadcrumb index of an ADT reg (as start.s n10_smp_entry): 0..5 first cluster, 6, 7 reg 0x100 / 0x101 */
++static uint32_t
++n10_smp_idx(uint32_t phys_id)
++{
++	return (phys_id & 0xff00u) != 0 ? 6u + (phys_id & 0xffu) : (phys_id & 0xffu);
++}
++
++static bool
++n10_smp_cas(unsigned int cpu, uint32_t from, uint32_t to)
++{
++	return __atomic_compare_exchange_n(&n10_smp[cpu].state, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++}
++
++/* v449: wait (<= N10_SMP_UP_MS) until cpu is up, parked or failed; the waited milliseconds */
++static uint32_t
++n10_smp_wait(unsigned int cpu)
++{
++	uint32_t waited = 0;
++
++	for (; waited < N10_SMP_UP_MS; waited++) {
++		uint32_t s = __atomic_load_n(&n10_smp[cpu].state, __ATOMIC_ACQUIRE);
++		if (s == N10_SMP_UP || s == N10_SMP_PARKED || s == N10_SMP_FAILED) {
++			break;
++		}
++		delay(1000);
++	}
++	return waited;
++}
++
+ static uint32_t
+ n10_smp_ms(uint64_t abs)
+ {
+@@ -249,14 +361,16 @@ n10_smp_boot(void)
+ 	ml_set_interrupts_enabled(intr);
+ 	n10_dsslog_trace("N413B cpu=%u signals on flags=0x%x sig=0x%x", boot, (uint32_t)os_atomic_load(&cdp->cpu_flags, relaxed),
+ 	    (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed));
++	__asm__ volatile ("mrs %0, vbar_el1" : "=r" (n10_smp_vbar0));           /* v449 */
++	__asm__ volatile ("mrs %0, sctlr_el1" : "=r" (n10_smp_sctlr0));
+ 	for (unsigned int i = 0; i < ti->num_cpus && i < MAX_CPUS; i++) {
+-		if (i == boot) {
++		if (i == boot || !((N10_SMP_START_MASK >> i) & 1u)) {
+ 			continue;
+ 		}
+ 		/* v415: the core's breadcrumb slot (stages at line offset 19..24), PA visible to it with the MMU off */
+ 		char line[40];
+ 		int n = snprintf(line, sizeof(line), "N347L N415W c=%u s=......\n", i);
+-		uint32_t aff0 = ti->cpus[i].phys_id & 0xffu;
++		uint32_t aff0 = n10_smp_idx(ti->cpus[i].phys_id);             /* v449: slot index, not Aff0 */
+ 		if (n > 0 && n < (int)sizeof(line) && aff0 < 8) {
+ 			uint64_t pa = n10_dss_reserve(line, n);
+ 			n10_smp_slot[aff0] = pa != 0 ? pa + (uint64_t)(n - 7) : 0;
+@@ -267,50 +381,98 @@ n10_smp_boot(void)
+ 			n10_smp_slot2[aff0] = pa != 0 ? pa + (uint64_t)(n - 11) : 0;
+ 		}
+ 		n10_smp_register(&ti->cpus[i]);
+-		uint32_t waited = 0;
+-		while (n10_smp[i].state != N10_SMP_UP && n10_smp[i].state != N10_SMP_PARKED && waited < N10_SMP_UP_MS) {
+-			delay(1000);
+-			waited++;
++		uint32_t waited = n10_smp_wait(i);
++		char st = n10_smp_state(i);
++		/* v449: stop waiting: a core not yet past its gate must park; one already joining gets a second bound */
++		if (!n10_smp_cas(i, N10_SMP_PENDING, N10_SMP_GONE) && !n10_smp_cas(i, N10_SMP_GATE, N10_SMP_GONE) &&
++		    __atomic_load_n(&n10_smp[i].state, __ATOMIC_ACQUIRE) == N10_SMP_JOIN) {
++			waited += n10_smp_wait(i);
+ 		}
+ 		if (n10_smp[i].state == N10_SMP_PARKED) {
+ 			n10_dsslog_trace("N418Z cpu=%u parked after %u ms (not a scheduler processor)", i, waited);
+-			continue;       /* v418: next core */
+-		}
+-		if (n10_smp[i].state != N10_SMP_UP) {
+-			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c: no further secondary", i, waited, n10_smp_state(i));
+-			break;
++		} else if (n10_smp[i].state == N10_SMP_UP) {
++			n10_dsslog_trace("N415U cpu=%u up after %u ms", i, waited);
++		} else {
++			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c", i, waited, st);
+ 		}
+-		n10_dsslog_trace("N415U cpu=%u up after %u ms", i, waited);
+ 	}
+ }
+ 
+ /*
+- * v418: secondary cpu, in arm_init_cpu before load_context, interrupts masked: probe and park (never returns). The
+- * core is not a scheduler processor (no processor_up, no SMR join), so no thread or IPI ever targets it.
++ * v449 (F50): secondary cpu, in arm_init_cpu before load_context, interrupts masked, running on its interrupt stack.
++ * Returns only when this core may join the scheduler (secondary_cpu_main); otherwise it parks and never returns. The
++ * take tests need istackptr below the running frames: the IRQ handler's stack starts there.
+  */
+-extern void pe_note10_park_probe(unsigned int cpu, uint32_t o[5]);
+-void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
+-void
++extern void pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[3]);
++extern void pe_note10_gate_park(unsigned int cpu);
++void n10_smp_gate(unsigned int cpu);
++static void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
++
++static void
+ n10_smp_park(unsigned int cpu)
+ {
+-	uint32_t o[5] = { 0x3fe, 0x3ff, 0x3fe, 0x3ff, 0 };
+-	int gic = pe_note10_cpu_init(cpu);
+-
+-	n10_smp_mark(cpu, 4, gic ? 'I' : 'i');
+-	if (gic) {
+-		pe_note10_park_probe(cpu, o);
+-	}
+-	n10_dsslog_trace("N418P cpu=%u gic=%d mask=0x%x sgi_hppir=0x%x sgi_iar=0x%x tmr_hppir=0x%x tmr_iar=0x%x: parked",
+-	    cpu, gic, o[4], o[0], o[1], o[2], o[3]);
++	pe_note10_gate_park(cpu);
+ 	n10_smp_mark(cpu, 5, 'Z');
+ 	if (cpu < MAX_CPUS) {
+ 		__atomic_store_n(&n10_smp[cpu].state, (uint32_t)N10_SMP_PARKED, __ATOMIC_SEQ_CST);
+ 	}
+ 	for (;;) {
+-		__asm__ volatile ("msr daifset, #0xf\n\tdsb sy\n\twfi" : : : "memory");
++		__asm__ volatile ("msr daifset, #0xf\n\tdsb sy\n\twfe" : : : "memory");
+ 	}
+ }
+ 
++void
++n10_smp_gate(unsigned int cpu)
++{
++	uint32_t o[3] = { 0x3fe, 0, 0 };
++	uint64_t midr, mpidr, vbar, sctlr, tpidr, cntkctl, ticks = 0;
++	bool waited_for = cpu < MAX_CPUS && n10_smp_cas(cpu, N10_SMP_PENDING, N10_SMP_GATE);
++	int gic = pe_note10_cpu_init(cpu);
++	char reason = '-';
++
++	n10_smp_mark(cpu, 4, gic ? 'I' : 'i');
++	__asm__ volatile ("mrs %0, midr_el1" : "=r" (midr));
++	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
++	__asm__ volatile ("mrs %0, vbar_el1" : "=r" (vbar));
++	__asm__ volatile ("mrs %0, sctlr_el1" : "=r" (sctlr));
++	__asm__ volatile ("mrs %0, tpidr_el1" : "=r" (tpidr));
++	__asm__ volatile ("mrs %0, cntkctl_el1" : "=r" (cntkctl));
++	n10_dsslog_trace("N449V cpu=%u midr=%llx mpidr=%llx vbar=%llx vbar0=%llx sctlr=%llx sctlr0=%llx tp=%llx ck=%llx",
++	    cpu, midr, mpidr, vbar, n10_smp_vbar0, sctlr, n10_smp_sctlr0, tpidr, cntkctl);
++	if (!waited_for) {
++		reason = 'l';
++	} else if (!gic) {
++		reason = 'g';
++	} else if (vbar != n10_smp_vbar0) {
++		reason = 'v';
++	} else {
++		cpu_data_t *cdp = getCpuDatap();
++		void *istack = cdp->istackptr;
++		uintptr_t sp;
++
++		nanoseconds_to_absolutetime(N10_SMP_TAKE_NS, &ticks);
++		disable_preemption();
++		__asm__ volatile ("mov %0, sp" : "=r" (sp));
++		cdp->istackptr = (void *)((sp - N10_SMP_IRQ_GAP) & ~(uintptr_t)15);
++		__asm__ volatile ("dsb sy\n\tisb" : : : "memory");
++		pe_note10_gate_probe(cpu, ticks, o);
++		cdp->istackptr = istack;
++		enable_preemption();
++		if (!(o[1] & (1u << 7))) {
++			reason = 'i';
++		} else if (o[2] != 3u) {
++			reason = 'k';
++		} else if (!((N10_SMP_JOIN_MASK >> cpu) & 1u)) {
++			reason = 'm';
++		}
++	}
++	n10_dsslog_trace("N449P cpu=%u gic=%d hppir=0x%x isr=0x%x took=%x reason=%c", cpu, gic, o[0], o[1], o[2], reason);
++	if (reason == '-' && n10_smp_cas(cpu, N10_SMP_GATE, N10_SMP_JOIN)) {
++		return;
++	}
++	n10_smp_park(cpu);
++}
++
+ /* v415: stage byte c at index stage (0..5) of cpu's slot line (MMU on: through the dss Device mapping). */
+ void
+ n10_smp_mark(unsigned int cpu, unsigned int stage, char c)
+@@ -320,7 +482,7 @@ n10_smp_mark(unsigned int cpu, unsigned int stage, char c)
+ 	if (cpu >= MAX_CPUS || cpu >= ti->num_cpus || stage > 15) {
+ 		return;
+ 	}
+-	uint32_t aff0 = ti->cpus[cpu].phys_id & 0xffu;
++	uint32_t aff0 = n10_smp_idx(ti->cpus[cpu].phys_id);
+ 	if (aff0 < 8 && stage <= 5 && n10_smp_slot[aff0] != 0) {
+ 		n10_dss_poke(n10_smp_slot[aff0] + stage, c);
+ 	} else if (aff0 < 8 && stage >= 6 && n10_smp_slot2[aff0] != 0) {
+@@ -487,6 +649,12 @@ n10_smp_state(unsigned int cpu)
+ 		return (cpu_datap((int)cpu)->cpu_signal & SIGPdisabled) ? 'S' : 'U';
+ 	case N10_SMP_PARKED:
+ 		return 'Z';     /* v418 */
++	case N10_SMP_GATE:
++		return 'G';     /* v449 */
++	case N10_SMP_JOIN:
++		return 'J';
++	case N10_SMP_GONE:
++		return 'L';
+ 	default:
+ 		return '-';
+ 	}
+@@ -507,7 +675,8 @@ n10_smp_tick(bool quiet)
+ 		/* v413: N413E once per secondary that reached n10_smp_entry (lines never dirty on CPU0: clean+invalidate reads memory) */
+ 		flush_dcache((vm_offset_t)n10_smp_seen, (unsigned)sizeof(n10_smp_seen), FALSE);
+ 		for (unsigned int cpu = 1; cpu < count && cpu < MAX_CPUS; cpu++) {
+-			uint64_t seen = ((volatile uint64_t *)n10_smp_seen)[cpu];
++			uint32_t at = n10_smp_idx(ml_get_topology_info()->cpus[cpu].phys_id);
++			uint64_t seen = at < 8 ? ((volatile uint64_t *)n10_smp_seen)[at] : 0;
+ 			if (seen != 0 && !(n10_smp_seen_logged & (1u << cpu))) {
+ 				n10_smp_seen_logged |= 1u << cpu;
+ 				n10_dsslog_trace("N413E cpu=%u mpidr=0x%llx state=%c", cpu, (unsigned long long)seen, n10_smp_state(cpu));
+@@ -549,7 +718,7 @@ n10_smp_tick(bool quiet)
+ void
+ n10_smp_final(void)
+ {
+-	char ub[256];
++	char ub[384];                   /* v449: eight cores */
+ 	int n, m;
+ 	unsigned int count = ml_get_topology_info()->num_cpus;
+ 
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index 3ef4737..c4ccc93 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -225,8 +225,10 @@ n10_wdt_pet(uint64_t now)
+ 		return false;
+ 	}
+ 	if (now >= n10_wdt_deadline_abs || !n10_wdt_armed()) {
+-		n10_wdt_stopped = true;         /* one way: nothing re-arms the timer */
+-		n10_wdt_note(now, now >= n10_wdt_deadline_abs ? "deadline" : "arming");
++		/* one way: nothing re-arms the timer; v449: n10_wdt_kick runs on any CPU, one stop line */
++		if (!__atomic_exchange_n(&n10_wdt_stopped, true, __ATOMIC_ACQ_REL)) {
++			n10_wdt_note(now, now >= n10_wdt_deadline_abs ? "deadline" : "arming");
++		}
+ 		return false;
+ 	}
+ 	*(volatile uint32_t *)(n10_wdt_regs + N10_WTCNT) = n10_wdt_reload;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 43a910c..e4d4812 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3060,7 +3060,7 @@ sleh_irq(arm_saved_state_t *state)
+ #if MACH_ASSERT
+ 	int preemption_level = sleh_get_preemption_level();
+ #endif
+-
++	{ extern int pe_note10_probe_irq(void); if (pe_note10_probe_irq()) { return; } }      /* v449 gate */
+ 
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 1ab5656..f10901d 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -332,9 +332,14 @@ LEXT(n10_smp_entry)
+ 	mov		x5, xzr
+ 	mrs		x2, MPIDR_EL1
+ 	and		x3, x2, #0xff
++	ubfx	x7, x2, #8, #8
+ 	tbz		x2, #24, 4f				// v417: MT=1 (DSU A55): core number in Aff1
+-	ubfx	x3, x2, #8, #8
++	mov		x3, x7
++	ubfx	x7, x2, #16, #8			// v449: MT cluster number in Aff2
+ 4:
++	cbz		x7, 5f
++	add		x3, x3, #6				// v449: second cluster (ADT reg 0x100 / 0x101): index 6, 7 (n10_smp_idx)
++5:
+ 	cmp		x3, #8
+ 	b.hs	1f
+ 	adrp	x1, EXT(n10_smp_seen)@page
+diff --git a/pexpert/arm/pe_note10_irq.c b/pexpert/arm/pe_note10_irq.c
+index 430a768..3a67ad2 100644
+--- a/pexpert/arm/pe_note10_irq.c
++++ b/pexpert/arm/pe_note10_irq.c
+@@ -147,38 +147,110 @@ pe_note10_send_ipi(unsigned int cpu)
+ }
+ 
+ /*
+- * v418: on a secondary that will be parked (interrupts masked): o[0] / o[1] = SGI self-test HPPIR / IAR (as
+- * pe_note10_sgi_selftest), o[2] / o[3] = timer PPI: CNTP armed for a short deadline, GICC_HPPIR polled (bounded) for
+- * note10_timer_intid, acknowledged and completed by hand, CNTP disabled; o[4] = this core's GIC target byte. Then the
+- * core's CPU interface is disabled (GICC_CTLR 0) so nothing can wake it.
++ * v449 (F50, replaces v418 pe_note10_park_probe): gate of a secondary core before it joins the scheduler (interrupts
++ * masked, preemption disabled, istackptr moved below the running frames by n10_smp_gate). While note10_probe[cpu] is
++ * set, sleh_irq hands every IRQ of that core to pe_note10_probe_irq and does nothing else: no cpu_signal_handler
++ * (SIGPdisabled must stay set), no rtclock_intr, no scheduler / recount bookkeeping.
+  */
+-void pe_note10_park_probe(unsigned int cpu, uint32_t o[5]);
++#include <kern/cpu_number.h>
++#define N10_GICD_ICENABLER0     0x180u
++#define N10_ISR_I               (1U<<7)
++static uint32_t note10_probe[N10_SMP_MAX], note10_took[N10_SMP_MAX];
++
++int pe_note10_probe_irq(void);
++int
++pe_note10_probe_irq(void)
++{
++    unsigned int cpu=(unsigned int)cpu_number();
++    if (cpu>=N10_SMP_MAX || !__atomic_load_n(&note10_probe[cpu],__ATOMIC_RELAXED)) return 0;
++    struct n10_gic_irq irq;
++    enum n10_gic_result status=n10_gic_take(&note10_io,note10_irq_count,&irq);
++    if (status==N10_GIC_SPECIAL) return 1;
++    if (status==N10_GIC_OK) {
++        if (irq.intid==note10_timer_intid) {
++            __builtin_arm_wsr64("CNTP_CTL_EL0",0);
++            __builtin_arm_isb(15);
++            __atomic_fetch_or(&note10_took[cpu],2U,__ATOMIC_RELEASE);
++        } else if (irq.intid==N10_IPI_SGI) {
++            __atomic_fetch_or(&note10_took[cpu],1U,__ATOMIC_RELEASE);
++        } else if (irq.intid>=16) {
++            (void)n10_gic_set_enabled(&note10_io,note10_irq_count,irq.intid,0);
++        }
++        if (n10_gic_complete(&note10_io,note10_irq_count,&irq)==N10_GIC_OK) return 1;
++    }
++    *note10_gicc(N10_GICC_CTLR)=0;  /* nothing more is signalled to this core: the probe times out and it parks */
++    __builtin_arm_dsb(15);
++    return 1;
++}
++
++/*
++ * o[0] = GICC_HPPIR after a self-SGI, o[1] = ISR_EL1 then, o[2] = taken (bit0 SGI 0, bit1 timer PPI). Each take test
++ * unmasks IRQ for at most `ticks` timebase ticks. CNTP_CTL / CNTP_CVAL are restored; an interrupt not taken is
++ * acknowledged and completed by hand.
++ */
++void pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[3]);
+ void
+-pe_note10_park_probe(unsigned int cpu, uint32_t o[5])
++pe_note10_gate_probe(unsigned int cpu, uint64_t ticks, uint32_t o[3])
+ {
+-    uint32_t hppir=0x3ff, ack=0x3ff;
+-    o[0]=0x3fe; o[1]=0x3ff; o[2]=0x3fe; o[3]=0x3ff; o[4]=0;
++    uint32_t hppir=0x3ff;
++    uint64_t isr=0;
++    o[0]=0x3fe; o[1]=0; o[2]=0;
+     if (!note10_irq_ready || cpu>=N10_SMP_MAX || !note10_gic_mask[cpu]) return;
+-    o[4]=note10_gic_mask[cpu];
+-    o[0]=pe_note10_sgi_selftest(cpu,&o[1]);
+-    __builtin_arm_wsr64("CNTP_TVAL_EL0",240);
+-    __builtin_arm_wsr64("CNTP_CTL_EL0",1);
++    uint64_t ctl=__builtin_arm_rsr64("CNTP_CTL_EL0"), cval=__builtin_arm_rsr64("CNTP_CVAL_EL0");
++    __builtin_arm_wsr64("CNTP_CTL_EL0",0);
+     __builtin_arm_isb(15);
+-    for (uint32_t i=0;i<200000 && (hppir&0x3ff)!=note10_timer_intid;++i) hppir=*note10_gicc(N10_GICC_HPPIR);
+-    if ((hppir&0x3ff)==note10_timer_intid) {
+-        ack=*note10_gicc(N10_GICC_IAR);
+-        __builtin_arm_wsr64("CNTP_CTL_EL0",3);
++    __builtin_arm_dsb(14);
++    *note10_gicd(N10_GICD_SGIR)=((uint32_t)note10_gic_mask[cpu]<<16)|N10_IPI_SGI;
++    __builtin_arm_dsb(15);
++    for (uint32_t i=0;i<100000 && (hppir&0x3ff)!=N10_IPI_SGI;++i) hppir=*note10_gicc(N10_GICC_HPPIR);
++    __asm__ volatile ("isb\n\tmrs %0, isr_el1" : "=r" (isr));
++    o[0]=hppir; o[1]=(uint32_t)isr;
++    if ((hppir&0x3ff)==N10_IPI_SGI && (isr&N10_ISR_I)) {
++        __atomic_store_n(&note10_probe[cpu],1U,__ATOMIC_SEQ_CST);
++        for (uint32_t bit=1;bit<=2;bit<<=1) {
++            if (bit==2) {
++                __builtin_arm_wsr64("CNTP_TVAL_EL0",240);
++                __builtin_arm_wsr64("CNTP_CTL_EL0",1);
++                __builtin_arm_isb(15);
++            }
++            uint64_t end=ml_get_timebase()+ticks;
++            __asm__ volatile ("msr daifclr, #2\n\tisb" : : : "memory");
++            while (!(__atomic_load_n(&note10_took[cpu],__ATOMIC_ACQUIRE)&bit) && ml_get_timebase()<end) {
++            }
++            __asm__ volatile ("msr daifset, #2\n\tisb" : : : "memory");
++        }
++        __builtin_arm_wsr64("CNTP_CTL_EL0",0);
+         __builtin_arm_isb(15);
++        __atomic_store_n(&note10_probe[cpu],0U,__ATOMIC_SEQ_CST);
++    }
++    for (uint32_t i=0;i<2;++i) {
++        uint32_t id=*note10_gicc(N10_GICC_HPPIR)&0x3ff;
++        if (id!=N10_IPI_SGI && id!=note10_timer_intid) break;
++        uint32_t ack=*note10_gicc(N10_GICC_IAR);
+         if ((ack&0x3ff)<1020) {
+             __builtin_arm_dsb(15);
+             *note10_gicc(N10_GICC_EOIR)=ack;
++            __builtin_arm_dsb(15);
+         }
+     }
++    __builtin_arm_wsr64("CNTP_CVAL_EL0",cval);
++    __builtin_arm_wsr64("CNTP_CTL_EL0",ctl&3);
++    __builtin_arm_isb(15);
++    o[2]=__atomic_load_n(&note10_took[cpu],__ATOMIC_ACQUIRE);
++}
++
++/*
++ * v449: a core that parks keeps its GIC CPU interface enabled (a later CPU_ON may need it) and disables only its own
++ * banked SGI 0 and timer PPI, so nothing stays pending for it.
++ */
++void pe_note10_gate_park(unsigned int cpu);
++void
++pe_note10_gate_park(unsigned int cpu)
++{
+     __builtin_arm_wsr64("CNTP_CTL_EL0",0);
+     __builtin_arm_isb(15);
+-    o[2]=hppir; o[3]=ack;
+-    __builtin_arm_dsb(15);
+-    *note10_gicc(N10_GICC_CTLR)=0;
++    if (!note10_irq_ready || cpu==0 || cpu>=N10_SMP_MAX) return;
++    *note10_gicd(N10_GICD_ICENABLER0)=(1U<<N10_IPI_SGI)|(1U<<note10_timer_intid);
+     __builtin_arm_dsb(15);
+ }
+ 
+diff --git a/pexpert/pexpert/arm64/EXYNOS9825.h b/pexpert/pexpert/arm64/EXYNOS9825.h
+index fbd5112..1beed2c 100644
+--- a/pexpert/pexpert/arm64/EXYNOS9825.h
++++ b/pexpert/pexpert/arm64/EXYNOS9825.h
+@@ -31,9 +31,9 @@
+ #endif
+ 
+ /* Software bring-up restriction; not the physical topology of SM-N976N (8 cores).
+- * v412: 4 = ADT cpu0..cpu3 = the cluster0 Cortex-A55 cores (Linux DT reg 0..3, enable-method psci), the boot
+- * CPU's own core type; the A75 / M4 cores stay off (osfmk/arm64/note10/n10_smp.c). */
+-#define MAX_CPUS 4
++ * v449: 8 = ADT cpu0..cpu7 (Linux DT reg 0..3 Cortex-A55, 4, 5 Cortex-A75, 0x100, 0x101 Exynos M4; psci), all in
++ * one scheduler cluster; a core that fails its gate stays parked (osfmk/arm64/note10/n10_smp.c). */
++#define MAX_CPUS 8
+ #define MAX_CPU_CLUSTERS 1
+ #define MAX_L2_CLINE N10_MAX_CACHE_LINE_LOG2
+ #define __ARM_ARCH__ 8
