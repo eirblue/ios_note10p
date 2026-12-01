@@ -1,0 +1,218 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 09156b2..ca7b154 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -1104,6 +1104,39 @@ n10_ipc_note(int kind, uint32_t id, uint32_t size, uint32_t kr, int kq)
+ 	enable_preemption();
+ }
+ 
++/* v447 F48: Setup's task holds / releases (osfmk/kern/task.c), N447. */
++#define N10_447_E               16u
++static struct {
++	uint32_t t, usc, kr;
++	int pid;
++	char k;
++	uint8_t m, skip;
++	char comm[17];
++} n10_447_e[N10_447_E];
++static uint32_t n10_447_n;
++
++void n10_447_note(int kind, int mode, uint32_t usc, int skip, kern_return_t kr);
++
++/* Thread context, the target task locked; the caller's name is taken here (it may be gone at the window end). */
++void
++n10_447_note(int kind, int mode, uint32_t usc, int skip, kern_return_t kr)
++{
++	proc_t p = current_proc();
++	uint32_t k, now = n10_sb_now_ms();
++
++	disable_preemption();
++	k = n10_447_n++ % N10_447_E;
++	n10_447_e[k].k = (char)kind;
++	n10_447_e[k].t = now;
++	n10_447_e[k].m = (uint8_t)mode;
++	n10_447_e[k].pid = p != PROC_NULL ? proc_getpid(p) : -1;
++	n10_447_e[k].usc = usc;
++	n10_447_e[k].skip = skip != 0;
++	n10_447_e[k].kr = (uint32_t)kr;
++	strlcpy(n10_447_e[k].comm, p != PROC_NULL ? p->p_comm : "-", sizeof(n10_447_e[k].comm));
++	enable_preemption();
++}
++
+ /* A tracked call ended (end 'r' return, 'c' next call after a continuation return): long-wait and reply lines. */
+ static void
+ n10_sb_end(int i, uint32_t dur, int ret, char end)
+@@ -2550,6 +2583,43 @@ n10_446_final(void)
+ 	}
+ }
+ 
++/* v447: window end (timer interrupt, plain loads): N447H, N447E, N447S. */
++extern int n10_447_task_read(thread_t th, uint32_t *usc, int *sc, uint32_t *pids, uint32_t *leg, uint32_t *nohold);
++
++static void
++n10_447_final(void)
++{
++	char ub[160];
++	uint32_t seen = n10_447_n, first = seen > N10_447_E ? seen - N10_447_E : 0u;
++	int n;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N447H n=%u drop=%u\n", seen, first);
++	n10_sbf_line(ub, n, (int)sizeof(ub));
++	for (uint32_t j = first; j < seen; j++) {       /* oldest first */
++		uint32_t k = j % N10_447_E;
++		n = snprintf(ub, sizeof(ub) - 2, "N447E k=%c t=%u m=%d pid=%d usc=%u skip=%u kr=%x %.16s\n",
++		    n10_447_e[k].k, n10_447_e[k].t, (int)n10_447_e[k].m, n10_447_e[k].pid, n10_447_e[k].usc,
++		    (uint32_t)n10_447_e[k].skip, n10_447_e[k].kr, n10_447_e[k].comm);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++	}
++	for (int i = 0; i < N10_SB_SLOTS; i++) {        /* the first live thread of Setup names its task */
++		uint32_t usc, pids, leg, nohold;
++		thread_t th;
++		proc_t p;
++		int sc;
++
++		if (n10_sb[i].who != 7 || n10_sb[i].pid != n10_446_pid[1] || (th = n10_ow_slot(i)) == THREAD_NULL ||
++		    (p = (proc_t)get_bsdthreadtask_info(th)) == PROC_NULL || proc_getpid(p) != n10_446_pid[1] ||
++		    !n10_447_task_read(th, &usc, &sc, &pids, &leg, &nohold)) {
++			continue;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N447S pid=%d usc=%u sc=%d pids=%u leg=%u nohold=%u\n", n10_446_pid[1],
++		    usc, sc, pids, leg, nohold);
++		n10_sbf_line(ub, n, (int)sizeof(ub));
++		break;
++	}
++}
++
+ static void
+ n10_ow_final(uint64_t sbmain)
+ {
+@@ -2706,6 +2776,7 @@ n10_sb_final(void)
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_swc_final();                                /* v430 N430W */
+ 	n10_446_final();                                /* v446 N446N / N446E / N446Q / N446T */
++	n10_447_final();                                /* v447 N447H / N447E / N447S */
+ 	n10_445_final();                                /* v445 N445V / N445C / N445P / N445M */
+ 	n10_sbf_final();                                /* v444 N444B / N444S / N444Q */
+ 	n10_ss_final();                                 /* v431 N431S */
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index bac41b9..215808b 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -3986,6 +3986,42 @@ task_threads_from_user(
+ #define TASK_HOLD_LEGACY        2
+ #define TASK_HOLD_LEGACY_ALL    3
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/* Note10 (v447, F47 / F48): bsd/dev/arm/systemcalls.c (role 2 = Setup; N447 ring). */
++extern int n10_ipc_role(int pid);
++extern void n10_447_note(int kind, int mode, uint32_t usc, int skip, kern_return_t kr);
++int n10_447_task_read(thread_t th, uint32_t *usc, int *sc, uint32_t *pids, uint32_t *leg, uint32_t *nohold);
++
++/* task_uniqueid whose user-level stop count has no kernel hold behind it (written with that task locked) */
++static uint64_t n10_447_nohold_uid;
++
++/* Task locked. */
++static void
++n10_447_event(task_t task, int kind, int mode, int skip, kern_return_t kr)
++{
++	if (n10_ipc_role(task_pid(task)) == 2) {
++		n10_447_note(kind, mode, (uint32_t)task->user_stop_count, skip, kr);
++	}
++}
++
++/* Window end (timer interrupt, plain loads): th's task. */
++int
++n10_447_task_read(thread_t th, uint32_t *usc, int *sc, uint32_t *pids, uint32_t *leg, uint32_t *nohold)
++{
++	task_t task = get_threadtask(th);
++
++	if (task == TASK_NULL) {
++		return 0;
++	}
++	*usc = (uint32_t)task->user_stop_count;
++	*sc = (int)task->suspend_count;
++	*pids = task->pidsuspended ? 1u : 0u;
++	*leg = (uint32_t)task->legacy_stop_count;
++	*nohold = task->task_uniqueid == n10_447_nohold_uid ? 1u : 0u;
++	return 1;
++}
++#endif
++
+ static kern_return_t
+ place_task_hold(
+ 	task_t task,
+@@ -4017,8 +4053,29 @@ place_task_hold(
+ 		 *	If the stop count was positive, the task is
+ 		 *	already stopped and we can exit.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++		/* v447 F47: a self or kernel suspend on top of a skipped one places the hold now, as before */
++		if (task->task_uniqueid == n10_447_nohold_uid &&
++		    (current_task() == task || current_task() == kernel_task)) {
++			n10_447_nohold_uid = 0;
++			(void)task_hold_locked(task);
++			n10_447_event(task, 'H', mode, 0, KERN_SUCCESS);
++			task_wait_locked(task, FALSE);
++			return KERN_SUCCESS;
++		}
++		n10_447_event(task, 'H', mode, 0, KERN_SUCCESS);
++#endif
++		return KERN_SUCCESS;
++	}
++
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/* v447 F47: another process's suspend of Setup keeps its bookkeeping but holds no thread */
++	if (n10_ipc_role(task_pid(task)) == 2 && current_task() != task && current_task() != kernel_task) {
++		n10_447_nohold_uid = task->task_uniqueid;
++		n10_447_event(task, 'H', mode, 1, KERN_SUCCESS);
+ 		return KERN_SUCCESS;
+ 	}
++#endif
+ 
+ 	/*
+ 	 * Put a kernel-level hold on the threads in the task (all
+@@ -4027,6 +4084,9 @@ place_task_hold(
+ 	 * to stop executing user code.
+ 	 */
+ 	bool first_suspension __unused = task_hold_locked(task);
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n10_447_event(task, 'H', mode, 0, KERN_SUCCESS);        /* v447 F48 */
++#endif
+ 
+ //rdar://139307390, do not suspend conclave on task suspend.
+ #if 0
+@@ -4071,6 +4131,9 @@ release_task_hold(
+ 
+ 	if (mode == TASK_HOLD_PIDSUSPEND) {
+ 		if (task->pidsuspended == FALSE) {
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++			n10_447_event(task, 'U', mode, 0, KERN_FAILURE);
++#endif
+ 			return KERN_FAILURE;
+ 		}
+ 		task->pidsuspended = FALSE;
+@@ -4103,12 +4166,24 @@ release_task_hold(
+ 			}
+ 		}
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++		n10_447_event(task, 'U', mode, 0, KERN_FAILURE);
++#endif
+ 		return KERN_FAILURE;
+ 	}
+ 
+ 	/*
+ 	 *	Release the task if necessary.
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/* v447 F47: no hold was placed for this stop count, so none is released */
++	if (release && task->task_uniqueid == n10_447_nohold_uid) {
++		n10_447_nohold_uid = 0;
++		n10_447_event(task, 'U', mode, 1, KERN_SUCCESS);
++		return KERN_SUCCESS;
++	}
++	n10_447_event(task, 'U', mode, 0, KERN_SUCCESS);
++#endif
+ 	if (release) {
+ 		task_release_locked(task);
+ 	}
