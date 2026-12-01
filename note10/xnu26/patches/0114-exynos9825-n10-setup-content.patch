@@ -1,0 +1,257 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index ca7b154..92f1e12 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -461,6 +461,7 @@ extern uint32_t n10_prio_floor_hits;
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
+ extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
++extern void n10_disp_contrast_final(void);      /* v448: iokit/Kernel/NoteFramebuffer.cpp N448C */
+ extern void n10_setup_final(void);              /* v433: bsd/vfs/vfs_lookup.c N433H */
+ extern void n10_ufs_final(void);                /* v434: bsd/dev/n10_ufs.c N434U */
+ extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c N435B */
+@@ -2861,6 +2862,7 @@ n10_sb_final(void)
+ 	}
+ 	n10_ow_final(mt[1]);                            /* v441 N441T / N441S / N441O / N441X */
+ 	n10_sbf_final_names();                          /* v444 N444L / N444R */
++	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
+ }
+ 
+ void
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 8980b4a..95647bd 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -357,6 +357,7 @@ extern "C" int darkboot;                        /* v438 F27: bsd/kern/bsd_init.c
+ extern "C" uint32_t n10_ui_floor_hits;          /* osfmk/kern/thread_policy.c (v432 F8) */
+ extern "C" void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
+ extern "C" void n10_disp_final(void);
++extern "C" void n10_disp_contrast_final(void);   /* v448 */
+ 
+ #define N10_FB_WIDTH            1440u
+ #define N10_FB_HEIGHT           3040u
+@@ -3388,69 +3389,95 @@ static uint32_t n10_disp_blines, n10_disp_bhash;
+ static uint32_t n10_disp_bb[5];                 /* v432: last scan: cnt, x0, x1, y0, y1 */
+ static uint64_t n10_disp_bb_at;
+ /*
+- * v433 (F11): luma thumbnail of the scanned iOS frame, from the same samples as the bounding box: the maximum of
+- * (r + 2 g + b) / 4 per 40x40-pixel block (36 x 76), one character per block (' ' < 16, '.' < 64, '+' < 160, else '#').
+- * [1] = the last scan; [0] = (v434 F14) a copy of the scan with the most non-blank cells (ties keep the earlier one).
+- * Printed by n10_disp_final as N433T lines, non-blank rows only. Single in-flight writer (n10_disp_busy).
++ * v448 (F49, replaces the v433 max-luma N433T thumbnails): contrast thumbnails of the scanned iOS frame, from the same
++ * samples as the bounding box: the minimum and maximum of (r + 2 g + b) / 4 per 20x20-pixel block (72 x 152). Slot k
++ * holds the last scan at or before n10_c_until[k] N421H-clock seconds (A 341, B 450, C the window end). A block is
++ * printed as max - min: ' ' < 16, '.' < 64, '+' < 160, else '#', so text of either polarity shows. Printed at the very
++ * end of n10_sb_final (N448C), trailing blanks cut and blank rows implied; a grid over N10_C_CAP area bytes is printed
++ * with 40x40 blocks (px=40, 36 x 76). Single in-flight writer (n10_disp_busy).
+  */
+-#define N10_THUMB_PX            40u
+-#define N10_THUMB_COLS          (N10_FB_WIDTH / N10_THUMB_PX)           /* 36 */
+-#define N10_THUMB_ROWS          (N10_FB_HEIGHT / N10_THUMB_PX)          /* 76 */
+-static_assert(N10_THUMB_COLS == 36u && N10_THUMB_ROWS == 76u && N10_FB_WIDTH % N10_THUMB_PX == 0 &&
+-    N10_FB_HEIGHT % N10_THUMB_PX == 0, "n10 thumbnail blocks");
+-static uint8_t n10_thumb_max[N10_THUMB_ROWS][N10_THUMB_COLS];
+-static char n10_thumb[2][N10_THUMB_ROWS][N10_THUMB_COLS + 1u];          /* the NUL column is never written */
+-static uint32_t n10_thumb_h[2], n10_thumb_t[2], n10_thumb_c[2];        /* v434: c = non-blank cells */
++#define N10_C_PX                20u
++#define N10_C_COLS              (N10_FB_WIDTH / N10_C_PX)               /* 72 */
++#define N10_C_ROWS              (N10_FB_HEIGHT / N10_C_PX)              /* 152 */
++#define N10_C_N                 3u
++#define N10_C_CAP               5120u           /* per grid, rows incl. the "N347L " prefix; 40 px always fits */
++#define N10_HCHG_FROM_S         300u            /* N448G: frame-hash changes from this second on */
++static_assert(N10_C_COLS == 72u && N10_C_ROWS == 152u && N10_FB_WIDTH % N10_C_PX == 0 &&
++    N10_FB_HEIGHT % N10_C_PX == 0, "n10 contrast blocks");
++static const uint32_t n10_c_until[N10_C_N] = { 341u, 450u, 0xffffffffu };
++static struct n10_cgrid {
++	uint8_t lo[N10_C_ROWS][N10_C_COLS], hi[N10_C_ROWS][N10_C_COLS];
++} n10_c_scan, n10_c_slot[N10_C_N];
++static uint32_t n10_c_h[N10_C_N], n10_c_t[N10_C_N], n10_c_have[N10_C_N];
+ 
+ static void
+-n10_thumb_store(uint32_t hash, uint64_t now)
++n10_c_store(uint32_t hash, uint64_t now)
+ {
+ 	uint64_t ns = 0;
+-	uint32_t cells = 0;
+ 
+ 	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
+-	for (uint32_t r = 0; r < N10_THUMB_ROWS; r++) {
+-		for (uint32_t c = 0; c < N10_THUMB_COLS; c++) {
+-			uint32_t m = n10_thumb_max[r][c];
+-			n10_thumb[1][r][c] = m < 16u ? ' ' : m < 64u ? '.' : m < 160u ? '+' : '#';
+-			cells += m >= 16u ? 1u : 0u;
++	uint32_t t = (uint32_t)(ns / NSEC_PER_SEC);
++	for (uint32_t k = 0; k < N10_C_N; k++) {
++		if (t <= n10_c_until[k]) {
++			memcpy(&n10_c_slot[k], &n10_c_scan, sizeof(n10_c_scan));
++			n10_c_h[k] = hash;
++			n10_c_t[k] = t;
++			n10_c_have[k] = 1;
+ 		}
+ 	}
+-	n10_thumb_h[1] = hash;
+-	n10_thumb_t[1] = (uint32_t)(ns / NSEC_PER_SEC);
+-	n10_thumb_c[1] = cells;
+-	if (cells > n10_thumb_c[0]) {                  /* v434 F14: the fullest scan */
+-		memcpy(n10_thumb[0], n10_thumb[1], sizeof(n10_thumb[0]));
+-		n10_thumb_h[0] = hash;
+-		n10_thumb_t[0] = n10_thumb_t[1];
+-		n10_thumb_c[0] = cells;
++}
++
++/* Row r of slot k at f x f blocks per character into out; returns the length without trailing blanks. */
++static uint32_t
++n10_c_row(uint32_t k, uint32_t r, uint32_t f, char *out)
++{
++	uint32_t len = 0;
++
++	for (uint32_t c = 0; c < N10_C_COLS / f; c++) {
++		uint32_t lo = 255u, hi = 0;
++		for (uint32_t y = r * f; y < r * f + f; y++) {
++			for (uint32_t x = c * f; x < c * f + f; x++) {
++				lo = n10_c_slot[k].lo[y][x] < lo ? n10_c_slot[k].lo[y][x] : lo;
++				hi = n10_c_slot[k].hi[y][x] > hi ? n10_c_slot[k].hi[y][x] : hi;
++			}
++		}
++		uint32_t d = hi > lo ? hi - lo : 0u;
++		out[c] = d < 16u ? ' ' : d < 64u ? '.' : d < 160u ? '+' : '#';
++		len = d >= 16u ? c + 1u : len;
+ 	}
++	return len;
+ }
+ 
+-/* v433/v434: one "N433T k=" header and the non-blank row lines of that thumbnail (window end, timer interrupt). */
+-static void
+-n10_thumb_print(uint32_t k)
++/* v448: one "N448C k=" header and the non-blank rows per captured grid (window end, timer interrupt, last lines). */
++extern "C" void
++n10_disp_contrast_final(void)
+ {
+-	char ub[64];
+-	char tag = k == 0 ? 'M' : 'L';
+-	int n = snprintf(ub, sizeof(ub) - 2, "N433T k=%c h=%08x t=%u c=%u\n", tag, n10_thumb_h[k], n10_thumb_t[k],
+-	    n10_thumb_c[k]);
++	char ub[96], row[N10_C_COLS];
+ 
+-	if (n > 0 && n < (int)sizeof(ub) - 2) {
+-		n10_dsslog_final(ub, n);
+-	}
+-	for (uint32_t r = 0; n10_thumb_c[k] != 0 && r < N10_THUMB_ROWS; r++) {
+-		uint32_t c = 0;
+-		while (c < N10_THUMB_COLS && n10_thumb[k][r][c] == ' ') {
+-			c++;
++	for (uint32_t k = 0; k < N10_C_N; k++) {
++		uint32_t f = 1, bytes = 0;
++		for (uint32_t r = 0; n10_c_have[k] != 0 && r < N10_C_ROWS; r++) {
++			uint32_t len = n10_c_row(k, r, 1u, row);
++			bytes += len != 0 ? len + 18u : 0u;     /* "N347L " + "N448C A000 " + '\n' */
+ 		}
+-		if (c == N10_THUMB_COLS) {              /* v434 F14: blank rows are implied */
+-			continue;
++		if (bytes > N10_C_CAP) {
++			f = 2;
+ 		}
+-		n = snprintf(ub, sizeof(ub) - 2, "N433T %c%02u %.36s\n", tag, r, n10_thumb[k][r]);
++		int n = snprintf(ub, sizeof(ub) - 2, "N448C k=%c h=%08x t=%u px=%u have=%u\n", 'A' + (int)k, n10_c_h[k],
++		    n10_c_t[k], N10_C_PX * f, n10_c_have[k]);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
++		for (uint32_t r = 0; n10_c_have[k] != 0 && r < N10_C_ROWS / f; r++) {
++			uint32_t len = n10_c_row(k, r, f, row);
++			if (len == 0) {
++				continue;
++			}
++			n = snprintf(ub, sizeof(ub) - 2, "N448C %c%03u %.*s\n", 'A' + (int)k, r, (int)len, row);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
+ 	}
+ }
+ 
+@@ -3466,15 +3493,20 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 		return;
+ 	}
+ 	n10_disp_bb_at = now;
+-	bzero(n10_thumb_max, sizeof(n10_thumb_max));                  /* v433 F11 */
++	memset(n10_c_scan.lo, 0xff, sizeof(n10_c_scan.lo));           /* v448 F49 */
++	bzero(n10_c_scan.hi, sizeof(n10_c_scan.hi));
+ 	for (uint32_t y = 0; y < N10_FB_HEIGHT; y += 4u) {
+ 		const uint32_t *row = src + (uint64_t)y * (bpr / 4u);
+ 		for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
+ 			uint32_t v = row[x];
+ 			uint32_t luma = (((v >> 16) & 0xffu) + 2u * ((v >> 8) & 0xffu) + (v & 0xffu)) / 4u;
+-			uint8_t *m = &n10_thumb_max[y / N10_THUMB_PX][x / N10_THUMB_PX];
+-			if (luma > *m) {
+-				*m = (uint8_t)luma;
++			uint8_t *lo = &n10_c_scan.lo[y / N10_C_PX][x / N10_C_PX];
++			uint8_t *hi = &n10_c_scan.hi[y / N10_C_PX][x / N10_C_PX];
++			if (luma < *lo) {
++				*lo = (uint8_t)luma;
++			}
++			if (luma > *hi) {
++				*hi = (uint8_t)luma;
+ 			}
+ 			if ((v & 0x00ffffffu) != 0) {
+ 				cnt++;
+@@ -3490,7 +3522,7 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 	n10_disp_bb[2] = x1;
+ 	n10_disp_bb[3] = y0;
+ 	n10_disp_bb[4] = y1;
+-	n10_thumb_store(hash, now);                                    /* v433 F11 */
++	n10_c_store(hash, now);                                        /* v448 F49 */
+ 	if (!line) {
+ 		return;
+ 	}
+@@ -3504,6 +3536,7 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ static uint32_t n10_disp_wlines, n10_disp_swaps;       /* v432: + swaps */
+ static uint32_t n10_disp_hlast, n10_disp_hchg;          /* v432: last copied frame hash, changes */
+ static uint64_t n10_disp_hchg_abs;
++static uint32_t n10_disp_hchg300;                       /* v448: changes from N10_HCHG_FROM_S on */
+ 
+ static void
+ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
+@@ -3725,6 +3758,9 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 			n10_disp_hlast = hash;
+ 			n10_disp_hchg++;
+ 			n10_disp_hchg_abs = mach_absolute_time();
++			uint64_t cns = 0;                       /* v448 F49 N448G */
++			absolutetime_to_nanoseconds(n10_disp_hchg_abs - n10_wdt_start_abs, &cns);
++			n10_disp_hchg300 += cns >= N10_HCHG_FROM_S * (uint64_t)NSEC_PER_SEC ? 1u : 0u;
+ 		}
+ 		if (how == 1u || how == 2u) {
+ 			n10_disp_dump(src, bpr, how);           /* v404 N404D content proof */
+@@ -3806,6 +3842,10 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N448G hchg300=%u from=%u\n", n10_disp_hchg300, N10_HCHG_FROM_S);  /* v448 */
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	for (uint32_t k = 0; k < n10_fb_sel_used && k < N10_FB_SEL; k++) {     /* v434 F13 N434F */
+ 		n = snprintf(ub, sizeof(ub) - 2, "N434F s=%u n=%u t=%u..%u in=%u v=%llx\n", n10_fb_sel[k].sel,
+ 		    n10_fb_sel[k].n, n10_fb_sel[k].t0, n10_fb_sel[k].t1, n10_fb_sel[k].nin,
+@@ -3887,8 +3927,6 @@ n10_disp_final(void)
+ 			n10_dsslog_final(ub, n);
+ 		}
+ 	}
+-	n10_thumb_print(0);                             /* v433 F11 N433T */
+-	n10_thumb_print(1);
+ }
+ 
+ /*
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index 7f70feb..11e9b43 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -98,7 +98,7 @@ static uint32_t n10_dss_dropped;
+  * N10_DSS_RESERVE; only n10_dsslog_final (N407G, N407W window-end lines, N376W) may use it. Panic notes
+  * (n10_dsslog_putc) and the N347X/N347R capture are unchanged.
+  */
+-#define N10_DSS_LATE_RESERVE    57344u          /* v408: 6144 -> 28672 (N407W + N408W + N408U window-end lines); v409: 45056 (+ N409W / N409L / N409U); v420: 57344 (+ N420L launchd lines) */
++#define N10_DSS_LATE_RESERVE    65536u          /* v408: 6144 -> 28672 (N407W + N408W + N408U window-end lines); v409: 45056 (+ N409W / N409L / N409U); v420: 57344 (+ N420L launchd lines); v448: 65536 (+ N448C grids; v447 r1 left < 1 KiB) */
+ uint32_t n10_dss_quiet;
+ static uint32_t n10_dss_final;
+ /*

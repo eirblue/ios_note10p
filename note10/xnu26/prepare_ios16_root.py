@@ -299,6 +299,9 @@ OVERLAY = (
     ('0113-exynos9825-n10-setup-nosuspend.patch',
      'ffebe15e47b5424624d8ae0a5f7d919030b40d7ca9948e2adc65ab4adfce3054',
      ('bsd/dev/arm/systemcalls.c', 'osfmk/kern/task.c')),
+    ('0114-exynos9825-n10-setup-content.patch',
+     'e86ece45ab9173e4c0916c6451b43264bcbbd9471c309be48f8ad3c9b6a98c31',
+     ('bsd/dev/arm/systemcalls.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dsslog.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
