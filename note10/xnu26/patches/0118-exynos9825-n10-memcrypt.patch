@@ -1,0 +1,853 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 5694912..a57f13e 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -199,12 +199,16 @@ n10_xpc_slot(int alloc)
+ 			return i;
+ 		}
+ 		if (n10_xq[i].tid == 0) {
++			uint64_t z = 0;
++
+ 			if (!alloc) {
+ 				return -1;
+ 			}
++			if (!__atomic_compare_exchange_n(&n10_xq[i].tid, &z, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++				continue;                       /* v453 F63: claimed by another core */
++			}
+ 			n10_xq[i].pid = pid;
+ 			n10_xq[i].th = th;
+-			n10_xq[i].tid = tid;
+ 			return i;
+ 		}
+ 	}
+@@ -477,6 +481,8 @@ extern uint32_t n10_smp_joined(void);           /* v449: lock-free walks of othe
+ } while (0)
+ extern void n10_disp_final(void);               /* v432: iokit/Kernel/NoteFramebuffer.cpp N432D */
+ extern void n10_disp_contrast_final(void);      /* v448: iokit/Kernel/NoteFramebuffer.cpp N448C */
++extern void n10_jetsam_final(void);             /* v453: bsd/kern/kern_memorystatus.c N453T / N453J */
++extern void n10_mem_final(void);                /* v453: osfmk/arm64/note10/n10_wdt.c N453M */
+ extern void n10_setup_final(void);              /* v433: bsd/vfs/vfs_lookup.c N433H */
+ extern void n10_ufs_final(void);                /* v434: bsd/dev/n10_ufs.c N434U */
+ extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c N435B */
+@@ -733,6 +739,11 @@ n10_sb_slot(uint64_t tid, const void *th, int pid, int alloc)
+ 		}
+ 	}
+ 	if (fr >= 0) {
++		uint64_t z = 0;
++
++		if (!__atomic_compare_exchange_n(&n10_sb[fr].tid, &z, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			return -1;                              /* v453 F63: untracked this call, the next one retries */
++		}
+ 		n10_sb[fr].pid = pid;
+ 		n10_sb[fr].th = th;
+ 		n10_sb[fr].in = 0;
+@@ -751,7 +762,6 @@ n10_sb_slot(uint64_t tid, const void *th, int pid, int alloc)
+ 		if (n10_sb[fr].kqp != NULL) {
+ 			n10_kq_set(fr, NULL, NULL, NULL, 0);        /* v422: drop the previous thread's pin */
+ 		}
+-		n10_sb[fr].tid = tid;
+ 	}
+ 	return fr;
+ }
+@@ -1254,7 +1264,7 @@ n10_sb_end(int i, uint32_t dur, int ret, char end)
+  *          second of first sight; com.apple.springboard.finishedstartup takes the last entry when the table is full
+  *   N444Q  up to 16 of SpringBoard's send rights to launchd-held ports with queued messages
+  *   N444L  first 96 distinct names SpringBoard looked up (pipe routines), N444R the last 8 with the cut flag
+- *          (both written last, after N441)
++ *          (v453 F66: collected, no longer printed)
+  * v445 (F42): v444 r1, the F40 rewrite made BT clients retry at once (386433 rewrites, boot ~210 s later). The 12
+  * bluetoothd names are now count-only (N444B = matches): no byte is rewritten, no N430W entry, launchd holds them.
+  * v445 (F43), SpringBoard's UIKitServices vend gate (Setup's initialization request stays unanswered):
+@@ -1768,7 +1778,7 @@ static uint32_t n10_va_hits;
+  *   N424V  mediaserverd VirtualAudio plugin denials (0089) and the last denied pid
+  */
+ #define N10_CHURN_SLOTS         256
+-#define N10_CHURN_LINES         48
++#define N10_CHURN_LINES         96     /* v453: was 48 */
+ static struct {
+ 	char comm[17];
+ 	uint32_t execs, exits;
+@@ -1972,129 +1982,6 @@ n10_sb_dump(void)
+ 	}
+ }
+ 
+-/* v407: window-end SpringBoard thread lines (N407W), once, from the n10_wdt timer (CPU0) before the deadline. */
+-/* v408: window-end user frames of slot i (N408U); 0 when its current call captured none. */
+-static int
+-n10_sb_btline(int i, char *buf, int len)
+-{
+-	const uint64_t *f = n10_sb[i].bt;
+-	int n;
+-
+-	if (n10_sb[i].nbt == 0) {
+-		return 0;
+-	}
+-	n = snprintf(buf, (size_t)len - 1, "N408U t=%llx w=%d c=%d nb=%u op=0x%x ua=0x%llx uv=0x%llx ot=%llx "
+-	    "f=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx", n10_sb[i].tid, n10_sb[i].who, n10_sb[i].num, n10_sb[i].nbt,
+-	    n10_sb[i].uop, n10_sb[i].ua, n10_sb[i].uv, n10_sb[i].otid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+-	if (n <= 0) {
+-		return 0;
+-	}
+-	if (n > len - 2) {
+-		n = len - 2;
+-	}
+-	buf[n++] = '\n';
+-	return n;
+-}
+-
+-/* v409: window-end user frames 10..21 of slot i (N409U); 0 when the current call captured <= 10. */
+-static int
+-n10_sb_btline2(int i, char *buf, int len)
+-{
+-	const uint64_t *f = n10_sb[i].bt;
+-	int n;
+-
+-	if (n10_sb[i].nbt <= 10) {
+-		return 0;
+-	}
+-	n = snprintf(buf, (size_t)len - 1, "N409U t=%llx nb=%u f=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx",
+-	    n10_sb[i].tid, n10_sb[i].nbt, f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19], f[20], f[21]);
+-	if (n <= 0) {
+-		return 0;
+-	}
+-	if (n > len - 2) {
+-		n = len - 2;
+-	}
+-	buf[n++] = '\n';
+-	return n;
+-}
+-
+-/* v409: window-end last send-only destination of SpringBoard / lsd slot i (N409W); 0 when none. */
+-static int
+-n10_sb_sendline(int i, uint32_t now, char *buf, int len)
+-{
+-	int n;
+-
+-	if (n10_sb[i].who == 2 || n10_sb[i].lrem == 0) {
+-		return 0;
+-	}
+-	n = snprintf(buf, (size_t)len - 1, "N409W t=%llx lr=0x%x lid=0x%x lp=%d %.16s ls=%.40s lage=%u", n10_sb[i].tid,
+-	    n10_sb[i].lrem, n10_sb[i].lid, n10_sb[i].lpp, n10_sb[i].lcomm, n10_sb[i].lsvc, now - n10_sb[i].lms);
+-	if (n <= 0) {
+-		return 0;
+-	}
+-	if (n > len - 2) {
+-		n = len - 2;
+-	}
+-	buf[n++] = '\n';
+-	return n;
+-}
+-
+-/* v410: window-end location of an unresolved send-only destination of slot i (N410P); 0 when resolved / none. */
+-static int
+-n10_sb_whereline(int i, char *buf, int len)
+-{
+-	int n;
+-
+-	if (n10_sb[i].who == 2 || n10_sb[i].lrem == 0 || n10_sb[i].lpp != -1) {
+-		return 0;
+-	}
+-	n = snprintf(buf, (size_t)len - 1, "N410P t=%llx lr=0x%x kr=%d st=%u qn=%u dp=%d %.16s", n10_sb[i].tid,
+-	    n10_sb[i].lrem, n10_sb[i].lkr, n10_sb[i].lst, n10_sb[i].lqn, n10_sb[i].ldp, n10_sb[i].ldcomm);
+-	if (n <= 0) {
+-		return 0;
+-	}
+-	if (n > len - 2) {
+-		n = len - 2;
+-	}
+-	buf[n++] = '\n';
+-	if (n10_sb[i].ldp >= 0 && n < len - 48) {       /* v421 N421Q: backlog of the holding port at the send */
+-		int m = snprintf(buf + n, (size_t)(len - n - 1), "N421Q t=%llx dq=%u\n", n10_sb[i].tid, n10_sb[i].ldq);
+-		if (m > 0 && m < len - n - 1) {
+-			n += m;
+-		}
+-	}
+-	return n;
+-}
+-
+-/* v422: window-end pinned-port lines of slot i (N422K send snapshot, N422L last resample); 0 when no pin. */
+-static int
+-n10_sb_kqline(int i, uint32_t now, char *buf, int len)
+-{
+-	int n, m;
+-
+-	if (n10_sb[i].kqp == NULL) {
+-		return 0;
+-	}
+-	n = snprintf(buf, (size_t)len - 1, "N422K t=%llx n=%u q=%u l=%x h=%x k=%x f=%x s=%x r=%x o=%llx v=%llx a=%u\n",
+-	    n10_sb[i].tid, n10_sb[i].ks[0], n10_sb[i].ks[1], n10_sb[i].ks[2], n10_sb[i].ks[3], n10_sb[i].ks[4],
+-	    n10_sb[i].ks[5], n10_sb[i].ks[6], n10_sb[i].ks[7], n10_sb[i].kos[0], n10_sb[i].kos[1], now - n10_sb[i].kms);
+-	if (n <= 0 || n >= len - 1) {
+-		return 0;
+-	}
+-	if (n10_sb[i].klms == 0) {
+-		m = snprintf(buf + n, (size_t)(len - n - 1), "N422L t=%llx none\n", n10_sb[i].tid);
+-	} else {
+-		m = snprintf(buf + n, (size_t)(len - n - 1),
+-		    "N422L t=%llx n=%u q=%u l=%x h=%x k=%x f=%x s=%x r=%x o=%llx v=%llx a=%u\n", n10_sb[i].tid,
+-		    n10_sb[i].kl[0], n10_sb[i].kl[1], n10_sb[i].kl[2], n10_sb[i].kl[3], n10_sb[i].kl[4], n10_sb[i].kl[5],
+-		    n10_sb[i].kl[6], n10_sb[i].kl[7], n10_sb[i].kol[0], n10_sb[i].kol[1], now - n10_sb[i].klms);
+-	}
+-	if (m > 0 && m < len - n - 1) {
+-		n += m;
+-	}
+-	return n;
+-}
+-
+ /* v422: window-end launchd workqueue and workq kqueue (N422W); racy reads of counters only. */
+ static void
+ n10_sb_wqline(void)
+@@ -2321,34 +2208,13 @@ n10_ss_final(void)
+ }
+ 
+ /*
+- * v441 F35 / F36: who holds each window-end sync wait (v440: SpringBoard's main thread and every Setup thread sat in
+- * IPC / lock waits from t~237 with an idle CPU). Written after all other window-end lines (n10_dsslog_final: lines that
+- * do not fit are dropped, nothing earlier is displaced), in the order that keeps the goal-1 evidence under the caps:
+- *   N441T  turnstile walk of a waiting thread (n10_ts_owner): f STACKSHOT_TURNSTILE_STATUS_*, h level, o owner thread
+- *          (0 = task / workqueue / unknown), op owner pid and name; no line without a turnstile
+- *   N441S  every thread of the live Setup task: state, priority, unslid wait event, user pc ("busy": task lock held)
+- *   N441O  each distinct owner thread once, then its own N441T (one more level only)
+- *   N441X  once, only when a cap was passed: lines written and the total dropped
+- * SpringBoard main thread, the Setup threads and their owners come first, then every other tracked slot and its owner.
+- * Observation only.
++ * v441: thread helpers of the window-end readers (v453 F66: the N441 owner walk printers are removed; n10_wq_pid is
++ * still called by osfmk/kern/turnstile.c n10_ts_owner).
+  */
+-#define N10_OW_T                64u
+-#define N10_OW_S                24
+-#define N10_OW_O                16u
+-extern int n10_ts_owner(thread_t th, uint32_t *flags, uint8_t *hops, uint64_t *otid, thread_t *oth, int *opid,
+-    char *ocomm, int len);
+ extern int n10_task_threads(thread_t th, thread_t *out, int max);
+ extern void n10_thread_info(thread_t th, uint64_t *tid, uint32_t *st, int *pri, uint64_t *we, uint64_t *pc);
+ extern void *get_bsdthreadtask_info(thread_t);
+ int n10_wq_pid(void *wq, char *comm, int len);
+-static uint64_t n10_ow_done[N10_OW_T];
+-static struct {
+-	uint64_t tid;
+-	thread_t th;
+-	int pid;
+-	char comm[17];
+-} n10_ow_own[N10_OW_O];
+-static uint32_t n10_ow_nt, n10_ow_ns, n10_ow_no, n10_ow_printed_o, n10_ow_drop;
+ 
+ int
+ n10_wq_pid(void *wqp, char *comm, int len)
+@@ -2363,70 +2229,6 @@ n10_wq_pid(void *wqp, char *comm, int len)
+ 	return proc_getpid(p);
+ }
+ 
+-static void
+-n10_ow_line(thread_t th, uint64_t tid, int add_owner)
+-{
+-	char ub[128], comm[17];
+-	uint32_t flags = 0, k;
+-	uint8_t hops = 0;
+-	uint64_t otid = 0;
+-	thread_t oth = THREAD_NULL;
+-	int opid = -1, n;
+-
+-	if (!n10_ts_owner(th, &flags, &hops, &otid, &oth, &opid, comm, (int)sizeof(comm))) {
+-		return;
+-	}
+-	if (add_owner && oth != THREAD_NULL) {
+-		for (k = 0; k < n10_ow_no && n10_ow_own[k].tid != otid; k++) {
+-		}
+-		if (k == n10_ow_no && k < N10_OW_O) {
+-			n10_ow_own[k].tid = otid;
+-			n10_ow_own[k].th = oth;
+-			n10_ow_own[k].pid = opid;
+-			strlcpy(n10_ow_own[k].comm, comm, sizeof(n10_ow_own[k].comm));
+-			n10_ow_no++;
+-		} else if (k == n10_ow_no) {
+-			n10_ow_drop++;
+-		}
+-	}
+-	for (k = 0; k < n10_ow_nt; k++) {
+-		if (n10_ow_done[k] == tid) {
+-			return;
+-		}
+-	}
+-	if (n10_ow_nt >= N10_OW_T) {
+-		n10_ow_drop++;
+-		return;
+-	}
+-	n10_ow_done[n10_ow_nt++] = tid;
+-	n = snprintf(ub, sizeof(ub) - 2, "N441T t=%llx f=%x h=%u o=%llx op=%d %.16s\n", tid, flags, hops, otid, opid, comm);
+-	if (n > 0 && n < (int)sizeof(ub) - 2) {
+-		n10_dsslog_final(ub, n);
+-	}
+-}
+-
+-/* The owners added since the last call. */
+-static void
+-n10_ow_owners(void)
+-{
+-	char ub[160];
+-	uint64_t tid, we, pc;
+-	uint32_t st;
+-	int pri, n;
+-
+-	for (; n10_ow_printed_o < n10_ow_no; n10_ow_printed_o++) {
+-		uint32_t k = n10_ow_printed_o;
+-
+-		n10_thread_info(n10_ow_own[k].th, &tid, &st, &pri, &we, &pc);
+-		n = snprintf(ub, sizeof(ub) - 2, "N441O t=%llx pid=%d %.16s st=%x pri=%d we=%llx pc=%llx\n", tid,
+-		    n10_ow_own[k].pid, n10_ow_own[k].comm, st, pri, we, pc);
+-		if (n > 0 && n < (int)sizeof(ub) - 2) {
+-			n10_dsslog_final(ub, n);
+-		}
+-		n10_ow_line(n10_ow_own[k].th, tid, 0);
+-	}
+-}
+-
+ /* Slot i still names a live thread (n10_thread_peek checks the thread id): that thread, else THREAD_NULL. */
+ static thread_t
+ n10_ow_slot(int i)
+@@ -2642,69 +2444,6 @@ n10_447_final(void)
+ 	}
+ }
+ 
+-static void
+-n10_ow_final(uint64_t sbmain)
+-{
+-	thread_t list[N10_OW_S], th;
+-	char ub[128];
+-	uint64_t tid, we, pc;
+-	uint32_t st;
+-	int pri, n, count;
+-
+-	if (n10_smp_joined() != 0) {
+-		return;                                 /* v449: no N441 walk (N449K) */
+-	}
+-	for (int i = 0; i < N10_SB_SLOTS; i++) {
+-		if (n10_sb[i].who == 1 && n10_sb[i].tid == sbmain && (th = n10_ow_slot(i)) != THREAD_NULL) {
+-			n10_ow_line(th, sbmain, 1);
+-		}
+-	}
+-	for (int i = 0; i < N10_SB_SLOTS; i++) {        /* N424C has a pid only after an exit: Setup by its slot */
+-		proc_t p;
+-
+-		if (n10_sb[i].who != 7 || (th = n10_ow_slot(i)) == THREAD_NULL ||
+-		    (p = (proc_t)get_bsdthreadtask_info(th)) == PROC_NULL || strncmp(p->p_comm, "Setup", 6) != 0) {
+-			continue;
+-		}
+-		count = n10_task_threads(th, list, N10_OW_S);
+-		if (count < 0) {
+-			n = snprintf(ub, sizeof(ub) - 2, "N441S busy\n");
+-			if (n > 0 && n < (int)sizeof(ub) - 2) {
+-				n10_dsslog_final(ub, n);
+-			}
+-		}
+-		for (int k = 0; k < count && k < N10_OW_S; k++) {
+-			n10_thread_info(list[k], &tid, &st, &pri, &we, &pc);
+-			n = snprintf(ub, sizeof(ub) - 2, "N441S t=%llx st=%x pri=%d we=%llx pc=%llx\n", tid, st, pri, we, pc);
+-			if (n > 0 && n < (int)sizeof(ub) - 2) {
+-				n10_dsslog_final(ub, n);
+-				n10_ow_ns++;
+-			}
+-			n10_ow_line(list[k], tid, 1);
+-		}
+-		if (count > N10_OW_S) {
+-			n10_ow_drop += (uint32_t)(count - N10_OW_S);
+-		}
+-		break;
+-	}
+-	n10_ow_owners();
+-	for (int w = 1; w <= 7; w++) {
+-		for (int i = 0; i < N10_SB_SLOTS; i++) {
+-			if (n10_sb[i].who == w && (th = n10_ow_slot(i)) != THREAD_NULL) {
+-				n10_ow_line(th, n10_sb[i].tid, 1);
+-			}
+-		}
+-	}
+-	n10_ow_owners();
+-	if (n10_ow_drop != 0) {
+-		n = snprintf(ub, sizeof(ub) - 2, "N441X t=%u s=%u o=%u drop=%u\n", n10_ow_nt, n10_ow_ns, n10_ow_no,
+-		    n10_ow_drop);
+-		if (n > 0 && n < (int)sizeof(ub) - 2) {
+-			n10_dsslog_final(ub, n);
+-		}
+-	}
+-}
+-
+ /* v444: window end (timer interrupt, plain loads): N444B, N444S, then N444Q (try-locks only). */
+ extern int n10_task_stuck(thread_t th, uint32_t *name, uint32_t *qn, int max);
+ 
+@@ -2761,34 +2500,11 @@ n10_sbf_final(void)
+ 	}
+ }
+ 
+-/* v444: the long lists go last (lines that no longer fit are dropped, no earlier evidence is displaced). */
+-static void
+-n10_sbf_final_names(void)
+-{
+-	char ub[160];
+-	uint32_t seen = n10_sbf_rn, first = seen > N10_SBF_R ? seen - N10_SBF_R : 0u;
+-	int n;
+-
+-	n = snprintf(ub, sizeof(ub) - 2, "N444L n=%u\n", n10_sbf_ln);
+-	n10_sbf_line(ub, n, (int)sizeof(ub));
+-	for (uint32_t k = first; k < seen; k++) {       /* the ring before the long list, oldest first */
+-		const struct n10_sbf_name *r = &n10_sbf_r[k % N10_SBF_R];
+-		n = snprintf(ub, sizeof(ub) - 2, "N444R t=%u c=%u %.60s\n", r->t, r->cut, r->name);
+-		n10_sbf_line(ub, n, (int)sizeof(ub));
+-	}
+-	for (uint32_t k = 0; k < n10_sbf_ln && k < N10_SBF_L; k++) {
+-		n = snprintf(ub, sizeof(ub) - 2, "N444L t=%u %.60s\n", n10_sbf_l[k].t, n10_sbf_l[k].name);
+-		n10_sbf_line(ub, n, (int)sizeof(ub));
+-	}
+-}
+-
+ void
+ n10_sb_final(void)
+ {
+-	char line[200], ub[320];
+-	uint64_t mt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };       /* v420: [5] launchd; v423: [6] mediaserverd; v426: [7] profiled */
+-	uint32_t now = n10_sb_now_ms();
+-	int n, m;
++	char ub[64];
++	int n;
+ 
+ 	n10_smp_final();                                /* v412 N412F */
+ 	const uint32_t smp = n10_smp_joined();          /* v449 */
+@@ -2799,6 +2515,8 @@ n10_sb_final(void)
+ 	n10_cpu_final();                                /* v411 N411C */
+ 	n10_sb_wqline();                                /* v422 N422W */
+ 	N10_BOOKED(n10_churn_final);                              /* v424 N424C / N424V */
++	n10_jetsam_final();                             /* v453 N453T / N453J */
++	n10_mem_final();                                /* v453 N453M */
+ 	N10_BOOKED(n10_fs_final);                                 /* v430 N430F */
+ 	N10_BOOKED(n10_setup_final);                              /* v433 N433H (bsd/vfs/vfs_lookup.c) */
+ 	n10_ufs_final();                                /* v434 N434U (bsd/dev/n10_ufs.c) */
+@@ -2813,87 +2531,6 @@ n10_sb_final(void)
+ 	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
+ 	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
+ 	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
+-	for (int i = 0; i < N10_SB_SLOTS; i++) {
+-		int w = n10_sb[i].who;
+-		if (n10_sb[i].tid != 0 && w >= 1 && w <= 7 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
+-			mt[w] = n10_sb[i].tid;
+-		}
+-	}
+-	for (int w = 1; w <= 7; w++)
+-	for (int i = 0; i < N10_SB_SLOTS; i++) {
+-		uint64_t tid = n10_sb[i].tid;
+-		if (tid == 0 || n10_sb[i].who != w) {
+-			continue;
+-		}
+-		if (w == 1) {
+-			n = snprintf(line, sizeof(line) - 2, "N407W t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u s=%.32s",
+-			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+-			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].svc[0] != '\0' ? n10_sb[i].svc : n10_sb[i].name);
+-		} else if (w == 2) {
+-			n = snprintf(line, sizeof(line) - 2, "N408W t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%.32s",
+-			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+-			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].name);
+-		} else if (w == 3) {                    /* v409 N409L */
+-			n = snprintf(line, sizeof(line) - 2, "N409L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
+-			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+-			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].calls);
+-		} else if (w == 7) {                    /* v426 N426L profiled */
+-			n = snprintf(line, sizeof(line) - 2, "N426L pid=%d t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d ty=%u n=%u",
+-			    n10_sb[i].pid, tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem,
+-			    n10_sb[i].id, n10_sb[i].ppid, n10_sb[i].pty, n10_sb[i].calls);
+-		} else if (w == 6) {                    /* v423 N423L (pid: which incarnation) */
+-			n = snprintf(line, sizeof(line) - 2, "N423L pid=%d t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d ty=%u n=%u",
+-			    n10_sb[i].pid, tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem,
+-			    n10_sb[i].id, n10_sb[i].ppid, n10_sb[i].pty, n10_sb[i].calls);
+-		} else if (w == 5) {                    /* v420 N420L */
+-			n = snprintf(line, sizeof(line) - 2, "N420L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
+-			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+-			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].calls);
+-		} else {                                /* v410 N410L */
+-			n = snprintf(line, sizeof(line) - 2, "N410L t=%llx m=%u c=%d in=%u o=0x%x r=0x%x id=0x%x p=%d %.16s ty=%u n=%u",
+-			    tid, tid == mt[w] ? 1u : 0u, n10_sb[i].num, n10_sb[i].in, n10_sb[i].opt, n10_sb[i].rem, n10_sb[i].id,
+-			    n10_sb[i].ppid, n10_sb[i].pcomm, n10_sb[i].pty, n10_sb[i].calls);
+-		}
+-		if (n <= 0 || n >= (int)sizeof(line) - 2) {
+-			continue;
+-		}
+-		m = smp != 0 ? 0 : n10_thread_peek(n10_sb[i].th, tid, line + n, (int)sizeof(line) - 2 - n);
+-		if (m <= 0) {                           /* v449: no thread walk with secondaries ("smp") */
+-			m = snprintf(line + n, sizeof(line) - 2 - (size_t)n, smp != 0 ? " smp" : " gone");
+-		}
+-		n += m > 0 ? m : 0;
+-		if (n < (int)sizeof(line) - 2) {
+-			m = snprintf(line + n, sizeof(line) - 2 - (size_t)n, " age=%u", n10_sb[i].in ? now - n10_sb[i].ms : 0u);
+-			n += m > 0 ? m : 0;
+-		}
+-		if (n > (int)sizeof(line) - 2) {
+-			n = (int)sizeof(line) - 2;
+-		}
+-		line[n++] = '\n';
+-		n10_dsslog_final(line, n);
+-		n = n10_sb_sendline(i, now, ub, (int)sizeof(ub));      /* v409 N409W */
+-		if (n > 0) {
+-			n10_dsslog_final(ub, n);
+-		}
+-		n = n10_sb_whereline(i, ub, (int)sizeof(ub));  /* v410 N410P */
+-		if (n > 0) {
+-			n10_dsslog_final(ub, n);
+-		}
+-		n = n10_sb_kqline(i, now, ub, (int)sizeof(ub));        /* v422 N422K / N422L */
+-		if (n > 0) {
+-			n10_dsslog_final(ub, n);
+-		}
+-		n = n10_sb_btline(i, ub, (int)sizeof(ub));     /* v408 N408U */
+-		if (n > 0) {
+-			n10_dsslog_final(ub, n);
+-		}
+-		n = n10_sb_btline2(i, ub, (int)sizeof(ub));    /* v409 N409U */
+-		if (n > 0) {
+-			n10_dsslog_final(ub, n);
+-		}
+-	}
+-	n10_ow_final(mt[1]);                            /* v441 N441T / N441S / N441O / N441X */
+-	N10_BOOKED(n10_sbf_final_names);                          /* v444 N444L / N444R */
+ 	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
+ }
+ 
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 6f8a417..d4d8d72 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2359,6 +2359,74 @@ _memstat_record_kill(int32_t priority, memorystatus_kill_cause_t cause)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * v453 (F60): why are idle daemons killed? The first N10_JK kills with the memory state at the kill (slot from
++ * fetch_add, one writer per slot); n10_jetsam_final prints them at the window end (CPU0 timer, plain loads):
++ *   N453T  kills in total, thresholds at the window end, memory size
++ *   N453J  per stored kill: N421H second, pid, name, cause, priority band, available pages, compressor pages, idle and
++ *          critical thresholds, footprint
++ * Observation only.
++ */
++#define N10_JK                  24u
++extern uint32_t c_segment_pages_compressed;     /* osfmk/vm/vm_compressor.c */
++extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern void n10_dsslog_final(const char *s, int n);
++void n10_jetsam_final(void);
++static struct {
++	int pid;
++	char comm[17];
++	uint32_t cause, av, cm, it, ct, fpk, t;
++	int pri;
++} n10_jk[N10_JK];
++static uint32_t n10_jk_n;
++
++static void
++n10_jetsam_note(proc_t p, uint32_t cause, uint64_t footprint)
++{
++	uint32_t k = __atomic_fetch_add(&n10_jk_n, 1u, __ATOMIC_RELAXED);
++	uint64_t ns = 0;
++
++	if (k >= N10_JK) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_jk[k].pid = proc_getpid(p);
++	strlcpy(n10_jk[k].comm, p->p_name, sizeof(n10_jk[k].comm));
++	n10_jk[k].cause = cause;
++	n10_jk[k].pri = p->p_memstat_effectivepriority;
++	n10_jk[k].av = memorystatus_available_pages;
++	n10_jk[k].cm = c_segment_pages_compressed;
++	n10_jk[k].it = memorystatus_get_idle_exit_page_shortage_threshold();
++	n10_jk[k].ct = memorystatus_get_critical_page_shortage_threshold();
++	n10_jk[k].fpk = (uint32_t)(footprint >> 10);
++	n10_jk[k].t = (uint32_t)(ns / NSEC_PER_SEC);
++}
++
++void
++n10_jetsam_final(void)
++{
++	char ub[200];
++	uint32_t seen = __atomic_load_n(&n10_jk_n, __ATOMIC_RELAXED);
++	int n;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N453T n=%u crit=%u idle=%u soft=%u mem=%lluM\n", seen,
++	    memorystatus_get_critical_page_shortage_threshold(), memorystatus_get_idle_exit_page_shortage_threshold(),
++	    memorystatus_get_soft_memlimit_page_shortage_threshold(), (unsigned long long)(max_mem >> 20));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	for (uint32_t k = 0; k < seen && k < N10_JK; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N453J t=%u p=%d %.16s c=%u pr=%d av=%u cm=%u it=%u ct=%u fp=%uK\n",
++		    n10_jk[k].t, n10_jk[k].pid, n10_jk[k].comm, n10_jk[k].cause, n10_jk[k].pri, n10_jk[k].av, n10_jk[k].cm,
++		    n10_jk[k].it, n10_jk[k].ct, n10_jk[k].fpk);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ /*
+  * The jetsam no frills kill call
+  *      Return: 0 on success
+@@ -2388,6 +2456,9 @@ memorystatus_do_kill(proc_t p, uint32_t cause, os_reason_t jetsam_reason, uint64
+ 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_DO_KILL) | DBG_FUNC_START,
+ 	    victim_pid, cause, vm_page_free_count, footprint);
+ 	DTRACE_MEMORYSTATUS4(memorystatus_do_kill, proc_t, p, os_reason_t, jetsam_reason, uint32_t, cause, uint64_t, footprint);
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n10_jetsam_note(p, cause, footprint);           /* v453 F60 */
++#endif
+ 
+ #if CONFIG_JETSAM
+ 	if (*p->p_name && !strncmp(memorystatus_jetsam_proc_name_panic, p->p_name, sizeof(p->p_name))) { /* name */
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 5e1575d..ba182ff 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2847,9 +2847,18 @@ n10_chosen_publish(void)
+ 	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+ 	int64_t was_scale = -1, was_rotation = -1;
+ 	unsigned int added = 0;
+-	int found = chosen != NULL ? 1 : 0;
++	int found = chosen != NULL ? 1 : 0, chm = 0;
+ 
+ 	if (chosen != NULL) {
++		/* v453 (F62): libimg4 (cryptexd) panics without /chosen crypto-hash-method; A11 value. */
++		chm = chosen->getProperty("crypto-hash-method") != NULL ? 1 : 0;
++		if (chm == 0) {
++			OSData *d = OSData::withBytes("sha2-384", 9);       /* NUL included */
++			if (d != NULL) {
++				added |= chosen->setProperty("crypto-hash-method", d) ? 4u : 0u;
++				d->release();
++			}
++		}
+ 		was_scale = n10_dt_u32(chosen, "display-scale");
+ 		was_rotation = n10_dt_u32(chosen, "display-rotation");
+ 		if (was_scale <= 0) {
+@@ -2868,8 +2877,8 @@ n10_chosen_publish(void)
+ 		}
+ 		chosen->release();
+ 	}
+-	n10_dsslog_trace("N397D chosen=%d scale_was=%lld rotation_was=%lld added=0x%x uuid=%d", found,
+-	    (long long)was_scale, (long long)was_rotation, added, n10_uuid_publish());
++	n10_dsslog_trace("N397D chosen=%d scale_was=%lld rotation_was=%lld added=0x%x uuid=%d chm=%d", found,
++	    (long long)was_scale, (long long)was_rotation, added, n10_uuid_publish(), chm);
+ }
+ 
+ /*
+@@ -3418,6 +3427,8 @@ static uint64_t n10_disp_bb_at;
+  * end of n10_sb_final (N448C) in the order C, B, A into their own dss room (n10_dsslog_grid), trailing blanks cut and
+  * blank rows implied; a grid over N10_C_CAP area bytes is printed with 40x40 blocks (px=40, 36 x 76). Single in-flight
+  * writer (n10_disp_busy).
++ * v453 (F65): the same samples also sum R / G / B (BGRA words) per 3x3 screen region and count bright (luma >= 224) and
++ * dark (<= 32) samples; N453K before each captured slot's N448C header: wh, bk, total, nine RRGGBB averages ('/' rows).
+  */
+ #define N10_C_PX                20u
+ #define N10_C_COLS              (N10_FB_WIDTH / N10_C_PX)               /* 72 */
+@@ -3430,6 +3441,7 @@ static_assert(N10_C_COLS == 72u && N10_C_ROWS == 152u && N10_FB_WIDTH % N10_C_PX
+ static const uint32_t n10_c_until[N10_C_N] = { 341u, 450u, 0xffffffffu };
+ static struct n10_cgrid {
+ 	uint8_t lo[N10_C_ROWS][N10_C_COLS], hi[N10_C_ROWS][N10_C_COLS];
++	uint32_t rs[9], gs[9], bs[9], cn[9], wh, bk;    /* v453 F65 */
+ } n10_c_scan, n10_c_slot[N10_C_N];
+ static uint32_t n10_c_h[N10_C_N], n10_c_t[N10_C_N], n10_c_have[N10_C_N];
+ 
+@@ -3471,6 +3483,34 @@ n10_c_row(uint32_t k, uint32_t r, uint32_t f, char *out)
+ 	return len;
+ }
+ 
++/* v453 (F65): one N453K colour line of slot k. */
++static void
++n10_c_colour(uint32_t k)
++{
++	const struct n10_cgrid *g = &n10_c_slot[k];
++	char kb[176];
++	uint32_t of = 0;
++
++	for (uint32_t q = 0; q < 9u; q++) {
++		of += g->cn[q];
++	}
++	int n = snprintf(kb, sizeof(kb) - 2, "N453K k=%c t=%u wh=%u bk=%u of=%u r=", 'A' + (int)k, n10_c_t[k], g->wh,
++	    g->bk, of);
++	for (uint32_t q = 0; q < 9u && n > 0 && n < (int)sizeof(kb) - 2; q++) {
++		uint32_t c = g->cn[q] != 0 ? g->cn[q] : 1u;
++		int m = snprintf(kb + n, sizeof(kb) - 2 - (size_t)n, "%s%02x%02x%02x",
++		    q == 0 ? "" : q % 3u == 0 ? "/" : ",", g->rs[q] / c, g->gs[q] / c, g->bs[q] / c);
++		if (m <= 0 || n + m >= (int)sizeof(kb) - 2) {
++			return;
++		}
++		n += m;
++	}
++	if (n > 0 && n < (int)sizeof(kb) - 2) {
++		kb[n++] = '\n';
++		n10_dsslog_grid(kb, n);
++	}
++}
++
+ /* v448: one "N448C k=" header and the non-blank rows per captured grid (window end, timer interrupt, last lines). */
+ extern "C" void
+ n10_disp_contrast_final(void)
+@@ -3486,6 +3526,9 @@ n10_disp_contrast_final(void)
+ 		if (bytes > N10_C_CAP) {
+ 			f = 2;
+ 		}
++		if (n10_c_have[k] != 0) {
++			n10_c_colour(k);                                /* v453 F65 */
++		}
+ 		int n = snprintf(ub, sizeof(ub) - 2, "N448C k=%c h=%08x t=%u px=%u have=%u\n", 'A' + (int)k, n10_c_h[k],
+ 		    n10_c_t[k], N10_C_PX * f, n10_c_have[k]);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+@@ -3518,6 +3561,12 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 	n10_disp_bb_at = now;
+ 	memset(n10_c_scan.lo, 0xff, sizeof(n10_c_scan.lo));           /* v448 F49 */
+ 	bzero(n10_c_scan.hi, sizeof(n10_c_scan.hi));
++	bzero(n10_c_scan.rs, sizeof(n10_c_scan.rs));                   /* v453 F65 */
++	bzero(n10_c_scan.gs, sizeof(n10_c_scan.gs));
++	bzero(n10_c_scan.bs, sizeof(n10_c_scan.bs));
++	bzero(n10_c_scan.cn, sizeof(n10_c_scan.cn));
++	n10_c_scan.wh = 0;
++	n10_c_scan.bk = 0;
+ 	for (uint32_t y = 0; y < N10_FB_HEIGHT; y += 4u) {
+ 		const uint32_t *row = src + (uint64_t)y * (bpr / 4u);
+ 		for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
+@@ -3531,6 +3580,13 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 			if (luma > *hi) {
+ 				*hi = (uint8_t)luma;
+ 			}
++			uint32_t q = (y * 3u / N10_FB_HEIGHT) * 3u + x * 3u / N10_FB_WIDTH;    /* v453 F65: 0..8 */
++			n10_c_scan.rs[q] += (v >> 16) & 0xffu;
++			n10_c_scan.gs[q] += (v >> 8) & 0xffu;
++			n10_c_scan.bs[q] += v & 0xffu;
++			n10_c_scan.cn[q]++;
++			n10_c_scan.wh += luma >= 224u ? 1u : 0u;
++			n10_c_scan.bk += luma <= 32u ? 1u : 0u;
+ 			if ((v & 0x00ffffffu) != 0) {
+ 				cnt++;
+ 				x0 = x < x0 ? x : x0;
+diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
+index 89d94dd..f7eb7a8 100644
+--- a/osfmk/arm64/note10/n10_dsslog.c
++++ b/osfmk/arm64/note10/n10_dsslog.c
+@@ -113,8 +113,9 @@ static uint32_t n10_dss_final;
+ /*
+  * v448: the window-end N448C grids (iokit/Kernel/NoteFramebuffer.cpp, final 4) have their own room: ordinary and
+  * window-end lines also keep N10_DSS_GRID_RESERVE free, so they cannot cut the grids (3 x (4608 + 64) bytes at most).
++ * v453: + 3 N453K colour lines of the same room (3 x (4672 + ~130) = 14406).
+  */
+-#define N10_DSS_GRID_RESERVE    14336u
++#define N10_DSS_GRID_RESERVE    15360u
+ void n10_dsslog_grid(const char *s, int n);
+ void n10_dsslog_stop(const char *s, int n);
+ extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 800a49e..d194d0c 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -110,6 +110,7 @@
+ #include <kern/cpu_data.h>
+ #include <kern/cpu_number.h>
+ #include <kern/processor.h>
++#include <kern/recount.h>
+ #include <kern/sched.h>
+ #include <kern/thread.h>
+ #include <kern/task.h>
+@@ -845,6 +846,28 @@ n10_smp_final(void)
+ 	}
+ 	ub[n++] = '\n';
+ 	n10_dsslog_final(ub, n);
++	/* v453 (F64): exact active / idle ms per core (recount, sequence-locked read only). */
++	n = snprintf(ub, sizeof(ub) - 2, "N453U");
++	for (unsigned int cpu = 0; cpu < count && cpu < MAX_CPUS; cpu++) {
++		processor_t pr = processor_array[cpu];
++		struct recount_usage u = { 0 };
++		uint64_t idle = 0, active_ns = 0, idle_ns = 0;
++
++		if (pr == NULL) {
++			continue;
++		}
++		recount_processor_usage(&pr->pr_recount, &u, &idle);
++		absolutetime_to_nanoseconds(recount_usage_time_mach(&u), &active_ns);
++		absolutetime_to_nanoseconds(idle, &idle_ns);
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %u:%llu/%llu", cpu,
++		    (unsigned long long)(active_ns / NSEC_PER_MSEC), (unsigned long long)(idle_ns / NSEC_PER_MSEC));
++		if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++			break;
++		}
++		n += m;
++	}
++	ub[n++] = '\n';
++	n10_dsslog_final(ub, n);
+ }
+ 
+ void
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index c4ccc93..4202ce3 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -146,6 +146,43 @@ extern int proc_selfpid(void);
+ extern void n10_xpc_dump(void);               /* v379/v380: bsd/dev/arm/systemcalls.c N380T/N380W */
+ static uint32_t n10_wdt_kfast_seen;
+ 
++/*
++ * v453 (F61): available / compressor pages at each N421H heartbeat (first N10_MEM) and the lowest available count of
++ * any tick with its N421H second. CPU0 timer only. n10_mem_final (n10_sb_final): two N453M lines.
++ */
++#define N10_MEM                 24u
++static uint32_t n10_mem_av[N10_MEM], n10_mem_cm[N10_MEM];
++static uint32_t n10_mem_n, n10_mem_min = UINT32_MAX, n10_mem_min_t;
++void n10_mem_final(void);
++
++static void
++n10_mem_line(char *ub, int n, int cap, const uint32_t *v)
++{
++	for (uint32_t k = 0; k < n10_mem_n && n > 0 && n < cap - 2; k++) {
++		int m = snprintf(ub + n, (size_t)(cap - 2 - n), "%s%u", k != 0 ? "," : "", v[k]);
++		if (m <= 0 || n + m >= cap - 2) {
++			break;
++		}
++		n += m;
++	}
++	if (n > 0 && n < cap - 2) {
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++}
++
++void
++n10_mem_final(void)
++{
++	char ub[320];
++	int n;
++
++	n = snprintf(ub, sizeof(ub) - 2, "N453M min=%u at=%u av=", n10_mem_min, n10_mem_min_t);
++	n10_mem_line(ub, n, (int)sizeof(ub), n10_mem_av);
++	n = snprintf(ub, sizeof(ub) - 2, "N453M cm=");
++	n10_mem_line(ub, n, (int)sizeof(ub), n10_mem_cm);
++}
++
+ static void
+ n10_wdt_note(uint64_t now, const char *stop)
+ {
+@@ -286,6 +323,12 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 	}
+ 	n10_cpu_sample();                               /* v411 N411C */
+ 	n10_smp_tick(n10_wdt_quiet);                    /* v412 N412Q / N412T (no register access) */
++	if (memorystatus_available_pages < n10_mem_min) {       /* v453 F61 */
++		uint64_t mns = 0;
++		n10_mem_min = memorystatus_available_pages;
++		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &mns);
++		n10_mem_min_t = (uint32_t)(mns / NSEC_PER_SEC);
++	}
+ 	if (!n10_wdt_quiet && now - n10_wdt_start_abs >= n10_wdt_quiet_abs) {
+ 		n10_wdt_quiet = true;
+ 		n10_dsslog_quiet(N10_WDT_QUIET_S);
+@@ -296,6 +339,11 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 		uint32_t fh = 0, hc = 0, tp = 0, te = 0, ts[5] = { 0, 0, 0, 0, 0 };
+ 		uint64_t hns = 0, hpc = 0;
+ 		arm_saved_state_t *hss = (arm_saved_state_t *)getCpuDatap()->cpu_int_state;
++		if (n10_mem_n < N10_MEM) {              /* v453 F61 */
++			n10_mem_av[n10_mem_n] = memorystatus_available_pages;
++			n10_mem_cm[n10_mem_n] = c_segment_pages_compressed;
++			n10_mem_n++;
++		}
+ 		if (hss != NULL) {
+ 			hpc = get_saved_state_pc(hss);
+ 		}

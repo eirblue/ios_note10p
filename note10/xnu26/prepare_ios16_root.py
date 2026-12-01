@@ -311,6 +311,9 @@ OVERLAY = (
     ('0117-exynos9825-n10-holdwake.patch',
      '969248154117b0d347965f07646101335d3762fc83b92768d525887f4fa40dde',
      ('iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_smp.c')),
+    ('0118-exynos9825-n10-memcrypt.patch',
+     'f538456f724df539cac7b67788dfa09e63badec8e83f89710091ece04ee9f700',
+     ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_memorystatus.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dsslog.c', 'osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/note10/n10_wdt.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
