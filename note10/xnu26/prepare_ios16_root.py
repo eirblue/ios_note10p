@@ -308,6 +308,9 @@ OVERLAY = (
     ('0116-exynos9825-n10-irqtake.patch',
      '7c3742368df998989d52bf1288368b64378af63882455d66c5f1f5354ef459fe',
      ('osfmk/arm64/note10/n10_smp.c', 'osfmk/arm64/sleh.c', 'pexpert/arm/pe_note10_irq.c')),
+    ('0117-exynos9825-n10-holdwake.patch',
+     '969248154117b0d347965f07646101335d3762fc83b92768d525887f4fa40dde',
+     ('iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_smp.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

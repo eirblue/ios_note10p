@@ -1,0 +1,306 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index ba8e436..5e1575d 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -483,6 +483,8 @@ static uint64_t n10_disp_pwr;
+ static uint32_t n10_disp_pwr_seen, n10_disp_pwr_n;
+ static uint64_t n10_disp_off_abs;               /* v437 F21: first selector 12 with in0 == 0 (0 = none yet) */
+ static uint32_t n10_disp_on_t;                  /* v438 F25: N421H second of the first on after that off (0 = none) */
++/* v452 (F59): every later off re-arms; presses done at the latest re-arm, re-arm count and its N421H second */
++static uint32_t n10_bt_auto, n10_bt_base, n10_bt_rearm_n, n10_bt_rearm_t;
+ static struct {
+ 	uint32_t t, in0;
+ } n10_disp_pwr_log[N10_DISP_PWR_LOG];
+@@ -500,7 +502,14 @@ n10_disp_pwr_note(uint64_t in0)
+ 	}
+ 	__atomic_store_n(&n10_disp_pwr, in0, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&n10_disp_pwr_seen, 1u, __ATOMIC_RELEASE);
+-	if (in0 == 0) {                                 /* v437 F21 */
++	if (in0 == 0 && __atomic_load_n(&n10_disp_on_t, __ATOMIC_ACQUIRE) != 0) {      /* v452 F59: re-arm */
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		__atomic_store_n(&n10_bt_rearm_t, (uint32_t)(ns / NSEC_PER_SEC), __ATOMIC_RELAXED);
++		(void)__atomic_fetch_add(&n10_bt_rearm_n, 1u, __ATOMIC_RELAXED);
++		__atomic_store_n(&n10_bt_base, __atomic_load_n(&n10_bt_auto, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
++		__atomic_store_n(&n10_disp_off_abs, mach_absolute_time(), __ATOMIC_RELEASE);
++		__atomic_store_n(&n10_disp_on_t, 0u, __ATOMIC_RELEASE);         /* last: opens the press */
++	} else if (in0 == 0) {                          /* v437 F21: first off */
+ 		uint64_t none = 0;
+ 		(void)__atomic_compare_exchange_n(&n10_disp_off_abs, &none, mach_absolute_time(), false,
+ 		    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+@@ -1215,7 +1224,7 @@ static uint32_t n10_ts_opened, n10_ts_ulines, n10_ts_useen[2];
+ static IOSharedDataQueue *n10_bt_q;             /* v437 F21: button service queue; owner / opened under n10_bt_lock */
+ static IOLock *n10_bt_lock;
+ static void *n10_bt_owner;
+-static uint32_t n10_bt_opened, n10_bt_opens, n10_bt_auto, n10_bt_useen;
++static uint32_t n10_bt_opened, n10_bt_opens, n10_bt_useen;
+ static uint64_t n10_bt_up_at;                   /* v438 F25: earliest time of a pending key up (0 = next tick) */
+ static uint64_t n10_bt_check_at;                /* v438 F26: consumption test time of the last automatic press */
+ static uint32_t n10_bt_wait_up, n10_bt_used_n, n10_bt_failed, n10_bt_t0, n10_bt_t1;
+@@ -1628,28 +1637,41 @@ n10_ts_wake_release(void)
+ }
+ 
+ /*
+- * v438 (F25), v439 (F32): automatic press k (1..N10_BT_AUTO_MAX) is due (k + 2) * N10_BT_AUTO_NS after the first
+- * display off, with the
++ * v438 (F25), v439 (F32), v452 (F59): press kk (1..) after a display off is due (kk + 2) * N10_BT_AUTO_NS after that
++ * off (at most N10_BT_AUTO_MAX presses per boot), with the
+  * same gates as a touch wake (a gate that is closed only for now is tried again by the next tick) and the key held
+- * N10_BT_HOLD_NS. No further press after the first display on that follows the off. Poll thread call only.
++ * N10_BT_HOLD_NS. No press after the display on that follows the off, until the next off. Poll thread call only.
+  */
+ static void
+ n10_bt_auto_press(void)
+ {
+-	uint64_t off = __atomic_load_n(&n10_disp_off_abs, __ATOMIC_ACQUIRE), now, wait, hold, ns = 0;
+-	uint32_t k = n10_bt_auto, f, t;
++	uint64_t off, now, wait, hold, ns = 0;
++	uint32_t k, kk, base, was, f, t;
+ 
+-	if (off == 0 || k >= N10_BT_AUTO_MAX || __atomic_load_n(&n10_disp_on_t, __ATOMIC_ACQUIRE) != 0) {
++	if (__atomic_load_n(&n10_disp_on_t, __ATOMIC_ACQUIRE) != 0) {   /* v452: on_t first, then off_abs */
++		return;
++	}
++	off = __atomic_load_n(&n10_disp_off_abs, __ATOMIC_ACQUIRE);
++	k = __atomic_load_n(&n10_bt_auto, __ATOMIC_RELAXED);
++	base = __atomic_load_n(&n10_bt_base, __ATOMIC_RELAXED);
++	if (off == 0 || k >= N10_BT_AUTO_MAX) {
+ 		return;
+ 	}
++	kk = k >= base ? k - base : 0u;
+ 	nanoseconds_to_absolutetime(N10_BT_AUTO_NS, &wait);
+ 	now = mach_absolute_time();
+-	if (now - off < wait * (k + 3u)) {              /* v439 F32: first press 60 s after the off (backup wake) */
++	if (now - off < wait * (kk + 3u)) {             /* v439 F32: first press 60 s after the off (backup wake) */
+ 		return;
+ 	}
+ 	nanoseconds_to_absolutetime(N10_BT_HOLD_NS, &hold);
+ 	f = n10_ts_wk_f;
++	was = k;
++	if (!__atomic_compare_exchange_n(&n10_bt_auto, &was, k + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++		return;                                 /* v452: another callout took press k */
++	}
+ 	if (!n10_ts_wake(hold)) {
++		was = k + 1u;                           /* gate closed for now: give press k back */
++		(void)__atomic_compare_exchange_n(&n10_bt_auto, &was, k, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+ 		return;
+ 	}
+ 	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
+@@ -1666,7 +1688,6 @@ n10_bt_auto_press(void)
+ 		n10_bt_wait_up = 1;
+ 	}
+ 	n10_bt_check_at = 0;
+-	n10_bt_auto = k + 1u;
+ }
+ 
+ /*
+@@ -3899,6 +3920,12 @@ n10_disp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N452B r=%u t=%u base=%u\n",                   /* v452 F59 */
++	    __atomic_load_n(&n10_bt_rearm_n, __ATOMIC_RELAXED), __atomic_load_n(&n10_bt_rearm_t, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n10_bt_base, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	n = snprintf(ub, sizeof(ub) - 2, "N438D dk=%d pb=%d t=%u\n", darkboot, n10_pb_pid, n10_pb_t);
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 3a013e4..800a49e 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -90,6 +90,11 @@
+  * f / F first FP use, S SGI pending, R ISR.I, M acked by hand, Z / z ISR.I after it, S pending again, U unmasked, X
+  * first handler entry, T / t SGI taken, u timer unmasked, Q / q taken, B breaker, D probe returned, P N450P printed;
+  * e / n / h / r = that step failed). N450V / N450P replace N449V / N449P; N450T on CPU0 for a core not up.
++ * v452 (0117): v451 r1: cpu3..7 never reached n10_smp_entry while the joined cpu1 / cpu2 idled in WFI (v449 / v450:
++ * earlier cores spinning, all entered). Start in two phases (F58): a core that passes its gate is READY and spins
++ * (interrupts masked, no WFE / WFI) until n10_smp_go, set after the last CPU_ON; a parked core spins the same way
++ * before its WFE loop. Both spins end after N10_SMP_HOLD_NS (N452X, the held core parks). CPU0 then waits per held core
++ * for UP. N452A: PSCI AFFINITY_INFO (read only) for a core that never entered.
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -118,13 +123,15 @@
+ #include <string.h>
+ 
+ #define N10_PSCI_CPU_ON         0xc4000003ull   /* SMC64; Linux DT /psci cpu_on, method smc */
++#define N10_PSCI_AFFINITY_INFO  0xc4000004ull   /* v452: SMC64 query: 0 on, 1 off, 2 on pending, < 0 error */
++#define N10_SMP_HOLD_NS         10000000000ull  /* v452 (F58): bound of the hold spin; phase 1 waits are <= 3.5 s */
+ #define N10_SMP_ONLINE_NS       5000000000ull   /* N412T when a core is not online 5 s after CPU_ON */
+ #define N10_SMP_Q_EVERY         40u             /* 250 ms watchdog ticks: N412Q every 10 s */
+ #define N10_SMP_BAD_MAX         16u             /* N412I cap */
+ 
+ /* v418: PARKED; v449: GATE (in the gate), JOIN (passed, joining), GONE (CPU0 stopped waiting: it must park) */
+ enum { N10_SMP_NONE = 0, N10_SMP_PENDING, N10_SMP_FAILED, N10_SMP_UP, N10_SMP_PARKED, N10_SMP_GATE, N10_SMP_JOIN,
+-       N10_SMP_GONE };
++       N10_SMP_GONE, N10_SMP_READY };      /* v452: READY (passed the gate, held until n10_smp_go) */
+ #define N10_SMP_START_MASK      0xfeu           /* v449: cores given a CPU_ON (bit = XNU cpu) */
+ #define N10_SMP_JOIN_MASK       0xfeu           /* v449: cores that may join after passing the gate */
+ #define N10_SMP_TAKE_NS         2000000ull      /* v449: IRQ unmasked per take test */
+@@ -186,6 +193,7 @@ extern uint32_t pe_note10_sgi_selftest(unsigned int cpu, uint32_t *iar);
+ void n10_smp_ipi_step(uint32_t iar, uint32_t stage);
+ 
+ static uint64_t n10_smp_vbar0, n10_smp_sctlr0; /* v449: CPU0's, before the first CPU_ON */
++static uint32_t n10_smp_go;                     /* v452 (F58): set by CPU0 after the last CPU_ON */
+ static uint32_t n10_book;
+ boolean_t n10_book_take(void);
+ void n10_book_give(boolean_t intr);
+@@ -267,15 +275,15 @@ n10_smp_cas(unsigned int cpu, uint32_t from, uint32_t to)
+ 	return __atomic_compare_exchange_n(&n10_smp[cpu].state, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+ }
+ 
+-/* v449: wait (<= N10_SMP_UP_MS) until cpu is up, parked or failed; the waited milliseconds */
++/* v449: wait (<= N10_SMP_UP_MS) until cpu is up, parked, failed or in state also (v452); the waited milliseconds */
+ static uint32_t
+-n10_smp_wait(unsigned int cpu)
++n10_smp_wait(unsigned int cpu, uint32_t also)
+ {
+ 	uint32_t waited = 0;
+ 
+ 	for (; waited < N10_SMP_UP_MS; waited++) {
+ 		uint32_t s = __atomic_load_n(&n10_smp[cpu].state, __ATOMIC_ACQUIRE);
+-		if (s == N10_SMP_UP || s == N10_SMP_PARKED || s == N10_SMP_FAILED) {
++		if (s == N10_SMP_UP || s == N10_SMP_PARKED || s == N10_SMP_FAILED || s == also) {
+ 			break;
+ 		}
+ 		delay(1000);
+@@ -306,6 +314,20 @@ n10_smp_psci_on(uint64_t target, uint64_t entry, uint64_t context)
+ 	return (int64_t)x0;
+ }
+ 
++/* v452 (D-A): state of a core that never entered; changes nothing */
++static int32_t
++n10_smp_psci_aff(uint64_t target)
++{
++	register uint64_t x0 __asm__("x0") = N10_PSCI_AFFINITY_INFO;
++	register uint64_t x1 __asm__("x1") = target;
++	register uint64_t x2 __asm__("x2") = 0;         /* lowest affinity level */
++	register uint64_t x3 __asm__("x3") = 0;
++
++	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return (int32_t)x0;
++}
++
+ static void
+ n10_smp_register(const ml_topology_cpu_t *c)
+ {
+@@ -372,6 +394,7 @@ n10_smp_boot(void)
+ 	    (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed));
+ 	__asm__ volatile ("mrs %0, vbar_el1" : "=r" (n10_smp_vbar0));           /* v449 */
+ 	__asm__ volatile ("mrs %0, sctlr_el1" : "=r" (n10_smp_sctlr0));
++	uint32_t held = 0;                      /* v452: cores READY at the end of their phase-1 wait */
+ 	for (unsigned int i = 0; i < ti->num_cpus && i < MAX_CPUS; i++) {
+ 		if (i == boot || !((N10_SMP_START_MASK >> i) & 1u)) {
+ 			continue;
+@@ -394,23 +417,42 @@ n10_smp_boot(void)
+ 			n10_smp_slot3[aff0] = pa != 0 ? pa + (uint64_t)(n - 17) : 0;
+ 		}
+ 		n10_smp_register(&ti->cpus[i]);
+-		uint32_t waited = n10_smp_wait(i);
++		uint32_t waited = n10_smp_wait(i, N10_SMP_READY);
+ 		char st = n10_smp_state(i);
+-		/* v449: stop waiting: a core not yet past its gate must park; one already joining gets a second bound */
+-		if (!n10_smp_cas(i, N10_SMP_PENDING, N10_SMP_GONE) && !n10_smp_cas(i, N10_SMP_GATE, N10_SMP_GONE) &&
+-		    __atomic_load_n(&n10_smp[i].state, __ATOMIC_ACQUIRE) == N10_SMP_JOIN) {
+-			waited += n10_smp_wait(i);
++		/* v449: stop waiting: a core not yet past its gate must park (v452: a READY core is never given up) */
++		if (!n10_smp_cas(i, N10_SMP_PENDING, N10_SMP_GONE)) {
++			(void)n10_smp_cas(i, N10_SMP_GATE, N10_SMP_GONE);
+ 		}
+-		if (n10_smp[i].state == N10_SMP_PARKED) {
++		uint32_t s = __atomic_load_n(&n10_smp[i].state, __ATOMIC_ACQUIRE);
++		if (s == N10_SMP_READY) {
++			held |= 1u << i;
++			n10_dsslog_trace("N452R cpu=%u ready after %u ms", i, waited);
++		} else if (s == N10_SMP_PARKED) {
+ 			n10_dsslog_trace("N418Z cpu=%u parked after %u ms (not a scheduler processor)", i, waited);
+-		} else if (n10_smp[i].state == N10_SMP_UP) {
+-			n10_dsslog_trace("N415U cpu=%u up after %u ms", i, waited);
+ 		} else {
+ 			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c", i, waited, st);
+ 			uint64_t r[7];                                  /* v450: did it reach the IRQ handler? */
+ 			pe_note10_gate_rec(i, r);
+ 			n10_dsslog_trace("N450T cpu=%u n=%llu spur=%llu iar=0x%llx/0x%llx hisr=0x%llx elr=0x%llx broke=%llu", i,
+ 			    r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
++			if (st == 'P') {                /* v452 (D-A): never entered */
++				n10_dsslog_trace("N452A cpu=%u aff=%lld", i,
++				    (long long)n10_smp_psci_aff(ti->cpus[i].phys_id));
++			}
++		}
++	}
++	/* v452 (F58) phase 2: every CPU_ON is issued; release the held cores (always, also when none is held) */
++	__atomic_store_n(&n10_smp_go, 1u, __ATOMIC_SEQ_CST);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	for (unsigned int i = 0; i < ti->num_cpus && i < MAX_CPUS; i++) {
++		if (!((held >> i) & 1u)) {
++			continue;
++		}
++		uint32_t waited = n10_smp_wait(i, N10_SMP_UP);  /* READY and JOIN are waited through */
++		if (__atomic_load_n(&n10_smp[i].state, __ATOMIC_ACQUIRE) == N10_SMP_UP) {
++			n10_dsslog_trace("N415U cpu=%u up after %u ms", i, waited);
++		} else {
++			n10_dsslog_trace("N415T cpu=%u not up after %u ms state=%c", i, waited, n10_smp_state(i));
+ 		}
+ 	}
+ }
+@@ -426,6 +468,23 @@ extern void pe_note10_gate_park(unsigned int cpu);
+ void n10_smp_gate(unsigned int cpu);
+ static void n10_smp_park(unsigned int cpu) __attribute__((noreturn));
+ 
++/* v452 (F58): spin, interrupts masked, no WFE / WFI, until CPU0 has issued every CPU_ON; false after N10_SMP_HOLD_NS */
++static bool
++n10_smp_hold(void)
++{
++	uint64_t bound = 0, end;
++
++	nanoseconds_to_absolutetime(N10_SMP_HOLD_NS, &bound);
++	end = mach_absolute_time() + bound;
++	while (!__atomic_load_n(&n10_smp_go, __ATOMIC_ACQUIRE)) {
++		if (mach_absolute_time() >= end) {
++			return false;
++		}
++		__asm__ volatile ("yield");
++	}
++	return true;
++}
++
+ static void
+ n10_smp_park(unsigned int cpu)
+ {
+@@ -434,6 +493,8 @@ n10_smp_park(unsigned int cpu)
+ 	if (cpu < MAX_CPUS) {
+ 		__atomic_store_n(&n10_smp[cpu].state, (uint32_t)N10_SMP_PARKED, __ATOMIC_SEQ_CST);
+ 	}
++	__asm__ volatile ("msr daifset, #0xf\n\tdsb sy" : : : "memory");
++	(void)n10_smp_hold();           /* v452: no WFE while later CPU_ONs run */
+ 	for (;;) {
+ 		__asm__ volatile ("msr daifset, #0xf\n\tdsb sy\n\twfe" : : : "memory");
+ 	}
+@@ -502,8 +563,13 @@ n10_smp_gate(unsigned int cpu)
+ 	n10_dsslog_trace("N450P cpu=%u n=%llu spur=%llu iar=0x%llx/0x%llx hisr=0x%llx elr=0x%llx broke=%llu", cpu, r[0],
+ 	    r[1], r[2], r[3], r[4], r[5], r[6]);
+ 	n10_smp_mark(cpu, 31, 'P');
+-	if (reason == '-' && n10_smp_cas(cpu, N10_SMP_GATE, N10_SMP_JOIN)) {
+-		return;
++	if (reason == '-' && n10_smp_cas(cpu, N10_SMP_GATE, N10_SMP_READY)) {
++		n10_dsslog_trace("N452H cpu=%u held", cpu);
++		/* v452 (F58): only this core moves READY */
++		if (n10_smp_hold() && n10_smp_cas(cpu, N10_SMP_READY, N10_SMP_JOIN)) {
++			return;
++		}
++		n10_dsslog_trace("N452X cpu=%u no release, parking", cpu);
+ 	}
+ 	n10_smp_park(cpu);
+ }
+@@ -692,6 +758,8 @@ n10_smp_state(unsigned int cpu)
+ 		return 'J';
+ 	case N10_SMP_GONE:
+ 		return 'L';
++	case N10_SMP_READY:
++		return 'R';     /* v452 */
+ 	default:
+ 		return '-';
+ 	}
