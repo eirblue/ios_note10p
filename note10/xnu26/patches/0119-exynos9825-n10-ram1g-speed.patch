@@ -125,10 +125,31 @@ index a57f13e..5730c6a 100644
  	    !n10_sb[i].in) {
  		return;
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index c951fd8..ea8cb6d 100644
+index c951fd8..78fbf23 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
-@@ -214,6 +214,18 @@ static bool n10_ufs_root_write_logged;
+@@ -33,7 +33,11 @@
+  * (minor 1) is only the data volume region, partition blocks
+  * [N10_UFS_DATA_OFF, N10_UFS_DATA_OFF + N10_UFS_DATA_BLOCKS), after the
+  * root image; its block writes go to the UFS with SCSI WRITE(10), and
+- * DKIOCSYNCHRONIZE / B_FUA issue SYNCHRONIZE CACHE(10). A WRITE(10) is
++ * v454 (F70): writes are cached; a B_FUA write sets the WRITE(10) FUA bit;
++ * DKIOCSYNCHRONIZE(CACHE), barrier option included, issues SYNCHRONIZE
++ * CACHE(10) and returns only after it succeeded (no DKIOCGETFEATURES, so the
++ * filesystem sees no barrier / FUA feature and asks for full flushes); the
++ * planned deadline stop issues one more. A WRITE(10) is
+  * built only for device blocks strictly inside that region of the resolved
+  * userdata partition (first block N10_UFS_USERDATA_FIRST, == partition-lba,
+  * window == the partition); anything else is refused with a log line and
+@@ -94,6 +98,7 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <pexpert/pexpert.h>
+@@ -214,6 +219,19 @@ static bool n10_ufs_root_write_logged;
  static uint64_t n10_ufs_wlo = UINT64_MAX, n10_ufs_whi;
  static uint32_t n10_ufs_wref, n10_ufs_rorej;
  
@@ -143,25 +164,26 @@ index c951fd8..ea8cb6d 100644
 +};
 +static struct n10_ufs_stat n10_ufs_st, n10_ufs_sn;
 +void n10_ufs_snap(void);
++static bool n10_ufs_fua;        /* v454 (F70): the running strategy write is B_FUA; under n10_ufs_lock */
 +
  static LCK_GRP_DECLARE(n10_ufs_grp, "n10_ufs");
  static LCK_MTX_DECLARE(n10_ufs_lock, &n10_ufs_grp);
  
-@@ -366,9 +378,11 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
+@@ -366,9 +384,11 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
  		n10_ufs_stop(6, n10_ufs_ticks() | 6);
  	}
  	/* v388: WRITE(10) FUA=1 (byte 1 bit 3): write-through, so a completed write survives a WDT/WTSR reset and the
 -	 * HFS journal's write order holds on media (v385 reset left catalog/bitmap out of step on the data volume). */
 +	 * HFS journal's write order holds on media (v385 reset left catalog/bitmap out of step on the data volume).
-+	 * v454: FUA off; SYNCHRONIZE CACHE(10) on B_FUA / DKIOCSYNCHRONIZE unchanged. Writes lost in the device cache at
-+	 * a reset stay inside the data volume region, which the host restages from the image before every run. */
++	 * v454: FUA only for a B_FUA request (as IOStorage); other writes are cached until SYNCHRONIZE CACHE(10). Writes
++	 * lost in the device cache at a reset stay inside the data volume region, restaged from the image before every run. */
  	uint8_t cdb[10] = {
 -		op, wr ? 0x08 : 0,
-+		op, 0,
++		op, wr && n10_ufs_fua ? 0x08 : 0,
  		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
  		0, (uint8_t)(count >> 8), (uint8_t)count, 0
  	};
-@@ -419,6 +433,7 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
+@@ -419,6 +439,7 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
  	uint32_t pre = (rd32(vs, VS_FORCE_HCS) & CORECLK_STOP_EN ? 0x40u : 0) |
  	    (rd32(vs, VS_CLKSTOP_CTRL) & CLK_STOP_ALL ? 0x80u : 0);
  	n10_wdt_kick();
@@ -169,7 +191,7 @@ index c951fd8..ea8cb6d 100644
  	wr32(nu.regs, REG_UTRLDBR, 1);
  
  	uint64_t deadline;
-@@ -439,6 +454,14 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
+@@ -439,6 +460,14 @@ n10_ufs_cmd_once(uint8_t op, uint64_t lba, uint32_t count, uint32_t attempt)
  		}
  		delay(1);
  	}
@@ -184,7 +206,7 @@ index c951fd8..ea8cb6d 100644
  	__builtin_arm_dsb(0xf);
  	wr32(nu.regs, REG_IS, rd32(nu.regs, REG_IS));   /* acknowledge completion status */
  
-@@ -529,6 +552,36 @@ n10_ufs_write_blocks(uint64_t lba, uint32_t count)
+@@ -529,6 +558,36 @@ n10_ufs_write_blocks(uint64_t lba, uint32_t count)
  	return 0;
  }
  
@@ -221,7 +243,7 @@ index c951fd8..ea8cb6d 100644
  /* v434 (F15): window-end whole-window write summary (n10_sb_final, timer interrupt): plain loads, no lock. */
  void n10_ufs_final(void);
  
-@@ -545,6 +598,8 @@ n10_ufs_final(void)
+@@ -545,6 +604,8 @@ n10_ufs_final(void)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -230,7 +252,41 @@ index c951fd8..ea8cb6d 100644
  }
  
  /* v372: SYNCHRONIZE CACHE(10) from the data volume first block to the end (no data). Caller holds n10_ufs_lock. */
-@@ -721,7 +776,9 @@ n10_ufs_strategy(buf_t bp)
+@@ -557,6 +618,33 @@ n10_ufs_sync(void)
+ 	}
+ }
+ 
++/*
++ * v454 (F70): the planned deadline stop's last flush. n10_wdt.c asks for it from its timer interrupt right after the
++ * window-end lines (N10_WDT_FINAL_S before the deadline); it runs as a thread call, where the mutex may be taken.
++ * Writes after it and any other reset are not covered (the data volume is restaged before the next run).
++ */
++static thread_call_t n10_ufs_stop_call;
++void n10_ufs_stop_flush(void);
++
++static void
++n10_ufs_stop_sync(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	static const char done[] = "N454S stop sync done\n";
++
++	lck_mtx_lock(&n10_ufs_lock);
++	n10_ufs_sync();
++	lck_mtx_unlock(&n10_ufs_lock);
++	n10_dsslog_final(done, (int)sizeof(done) - 1);
++}
++
++void
++n10_ufs_stop_flush(void)
++{
++	if (n10_ufs_stop_call != NULL) {
++		(void)thread_call_enter(n10_ufs_stop_call);
++	}
++}
++
+ static bool
+ n10_ufs_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
+ {
+@@ -721,9 +809,12 @@ n10_ufs_strategy(buf_t bp)
  		goto done;
  	}
  
@@ -239,7 +295,29 @@ index c951fd8..ea8cb6d 100644
 +	n10_ufs_st.lw += mach_absolute_time() - lw0;
  	if (!(buf_flags(bp) & B_READ)) {
  		/* v372: n10ufs1 writes go to the data volume region (n10_ufs_write_blocks bounds every command). */
++		n10_ufs_fua = (buf_flags(bp) & B_FUA) != 0;    /* v454 (F70) */
  		for (uint32_t done = 0; done < count;) {
+ 			uint64_t pos = off + done;
+ 			uint64_t lba = base + pos / UFS_BLOCK;
+@@ -744,9 +835,7 @@ n10_ufs_strategy(buf_t bp)
+ 			done += want;
+ 			buf_setresid(bp, count - done);
+ 		}
+-		if (!error && (buf_flags(bp) & B_FUA)) {
+-			n10_ufs_sync();
+-		}
++		n10_ufs_fua = false;
+ 		lck_mtx_unlock(&n10_ufs_lock);
+ 		buf_unmap(bp);
+ 		goto done;
+@@ -970,6 +1059,7 @@ n10_ufs_init(void)
+ 	devfs_make_node(makedev(nu.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs0");
+ 	devfs_make_node(makedev(nu.bmajor, 1), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "n10ufs1");
+ 	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
++	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
+ 	nu.ready = true;
+ 	printf("Note10 UFS: \"%s\" on LUN 0: first block 0x%llx, %llu MiB; n10ufs0 read-only; n10ufs1 data 0x%llx..0x%llx (%llu MiB) read-write: WRITE(10)/SYNCHRONIZE CACHE(10) only there\n",
+ 	    n10_ufs_part, nu.first_block, nu.nblocks * UFS_BLOCK >> 20, nu.first_block + N10_UFS_DATA_OFF,
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
 index ba182ff..54e699c 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
@@ -398,19 +476,20 @@ index d194d0c..320804d 100644
  
  void
 diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
-index 4202ce3..471101f 100644
+index 4202ce3..0d2d14e 100644
 --- a/osfmk/arm64/note10/n10_wdt.c
 +++ b/osfmk/arm64/note10/n10_wdt.c
-@@ -125,6 +125,8 @@ extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32
+@@ -125,6 +125,9 @@ extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32
  extern void n10_sb_final(void);                 /* v407: bsd/dev/arm/systemcalls.c N407W */
  extern void n10_cpu_sample(void);               /* v411: bsd/dev/arm/systemcalls.c N411C (pid of the interrupted thread) */
  extern void n10_smp_tick(bool quiet);           /* v412: osfmk/arm64/note10/n10_smp.c N412Q / N412T */
 +extern void n10_ufs_snap(void);                 /* v454 (F71): bsd/dev/n10_ufs.c, one copy at 150 s */
++extern void n10_ufs_stop_flush(void);           /* v454 (F70): last SYNCHRONIZE CACHE before the planned stop */
 +static bool n10_wdt_ufs_snapped;
  
  /*
   * v376: one "N376H" line per timer-path pet into the dss ring
-@@ -348,6 +350,10 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+@@ -348,6 +351,10 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  			hpc = get_saved_state_pc(hss);
  		}
  		absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &hns);
@@ -421,6 +500,14 @@ index 4202ce3..471101f 100644
  		n10_disp_hbq(&fh, &hc, &tp, &te, ts);   /* v432 F7: frame hash / changes, touch presses / events; v433 F12 */
  		int hn = snprintf(hb, sizeof(hb),
  		    "N421H t=%llu p=%d th=%llx pc=0x%llx fh=%08x hc=%u tp=%u te=%u tr=%u ter=%u trs=%u tst=%u tf=%u\n",
+@@ -360,6 +367,7 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 	if (!n10_wdt_final && now + n10_wdt_final_abs >= n10_wdt_deadline_abs) {
+ 		n10_wdt_final = true;
+ 		n10_sb_final();
++		n10_ufs_stop_flush();                   /* v454 (F70) */
+ 	}
+ 	if (n10_wdt_ticks++ % N10_WDT_NOTE_EVERY == 0) {
+ 		n10_wdt_note(now, NULL);
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index f10901d..eb2462f 100644
 --- a/osfmk/arm64/start.s
