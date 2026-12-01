@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 92f1e12..488b32e 100644
+index 92f1e12..5694912 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -460,6 +460,21 @@ static uint32_t n10_cpu_n, n10_cpu_o;
@@ -312,7 +312,17 @@ index 92f1e12..488b32e 100644
  	for (int i = 0; i < N10_SB_SLOTS; i++) {
  		uint32_t qn, sp, ls, ik;
  		int r;
-@@ -2630,6 +2648,9 @@ n10_ow_final(uint64_t sbmain)
+@@ -2603,6 +2621,9 @@ n10_447_final(void)
+ 		    (uint32_t)n10_447_e[k].skip, n10_447_e[k].kr, n10_447_e[k].comm);
+ 		n10_sbf_line(ub, n, (int)sizeof(ub));
+ 	}
++	if (n10_smp_joined() != 0) {
++		return;                                 /* v449: no N447S thread read (N449K) */
++	}
+ 	for (int i = 0; i < N10_SB_SLOTS; i++) {        /* the first live thread of Setup names its task */
+ 		uint32_t usc, pids, leg, nohold;
+ 		thread_t th;
+@@ -2630,6 +2651,9 @@ n10_ow_final(uint64_t sbmain)
  	uint32_t st;
  	int pri, n, count;
  
@@ -322,7 +332,7 @@ index 92f1e12..488b32e 100644
  	for (int i = 0; i < N10_SB_SLOTS; i++) {
  		if (n10_sb[i].who == 1 && n10_sb[i].tid == sbmain && (th = n10_ow_slot(i)) != THREAD_NULL) {
  			n10_ow_line(th, sbmain, 1);
-@@ -2708,6 +2729,9 @@ n10_sbf_final(void)
+@@ -2708,6 +2732,9 @@ n10_sbf_final(void)
  		n = snprintf(ub, sizeof(ub) - 2, "N444S t=%u %.60s\n", n10_sbf_s[k].t, n10_sbf_s[k].name);
  		n10_sbf_line(ub, n, (int)sizeof(ub));
  	}
@@ -332,7 +342,7 @@ index 92f1e12..488b32e 100644
  	for (int i = 0; i < N10_SB_SLOTS && th == THREAD_NULL; i++) {
  		if (n10_sb[i].who == 1) {
  			th = n10_ow_slot(i);
-@@ -2764,23 +2788,28 @@ n10_sb_final(void)
+@@ -2764,23 +2791,28 @@ n10_sb_final(void)
  	int n, m;
  
  	n10_smp_final();                                /* v412 N412F */
@@ -371,7 +381,7 @@ index 92f1e12..488b32e 100644
  	for (int i = 0; i < N10_SB_SLOTS; i++) {
  		int w = n10_sb[i].who;
  		if (n10_sb[i].tid != 0 && w >= 1 && w <= 7 && (mt[w] == 0 || n10_sb[i].tid < mt[w])) {
-@@ -2825,9 +2854,9 @@ n10_sb_final(void)
+@@ -2825,9 +2857,9 @@ n10_sb_final(void)
  		if (n <= 0 || n >= (int)sizeof(line) - 2) {
  			continue;
  		}
@@ -384,7 +394,7 @@ index 92f1e12..488b32e 100644
  		}
  		n += m > 0 ? m : 0;
  		if (n < (int)sizeof(line) - 2) {
-@@ -2861,7 +2890,7 @@ n10_sb_final(void)
+@@ -2861,7 +2893,7 @@ n10_sb_final(void)
  		}
  	}
  	n10_ow_final(mt[1]);                            /* v441 N441T / N441S / N441O / N441X */
