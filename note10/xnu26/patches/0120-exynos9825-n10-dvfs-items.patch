@@ -1,0 +1,1151 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 5730c6a..040e50e 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -478,6 +478,7 @@ static uint32_t n10_cpu_n, n10_cpu_o;
+ extern uint32_t n10_prio_floor_hits;
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
++extern void n10_exec_refuse_final(void);        /* v455: bsd/kern/kern_exec.c N455X */
+ extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
+ extern void n10_book_give(boolean_t intr);
+ extern boolean_t n10_book_try(boolean_t *intr);
+@@ -1340,6 +1341,41 @@ static uint8_t n10_swc_cc[N10_SWC_PIDS];        /* v442: pid already counted in
+ static uint32_t n10_swc_pids;
+ static uint32_t n10_cc_cuts, n10_cc_pids, n10_cc_sb, n10_cc_setup;
+ static uint32_t n10_pipe_seen, n10_pipe_named, n10_cc_id, n10_susp_n;  /* v443 F39 */
++/*
++ * v455 (F79): the 4 largest senders behind n10_pipe_seen, under the same book lock. A new pid replaces the smallest
++ * entry and takes over its count + 1 (space saving: a listed count is an upper bound, a real heavy sender stays).
++ */
++#define N10_SENDERS             4
++static struct {
++	int pid;
++	uint32_t n;
++	char comm[17];
++} n10_sender[N10_SENDERS];
++
++static void
++n10_sender_note(proc_t p, int pid)
++{
++	int low = 0;
++
++	for (int i = 0; i < N10_SENDERS; i++) {
++		if (n10_sender[i].n != 0 && n10_sender[i].pid == pid) {
++			n10_sender[i].n++;
++			return;
++		}
++		if (n10_sender[i].n < n10_sender[low].n) {
++			low = i;
++		}
++	}
++	n10_sender[low].pid = pid;
++	n10_sender[low].n++;
++	for (int k = 0; k < 16; k++) {
++		n10_sender[low].comm[k] = p->p_comm[k];
++		if (n10_sender[low].comm[k] == '\0') {
++			break;
++		}
++	}
++	n10_sender[low].comm[16] = '\0';
++}
+ static int n10_susp_pid[N10_SUSP_NAMES];
+ static char n10_susp_name[N10_SUSP_NAMES][64];
+ 
+@@ -1682,6 +1718,13 @@ n10_swc_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N455S %d:%.16s:%u %d:%.16s:%u %d:%.16s:%u %d:%.16s:%u\n",       /* v455 */
++	    n10_sender[0].pid, n10_sender[0].comm, n10_sender[0].n, n10_sender[1].pid, n10_sender[1].comm,
++	    n10_sender[1].n, n10_sender[2].pid, n10_sender[2].comm, n10_sender[2].n, n10_sender[3].pid,
++	    n10_sender[3].comm, n10_sender[3].n);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	for (uint32_t k = 0; k < n10_susp_n && k < N10_SUSP_NAMES; k++) {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N443U pid=%d %.60s\n", n10_susp_pid[k], n10_susp_name[k]);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+@@ -1704,6 +1747,7 @@ n10_sb_enter(int num, const uint64_t *a)
+ 	if (cc) {                                       /* v443 N443F */
+ 		boolean_t n10_bk = n10_book_take();
+ 		n10_pipe_seen++;
++		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
+ 		n10_book_give(n10_bk);
+ 	}
+ 	if (who == 0) {
+@@ -2541,6 +2585,7 @@ n10_sb_final(void)
+ 	n10_cpu_final();                                /* v411 N411C */
+ 	n10_sb_wqline();                                /* v422 N422W */
+ 	N10_BOOKED(n10_churn_final);                              /* v424 N424C / N424V */
++	n10_exec_refuse_final();                        /* v455 N455X (bsd/kern/kern_exec.c) */
+ 	n10_jetsam_final();                             /* v453 N453T / N453J */
+ 	n10_mem_final();                                /* v453 N453M */
+ 	N10_BOOKED(n10_fs_final);                                 /* v430 N430F */
+diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
+index 78fbf23..2eff1da 100644
+--- a/bsd/dev/n10_ufs.c
++++ b/bsd/dev/n10_ufs.c
+@@ -223,13 +223,17 @@ static uint32_t n10_ufs_wref, n10_ufs_rorej;
+  * v454 (F71): command timing per op (0 READ, 1 WRITE, 2 SYNC): doorbell -> completion in absolute time, count, device
+  * blocks, longest; lw = n10_ufs_strategy lock wait. Updated under n10_ufs_lock; racy plain reads at the window end.
+  * n10_ufs_snap copies them once (N421H heartbeat at 150 s). N454U: one line for that copy, one at the window end.
++ * v455 (F77): hold = n10_ufs_strategy lock hold, cp = its bounce memcpy time, ctd = lock waits above 10 us, rmw =
++ * partial-block read-modify-writes. N455L: one line per copy. n10_ufs_totals: running sums for the F76 time series.
+  */
++#define N10_UFS_CONTENDED_NS    10000ull
+ struct n10_ufs_stat {
+-	uint64_t t[3], mx[3], blk[3], lw;
+-	uint32_t n[3];
++	uint64_t t[3], mx[3], blk[3], lw, hold, cp;
++	uint32_t n[3], ctd, rmw;
+ };
+ static struct n10_ufs_stat n10_ufs_st, n10_ufs_sn;
+ void n10_ufs_snap(void);
++void n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms);
+ static bool n10_ufs_fua;        /* v454 (F70): the running strategy write is B_FUA; under n10_ufs_lock */
+ 
+ static LCK_GRP_DECLARE(n10_ufs_grp, "n10_ufs");
+@@ -565,6 +569,19 @@ n10_ufs_snap(void)
+ 	n10_ufs_sn = n10_ufs_st;
+ }
+ 
++/* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
++void
++n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
++{
++	uint64_t lw = 0, hold = 0;
++
++	absolutetime_to_nanoseconds(n10_ufs_st.lw, &lw);
++	absolutetime_to_nanoseconds(n10_ufs_st.hold, &hold);
++	*cmds = (uint64_t)n10_ufs_st.n[0] + n10_ufs_st.n[1];
++	*lw_ms = lw / NSEC_PER_MSEC;
++	*hold_ms = hold / NSEC_PER_MSEC;
++}
++
+ static void
+ n10_ufs_stat_line(const char *key, const struct n10_ufs_stat *s)
+ {
+@@ -586,6 +603,14 @@ n10_ufs_stat_line(const char *key, const struct n10_ufs_stat *s)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	uint64_t hold = 0, cp = 0;                      /* v455 (F77) */
++	absolutetime_to_nanoseconds(s->hold, &hold);
++	absolutetime_to_nanoseconds(s->cp, &cp);
++	n = snprintf(ub, sizeof(ub) - 2, "N455L k=%s hold=%llu cp=%llu ctd=%u rmw=%u\n", key, hold / NSEC_PER_MSEC,
++	    cp / NSEC_PER_MSEC, s->ctd, s->rmw);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ }
+ 
+ /* v434 (F15): window-end whole-window write summary (n10_sb_final, timer interrupt): plain loads, no lock. */
+@@ -811,7 +836,12 @@ n10_ufs_strategy(buf_t bp)
+ 
+ 	uint64_t lw0 = mach_absolute_time();            /* v454 (F71) */
+ 	lck_mtx_lock(&n10_ufs_lock);
+-	n10_ufs_st.lw += mach_absolute_time() - lw0;
++	uint64_t h0 = mach_absolute_time(), wns = 0;    /* v455 (F77) */
++	n10_ufs_st.lw += h0 - lw0;
++	absolutetime_to_nanoseconds(h0 - lw0, &wns);
++	if (wns > N10_UFS_CONTENDED_NS) {
++		n10_ufs_st.ctd++;
++	}
+ 	if (!(buf_flags(bp) & B_READ)) {
+ 		/* v372: n10ufs1 writes go to the data volume region (n10_ufs_write_blocks bounds every command). */
+ 		n10_ufs_fua = (buf_flags(bp) & B_FUA) != 0;    /* v454 (F70) */
+@@ -823,11 +853,14 @@ n10_ufs_strategy(buf_t bp)
+ 			if (skip || want < UFS_BLOCK) {
+ 				/* Part of one block: read-modify-write of that block. */
+ 				want = MIN(want, UFS_BLOCK - skip);
++				n10_ufs_st.rmw++;               /* v455 (F77) */
+ 				n10_ufs_read(nu.first_block + lba, 1);
+ 			} else {
+ 				want &= ~(UFS_BLOCK - 1);       /* whole blocks */
+ 			}
++			uint64_t c0 = mach_absolute_time();     /* v455 (F77) */
+ 			memcpy((void *)(nu.dma + DMA_BOUNCE + skip), (const uint8_t *)vaddr + done, want);
++			n10_ufs_st.cp += mach_absolute_time() - c0;
+ 			error = n10_ufs_write_blocks(nu.first_block + lba, (skip + want + UFS_BLOCK - 1) / UFS_BLOCK);
+ 			if (error) {
+ 				break;
+@@ -836,6 +869,7 @@ n10_ufs_strategy(buf_t bp)
+ 			buf_setresid(bp, count - done);
+ 		}
+ 		n10_ufs_fua = false;
++		n10_ufs_st.hold += mach_absolute_time() - h0;   /* v455 (F77) */
+ 		lck_mtx_unlock(&n10_ufs_lock);
+ 		buf_unmap(bp);
+ 		goto done;
+@@ -847,10 +881,13 @@ n10_ufs_strategy(buf_t bp)
+ 		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
+ 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
+ 		n10_ufs_read(nu.first_block + lba, blocks);
++		uint64_t c0 = mach_absolute_time();             /* v455 (F77) */
+ 		memcpy(vaddr + done, (const void *)(nu.dma + DMA_BOUNCE + skip), want);
++		n10_ufs_st.cp += mach_absolute_time() - c0;
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
++	n10_ufs_st.hold += mach_absolute_time() - h0;           /* v455 (F77) */
+ 	lck_mtx_unlock(&n10_ufs_lock);
+ 	buf_unmap(bp);
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 94be5bd..40fd932 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -478,6 +478,69 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+ /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
+ extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
+ extern void n10_churn_exec(proc_t p);           /* v424: bsd/dev/arm/systemcalls.c N424C */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * Note10 (v455 F78): five binaries v454 r1 re-spawned for the whole window without a usable result (liveactivitiesd
++ * SIGTRAP, fairplayd.H2 exit 0 without FairPlayIOKit, three speech synthesizers SIGABRT). The first exec of each name
++ * (p_comm form, first 16 characters of the last path component) runs; every later one fails with EPERM right after the
++ * lookup, long before the point of no return. N455X: once per name at its first refusal, counts at the window end.
++ */
++#define N10_REFUSE_N            5
++static const char *const n10_refuse_name[N10_REFUSE_N] = {
++	"liveactivitiesd", "fairplayd.H2", "KonaSynthesizer", "MacinTalkAUSP", "SiriTTSSynthesiz",
++};
++static volatile SInt32 n10_refuse_execs[N10_REFUSE_N];
++extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c, the N421H clock */
++extern void n10_dsslog_final(const char *s, int n);
++void n10_exec_refuse_final(void);
++
++static bool
++n10_exec_refused(const char *name, uint64_t len)
++{
++	char comm[MAXCOMLEN + 1];
++	char ub[96];
++	uint64_t ns = 0;
++
++	if (len > MAXCOMLEN) {
++		len = MAXCOMLEN;
++	}
++	bcopy(name, comm, (size_t)len);
++	comm[len] = '\0';
++	for (int i = 0; i < N10_REFUSE_N; i++) {
++		if (strcmp(comm, n10_refuse_name[i]) != 0) {
++			continue;
++		}
++		SInt32 before = OSIncrementAtomic(&n10_refuse_execs[i]);
++		if (before == 1) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++			int n = snprintf(ub, sizeof(ub) - 2, "N455X %s refused at t=%u\n", n10_refuse_name[i],
++			    (uint32_t)(ns / NSEC_PER_SEC));
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
++		return before != 0;
++	}
++	return false;
++}
++
++/* window end (bsd/dev/arm/systemcalls.c n10_sb_final): refused execs per name, in the table order above */
++void
++n10_exec_refuse_final(void)
++{
++	char ub[96];
++	uint32_t r[N10_REFUSE_N];
++
++	for (int i = 0; i < N10_REFUSE_N; i++) {
++		SInt32 c = n10_refuse_execs[i];
++		r[i] = c > 0 ? (uint32_t)c - 1u : 0u;
++	}
++	int n = snprintf(ub, sizeof(ub) - 2, "N455X n=%u,%u,%u,%u,%u\n", r[0], r[1], r[2], r[3], r[4]);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++#endif
+ #endif
+ 
+ /*
+@@ -3009,6 +3072,13 @@ again:
+ 	}
+ 	imgp->ip_ndp = ndp;     /* successful namei(); call nameidone() later */
+ 	imgp->ip_vp = ndp->ni_vp;       /* if set, need to vnode_put() at some point */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	if (n10_exec_refused(ndp->ni_cnd.cn_nameptr, (uint64_t)ndp->ni_cnd.cn_namelen)) {
++		imgp->ip_n10_refused = 1;               /* v455 (F78) */
++		error = EPERM;
++		goto bad_notrans;
++	}
++#endif
+ 
+ 	/*
+ 	 * Before we start the transition from binary A to binary B, make
+@@ -4349,6 +4419,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 	int ival[2];            /* dummy retval for setpgid() */
+ 	char *subsystem_root_path = NULL;
+ 	struct image_params *imgp = NULL;
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	int n10_refused = 0;                            /* v455 (F78) */
++#endif
+ 	struct vnode_attr *vap = NULL;
+ 	struct vnode_attr *origvap = NULL;
+ 	struct uthread  *uthread = 0;   /* compiler complains if not set to 0*/
+diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
+index c5028e4..c2fc645 100644
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -133,6 +133,7 @@ struct image_params {
+ 	uint64_t ip_dyld_fsobjid;
+ 	uint64_t ip_inherited_jop_pid;
+ 	unsigned int    ip_flags2;              /* extended image flags */
++	int             ip_n10_refused;         /* Note10 (v455 F78): this exec was refused by name */
+ };
+ 
+ /*
+diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
+new file mode 100644
+index 0000000..dce6fe1
+--- /dev/null
++++ b/osfmk/arm64/note10/n10_dvfs.c
+@@ -0,0 +1,635 @@
++/*
++ * Note10 (EXYNOS9825) v455: load-driven CPU frequency for cl0 (XNU cpu 0-3) and cl1 (cpu 4-5) through the stock ACPM
++ * DVFS IPC; cl2 (cpu 6-7) stays at the fixed frequency the Linux stage left.
++ *
++ * Protocol (stock kernel of the loader Linux, drivers/soc/samsung/acpm/acpm_ipc.c, fw_header/framework.h,
++ * cal-if/acpm_dvfs.c): one request is 4 words { idx | seq << 16, rate kHz, command, 0 } in the AP send queue of the DT
++ * acpm_dvfs channel 5 (the channel's rx_* offsets), then its front and mailbox INTGR0; the reply with the same seq
++ * (bits 21:16) is in the AP receive queue (tx_* offsets), signalled in INTSR1. Linux picks the entry whose id matches
++ * and then indexes the table with that id, so entry 5 must carry id 5. Only FREQ_REQ (0) and FREQ_GET (1) with
++ * idx 2 (cpucl0) / 3 (cpucl1) are sent; rates only from the two DT cpufreq tables below. The ACPM firmware chooses
++ * the voltage.
++ *
++ * Writes (exhaustive): the 4 words of the send slot, that queue's front, the receive queue's rear, mailbox INTGR0 and
++ * INTCR1. Where Linux moves the oldest reply into a consumed middle slot, this driver advances the rear past the
++ * matched reply instead (one request is outstanding at a time, anything older has no consumer). The TMU
++ * (0x10090000, drivers/thermal/samsung/exynos_tmu.c 9820 block) is only read.
++ *
++ * Fail closed: any init check, a send timeout / full queue, a bad queue index, a reply outside the table or the third
++ * read-back mismatch sets n10_dvfs_dead and no further request is ever sent; clocks stay at their last level.
++ *
++ * One caller: CPU0's 250 ms watchdog timer (n10_wdt.c). No lock. Mappings are made earlier in thread context.
++ */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#include <stdint.h>
++#include <stdbool.h>
++#include <mach/vm_types.h>
++#include <machine/machine_routines.h>
++#include <kern/clock.h>
++#include <kern/cpu_data.h>
++#include <kern/processor.h>
++#include <kern/recount.h>
++#include "n10_dvfs.h"
++
++#define N10_MBOX_PA             0x15900000ull
++#define N10_MBOX_BYTES          0x1000u
++#define N10_INTGR0              0x08u
++#define N10_INTCR1              0x20u
++#define N10_INTSR1              0x28u
++#define N10_SRAM_PA             0x02039000ull
++#define N10_SRAM_BYTES          0x30000u
++#define N10_INITDATA            0x7000u         /* DT acpm_ipc initdata-base */
++#define N10_FW_IPC_CHANNELS     8u              /* struct acpm_framework */
++#define N10_FW_IPC_AP_MAX       24u
++#define N10_CH                  5u              /* DT acpm_dvfs acpm-ipc-channel */
++#define N10_FREQ_REQ            0u
++#define N10_FREQ_GET            1u
++#define N10_IDX_CL0             2u              /* GET_IDX(dvfs_cpucl0) */
++#define N10_IDX_CL1             3u
++#define N10_TIMEOUT_NS          5000000ull
++#define N10_TMU_PA              0x10090000ull
++#define N10_TMU_BYTES           0x1000u
++#define N10_TMU_CURRENT         0x84u
++#define N10_TMU_FIRST           4u              /* sensors 4..10: DT LITTLE 0x10, MID 0x20, BIG 0x7c0 */
++#define N10_TMU_LAST            10u
++#define N10_TMU_EFUSE           0x37u
++#define N10_TMU_TRIM1_C         25
++#define N10_TMU_TRIM2_C         85
++#define N10_TMU_MIN_C           10              /* EXYNOS_MIN_TEMP / EXYNOS_MAX_TEMP */
++#define N10_TMU_MAX_C           125
++#define N10_VALID_MIN_C         15
++#define N10_MISMATCH_MAX        3u
++
++struct channel_info {
++	uint32_t rx_rear, rx_front, rx_base, rx_indr_buf, rx_indr_buf_base, rx_indr_buf_size;
++	uint32_t tx_rear, tx_front, tx_base, q_len, q_elem_size, credit, mbox_addr;
++};
++struct ipc_channel {
++	uint32_t id, field;
++	int32_t owner;
++	uint32_t type;
++	struct channel_info ch;
++	uint32_t ap_poll;
++};
++_Static_assert(sizeof(struct channel_info) == 52, "channel_info: 13 u32");
++_Static_assert(sizeof(struct ipc_channel) == 72, "ipc_channel: 72 bytes");
++
++/* DT cpufreq OPPs in kHz, highest first. cl1 2400000 / 2314000 need a MIF level (no MIF DVFS here): excluded. */
++static const uint32_t n10_opp0[] = {
++	1950000, 1846000, 1742000, 1586000, 1456000, 1300000, 1157000, 1053000, 949000, 806000, 650000, 546000, 442000,
++};
++static const uint32_t n10_opp1[] = {
++	2210000, 2106000, 2002000, 1898000, 1794000, 1690000, 1586000, 1508000, 1404000, 1222000, 1066000, 962000, 845000,
++	754000, 650000, 507000,
++};
++#define N10_OPP0_N              (sizeof(n10_opp0) / sizeof(n10_opp0[0]))
++#define N10_OPP1_N              (sizeof(n10_opp1) / sizeof(n10_opp1[0]))
++#define N10_OPP_MAX_N           N10_OPP1_N
++_Static_assert(N10_OPP0_N == 13 && N10_OPP1_N == 16, "OPP table sizes");
++
++/* DT cpufreq domain@1 dm-constraints ank-perf (dm-type 0): cl1 level -> minimum cl0 level; lower cl1 levels: none. */
++static const struct {
++	uint32_t cl1, cl0;
++} n10_floor[] = {
++	{ 2210000, 1157000 }, { 2106000, 1157000 }, { 2002000, 1053000 }, { 1898000, 1053000 }, { 1794000, 949000 },
++	{ 1690000, 949000 }, { 1586000, 806000 }, { 1508000, 806000 }, { 1404000, 806000 }, { 1222000, 650000 },
++	{ 1066000, 650000 },
++};
++
++/* Thermal tiers N / W / H / X (entered at 75 / 85 / 95 C, left 5 C lower); an invalid TMU reading caps like W. */
++static const uint32_t n10_ceil0[4] = { 1950000, 1950000, 1456000, 1053000 };
++static const uint32_t n10_ceil1[4] = { 2210000, 1586000, 650000, 507000 };
++static const int n10_tier_in[4] = { 0, 75, 85, 95 };
++#define N10_TIER_HYST_C         5
++
++enum {
++	N10_D_NONE = 0, N10_D_AP_MAX, N10_D_CH_TABLE, N10_D_CHANNEL, N10_D_QUEUE, N10_D_OFFSETS, N10_D_INDEX, N10_D_BUSY,
++	N10_D_TIMEOUT, N10_D_INIT_RATE, N10_D_REPLY, N10_D_MISMATCH, N10_D_REQUEST, N10_D_MAP,
++};
++
++extern void n10_dsslog_final(const char *s, int n);
++extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
++extern uint64_t n10_wdt_start_abs;
++
++static vm_offset_t n10_mbox, n10_sram, n10_tmu;
++static uint32_t n10_snd_rear, n10_snd_front, n10_snd_base, n10_rcv_rear, n10_rcv_front, n10_rcv_base, n10_qlen;
++static uint32_t n10_seq;
++static bool n10_inited;
++static uint32_t n10_dead;
++static uint32_t n10_cur[2];                     /* kHz, last value the firmware confirmed */
++static uint32_t n10_down[2];                    /* consecutive ticks asking lower */
++static uint32_t n10_req, n10_mm;
++static uint32_t n10_tmu_ok, n10_tmu_cal, n10_tier;
++static int n10_tmu_e1[N10_TMU_LAST + 1], n10_tmu_e2[N10_TMU_LAST + 1];
++static int n10_tmax = -1;
++static uint32_t n10_tmax_t;
++static uint64_t n10_prev_abs;
++static uint64_t n10_at_opp[2][N10_OPP_MAX_N];   /* abs time at each level */
++static uint64_t n10_at_tier[5];                 /* N W H X, [4] = invalid reading */
++static struct n10_busy n10_gov_busy;
++
++static inline uint32_t
++n10_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++n10_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static uint32_t
++n10_secs(uint64_t now)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
++	return (uint32_t)(ns / NSEC_PER_SEC);
++}
++
++static const uint32_t *
++n10_table(unsigned int cl, uint32_t *count)
++{
++	*count = cl == 0 ? (uint32_t)N10_OPP0_N : (uint32_t)N10_OPP1_N;
++	return cl == 0 ? n10_opp0 : n10_opp1;
++}
++
++/* Index of an exact table entry, -1 = not in the table. */
++static int
++n10_opp_index(unsigned int cl, uint32_t khz)
++{
++	uint32_t count;
++	const uint32_t *t = n10_table(cl, &count);
++
++	for (uint32_t i = 0; i < count; i++) {
++		if (t[i] == khz) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static void
++n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got)
++{
++	char ub[128];
++
++	if (n10_dead != N10_D_NONE) {
++		return;
++	}
++	n10_dead = why;
++	int n = snprintf(ub, sizeof(ub) - 2, "N455D why=%u idx=%u req=%u got=%u t=%u\n", why, idx, rate, got,
++	    n10_secs(mach_absolute_time()));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/*
++ * One ACPM request on channel 5 and its reply (word 1 = the rate for FREQ_GET). 0 = ok, else the dead reason.
++ * Busy-polls at most N10_TIMEOUT_NS.
++ */
++static uint32_t
++n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t *word1)
++{
++	if ((idx != N10_IDX_CL0 && idx != N10_IDX_CL1) || (cmd != N10_FREQ_REQ && cmd != N10_FREQ_GET) ||
++	    (cmd == N10_FREQ_REQ ? n10_opp_index(idx - N10_IDX_CL0, rate) < 0 : rate != 0)) {
++		return N10_D_REQUEST;
++	}
++	uint32_t front = n10_rd(n10_sram, n10_snd_front), rear = n10_rd(n10_sram, n10_snd_rear);
++	if (front >= n10_qlen || rear >= n10_qlen) {
++		return N10_D_INDEX;
++	}
++	uint32_t next = (front + 1u) % n10_qlen;
++	if (next == rear) {
++		return N10_D_BUSY;
++	}
++	n10_seq = n10_seq % 63u + 1u;
++	uint32_t slot = n10_snd_base + 16u * front;
++	n10_wr(n10_sram, slot, idx | n10_seq << 16);
++	n10_wr(n10_sram, slot + 4u, rate);
++	n10_wr(n10_sram, slot + 8u, cmd);
++	n10_wr(n10_sram, slot + 12u, 0);
++	__builtin_arm_dsb(0xf);
++	n10_wr(n10_sram, n10_snd_front, next);
++	__builtin_arm_dsb(0xf);
++	n10_wr(n10_mbox, N10_INTGR0, (1u << N10_CH) << 16);
++
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(N10_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++		if (n10_rd(n10_mbox, N10_INTSR1) & (1u << N10_CH)) {
++			uint32_t rf = n10_rd(n10_sram, n10_rcv_front), rr = n10_rd(n10_sram, n10_rcv_rear);
++			if (rf >= n10_qlen || rr >= n10_qlen) {
++				return N10_D_INDEX;
++			}
++			for (uint32_t i = rr; i != rf; i = (i + 1u) % n10_qlen) {
++				uint32_t at = n10_rcv_base + 16u * i;
++				if (((n10_rd(n10_sram, at) >> 16) & 0x3fu) != n10_seq) {
++					continue;
++				}
++				*word1 = n10_rd(n10_sram, at + 4u);
++				uint32_t done = (i + 1u) % n10_qlen;
++				__builtin_arm_dsb(0xf);
++				n10_wr(n10_sram, n10_rcv_rear, done);
++				__builtin_arm_dsb(0xf);
++				if (done == n10_rd(n10_sram, n10_rcv_front)) {
++					n10_wr(n10_mbox, N10_INTCR1, 1u << N10_CH);
++				}
++				return N10_D_NONE;
++			}
++		}
++		if (late) {
++			return N10_D_TIMEOUT;
++		}
++		__asm__ volatile ("yield");     /* IRQs masked: no WFE-based delay() */
++	}
++}
++
++static bool
++n10_sram_word(uint32_t off)
++{
++	return (off & 3u) == 0 && off < N10_SRAM_BYTES - 3u;
++}
++
++static uint32_t
++n10_ipc_init(uint32_t *ap_poll)
++{
++	uint32_t ap_max = n10_rd(n10_sram, N10_INITDATA + N10_FW_IPC_AP_MAX);
++	uint32_t table = n10_rd(n10_sram, N10_INITDATA + N10_FW_IPC_CHANNELS);
++
++	if (ap_max < 1 || ap_max > 32) {
++		return N10_D_AP_MAX;
++	}
++	if ((table & 3u) != 0 || table >= N10_SRAM_BYTES ||
++	    (uint32_t)sizeof(struct ipc_channel) * ap_max >= N10_SRAM_BYTES - table) {
++		return N10_D_CH_TABLE;
++	}
++	uint32_t found = ap_max;
++	for (uint32_t i = 0; i < ap_max; i++) {
++		if (n10_rd(n10_sram, table + i * (uint32_t)sizeof(struct ipc_channel) +
++		    (uint32_t)__builtin_offsetof(struct ipc_channel, id)) == N10_CH) {
++			found = i;
++			break;
++		}
++	}
++	if (found != N10_CH) {
++		return N10_D_CHANNEL;
++	}
++	uint32_t e = table + found * (uint32_t)sizeof(struct ipc_channel);
++#define N10_F(f) n10_rd(n10_sram, e + (uint32_t)__builtin_offsetof(struct ipc_channel, f))
++	*ap_poll = N10_F(ap_poll);
++	n10_qlen = N10_F(ch.q_len);
++	if (n10_qlen < 2 || n10_qlen > 64 || N10_F(ch.q_elem_size) != 16) {
++		return N10_D_QUEUE;
++	}
++	n10_snd_rear = N10_F(ch.rx_rear);               /* AP send queue = channel_info rx_* */
++	n10_snd_front = N10_F(ch.rx_front);
++	n10_snd_base = N10_F(ch.rx_base);
++	n10_rcv_rear = N10_F(ch.tx_rear);               /* AP receive queue = channel_info tx_* */
++	n10_rcv_front = N10_F(ch.tx_front);
++	n10_rcv_base = N10_F(ch.tx_base);
++#undef N10_F
++	uint32_t qbytes = 16u * n10_qlen;
++	if (!n10_sram_word(n10_snd_rear) || !n10_sram_word(n10_snd_front) || !n10_sram_word(n10_rcv_rear) ||
++	    !n10_sram_word(n10_rcv_front) || (n10_snd_base & 3u) != 0 || (n10_rcv_base & 3u) != 0 ||
++	    n10_snd_base >= N10_SRAM_BYTES - qbytes || n10_rcv_base >= N10_SRAM_BYTES - qbytes) {
++		return N10_D_OFFSETS;
++	}
++	/* Replies Linux left unread: drop them. */
++	uint32_t rf = n10_rd(n10_sram, n10_rcv_front), rr = n10_rd(n10_sram, n10_rcv_rear);
++	if (rf >= n10_qlen || rr >= n10_qlen) {
++		return N10_D_INDEX;
++	}
++	if (rr != rf) {
++		n10_wr(n10_sram, n10_rcv_rear, rf);
++		__builtin_arm_dsb(0xf);
++		n10_wr(n10_mbox, N10_INTCR1, 1u << N10_CH);
++	}
++	return N10_D_NONE;
++}
++
++/* exynos98X0_tmu_initialize: CALIB_SEL (bit 23 of TRIMINFO(0)) is the TYPE_ONE (0) / TYPE_TWO (1) point enum. */
++static void
++n10_tmu_init(void)
++{
++	n10_tmu_cal = (n10_rd(n10_tmu, 0) >> 23) & 1u;
++	for (uint32_t s = N10_TMU_FIRST; s <= N10_TMU_LAST; s++) {
++		uint32_t info = n10_rd(n10_tmu, s * 4u);
++		uint32_t e1 = info & 0x1ffu, e2 = (info >> 9) & 0x1ffu;
++		if (e1 == 0) {
++			e1 = N10_TMU_EFUSE & 0x1ffu;
++		}
++		if (e2 == 0) {
++			e2 = (N10_TMU_EFUSE >> 9) & 0x1ffu;
++		}
++		n10_tmu_e1[s] = (int)e1;
++		n10_tmu_e2[s] = (int)e2;
++		if (n10_tmu_cal == 1u && e2 == e1) {
++			return;                         /* no two-point slope: n10_tmu_ok stays 0 */
++		}
++	}
++	n10_tmu_ok = 1;
++}
++
++/* code_to_temp_with_sensorinfo, maximum over the CPU sensors; -1 = no calibration. */
++static int
++n10_tmu_read_max(void)
++{
++	int max = -1;
++
++	if (!n10_tmu_ok) {
++		return -1;
++	}
++	for (uint32_t s = N10_TMU_FIRST; s <= N10_TMU_LAST; s++) {
++		int code = (int)((n10_rd(n10_tmu, N10_TMU_CURRENT + (s / 2u) * 4u) >> ((s % 2u) * 16u)) & 0x1ffu);
++		int t = n10_tmu_cal == 1u ?
++		    (code - n10_tmu_e1[s]) * (N10_TMU_TRIM2_C - N10_TMU_TRIM1_C) / (n10_tmu_e2[s] - n10_tmu_e1[s]) +
++		    N10_TMU_TRIM1_C :
++		    code - n10_tmu_e1[s] + N10_TMU_TRIM1_C;
++		t = t > N10_TMU_MAX_C ? N10_TMU_MAX_C : t < N10_TMU_MIN_C ? N10_TMU_MIN_C : t;
++		max = t > max ? t : max;
++	}
++	return max;
++}
++
++void
++n10_dvfs_busy(struct n10_busy *b, uint32_t permille[N10_DVFS_CLUSTERS])
++{
++	for (int cl = 0; cl < N10_DVFS_CLUSTERS; cl++) {
++		permille[cl] = 0;
++	}
++	for (unsigned int cpu = 0; cpu < N10_DVFS_CPUS && cpu < MAX_CPUS; cpu++) {
++		processor_t pr = processor_array[cpu];
++		struct recount_usage u = { 0 };
++		uint64_t idle = 0;
++
++		if (pr == NULL) {
++			continue;
++		}
++		recount_processor_usage(&pr->pr_recount, &u, &idle);
++		uint64_t act = recount_usage_time_mach(&u);
++		uint64_t da = act > b->act[cpu] ? act - b->act[cpu] : 0;
++		uint64_t di = idle > b->idle[cpu] ? idle - b->idle[cpu] : 0;
++		b->act[cpu] = act;
++		b->idle[cpu] = idle;
++		/* never accounted = not up (idle); up with no update in the interval = running without a transition */
++		uint32_t pm = (act | idle) == 0 ? 0u : da + di == 0 ? 1000u : (uint32_t)(da * 1000u / (da + di));
++		int cl = cpu < 4u ? 0 : cpu < 6u ? 1 : 2;
++		if (pm > permille[cl]) {
++			permille[cl] = pm;
++		}
++	}
++}
++
++uint32_t
++n10_dvfs_mhz(unsigned int cl)
++{
++	return n10_inited && n10_dead == N10_D_NONE && cl < 2 ? n10_cur[cl] / 1000u : 0u;
++}
++
++int
++n10_dvfs_temp(void)
++{
++	return n10_tmu != 0 ? n10_tmu_read_max() : -1;
++}
++
++/* Thread context only (ml_io_map). */
++void
++n10_dvfs_map(void)
++{
++	n10_mbox = ml_io_map((vm_offset_t)N10_MBOX_PA, N10_MBOX_BYTES);
++	n10_sram = ml_io_map((vm_offset_t)N10_SRAM_PA, N10_SRAM_BYTES);
++	n10_tmu = ml_io_map((vm_offset_t)N10_TMU_PA, N10_TMU_BYTES);
++}
++
++static void
++n10_dvfs_init(uint64_t now)
++{
++	char ub[128];
++	uint32_t ap_poll = 0, g[2] = { 0, 0 }, why = N10_D_NONE, pm[N10_DVFS_CLUSTERS];
++	int t0 = -1;
++
++	n10_inited = true;
++	if (n10_mbox == 0 || n10_sram == 0 || n10_tmu == 0) {
++		why = N10_D_MAP;
++	}
++	if (n10_tmu != 0) {
++		n10_tmu_init();
++		t0 = n10_tmu_read_max();
++		if (t0 >= 0) {
++			n10_tmax = t0;
++			n10_tmax_t = n10_secs(now);
++		}
++		/* valid from 15 C; a first reading above 100 C stays in use and caps as tier X (stricter than invalid) */
++		if (t0 < N10_VALID_MIN_C) {
++			n10_tmu_ok = 0;
++		}
++	}
++	if (why == N10_D_NONE) {
++		why = n10_ipc_init(&ap_poll);
++	}
++	/* Protocol proof before any FREQ_REQ: both current rates must be table entries, cl1 at or below the Linux cap. */
++	for (uint32_t cl = 0; cl < 2 && why == N10_D_NONE; cl++) {
++		why = n10_acpm(N10_IDX_CL0 + cl, 0, N10_FREQ_GET, &g[cl]);
++		if (why == N10_D_NONE && (n10_opp_index(cl, g[cl]) < 0 || (cl == 1 && g[cl] > 1690000))) {
++			why = N10_D_INIT_RATE;
++		}
++	}
++	int n = snprintf(ub, sizeof(ub) - 2, "N455G ok=%u why=%u ap_poll=%u qlen=%u g0=%u g1=%u T0=%d tmu=%u\n",
++	    why == N10_D_NONE ? 1u : 0u, why, ap_poll, n10_qlen, g[0], g[1], t0, n10_tmu_ok);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	if (why != N10_D_NONE) {
++		n10_dead = why;
++		return;
++	}
++	n10_cur[0] = g[0];
++	n10_cur[1] = g[1];
++	n10_prev_abs = now;
++	n10_dvfs_busy(&n10_gov_busy, pm);               /* baseline */
++}
++
++/* One FREQ_REQ and its FREQ_GET read-back; false = dead. */
++static bool
++n10_dvfs_set(uint32_t cl, uint32_t khz)
++{
++	uint32_t word = 0, idx = N10_IDX_CL0 + cl;
++
++	if (n10_opp_index(cl, khz) < 0) {
++		n10_dvfs_die(N10_D_REQUEST, idx, khz, 0);
++		return false;
++	}
++	uint32_t why = n10_acpm(idx, khz, N10_FREQ_REQ, &word);
++	if (why == N10_D_NONE) {
++		n10_req++;
++		word = 0;
++		why = n10_acpm(idx, 0, N10_FREQ_GET, &word);
++	}
++	if (why != N10_D_NONE) {
++		n10_dvfs_die(why, idx, khz, 0);
++		return false;
++	}
++	if (n10_opp_index(cl, word) < 0) {
++		n10_dvfs_die(N10_D_REPLY, idx, khz, word);
++		return false;
++	}
++	n10_cur[cl] = word;
++	if (word != khz && ++n10_mm >= N10_MISMATCH_MAX) {
++		n10_dvfs_die(N10_D_MISMATCH, idx, khz, word);
++		return false;
++	}
++	return true;
++}
++
++/* Lowest table level >= 1.25 x current x busy, capped at ceil. */
++static uint32_t
++n10_dvfs_want(uint32_t cl, uint32_t permille, uint32_t ceil)
++{
++	uint32_t count;
++	const uint32_t *t = n10_table(cl, &count);
++	uint64_t next = (uint64_t)n10_cur[cl] * permille * 5u / 4000u;
++	uint32_t pick = t[0];
++
++	for (uint32_t i = count; i-- > 0;) {
++		if (t[i] >= next) {
++			pick = t[i];
++			break;
++		}
++	}
++	return pick > ceil ? ceil : pick;
++}
++
++/* Up at once; down after 2 consecutive ticks asking lower, at once when the current level is above the ceiling. */
++static uint32_t
++n10_dvfs_step(uint32_t cl, uint32_t want, uint32_t ceil)
++{
++	if (want >= n10_cur[cl] || n10_cur[cl] > ceil) {
++		n10_down[cl] = 0;
++		return want;
++	}
++	if (++n10_down[cl] < 2) {
++		return n10_cur[cl];
++	}
++	n10_down[cl] = 0;
++	return want;
++}
++
++static void
++n10_dvfs_govern(uint64_t now)
++{
++	uint32_t pm[N10_DVFS_CLUSTERS];
++	uint64_t dt = now - n10_prev_abs;
++
++	n10_prev_abs = now;
++	for (uint32_t cl = 0; cl < 2; cl++) {
++		int i = n10_opp_index(cl, n10_cur[cl]);
++		if (i >= 0) {
++			n10_at_opp[cl][i] += dt;
++		}
++	}
++	/* Tier: entered at its threshold, left 5 C below it. Above the valid range counts as hot (tier X). */
++	int t = n10_tmu_read_max();
++	bool valid = t >= N10_VALID_MIN_C;
++	n10_at_tier[valid ? n10_tier : 4] += dt;
++	if (valid) {
++		if (t > n10_tmax) {
++			n10_tmax = t;
++			n10_tmax_t = n10_secs(now);
++		}
++		while (n10_tier < 3 && t >= n10_tier_in[n10_tier + 1]) {
++			n10_tier++;
++		}
++		while (n10_tier > 0 && t < n10_tier_in[n10_tier] - N10_TIER_HYST_C) {
++			n10_tier--;
++		}
++	}
++	/* an invalid reading never relaxes a hotter tier */
++	uint32_t cap = !valid && n10_tier == 0 ? 1u : n10_tier;
++	uint32_t ceil0 = n10_ceil0[cap], ceil1 = n10_ceil1[cap];
++
++	n10_dvfs_busy(&n10_gov_busy, pm);
++	uint32_t to1 = n10_dvfs_step(1, n10_dvfs_want(1, pm[1], ceil1), ceil1);
++	uint32_t want0 = n10_dvfs_want(0, pm[0], ceil0);
++	for (uint32_t k = 0; k < sizeof(n10_floor) / sizeof(n10_floor[0]); k++) {
++		if (n10_floor[k].cl1 == to1 && want0 < n10_floor[k].cl0) {
++			want0 = n10_floor[k].cl0 > ceil0 ? ceil0 : n10_floor[k].cl0;
++		}
++	}
++	uint32_t to0 = n10_dvfs_step(0, want0, ceil0);
++
++	/* cl1 rising: cl0 first (its floor); else cl1 first. Only changes are sent. */
++	uint32_t first = to1 > n10_cur[1] ? 0u : 1u;
++	for (uint32_t k = 0; k < 2; k++) {
++		uint32_t cl = k == 0 ? first : 1u - first;
++		uint32_t to = cl == 0 ? to0 : to1;
++		if (to != n10_cur[cl] && !n10_dvfs_set(cl, to)) {
++			return;
++		}
++	}
++}
++
++void
++n10_dvfs_tick(uint64_t now)
++{
++	if (!n10_inited) {
++		if (n10_secs(now) >= 1) {
++			n10_dvfs_init(now);
++		}
++		return;
++	}
++	if (n10_dead == N10_D_NONE) {
++		n10_dvfs_govern(now);
++	}
++}
++
++static uint32_t
++n10_abs_ms(uint64_t abs)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(abs, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++/* Window end (n10_smp_final, CPU0 timer): time at each level (index:ms, table order, zero entries skipped). */
++void
++n10_dvfs_final(void)
++{
++	char ub[640];
++	int n = snprintf(ub, sizeof(ub) - 2, "N455F"), m;
++
++	for (uint32_t cl = 0; cl < 2; cl++) {
++		uint32_t count, printed = 0;
++		(void)n10_table(cl, &count);
++		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " c%u=", cl);
++		if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++			return;
++		}
++		n += m;
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t ms = n10_abs_ms(n10_at_opp[cl][i]);
++			if (ms == 0) {
++				continue;
++			}
++			m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, "%s%u:%u", printed++ != 0 ? "," : "", i, ms);
++			if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++				return;
++			}
++			n += m;
++		}
++	}
++	m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n,
++	    " req=%u mm=%u dead=%u Tmax=%d@%u tN/W/H/X=%u/%u/%u/%u ti=%u\n", n10_req, n10_mm, n10_dead, n10_tmax,
++	    n10_tmax_t, n10_abs_ms(n10_at_tier[0]), n10_abs_ms(n10_at_tier[1]), n10_abs_ms(n10_at_tier[2]),
++	    n10_abs_ms(n10_at_tier[3]), n10_abs_ms(n10_at_tier[4]));
++	if (m > 0 && n + m < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n + m);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+new file mode 100644
+index 0000000..15b6b09
+--- /dev/null
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -0,0 +1,21 @@
++/* Note10 (EXYNOS9825) v455: osfmk/arm64/note10/n10_dvfs.c. All calls except n10_dvfs_map: CPU0 watchdog timer. */
++#ifndef N10_DVFS_H
++#define N10_DVFS_H
++#include <stdint.h>
++
++#define N10_DVFS_CPUS           8
++#define N10_DVFS_CLUSTERS       3       /* cpu 0-3, 4-5, 6-7 */
++
++/* one reader's previous per-core recount totals (zeroed = since boot) */
++struct n10_busy {
++	uint64_t act[N10_DVFS_CPUS], idle[N10_DVFS_CPUS];
++};
++
++/* per cluster, since the reader's previous call: busiest core's active share, 0..1000 */
++void n10_dvfs_busy(struct n10_busy *b, uint32_t permille[N10_DVFS_CLUSTERS]);
++void n10_dvfs_map(void);                /* thread context, once, before the timer starts */
++void n10_dvfs_tick(uint64_t now);       /* init from 1 s on, then the governor */
++uint32_t n10_dvfs_mhz(unsigned int cl); /* cl 0 / 1, 0 = governor not running */
++int n10_dvfs_temp(void);                /* TMU maximum in C, -1 = none */
++void n10_dvfs_final(void);              /* window end: N455F */
++#endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 320804d..f04197e 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -122,6 +122,9 @@
+ #include <arm/pmap.h>
+ #include <machine/atomic.h>
+ #include <string.h>
++#include "n10_dvfs.h"
++
++extern void n10_tl_final(void);                 /* v455: n10_wdt.c */
+ 
+ #define N10_PSCI_CPU_ON         0xc4000003ull   /* SMC64; Linux DT /psci cpu_on, method smc */
+ #define N10_PSCI_AFFINITY_INFO  0xc4000004ull   /* v452: SMC64 query: 0 on, 1 off, 2 on pending, < 0 error */
+@@ -899,6 +902,8 @@ n10_smp_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n10_dvfs_final();                               /* v455 N455F */
++	n10_tl_final();                                 /* v455 N455T / N455P (n10_wdt.c) */
+ }
+ 
+ void
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index 0d2d14e..28c0d4b 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -71,6 +71,9 @@
+ #include <kern/misc_protos.h>
+ #include <kern/thread.h>
+ #include <kern/task.h>
++#include <kern/processor.h>
++#include <kern/sched.h>
++#include "n10_dvfs.h"
+ 
+ #define N10_WTCON               0x0
+ #define N10_WTDAT               0x4
+@@ -128,6 +131,7 @@ extern void n10_smp_tick(bool quiet);           /* v412: osfmk/arm64/note10/n10_
+ extern void n10_ufs_snap(void);                 /* v454 (F71): bsd/dev/n10_ufs.c, one copy at 150 s */
+ extern void n10_ufs_stop_flush(void);           /* v454 (F70): last SYNCHRONIZE CACHE before the planned stop */
+ static bool n10_wdt_ufs_snapped;
++static void n10_tl_tick(uint64_t now);          /* v455 (F76), below n10_thread_peek */
+ 
+ /*
+  * v376: one "N376H" line per timer-path pet into the dss ring
+@@ -326,6 +330,10 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 	}
+ 	n10_cpu_sample();                               /* v411 N411C */
+ 	n10_smp_tick(n10_wdt_quiet);                    /* v412 N412Q / N412T (no register access) */
++	n10_dvfs_tick(now);                             /* v455 (F75): n10_dvfs.c */
++	if (n10_wdt_ticks % N10_WDT_NOTE_EVERY == 0) {
++		n10_tl_tick(now);                       /* v455 (F76) */
++	}
+ 	if (memorystatus_available_pages < n10_mem_min) {       /* v453 F61 */
+ 		uint64_t mns = 0;
+ 		n10_mem_min = memorystatus_available_pages;
+@@ -466,6 +474,7 @@ n10_wdt_start(void)
+ 	n10_wdt_start_abs = start;
+ 	n10_wdt_running = true;
+ 	n10_wdt_kick();                 /* synchronous first pet at EARLY_BOOT */
++	n10_dvfs_map();                 /* v455: mappings here (thread context), first use from the timer at 1 s */
+ 	timer_call_setup(&n10_wdt_call, n10_wdt_tick, NULL);
+ 	/* First timer-path pet as soon as timer interrupts are delivered. */
+ 	timer_call_enter(&n10_wdt_call, start, TIMER_CALL_SYS_CRITICAL);
+@@ -531,4 +540,105 @@ n10_thread_peek(const void *thp, uint64_t tid, char *buf, int len)
+ 	}
+ 	return n < len ? n : len - 1;
+ }
++
++/*
++ * v455 (F76): a 2 s time series of the 20..122 s wait, kept in RAM and printed at the window end (n10_smp_final):
++ * run queue, busiest core's active share per cluster over the interval, cl0 / cl1 MHz (0 = governor not running), TMU
++ * maximum, UFS commands / lock-wait ms / lock-hold ms in the interval, and the pid on each core (-1 idle or unreadable;
++ * plain loads and ml_nofault_copy, no lock). CPU0 timer only.
++ */
++#define N10_TL_SLOTS            51u
++#define N10_TL_FROM_S           20u
++#define N10_TL_END_S            122u
++extern void n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms);       /* bsd/dev/n10_ufs.c */
++void n10_tl_final(void);
++static struct {
++	uint16_t t, run, f[2];
++	uint8_t busy[N10_DVFS_CLUSTERS];
++	int32_t temp, pid[N10_DVFS_CPUS];
++	uint32_t ufs[3];
++} n10_tl[N10_TL_SLOTS];
++static uint32_t n10_tl_n;
++static uint64_t n10_tl_ufs[3];
++static struct n10_busy n10_tl_busy;
++
++static int32_t
++n10_tl_pid(unsigned int cpu)
++{
++	processor_t pr = processor_array[cpu];
++	struct thread *th = pr != NULL ? pr->active_thread : NULL;
++	__typeof__(((struct thread *)0)->t_tro) tro = NULL;
++	__typeof__(((struct thread_ro *)0)->tro_task) task = NULL;
++	__typeof__(((struct task *)0)->task_tokens) tok = NULL;
++	uint32_t pid = 0;
++
++	if (th == NULL || th == pr->idle_thread || !N10_PEEK(th->t_tro, tro) || tro == NULL ||
++	    !N10_PEEK(tro->tro_task, task) || task == NULL || !N10_PEEK(task->task_tokens, tok) || tok == NULL ||
++	    !N10_PEEK(tok->tc_pid, pid)) {
++		return -1;
++	}
++	return (int32_t)pid;
++}
++
++/* every 8th tick (2 s): the baselines move on every call, samples are stored from 20 s while t < 122 s */
++static void
++n10_tl_tick(uint64_t now)
++{
++	uint64_t ns = 0, u[3] = { 0, 0, 0 }, d[3];
++	uint32_t pm[N10_DVFS_CLUSTERS];
++
++	absolutetime_to_nanoseconds(now - n10_wdt_start_abs, &ns);
++	uint64_t t = ns / NSEC_PER_SEC;
++	if (t >= N10_TL_END_S || n10_tl_n >= N10_TL_SLOTS) {
++		return;
++	}
++	n10_dvfs_busy(&n10_tl_busy, pm);
++	n10_ufs_totals(&u[0], &u[1], &u[2]);
++	for (int i = 0; i < 3; i++) {
++		d[i] = u[i] - n10_tl_ufs[i];
++		n10_tl_ufs[i] = u[i];
++	}
++	if (t < N10_TL_FROM_S) {
++		return;
++	}
++	uint32_t k = n10_tl_n++;
++	n10_tl[k].t = (uint16_t)t;
++	n10_tl[k].run = (uint16_t)sched_run_buckets[TH_BUCKET_RUN];
++	for (int cl = 0; cl < N10_DVFS_CLUSTERS; cl++) {
++		n10_tl[k].busy[cl] = (uint8_t)(pm[cl] / 10u);
++	}
++	n10_tl[k].f[0] = (uint16_t)n10_dvfs_mhz(0);
++	n10_tl[k].f[1] = (uint16_t)n10_dvfs_mhz(1);
++	n10_tl[k].temp = n10_dvfs_temp();
++	for (int i = 0; i < 3; i++) {
++		n10_tl[k].ufs[i] = (uint32_t)d[i];
++	}
++	for (unsigned int cpu = 0; cpu < N10_DVFS_CPUS; cpu++) {
++		n10_tl[k].pid[cpu] = cpu < MAX_CPUS ? n10_tl_pid(cpu) : -1;
++	}
++}
++
++void
++n10_tl_final(void)
++{
++	char ub[160];
++	int n;
++
++	for (uint32_t k = 0; k < n10_tl_n && k < N10_TL_SLOTS; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N455T t=%u r=%u b=%u/%u/%u f=%u/%u T=%d u=%u/%u/%u\n", n10_tl[k].t,
++		    n10_tl[k].run, n10_tl[k].busy[0], n10_tl[k].busy[1], n10_tl[k].busy[2], n10_tl[k].f[0], n10_tl[k].f[1],
++		    n10_tl[k].temp, n10_tl[k].ufs[0], n10_tl[k].ufs[1], n10_tl[k].ufs[2]);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	for (uint32_t k = 0; k < n10_tl_n && k < N10_TL_SLOTS; k++) {
++		n = snprintf(ub, sizeof(ub) - 2, "N455P t=%u %d,%d,%d,%d,%d,%d,%d,%d\n", n10_tl[k].t, n10_tl[k].pid[0],
++		    n10_tl[k].pid[1], n10_tl[k].pid[2], n10_tl[k].pid[3], n10_tl[k].pid[4], n10_tl[k].pid[5],
++		    n10_tl[k].pid[6], n10_tl[k].pid[7]);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 8a1f8ed..c9af0e4 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -150,3 +150,4 @@ osfmk/arm64/start.s optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_wdt.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_dsslog.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_smp.c optional config_note10_native_bootstrap
++osfmk/arm64/note10/n10_dvfs.c optional config_note10_native_bootstrap
