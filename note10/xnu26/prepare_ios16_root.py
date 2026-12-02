@@ -326,6 +326,9 @@ OVERLAY = (
     ('0122-exynos9825-n10-exitrec.patch',
      'd7e4ca90820e0ae7b6ae0a82556adcef8a70bfeee7639714f4b4721c77471cc5',
      ('bsd/dev/arm/systemcalls.c', 'bsd/kern/kern_exit.c', 'iokit/Kernel/IOUserClient.cpp', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dvfs.c')),
+    ('0123-exynos9825-n10-easgov.patch',
+     'c5c8a42fab31ea60120cf522b4315348acaf32f5cc38cd2ec5fb8d0e39d29c74',
+     ('osfmk/arm64/note10/n10_dvfs.c', 'osfmk/arm64/note10/n10_dvfs.h', 'osfmk/arm64/note10/n10_smp.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

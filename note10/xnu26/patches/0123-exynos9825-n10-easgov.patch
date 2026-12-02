@@ -1,0 +1,671 @@
+diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
+index 3fc04dc..e3f1541 100644
+--- a/osfmk/arm64/note10/n10_dvfs.c
++++ b/osfmk/arm64/note10/n10_dvfs.c
+@@ -4,7 +4,7 @@
+  *
+  * Protocol (stock kernel of the loader Linux, drivers/soc/samsung/acpm/acpm_ipc.c, fw_header/framework.h,
+  * cal-if/acpm_dvfs.c): one request is 4 words { idx | seq << 16, rate kHz, command, 0 } in the AP send queue of the DT
+- * acpm_dvfs channel 5 (the channel's rx_* offsets), then its front and mailbox INTGR0; the reply with the same seq
++ * clock-controller channel 0 (v458; v455 / v456 used 5) (the channel's rx_* offsets), then its front and mailbox INTGR0; the reply with the same seq
+  * (bits 21:16) is in the AP receive queue (tx_* offsets), signalled in INTSR1. Linux picks the entry whose id matches
+  * and then indexes the table with that id, so entry 5 must carry id 5. Only FREQ_REQ (0) and FREQ_GET (1) with
+  * idx 2 (cpucl0) / 3 (cpucl1) are sent; rates only from the two DT cpufreq tables below. The ACPM firmware chooses
+@@ -33,6 +33,17 @@
+  * at the window end) and sets the state to off (14). The pet check then ends petting at TMU >= 95 C, without a valid
+  * TMU reading, or when a core's bring-up estimate is above its bound (1250 / 1630 / 1490 MHz). With the governor on,
+  * a death asks cl1 1508000 and cl0 1157000 instead of the v455 cl1 1586000 fallback.
++ *
++ * v458 (0123): the governor is on again, on the right ACPM channel: N10_CH 0 (DT clock-controller acpm-ipc-channel, the
++ * node cal_if_init uses; channel 5 of the DT acpm_dvfs node is only the MIF notification buffer). Init proof: FREQ_GET
++ * of cl0 / cl1 must equal the middle levels the Linux stage left. Util is boosted by the stock Samsung freqvar-tune
++ * table (DT schedutil domain@N boost_table) before the 1.25 x schedutil formula. cl2 (cpu 6-7) is driven through the HIU
++ * (GCU 0x1E4C0000, the Linux exynos_hiu_set_freq path in polling mode, no cluster power-mode block below 2080000): the
++ * levels 520000..1976000 only, REQDVFS / REQPBL written to HIUTOPCTL2 (sw-pbl 0x57), ACTDVFS and SR1INTR polled in
++ * HIUTOPCTL1, SR1INTR cleared. Additional writes of v458: HIUTOPCTL2, HIUTOPCTL1 (SR1INTR clear). A death or any HIU
++ * error asks the middle level of all three clusters (cl2 level 15 = 1378000). Reads only: CMU_CPUCL0 / CMU_CPUCL1
++ * PLL_CON0 and the HIU registers (N458K), while the cluster's cpus are up. A RAM ring of the confirmed changes is
++ * printed at the window end (N458C). A TMU maximum of 95 C or more ends petting also while the governor is healthy.
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ #include <stdint.h>
+@@ -45,7 +56,7 @@
+ #include <kern/recount.h>
+ #include "n10_dvfs.h"
+ 
+-#define N10_GOV_ON              0               /* v456: 1 = the v455 ACPM governor */
++#define N10_GOV_ON              1               /* v458: 1 = the ACPM governor (cl0 / cl1) and the HIU cl2 driver */
+ #define N10_ACPM_DUMP           0               /* v457: 1 = the v456 F81 dump (N456H / N456C / N456Q) */
+ 
+ #define N10_MBOX_PA             0x15900000ull
+@@ -58,11 +69,12 @@
+ #define N10_INITDATA            0x7000u         /* DT acpm_ipc initdata-base */
+ #define N10_FW_IPC_CHANNELS     8u              /* struct acpm_framework */
+ #define N10_FW_IPC_AP_MAX       24u
+-#define N10_CH                  5u              /* DT acpm_dvfs acpm-ipc-channel */
++#define N10_CH                  0u              /* v458: DT clock-controller acpm-ipc-channel (cal_if_init node) */
+ #define N10_FREQ_REQ            0u
+ #define N10_FREQ_GET            1u
+ #define N10_IDX_CL0             2u              /* GET_IDX(dvfs_cpucl0) */
+ #define N10_IDX_CL1             3u
++#define N10_IDX_CL2             4u              /* v458: GET_IDX(dvfs_cpucl2), only logged (cl2 goes through the HIU) */
+ #define N10_TIMEOUT_NS          15000000ull     /* acpm_ipc.c IPC_TIMEOUT */
+ #define N10_MID0                1157000u        /* v456: cl0 / cl1 middle level */
+ #define N10_MID1                1508000u
+@@ -88,6 +100,22 @@
+ #define N10_TMU_MAX_C           125
+ #define N10_VALID_MIN_C         15
+ #define N10_MISMATCH_MAX        3u
++#define N10_MID2                1378000u        /* v458: cl2 middle level (HIU level 15) */
++#define N10_HIU_PA              0x1E4C0000ull   /* v458: GCU / HIU (DT exynos-hiu, K exynos-hiu.h GCU_BASE) */
++#define N10_CMU0_PA             0x1d020000ull   /* v458: CMU_CPUCL0 (read only) */
++#define N10_CMU1_PA             0x1d030000ull   /* v458: CMU_CPUCL1 (read only) */
++#define N10_MAP_BYTES           0x1000u
++#define N10_HIUTOPCTL1          0xE00u          /* ACTDVFS 29:24, SR1INTR 15, error 14:11, ENB_SR1INTR 5, ENB_ACPM_COMM 0 */
++#define N10_HIUTOPCTL2          0xE04u          /* LIMITDVFS 19:14, REQDVFS 13:8, REQPBL 7:0 */
++#define N10_HIU_PBL             0x57u           /* DT exynos-hiu sw-pbl */
++#define N10_HIU_LEVEL0          10u             /* HIU level of the first cl2 table entry (1976000 = L10 of the Linux table) */
++#define N10_HIU_MID_LEVEL       15u             /* 1378000 */
++#define N10_HIU_TIMEOUT_NS      10000000ull
++#define N10_C2_WAIT_S           60u             /* cl2 stays at the middle level when cpu 6 / 7 are not up by then */
++#define N10_PLL0_CON0           0x160u          /* PLL_CON0_PLL_CPUCL0 */
++#define N10_PLL1_CON0           0x120u          /* PLL_CON0_PLL_CPUCL1 */
++#define N10_RING_N              192u
++_Static_assert(N10_HIU_LEVEL0 + 5u == N10_HIU_MID_LEVEL, "cl2 table: 1378000 is the sixth entry");
+ 
+ struct channel_info {
+ 	uint32_t rx_rear, rx_front, rx_base, rx_indr_buf, rx_indr_buf_base, rx_indr_buf_size;
+@@ -113,10 +141,21 @@ static const uint32_t n10_opp1[] = {
+ 	2210000, 2106000, 2002000, 1898000, 1794000, 1690000, 1586000, 1508000, 1404000, 1222000, 1066000, 962000, 845000,
+ 	754000, 650000, 507000,
+ };
++/* v458: cl2 levels 1976000 (HIU level 10) .. 520000 (level 23) of the Linux domain2 table; 2080000 and above excluded
++ * (HIU boost threshold: cluster power-mode block). A table index i is HIU level N10_HIU_LEVEL0 + i. */
++static const uint32_t n10_opp2[] = {
++	1976000, 1820000, 1664000, 1560000, 1456000, 1378000, 1248000, 1144000, 1040000, 936000, 819000, 728000, 624000, 520000,
++};
+ #define N10_OPP0_N              (sizeof(n10_opp0) / sizeof(n10_opp0[0]))
+ #define N10_OPP1_N              (sizeof(n10_opp1) / sizeof(n10_opp1[0]))
++#define N10_OPP2_N              (sizeof(n10_opp2) / sizeof(n10_opp2[0]))
+ #define N10_OPP_MAX_N           N10_OPP1_N
+-_Static_assert(N10_OPP0_N == 13 && N10_OPP1_N == 16, "OPP table sizes");
++_Static_assert(N10_OPP0_N == 13 && N10_OPP1_N == 16 && N10_OPP2_N == 14, "OPP table sizes");
++_Static_assert(N10_HIU_LEVEL0 + 13u == 23u, "cl2 table ends at HIU level 23 (520000)");
++
++/* v458: freqvar-tune boost_table (DT schedutil domain@0 / @1 / @2): util x 160 % below the first level, x 123 % below the
++ * second, x 100 % from there. */
++static const uint32_t n10_boost[3][2] = { { 949000, 1300000 }, { 962000, 1222000 }, { 936000, 1378000 } };
+ 
+ /* DT cpufreq domain@1 dm-constraints ank-perf (dm-type 0): cl1 level -> minimum cl0 level; lower cl1 levels: none. */
+ static const struct {
+@@ -130,6 +169,7 @@ static const struct {
+ /* Thermal tiers N / W / H / X (entered at 75 / 85 / 95 C, left 5 C lower); an invalid TMU reading caps like W. */
+ static const uint32_t n10_ceil0[4] = { 1950000, 1950000, 1456000, 1053000 };
+ static const uint32_t n10_ceil1[4] = { 2210000, 1586000, 650000, 507000 };
++static const uint32_t n10_ceil2[4] = { 1976000, 1456000, 936000, 520000 };     /* v458: tier X ends the run */
+ static const int n10_tier_in[4] = { 0, 75, 85, 95 };
+ #define N10_TIER_HYST_C         5
+ #endif /* N10_GOV_ON */
+@@ -137,6 +177,7 @@ static const int n10_tier_in[4] = { 0, 75, 85, 95 };
+ enum {
+ 	N10_D_NONE = 0, N10_D_AP_MAX, N10_D_CH_TABLE, N10_D_CHANNEL, N10_D_QUEUE, N10_D_OFFSETS, N10_D_INDEX, N10_D_BUSY,
+ 	N10_D_TIMEOUT, N10_D_INIT_RATE, N10_D_REPLY, N10_D_MISMATCH, N10_D_REQUEST, N10_D_MAP, N10_D_OFF,
++	N10_D_HIU_TO, N10_D_HIU_ERR,                    /* v458: cl2 HIU request timeout / mailbox error */
+ };
+ _Static_assert(N10_D_OFF == 14, "state numbers in N455G");
+ 
+@@ -144,7 +185,7 @@ extern void n10_dsslog_final(const char *s, int n);
+ extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+ extern uint64_t n10_wdt_start_abs;
+ 
+-static vm_offset_t n10_mbox, n10_sram, n10_tmu;
++static vm_offset_t n10_mbox, n10_sram, n10_tmu, n10_hiu, n10_cmu0, n10_cmu1;
+ static uint32_t n10_snd_rear, n10_snd_front, n10_snd_base, n10_rcv_rear, n10_rcv_front, n10_rcv_base, n10_qlen;
+ static uint32_t n10_qelem;
+ static bool n10_inited;
+@@ -154,18 +195,28 @@ static uint64_t n10_beat;                       /* end of the last good governor
+ static uint64_t n10_stale_abs, n10_start_abs;
+ static uint32_t n10_mapped;
+ static int n10_t0 = -1;
+-static uint32_t n10_cur[2];                     /* kHz, last value the firmware confirmed */
++static uint32_t n10_cur[3];                     /* kHz, last value the firmware / HIU confirmed (cl2: v458) */
+ static uint32_t n10_tmu_ok, n10_tmu_cal;
+ static int n10_tmu_e1[N10_TMU_LAST + 1], n10_tmu_e2[N10_TMU_LAST + 1];
+ static int n10_tmax = -1;
+ static uint32_t n10_tmax_t;
+ #if N10_GOV_ON
+ static uint32_t n10_seq;
+-static uint32_t n10_down[2];                    /* consecutive ticks asking lower */
++static uint32_t n10_down[3];                    /* consecutive ticks asking lower */
+ static uint32_t n10_req, n10_mm;
+ static uint32_t n10_tier;
+ static uint64_t n10_prev_abs;
+-static uint64_t n10_at_opp[2][N10_OPP_MAX_N];   /* abs time at each level */
++static uint64_t n10_at_opp[3][N10_OPP_MAX_N];   /* abs time at each level */
++static uint32_t n10_c2, n10_c2_why;             /* v458: cl2 HIU driver: 0 not yet, 1 on, 2 off; why (0 none, 1 cpu 6/7 not up,
++                                                 * 2 no map, 3 ACTDVFS != 15, 4 mailbox not enabled, 5 pending / error,
++                                                 * 6 LIMITDVFS too low, 7 died) */
++static uint32_t n10_pmb[3];                     /* v458: boosted util (permille) of the last n10_dvfs_want */
++static struct {
++	uint32_t ms;
++	uint16_t pm;
++	uint8_t cl, from, to, tier;
++} n10_ring[N10_RING_N];                         /* v458: confirmed changes, CPU0 only */
++static uint32_t n10_ring_n;
+ static uint64_t n10_at_tier[5];                 /* N W H X, [4] = invalid reading */
+ static struct n10_busy n10_gov_busy;
+ #endif /* N10_GOV_ON */
+@@ -197,8 +248,8 @@ n10_secs(uint64_t now)
+ static const uint32_t *
+ n10_table(unsigned int cl, uint32_t *count)
+ {
+-	*count = cl == 0 ? (uint32_t)N10_OPP0_N : (uint32_t)N10_OPP1_N;
+-	return cl == 0 ? n10_opp0 : n10_opp1;
++	*count = cl == 0 ? (uint32_t)N10_OPP0_N : cl == 1 ? (uint32_t)N10_OPP1_N : (uint32_t)N10_OPP2_N;
++	return cl == 0 ? n10_opp0 : cl == 1 ? n10_opp1 : n10_opp2;
+ }
+ 
+ /* Index of an exact table entry, -1 = not in the table. */
+@@ -217,7 +268,7 @@ n10_opp_index(unsigned int cl, uint32_t khz)
+ }
+ 
+ /*
+- * One ACPM request on channel 5 and its reply (word 1 = the rate for FREQ_GET). 0 = ok, else the dead reason.
++ * One ACPM request on channel 0 (N10_CH) and its reply (word 1 = the rate for FREQ_GET). 0 = ok, else the dead reason.
+  * Busy-polls at most N10_TIMEOUT_NS.
+  */
+ static uint32_t
+@@ -517,6 +568,9 @@ n10_dvfs_map(void)
+ 	n10_mbox = ml_io_map((vm_offset_t)N10_MBOX_PA, N10_MBOX_BYTES);
+ 	n10_sram = ml_io_map((vm_offset_t)N10_SRAM_PA, N10_SRAM_BYTES);
+ 	n10_tmu = ml_io_map((vm_offset_t)N10_TMU_PA, N10_TMU_BYTES);
++	n10_hiu = ml_io_map((vm_offset_t)N10_HIU_PA, N10_MAP_BYTES);            /* v458 */
++	n10_cmu0 = ml_io_map((vm_offset_t)N10_CMU0_PA, N10_MAP_BYTES);
++	n10_cmu1 = ml_io_map((vm_offset_t)N10_CMU1_PA, N10_MAP_BYTES);
+ 	nanoseconds_to_absolutetime(N10_STALE_NS, &n10_stale_abs);
+ 	nanoseconds_to_absolutetime(N10_START_NS, &n10_start_abs);
+ 	if (n10_tmu != 0) {
+@@ -531,8 +585,8 @@ n10_dvfs_map(void)
+ 
+ /*
+  * Watchdog pet check (any CPU, no lock): 0 = pet; 1 = hot; 2 = no valid TMU reading; 3 = a core's bring-up estimate is
+- * above its bound (*cpu, *mhz), or the middle clock is not confirmed (*cpu untouched). Only evaluated while the governor
+- * is unhealthy, judged from its dead flag and the age of its last pass (v456: always once the init ran).
++ * above its bound (*cpu, *mhz), or the middle clock is not confirmed (*cpu untouched). Except 1 (v458: always checked), only
++ * evaluated while the governor is unhealthy, judged from its dead flag and the age of its last pass.
+  */
+ uint32_t
+ n10_dvfs_unsafe(uint64_t now, int *temp, int *cpu, uint32_t *mhz)
+@@ -540,6 +594,12 @@ n10_dvfs_unsafe(uint64_t now, int *temp, int *cpu, uint32_t *mhz)
+ 	if (!__atomic_load_n(&n10_mapped, __ATOMIC_ACQUIRE)) {
+ 		return 0;
+ 	}
++	/* v458: a TMU maximum of N10_HOT_C or more ends petting also while the governor is healthy */
++	int t = n10_tmu != 0 ? n10_tmu_read_max() : -1;
++	if (t >= N10_HOT_C) {
++		*temp = t;
++		return 1;
++	}
+ 	uint32_t dead = __atomic_load_n(&n10_dead, __ATOMIC_ACQUIRE);
+ 	uint64_t beat = __atomic_load_n(&n10_beat, __ATOMIC_RELAXED);
+ 	uint64_t since = beat != 0 ? beat : n10_wdt_start_abs;
+@@ -547,11 +607,7 @@ n10_dvfs_unsafe(uint64_t now, int *temp, int *cpu, uint32_t *mhz)
+ 	if (dead == N10_D_NONE && (now <= since || now - since <= bound)) {
+ 		return 0;
+ 	}
+-	int t = n10_tmu != 0 ? n10_tmu_read_max() : -1;
+ 	*temp = t;
+-	if (t >= N10_HOT_C) {
+-		return 1;
+-	}
+ 	if (t < N10_VALID_MIN_C) {
+ 		return 2;
+ 	}
+@@ -584,10 +640,10 @@ n10_dvfs_init(uint64_t now)
+ 		why = n10_ipc_init(&ap_poll);
+ 	}
+ #if N10_GOV_ON
+-	/* Protocol proof before any FREQ_REQ: both current rates must be table entries, cl1 at or below the Linux cap. */
++	/* v458 protocol proof before any FREQ_REQ: both current rates must be exactly the middle levels the Linux stage left. */
+ 	for (uint32_t cl = 0; cl < 2 && why == N10_D_NONE; cl++) {
+ 		why = n10_acpm(N10_IDX_CL0 + cl, 0, N10_FREQ_GET, &g[cl]);
+-		if (why == N10_D_NONE && (n10_opp_index(cl, g[cl]) < 0 || (cl == 1 && g[cl] > 1690000))) {
++		if (why == N10_D_NONE && g[cl] != (cl == 0 ? N10_MID0 : N10_MID1)) {
+ 			why = N10_D_INIT_RATE;
+ 		}
+ 	}
+@@ -621,9 +677,153 @@ n10_dvfs_init(uint64_t now)
+ }
+ 
+ #if N10_GOV_ON
++/* v458: one confirmed change into the RAM ring (CPU0 only, no lock); entries beyond N10_RING_N are only counted. */
++static void
++n10_ring_add(uint32_t cl, uint32_t from, uint32_t to)
++{
++	uint32_t k = n10_ring_n++;
++
++	if (k < N10_RING_N) {
++		uint64_t ns = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		n10_ring[k].ms = (uint32_t)(ns / NSEC_PER_MSEC);
++		n10_ring[k].pm = (uint16_t)n10_pmb[cl];
++		n10_ring[k].cl = (uint8_t)cl;
++		n10_ring[k].from = (uint8_t)n10_opp_index(cl, from);
++		n10_ring[k].to = (uint8_t)n10_opp_index(cl, to);
++		n10_ring[k].tier = (uint8_t)n10_tier;
++	}
++}
++
++/* PLL_CON0 of the normal PLL 0817x (K cal-if ra.c ra_get_pll): kHz = 26000 x M / (P << S); 0 = disabled or P 0. */
++static uint32_t
++n10_pll_khz(uint32_t con)
++{
++	uint32_t p = (con >> 8) & 0x3fu, m = (con >> 16) & 0x3ffu, s = con & 7u;
++
++	if ((con >> 31) == 0 || p == 0) {
++		return 0;
++	}
++	return (uint32_t)(26000ull * m / ((uint64_t)p << s));
++}
++
++/*
++ * v458 N458K, read only: PLL_CON0 of CMU_CPUCL0 / CMU_CPUCL1 (raw / kHz) and the HIU (HIUTOPCTL1 raw / ACTDVFS level,
++ * LIMITDVFS), each only while its cluster's cpus are up. p 0 = cl2 init, 1 = window end; pkm (p 1): bit 0 / 1 PLL kHz
++ * more than 1 % from the confirmed cl0 / cl1 level, bit 2 ACTDVFS is not the confirmed cl2 level.
++ */
++static void
++n10_pk_line(uint32_t p, uint32_t t)
++{
++	char ub[160];
++	uint32_t up = n10_smp_up_mask(), c0 = 0, c1 = 0, k0 = 0, k1 = 0, h = 0, act = 0, lim = 0, pkm = 0;
++
++	if (n10_cmu0 != 0 && (up & 0x0fu) != 0) {
++		c0 = n10_rd(n10_cmu0, N10_PLL0_CON0);
++		k0 = n10_pll_khz(c0);
++	}
++	if (n10_cmu1 != 0 && (up & 0x30u) == 0x30u) {
++		c1 = n10_rd(n10_cmu1, N10_PLL1_CON0);
++		k1 = n10_pll_khz(c1);
++	}
++	if (n10_hiu != 0 && (up & 0xc0u) == 0xc0u) {
++		h = n10_rd(n10_hiu, N10_HIUTOPCTL1);
++		act = (h >> 24) & 0x3fu;
++		lim = (n10_rd(n10_hiu, N10_HIUTOPCTL2) >> 14) & 0x3fu;
++	}
++	if (p != 0) {
++		int i2 = n10_opp_index(2, n10_cur[2]);
++		pkm = (k0 != 0 && n10_cur[0] != 0 && (k0 > n10_cur[0] + n10_cur[0] / 100u || k0 + n10_cur[0] / 100u < n10_cur[0]) ? 1u : 0u) |
++		    (k1 != 0 && n10_cur[1] != 0 && (k1 > n10_cur[1] + n10_cur[1] / 100u || k1 + n10_cur[1] / 100u < n10_cur[1]) ? 2u : 0u) |
++		    (h != 0 && i2 >= 0 && act != N10_HIU_LEVEL0 + (uint32_t)i2 ? 4u : 0u);
++	}
++	int n = snprintf(ub, sizeof(ub) - 2, "N458K p=%u t=%u p0=%x/%u p1=%x/%u hiu=%x/%u lim=%u c2=%u/%u pkm=%u\n", p, t, c0, k0, c1,
++	    k1, h, act, lim, n10_c2, n10_c2_why, pkm);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/*
++ * v458: one cl2 request through the HIU as Linux exynos_hiu_set_freq does in polling mode (K exynos-hiu.c request_dvfs_on_sr0,
++ * check_hiu_normal_req_done, clear_hiu_sr1_irq_pending): REQDVFS / REQPBL into HIUTOPCTL2, then wait for SR1INTR with
++ * ACTDVFS equal to the level, then clear SR1INTR. 0 = confirmed, else the dead reason; *act = last ACTDVFS read.
++ * Busy-polls at most N10_HIU_TIMEOUT_NS; a mailbox error bit ends it at once.
++ */
++static uint32_t
++n10_hiu_req(uint32_t level, uint32_t *act)
++{
++	uint32_t v = n10_rd(n10_hiu, N10_HIUTOPCTL2);
++	uint64_t deadline;
++
++	v &= ~((0x3fu << 8) | 0xffu);
++	v |= (level << 8) | N10_HIU_PBL;
++	n10_wr(n10_hiu, N10_HIUTOPCTL2, v);
++	__builtin_arm_dsb(0xf);
++	nanoseconds_to_absolutetime(N10_HIU_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++		uint32_t s = n10_rd(n10_hiu, N10_HIUTOPCTL1);
++
++		*act = (s >> 24) & 0x3fu;
++		if (((s >> 11) & 0xfu) != 0) {
++			return N10_D_HIU_ERR;
++		}
++		if ((s & (1u << 15)) != 0 && *act == level) {
++			n10_wr(n10_hiu, N10_HIUTOPCTL1, n10_rd(n10_hiu, N10_HIUTOPCTL1) & ~(1u << 15));
++			__builtin_arm_dsb(0xf);
++			return N10_D_NONE;
++		}
++		if (late) {
++			return N10_D_HIU_TO;
++		}
++		__asm__ volatile ("yield");     /* IRQs masked */
++	}
++}
++
++/*
++ * v458: cl2 init proof, read only, from the first governor pass on, once cpu 6 and 7 are up (else off after
++ * N10_C2_WAIT_S): the HIU must show the middle level (ACTDVFS 15), the mailbox enabled (HIUTOPCTL1 bits 5 and 0), no
++ * pending SR1 or error, and a limit level not below the first table level. Then n10_cur[2] = middle and the driver is on.
++ */
++static void
++n10_c2_init(uint64_t now)
++{
++	uint32_t why = 0;
++
++	if ((n10_smp_up_mask() & 0xc0u) != 0xc0u) {
++		if (n10_secs(now) < N10_C2_WAIT_S) {
++			return;
++		}
++		why = 1;
++	} else if (n10_hiu == 0) {
++		why = 2;
++	} else {
++		uint32_t s1 = n10_rd(n10_hiu, N10_HIUTOPCTL1), s2 = n10_rd(n10_hiu, N10_HIUTOPCTL2);
++
++		if (((s1 >> 24) & 0x3fu) != N10_HIU_MID_LEVEL) {
++			why = 3;
++		} else if ((s1 & 0x21u) != 0x21u) {
++			why = 4;
++		} else if ((s1 & (1u << 15)) != 0 || ((s1 >> 11) & 0xfu) != 0) {
++			why = 5;
++		} else if (((s2 >> 14) & 0x3fu) > N10_HIU_LEVEL0) {
++			why = 6;
++		}
++	}
++	n10_c2_why = why;
++	n10_c2 = why == 0 ? 1u : 2u;
++	if (why == 0) {
++		n10_cur[2] = N10_MID2;
++	}
++	n10_pk_line(0, n10_secs(now));
++}
++
+ /*
+- * A death after init, once: cl1 then cl0 are asked for the middle level, then the dead flag (so the watchdog check sees
+- * the fallback result with it) and one N455D line.
++ * A death after init, once: cl2 (HIU level 15), cl1 then cl0 are asked for the middle level (all of them even when one
++ * fails), then the dead flag (so the watchdog check sees the fallback result with it) and one N455D line.
+  */
+ static void
+ n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got)
+@@ -634,7 +834,18 @@ n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got)
+ 		return;
+ 	}
+ 	uint32_t ok = 1;
+-	for (uint32_t k = 0; k < 2 && ok != 0; k++) {
++	if (n10_c2 == 1u) {
++		uint32_t act = 0;
++
++		if (n10_hiu_req(N10_HIU_MID_LEVEL, &act) == N10_D_NONE) {
++			n10_cur[2] = N10_MID2;
++		} else {
++			ok = 0;
++		}
++		n10_c2 = 2u;
++		n10_c2_why = 7u;
++	}
++	for (uint32_t k = 0; k < 2; k++) {
+ 		uint32_t cl = 1u - k, mid = cl == 0 ? N10_MID0 : N10_MID1, word = 0;
+ 		uint32_t r = n10_acpm(N10_IDX_CL0 + cl, mid, N10_FREQ_REQ, &word);
+ 		if (r == N10_D_NONE) {
+@@ -680,6 +891,7 @@ n10_dvfs_set(uint32_t cl, uint32_t khz)
+ 		n10_dvfs_die(N10_D_REPLY, idx, khz, word);
+ 		return false;
+ 	}
++	n10_ring_add(cl, n10_cur[cl], word);
+ 	n10_cur[cl] = word;
+ 	if (word != khz && ++n10_mm >= N10_MISMATCH_MAX) {
+ 		n10_dvfs_die(N10_D_MISMATCH, idx, khz, word);
+@@ -688,15 +900,44 @@ n10_dvfs_set(uint32_t cl, uint32_t khz)
+ 	return true;
+ }
+ 
+-/* Lowest table level >= 1.25 x current x busy, capped at ceil. */
++/* v458: one cl2 request through the HIU and its confirmation (ACTDVFS); false = dead. */
++static bool
++n10_dvfs_set2(uint32_t khz)
++{
++	int i = n10_opp_index(2, khz);
++	uint32_t act = 0;
++
++	if (i < 0) {
++		n10_dvfs_die(N10_D_REQUEST, N10_IDX_CL2, khz, 0);
++		return false;
++	}
++	uint32_t why = n10_hiu_req(N10_HIU_LEVEL0 + (uint32_t)i, &act);
++	if (why != N10_D_NONE) {
++		n10_dvfs_die(why, N10_IDX_CL2, khz, act);
++		return false;
++	}
++	n10_req++;
++	n10_ring_add(2, n10_cur[2], khz);
++	n10_cur[2] = khz;
++	return true;
++}
++
++/*
++ * Lowest table level >= 1.25 x current x boosted busy, capped at ceil. v458: busy x 160 / 123 / 100 % by the current
++ * level (stock freqvar-tune boost_table, n10_boost).
++ */
+ static uint32_t
+ n10_dvfs_want(uint32_t cl, uint32_t permille, uint32_t ceil)
+ {
+ 	uint32_t count;
+ 	const uint32_t *t = n10_table(cl, &count);
+-	uint64_t next = (uint64_t)n10_cur[cl] * permille * 5u / 4000u;
++	uint32_t f = n10_cur[cl];
++	uint64_t pb = (uint64_t)permille * (f < n10_boost[cl][0] ? 160u : f < n10_boost[cl][1] ? 123u : 100u) / 100u;
++	uint64_t next = (uint64_t)f * pb * 5u / 4000u;
+ 	uint32_t pick = t[0];
+ 
++	n10_pmb[cl] = (uint32_t)pb;
++
+ 	for (uint32_t i = count; i-- > 0;) {
+ 		if (t[i] >= next) {
+ 			pick = t[i];
+@@ -728,12 +969,15 @@ n10_dvfs_govern(uint64_t now)
+ 	uint64_t dt = now - n10_prev_abs;
+ 
+ 	n10_prev_abs = now;
+-	for (uint32_t cl = 0; cl < 2; cl++) {
++	for (uint32_t cl = 0; cl < 3; cl++) {
+ 		int i = n10_opp_index(cl, n10_cur[cl]);
+ 		if (i >= 0) {
+ 			n10_at_opp[cl][i] += dt;
+ 		}
+ 	}
++	if (n10_c2 == 0) {
++		n10_c2_init(now);                               /* v458 */
++	}
+ 	/* Tier: entered at its threshold, left 5 C below it. Above the valid range counts as hot (tier X). */
+ 	int t = n10_tmu_read_max();
+ 	bool valid = t >= N10_VALID_MIN_C;
+@@ -752,7 +996,7 @@ n10_dvfs_govern(uint64_t now)
+ 	}
+ 	/* an invalid reading never relaxes a hotter tier */
+ 	uint32_t cap = !valid && n10_tier == 0 ? 1u : n10_tier;
+-	uint32_t ceil0 = n10_ceil0[cap], ceil1 = n10_ceil1[cap];
++	uint32_t ceil0 = n10_ceil0[cap], ceil1 = n10_ceil1[cap], ceil2 = n10_ceil2[cap];
+ 
+ 	n10_dvfs_busy(&n10_gov_busy, pm);
+ 	uint32_t to1 = n10_dvfs_step(1, n10_dvfs_want(1, pm[1], ceil1), ceil1);
+@@ -773,6 +1017,13 @@ n10_dvfs_govern(uint64_t now)
+ 			return;
+ 		}
+ 	}
++	if (n10_c2 == 1u) {                                     /* v458: cl2 through the HIU, level 520000..1976000 */
++		uint32_t to2 = n10_dvfs_step(2, n10_dvfs_want(2, pm[2], ceil2), ceil2);
++
++		if (to2 != n10_cur[2] && !n10_dvfs_set2(to2)) {
++			return;
++		}
++	}
+ }
+ 
+ #endif /* N10_GOV_ON */
+@@ -812,21 +1063,27 @@ n10_abs_ms(uint64_t abs)
+ 	return (uint32_t)(ns / NSEC_PER_MSEC);
+ }
+ 
+-/* time at each level (index:ms, table order, zero entries skipped) */
++/*
++ * v458: N455F carries the totals (as before, without the per-level lists); the time at each level (index:ms, table
++ * order, zero entries skipped) is one N458R line per cluster, each below the 200 byte dss line.
++ */
+ static void
+ n10_dvfs_residency(void)
+ {
+-	char ub[640];
++	char ub[320];
+ 	int n = snprintf(ub, sizeof(ub) - 2, "N455F"), m;
+ 
+-	for (uint32_t cl = 0; cl < 2; cl++) {
++	m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n,
++	    " req=%u mm=%u dead=%u Tmax=%d@%u tN/W/H/X=%u/%u/%u/%u ti=%u\n", n10_req, n10_mm, n10_dead, n10_tmax,
++	    n10_tmax_t, n10_abs_ms(n10_at_tier[0]), n10_abs_ms(n10_at_tier[1]), n10_abs_ms(n10_at_tier[2]),
++	    n10_abs_ms(n10_at_tier[3]), n10_abs_ms(n10_at_tier[4]));
++	if (m > 0 && n + m < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n + m);
++	}
++	for (uint32_t cl = 0; cl < 3; cl++) {
+ 		uint32_t count, printed = 0;
+ 		(void)n10_table(cl, &count);
+-		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " c%u=", cl);
+-		if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
+-			return;
+-		}
+-		n += m;
++		n = snprintf(ub, sizeof(ub) - 2, "N458R c%u=", cl);
+ 		for (uint32_t i = 0; i < count; i++) {
+ 			uint32_t ms = n10_abs_ms(n10_at_opp[cl][i]);
+ 			if (ms == 0) {
+@@ -834,17 +1091,39 @@ n10_dvfs_residency(void)
+ 			}
+ 			m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, "%s%u:%u", printed++ != 0 ? "," : "", i, ms);
+ 			if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
+-				return;
++				break;
+ 			}
+ 			n += m;
+ 		}
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
+ 	}
+-	m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n,
+-	    " req=%u mm=%u dead=%u Tmax=%d@%u tN/W/H/X=%u/%u/%u/%u ti=%u\n", n10_req, n10_mm, n10_dead, n10_tmax,
+-	    n10_tmax_t, n10_abs_ms(n10_at_tier[0]), n10_abs_ms(n10_at_tier[1]), n10_abs_ms(n10_at_tier[2]),
+-	    n10_abs_ms(n10_at_tier[3]), n10_abs_ms(n10_at_tier[4]));
+-	if (m > 0 && n + m < (int)sizeof(ub) - 2) {
+-		n10_dsslog_final(ub, n + m);
++}
++
++/* v458: the decision ring, 8 entries per line: <s>.<tenth s>:<cl><from>><to>:<boosted util permille>:<tier> */
++static void
++n10_ring_final(void)
++{
++	char ub[200];
++	int n = snprintf(ub, sizeof(ub) - 2, "N458C n=%u\n", n10_ring_n);
++	uint32_t cnt = n10_ring_n < N10_RING_N ? n10_ring_n : N10_RING_N;
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	for (uint32_t i = 0; i < cnt; i += 8u) {
++		n = snprintf(ub, sizeof(ub) - 2, "N458C");
++		for (uint32_t j = i; j < i + 8u && j < cnt; j++) {
++			int m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %u.%u:%u%u>%u:%u:%u", n10_ring[j].ms / 1000u,
++			    (n10_ring[j].ms % 1000u) / 100u, (uint32_t)n10_ring[j].cl, (uint32_t)n10_ring[j].from,
++			    (uint32_t)n10_ring[j].to, (uint32_t)n10_ring[j].pm, (uint32_t)n10_ring[j].tier);
++			if (m <= 0 || n + m >= (int)sizeof(ub) - 2) {
++				break;
++			}
++			n += m;
++		}
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
+ 	}
+ }
+ #endif /* N10_GOV_ON */
+@@ -855,6 +1134,10 @@ n10_dvfs_final(void)
+ {
+ #if N10_GOV_ON
+ 	n10_dvfs_residency();
++	n10_ring_final();                               /* v458 N458C */
++	if (n10_inited) {
++		n10_pk_line(1, n10_secs(mach_absolute_time()));
++	}
+ #else
+ 	char ub[64];
+ 	int n = snprintf(ub, sizeof(ub) - 2, "N455F off Tmax=%d@%u\n", n10_tmax, n10_tmax_t);
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index b3edea5..7e40567 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -24,5 +24,6 @@ int n10_dvfs_temp(void);                /* TMU maximum in C, -1 = none */
+ /* 0 pet; stop petting: 1 hot, 2 no TMU, 3 a core above its bound (cpu / mhz set) or no confirmed middle clock */
+ uint32_t n10_dvfs_unsafe(uint64_t now, int *temp, int *cpu, uint32_t *mhz);
+ uint32_t n10_smp_mhz(unsigned int cpu); /* n10_smp.c: bring-up estimate, 0 = not measured */
++uint32_t n10_smp_up_mask(void);         /* n10_smp.c (v458): bit = XNU cpu in state UP */
+ void n10_dvfs_final(void);              /* window end: N455F */
+ #endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 19fc3b4..55770d6 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -801,6 +801,46 @@ n10_smp_state(unsigned int cpu)
+ 	}
+ }
+ 
++/* v458: bit = XNU cpu in state UP (n10_dvfs.c reads the cluster registers only while its cpus are up) */
++uint32_t
++n10_smp_up_mask(void)
++{
++	uint32_t m = 0;
++
++	for (unsigned int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		m |= __atomic_load_n(&n10_smp[cpu].state, __ATOMIC_ACQUIRE) == N10_SMP_UP ? 1u << cpu : 0u;
++	}
++	return m;
++}
++
++/*
++ * v458 placement: like the stock EMS prefer-perf, new work goes to an idle cpu 4-7 (A75 / M4) before cpu 0-3 (A55):
++ * choose_processor takes an idle cpu of pset->perfcontrol_cpu_preferred_bitmask first (round robin), else the lowest idle
++ * cpu. Set once, to the cpus 4-7 that are UP (all four, or the UP ones after 60 s), never a cpu that is not UP.
++ */
++static void
++n10_smp_prefer(void)
++{
++	static bool done;
++	static uint32_t waited;
++	uint32_t up = n10_smp_up_mask() & 0xf0u;
++
++	if (done || (up != 0xf0u && ++waited < 240u)) {
++		return;
++	}
++	done = true;
++	processor_t pr = up != 0 ? processor_array[__builtin_ctz(up)] : NULL;
++	if (pr == NULL) {
++		return;
++	}
++	__atomic_store_n(&pr->processor_set->perfcontrol_cpu_preferred_bitmask, (cpumap_t)up, __ATOMIC_RELAXED);
++	char ub[48];
++	int n = snprintf(ub, sizeof(ub) - 2, "N458P mask=%llx t=%u\n", (unsigned long long)up, n10_smp_ms(mach_absolute_time()));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ void
+ n10_smp_tick(bool quiet)
+ {
+@@ -812,6 +852,7 @@ n10_smp_tick(bool quiet)
+ 	if (!n10_smp_started) {
+ 		return;
+ 	}
++	n10_smp_prefer();                                       /* v458 N458P */
+ 	if (!quiet && n10_smp_seen_logged != (1u << count) - 2u) {
+ 		/* v413: N413E once per secondary that reached n10_smp_entry (lines never dirty on CPU0: clean+invalidate reads memory) */
+ 		flush_dcache((vm_offset_t)n10_smp_seen, (unsigned)sizeof(n10_smp_seen), FALSE);
