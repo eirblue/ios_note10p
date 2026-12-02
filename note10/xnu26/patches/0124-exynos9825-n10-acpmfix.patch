@@ -1,0 +1,570 @@
+diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
+index e3f1541..b314aec 100644
+--- a/osfmk/arm64/note10/n10_dvfs.c
++++ b/osfmk/arm64/note10/n10_dvfs.c
+@@ -6,8 +6,8 @@
+  * cal-if/acpm_dvfs.c): one request is 4 words { idx | seq << 16, rate kHz, command, 0 } in the AP send queue of the DT
+  * clock-controller channel 0 (v458; v455 / v456 used 5) (the channel's rx_* offsets), then its front and mailbox INTGR0; the reply with the same seq
+  * (bits 21:16) is in the AP receive queue (tx_* offsets), signalled in INTSR1. Linux picks the entry whose id matches
+- * and then indexes the table with that id, so entry 5 must carry id 5. Only FREQ_REQ (0) and FREQ_GET (1) with
+- * idx 2 (cpucl0) / 3 (cpucl1) are sent; rates only from the two DT cpufreq tables below. The ACPM firmware chooses
++ * and then indexes the table with that id, so entry 5 must carry id 5. Only FREQ_REQ (0) (v459; v455-v458 also
++ * FREQ_GET (1)) with idx 2 (cpucl0) / 3 (cpucl1) is sent; rates only from the two DT cpufreq tables below. The ACPM firmware chooses
+  * the voltage.
+  *
+  * Writes (exhaustive): the 4 words of the send slot, that queue's front, the receive queue's rear, mailbox INTGR0 and
+@@ -18,7 +18,7 @@
+  * Fail closed: any init check, a send timeout / full queue, a bad queue index, a reply outside the table or the third
+  * read-back mismatch sets n10_dead and the governor sends nothing more. A death after init first makes one fallback,
+  * once: if cl1 could be above 1586000 (the larger of its confirmed and last requested level), one FREQ_REQ 1586000
+- * with its FREQ_GET read-back.
++ * (v455 text; v456+: the middle levels, v459: confirmed by reply and PLL read-back).
+  *
+  * n10_dvfs_unsafe is the independent thermal check of the watchdog pet (every pet, any CPU; it reads the TMU itself):
+  * while the governor is dead, never started (10 s) or has not finished a pass for 2 s, a TMU maximum of 95 C or more,
+@@ -44,6 +44,15 @@
+  * error asks the middle level of all three clusters (cl2 level 15 = 1378000). Reads only: CMU_CPUCL0 / CMU_CPUCL1
+  * PLL_CON0 and the HIU registers (N458K), while the cluster's cpus are up. A RAM ring of the confirmed changes is
+  * printed at the window end (N458C). A TMU maximum of 95 C or more ends petting also while the governor is healthy.
++ *
++ * v459 (0124): v458 got no answer to the first request (FREQ_GET of cl0, why 8). Linux never sends FREQ_GET on this SoC
++ * (only FREQ_REQ is proven to be answered on channel 0), so the driver sends FREQ_REQ only: the init proof asks cl1
++ * 1404000 then cl0 1053000 (one level below the middle levels, so every outcome keeps cl0 / cl1 at or below the middle
++ * level) and confirms through the PLL read-backs (CMU_CPUCL1 +0x120, CMU_CPUCL0 +0x160 / APLL +0x100, read only), which
++ * become the trusted read-back source of a cluster only when the proof saw its PLL move. Reply wait = 6 x 15 ms windows
++ * like acpm_ipc.c (retry_cnt > 5). A timeout dumps the queue / doorbell / log state (N459Q); a first request that timed
++ * out is retried once at 30 s when the firmware has drained the send queue (N459R). Records: N459A (init proof), N459Q,
++ * N459R, N458K with the cl0 APLL (a0).
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ #include <stdint.h>
+@@ -75,7 +84,14 @@
+ #define N10_IDX_CL0             2u              /* GET_IDX(dvfs_cpucl0) */
+ #define N10_IDX_CL1             3u
+ #define N10_IDX_CL2             4u              /* v458: GET_IDX(dvfs_cpucl2), only logged (cl2 goes through the HIU) */
+-#define N10_TIMEOUT_NS          15000000ull     /* acpm_ipc.c IPC_TIMEOUT */
++#define N10_TIMEOUT_NS          90000000ull     /* acpm_ipc.c IPC_TIMEOUT x 6 windows (retry_cnt > 5) */
++#define N10_PROOF1              1404000u        /* v459: init proof levels, one level below the middle levels */
++#define N10_PROOF0              1053000u
++#define N10_APLL0_CON0          0x100u          /* v459: PLL_CON0_APLL_CPUCL0 (K cmucal-sfr.c) */
++#define N10_PLL_SETTLE_NS       2000000ull
++#define N10_RETRY_S             30u
++#define N10_LOG_REAR_OFF        52u             /* struct acpm_framework words 13 / 14: log_buf_rear / log_buf_front */
++#define N10_LOG_FRONT_OFF       56u
+ #define N10_MID0                1157000u        /* v456: cl0 / cl1 middle level */
+ #define N10_MID1                1508000u
+ #define N10_BOUND0_MHZ          1250u           /* cpu 0-3 / 4-5 / 6-7 estimate bounds (middle + 8 %) */
+@@ -191,6 +207,7 @@ static uint32_t n10_qelem;
+ static bool n10_inited;
+ static uint32_t n10_dead;
+ static uint32_t n10_fb_ok;                      /* governor not running: cl0 / cl1 at or below the middle level */
++static uint32_t n10_proof_fb = 1;               /* v459: 0 = the proof saw cl1 above the middle level (cl0 / cl1 not confirmed low) */
+ static uint64_t n10_beat;                       /* end of the last good governor pass (abs), 0 = none */
+ static uint64_t n10_stale_abs, n10_start_abs;
+ static uint32_t n10_mapped;
+@@ -219,6 +236,10 @@ static struct {
+ static uint32_t n10_ring_n;
+ static uint64_t n10_at_tier[5];                 /* N W H X, [4] = invalid reading */
+ static struct n10_busy n10_gov_busy;
++static int n10_rb_src[2] = { -1, -1 };          /* v459: trusted PLL read-back source per cluster (cl0: 0 PLL, 1 APLL), -1 none; set only by the proof */
++static uint32_t n10_retry;                      /* v459: late retry of a timed-out init: 0 none, 1 pending, 2 done */
++static uint32_t n10_q_s0, n10_q_c;              /* v459: send queue rear << 16 | front and idx << 8 | cmd before the last request */
++static uint32_t n10_q_n0, n10_q_seen;           /* v459: N459Q p 0 lines printed (max 2), any printed */
+ #endif /* N10_GOV_ON */
+ 
+ static inline uint32_t
+@@ -244,6 +265,12 @@ n10_secs(uint64_t now)
+ 	return (uint32_t)(ns / NSEC_PER_SEC);
+ }
+ 
++static bool
++n10_sram_word(uint32_t off)
++{
++	return (off & 3u) == 0 && off < N10_SRAM_BYTES - 3u;
++}
++
+ #if N10_GOV_ON
+ static const uint32_t *
+ n10_table(unsigned int cl, uint32_t *count)
+@@ -267,15 +294,61 @@ n10_opp_index(unsigned int cl, uint32_t khz)
+ 	return -1;
+ }
+ 
++/* v459: four words of a queue slot (index idx of the queue at base); 0xffffffff for each word outside SRAM. */
++static void
++n10_slot4(uint32_t base, uint32_t idx, uint32_t w[4])
++{
++	uint32_t off = base + 16u * idx;
++
++	for (uint32_t k = 0; k < 4u; k++) {
++		w[k] = idx < n10_qlen && n10_sram_word(off + 4u * k) ? n10_rd(n10_sram, off + 4u * k) : 0xffffffffu;
++	}
++}
++
++/*
++ * v459 N459Q, read only: ch0 state after a request without a reply (p 0, at most twice) and at the window end (p 1, only
++ * after a p 0): c = idx << 8 | cmd of the request, s0 / s1 = send queue rear << 16 | front before the request / now,
++ * r = receive queue rear << 16 | front, sr = mailbox INTSR1, lg = the ACPM log rear / front indices (the words at the
++ * SRAM offsets held in the framework header words 13 / 14), rs = the receive slot at rear, ts = the send slot written.
++ */
++static void
++n10_q_dump(uint32_t p)
++{
++	char ub[200];
++	uint32_t rs[4], ts[4], lg[2], k;
++
++	if (n10_sram == 0 || n10_mbox == 0 || (p == 0 && n10_q_n0 >= 2)) {
++		return;
++	}
++	if (p == 0) {
++		n10_q_n0++;
++		n10_q_seen = 1;
++	}
++	uint32_t sr = n10_rd(n10_sram, n10_snd_rear), sf = n10_rd(n10_sram, n10_snd_front);
++	uint32_t rr = n10_rd(n10_sram, n10_rcv_rear), rf = n10_rd(n10_sram, n10_rcv_front);
++	for (k = 0; k < 2u; k++) {
++		uint32_t off = n10_rd(n10_sram, N10_INITDATA + (k == 0 ? N10_LOG_REAR_OFF : N10_LOG_FRONT_OFF));
++		lg[k] = n10_sram_word(off) ? n10_rd(n10_sram, off) : 0xffffffffu;
++	}
++	n10_slot4(n10_rcv_base, rr, rs);
++	n10_slot4(n10_snd_base, n10_q_s0 & 0xffffu, ts);
++	int n = snprintf(ub, sizeof(ub) - 2, "N459Q p=%u c=%x s0=%x s1=%x r=%x sr=%x lg=%x/%x rs=%x %x %x %x ts=%x %x %x %x\n", p,
++	    n10_q_c, n10_q_s0, (sr & 0xffffu) << 16 | (sf & 0xffffu), (rr & 0xffffu) << 16 | (rf & 0xffffu),
++	    n10_rd(n10_mbox, N10_INTSR1), lg[0], lg[1], rs[0], rs[1], rs[2], rs[3], ts[0], ts[1], ts[2], ts[3]);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ /*
+- * One ACPM request on channel 0 (N10_CH) and its reply (word 1 = the rate for FREQ_GET). 0 = ok, else the dead reason.
+- * Busy-polls at most N10_TIMEOUT_NS.
++ * One ACPM FREQ_REQ on channel 0 (N10_CH) and its reply (rep = reply words 1..3, recorded only). 0 = ok, else the dead
++ * reason. Busy-polls at most N10_TIMEOUT_NS. v459: FREQ_GET is gone (Linux never sends it; no reply was seen to it).
+  */
+ static uint32_t
+-n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t *word1)
++n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t rep[3])
+ {
+-	if ((idx != N10_IDX_CL0 && idx != N10_IDX_CL1) || (cmd != N10_FREQ_REQ && cmd != N10_FREQ_GET) ||
+-	    (cmd == N10_FREQ_REQ ? n10_opp_index(idx - N10_IDX_CL0, rate) < 0 : rate != 0)) {
++	if ((idx != N10_IDX_CL0 && idx != N10_IDX_CL1) || cmd != N10_FREQ_REQ ||
++	    n10_opp_index(idx - N10_IDX_CL0, rate) < 0) {
+ 		return N10_D_REQUEST;
+ 	}
+ 	uint32_t front = n10_rd(n10_sram, n10_snd_front), rear = n10_rd(n10_sram, n10_snd_rear);
+@@ -286,6 +359,8 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t *word1)
+ 	if (next == rear) {
+ 		return N10_D_BUSY;
+ 	}
++	n10_q_s0 = rear << 16 | front;
++	n10_q_c = idx << 8 | cmd;
+ 	n10_seq = n10_seq % 63u + 1u;
+ 	uint32_t slot = n10_snd_base + 16u * front;
+ 	n10_wr(n10_sram, slot, idx | n10_seq << 16);
+@@ -312,7 +387,9 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t *word1)
+ 				if (((n10_rd(n10_sram, at) >> 16) & 0x3fu) != n10_seq) {
+ 					continue;
+ 				}
+-				*word1 = n10_rd(n10_sram, at + 4u);
++				rep[0] = n10_rd(n10_sram, at + 4u);
++				rep[1] = n10_rd(n10_sram, at + 8u);
++				rep[2] = n10_rd(n10_sram, at + 12u);
+ 				uint32_t done = (i + 1u) % n10_qlen;
+ 				__builtin_arm_dsb(0xf);
+ 				n10_wr(n10_sram, n10_rcv_rear, done);
+@@ -324,6 +401,7 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t *word1)
+ 			}
+ 		}
+ 		if (late) {
++			n10_q_dump(0);
+ 			return N10_D_TIMEOUT;
+ 		}
+ 		__asm__ volatile ("yield");     /* IRQs masked: no WFE-based delay() */
+@@ -332,12 +410,6 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t *word1)
+ 
+ #endif /* N10_GOV_ON */
+ 
+-static bool
+-n10_sram_word(uint32_t off)
+-{
+-	return (off & 3u) == 0 && off < N10_SRAM_BYTES - 3u;
+-}
+-
+ static uint32_t
+ n10_ipc_init(uint32_t *ap_poll)
+ {
+@@ -622,11 +694,165 @@ n10_dvfs_unsafe(uint64_t now, int *temp, int *cpu, uint32_t *mhz)
+ 	return __atomic_load_n(&n10_fb_ok, __ATOMIC_RELAXED) ? 0u : 3u;
+ }
+ 
++#if N10_GOV_ON
++static uint32_t n10_pll_khz(uint32_t con);
++static void n10_ring_add(uint32_t cl, uint32_t from, uint32_t to);
++static void n10_pk_line(uint32_t p, uint32_t t);
++
++/* v459: got is within 1 % of want (got 0 = no reading never is). */
++static bool
++n10_near(uint32_t got, uint32_t want)
++{
++	return got != 0 && got + want / 100u >= want && got <= want + want / 100u;
++}
++
++/* v459: the cluster's cpus are up, so its CMU may be read. */
++static bool
++n10_cl_up(uint32_t cl)
++{
++	uint32_t up = n10_smp_up_mask();
++
++	return cl == 1u ? n10_cmu1 != 0 && (up & 0x30u) == 0x30u : n10_cmu0 != 0 && (up & 0x0fu) != 0;
++}
++
++/* v459 PLL read-back in kHz, 0 = not readable: cl1 PLL_CON0 (src 0); cl0 src 0 = PLL_CON0_PLL_CPUCL0, 1 = PLL_CON0_APLL_CPUCL0. */
++static uint32_t
++n10_cl_khz(uint32_t cl, uint32_t src)
++{
++	if (!n10_cl_up(cl)) {
++		return 0;
++	}
++	if (cl == 1u) {
++		return n10_pll_khz(n10_rd(n10_cmu1, N10_PLL1_CON0));
++	}
++	return n10_pll_khz(n10_rd(n10_cmu0, src == 0 ? N10_PLL0_CON0 : N10_APLL0_CON0));
++}
++
++/* v459: poll the PLL of cl (src) up to N10_PLL_SETTLE_NS until it is within 1 % of want; returns the last reading. */
++static uint32_t
++n10_pll_wait(uint32_t cl, uint32_t src, uint32_t want)
++{
++	uint64_t deadline;
++
++	nanoseconds_to_absolutetime(N10_PLL_SETTLE_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++		uint32_t got = n10_cl_khz(cl, src);
++
++		if (n10_near(got, want) || late) {
++			return got;
++		}
++		__asm__ volatile ("yield");     /* IRQs masked */
++	}
++}
++
++/* v459: cl0 with both PLLs: the last readings, until either is within 1 % of want or N10_PLL_SETTLE_NS. */
++static void
++n10_pll0_wait(uint32_t want, uint32_t *pll, uint32_t *apll)
++{
++	uint64_t deadline;
++
++	nanoseconds_to_absolutetime(N10_PLL_SETTLE_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++
++		*pll = n10_cl_khz(0, 0);
++		*apll = n10_cl_khz(0, 1);
++		if (n10_near(*pll, want) || n10_near(*apll, want) || late) {
++			return;
++		}
++		__asm__ volatile ("yield");     /* IRQs masked */
++	}
++}
++
++/* v459: after a FREQ_REQ reply: true when the cluster has no trusted read-back (the reply is the confirmation, as in Linux),
++ * its cpus are not up, or its PLL reaches khz within N10_PLL_SETTLE_NS. */
++static bool
++n10_rb_ok(uint32_t cl, uint32_t khz)
++{
++	if (n10_rb_src[cl] < 0 || !n10_cl_up(cl)) {
++		return true;
++	}
++	return n10_near(n10_pll_wait(cl, (uint32_t)n10_rb_src[cl], khz), khz);
++}
++
++/* v459: the middle-level request of a death: with a trusted read-back the PLL must be at or below mid + 1 %. */
++static bool
++n10_mid_ok(uint32_t cl, uint32_t mid)
++{
++	uint64_t deadline;
++
++	if (n10_rb_src[cl] < 0) {
++		return true;
++	}
++	nanoseconds_to_absolutetime(N10_PLL_SETTLE_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++		uint32_t got = n10_cl_khz(cl, (uint32_t)n10_rb_src[cl]);
++
++		if (got != 0 && got <= mid + mid / 100u) {
++			return true;
++		}
++		if (late) {
++			return false;
++		}
++		__asm__ volatile ("yield");     /* IRQs masked */
++	}
++}
++
++/*
++ * v459 init proof (FREQ_REQ only, both levels one below the middle levels): cl1 N10_PROOF1, then cl0 N10_PROOF0, each
++ * answered on channel 0. r1 / r0 = reply words 1..3, k[0] = cl1 PLL kHz, k[1] / k[2] = cl0 PLL / APLL kHz after the request.
++ * A PLL read-back becomes trusted (n10_rb_src) when it reached the requested level (cl0: exactly one of its two PLLs).
++ * cl1 above the middle level after the request cannot happen (n10_proof_fb 0, N10_D_INIT_RATE). Success sets n10_cur.
++ */
++static uint32_t
++n10_dvfs_proof(uint32_t r1[3], uint32_t r0[3], uint32_t k[3])
++{
++	n10_proof_fb = 1u;
++	if (n10_opp_index(1, N10_PROOF1) < 0 || n10_opp_index(0, N10_PROOF0) < 0) {
++		return N10_D_REQUEST;
++	}
++	uint32_t why = n10_acpm(N10_IDX_CL1, N10_PROOF1, N10_FREQ_REQ, r1);
++	if (why != N10_D_NONE) {
++		return why;
++	}
++	k[0] = n10_pll_wait(1, 0, N10_PROOF1);
++	if (n10_near(k[0], N10_PROOF1)) {
++		n10_rb_src[1] = 0;
++	} else if (k[0] > N10_MID1 + N10_MID1 / 100u) {
++		n10_proof_fb = 0;
++		return N10_D_INIT_RATE;
++	}
++	why = n10_acpm(N10_IDX_CL0, N10_PROOF0, N10_FREQ_REQ, r0);
++	if (why != N10_D_NONE) {
++		return why;
++	}
++	n10_pll0_wait(N10_PROOF0, &k[1], &k[2]);
++	bool pll = n10_near(k[1], N10_PROOF0), apll = n10_near(k[2], N10_PROOF0);
++	if (pll != apll) {
++		n10_rb_src[0] = pll ? 0 : 1;
++	}
++	n10_ring_add(0, N10_MID0, N10_PROOF0);
++	n10_ring_add(1, N10_MID1, N10_PROOF1);
++	n10_cur[0] = N10_PROOF0;
++	n10_cur[1] = N10_PROOF1;
++	n10_req += 2u;
++	return N10_D_NONE;
++}
++#endif /* N10_GOV_ON */
++
+ static void
+ n10_dvfs_init(uint64_t now)
+ {
+-	char ub[160];
++	char ub[200];
+ 	uint32_t ap_poll = 0, g[2] = { 0, 0 }, why = N10_D_NONE;
++#if N10_GOV_ON
++	uint32_t r1[3] = { 0, 0, 0 }, r0[3] = { 0, 0, 0 }, k[3] = { 0, 0, 0 };
++#endif /* N10_GOV_ON */
+ 
+ 	n10_inited = true;
+ 	if (n10_mbox == 0 || n10_sram == 0 || n10_tmu == 0) {
+@@ -640,12 +866,13 @@ n10_dvfs_init(uint64_t now)
+ 		why = n10_ipc_init(&ap_poll);
+ 	}
+ #if N10_GOV_ON
+-	/* v458 protocol proof before any FREQ_REQ: both current rates must be exactly the middle levels the Linux stage left. */
+-	for (uint32_t cl = 0; cl < 2 && why == N10_D_NONE; cl++) {
+-		why = n10_acpm(N10_IDX_CL0 + cl, 0, N10_FREQ_GET, &g[cl]);
+-		if (why == N10_D_NONE && g[cl] != (cl == 0 ? N10_MID0 : N10_MID1)) {
+-			why = N10_D_INIT_RATE;
+-		}
++	/* v459 protocol proof: FREQ_REQ of cl1 and cl0 one level below the middle levels (no FREQ_GET), PLL read-backs. */
++	if (why == N10_D_NONE) {
++		why = n10_dvfs_proof(r1, r0, k);
++	}
++	if (why == N10_D_NONE) {
++		g[0] = n10_cur[0];
++		g[1] = n10_cur[1];
+ 	}
+ #endif /* N10_GOV_ON */
+ 	uint32_t chk = why;                             /* v456: result of the checks above */
+@@ -660,17 +887,26 @@ n10_dvfs_init(uint64_t now)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++#if N10_GOV_ON
++	n = snprintf(ub, sizeof(ub) - 2, "N459A ok=%u why=%u r1=%x/%x/%x r0=%x/%x/%x k1=%u k0=%u/%u rb=%d/%d\n",
++	    why == N10_D_NONE ? 1u : 0u, why, r1[0], r1[1], r1[2], r0[0], r0[1], r0[2], k[0], k[1], k[2], n10_rb_src[1],
++	    n10_rb_src[0]);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	n10_pk_line(2, n10_secs(now));                  /* v459: init HIU / PLL snapshot */
++	n10_retry = why == N10_D_TIMEOUT ? 1u : 0u;
++#endif /* N10_GOV_ON */
+ 	if (why != N10_D_NONE) {
+-		/* nothing was asked, the clocks are as the Linux stage left them: the middle level */
+-		__atomic_store_n(&n10_fb_ok, 1u, __ATOMIC_RELAXED);
++		/* nothing was confirmed, the clocks are the middle levels or the proof levels below them (v459: not when
++		 * cl1 was seen above the middle level, n10_proof_fb) */
++		__atomic_store_n(&n10_fb_ok, n10_proof_fb, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n10_dead, why, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+ #if N10_GOV_ON
+ 	uint32_t pm[N10_DVFS_CLUSTERS];
+ 	__atomic_store_n(&n10_beat, mach_absolute_time(), __ATOMIC_RELAXED);
+-	n10_cur[0] = g[0];
+-	n10_cur[1] = g[1];
+ 	n10_prev_abs = now;
+ 	n10_dvfs_busy(&n10_gov_busy, pm);               /* baseline */
+ #endif /* N10_GOV_ON */
+@@ -716,12 +952,14 @@ n10_pll_khz(uint32_t con)
+ static void
+ n10_pk_line(uint32_t p, uint32_t t)
+ {
+-	char ub[160];
+-	uint32_t up = n10_smp_up_mask(), c0 = 0, c1 = 0, k0 = 0, k1 = 0, h = 0, act = 0, lim = 0, pkm = 0;
++	char ub[200];
++	uint32_t up = n10_smp_up_mask(), c0 = 0, c1 = 0, k0 = 0, k1 = 0, h = 0, act = 0, lim = 0, pkm = 0, a0 = 0, ka0 = 0;
+ 
+ 	if (n10_cmu0 != 0 && (up & 0x0fu) != 0) {
+ 		c0 = n10_rd(n10_cmu0, N10_PLL0_CON0);
+ 		k0 = n10_pll_khz(c0);
++		a0 = n10_rd(n10_cmu0, N10_APLL0_CON0);          /* v459: cl0 runs on the APLL */
++		ka0 = n10_pll_khz(a0);
+ 	}
+ 	if (n10_cmu1 != 0 && (up & 0x30u) == 0x30u) {
+ 		c1 = n10_rd(n10_cmu1, N10_PLL1_CON0);
+@@ -734,12 +972,14 @@ n10_pk_line(uint32_t p, uint32_t t)
+ 	}
+ 	if (p != 0) {
+ 		int i2 = n10_opp_index(2, n10_cur[2]);
+-		pkm = (k0 != 0 && n10_cur[0] != 0 && (k0 > n10_cur[0] + n10_cur[0] / 100u || k0 + n10_cur[0] / 100u < n10_cur[0]) ? 1u : 0u) |
++		uint32_t kc0 = n10_rb_src[0] == 0 ? k0 : n10_rb_src[0] == 1 ? ka0 : 0u;     /* v459: trusted cl0 source only */
++
++		pkm = (kc0 != 0 && n10_cur[0] != 0 && (kc0 > n10_cur[0] + n10_cur[0] / 100u || kc0 + n10_cur[0] / 100u < n10_cur[0]) ? 1u : 0u) |
+ 		    (k1 != 0 && n10_cur[1] != 0 && (k1 > n10_cur[1] + n10_cur[1] / 100u || k1 + n10_cur[1] / 100u < n10_cur[1]) ? 2u : 0u) |
+ 		    (h != 0 && i2 >= 0 && act != N10_HIU_LEVEL0 + (uint32_t)i2 ? 4u : 0u);
+ 	}
+-	int n = snprintf(ub, sizeof(ub) - 2, "N458K p=%u t=%u p0=%x/%u p1=%x/%u hiu=%x/%u lim=%u c2=%u/%u pkm=%u\n", p, t, c0, k0, c1,
+-	    k1, h, act, lim, n10_c2, n10_c2_why, pkm);
++	int n = snprintf(ub, sizeof(ub) - 2, "N458K p=%u t=%u p0=%x/%u a0=%x/%u p1=%x/%u hiu=%x/%u lim=%u c2=%u/%u pkm=%u\n", p, t,
++	    c0, k0, a0, ka0, c1, k1, h, act, lim, n10_c2, n10_c2_why, pkm);
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+@@ -846,14 +1086,10 @@ n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got)
+ 		n10_c2_why = 7u;
+ 	}
+ 	for (uint32_t k = 0; k < 2; k++) {
+-		uint32_t cl = 1u - k, mid = cl == 0 ? N10_MID0 : N10_MID1, word = 0;
+-		uint32_t r = n10_acpm(N10_IDX_CL0 + cl, mid, N10_FREQ_REQ, &word);
+-		if (r == N10_D_NONE) {
+-			word = 0;
+-			r = n10_acpm(N10_IDX_CL0 + cl, 0, N10_FREQ_GET, &word);
+-		}
+-		if (r == N10_D_NONE && n10_opp_index(cl, word) >= 0 && word <= mid) {
+-			n10_cur[cl] = word;
++		uint32_t cl = 1u - k, mid = cl == 0 ? N10_MID0 : N10_MID1, rep[3] = { 0, 0, 0 };
++		/* v459: confirmed = reply received and, with a trusted read-back, the PLL at or below the middle level */
++		if (n10_acpm(N10_IDX_CL0 + cl, mid, N10_FREQ_REQ, rep) == N10_D_NONE && n10_mid_ok(cl, mid)) {
++			n10_cur[cl] = mid;
+ 		} else {
+ 			ok = 0;
+ 		}
+@@ -867,34 +1103,28 @@ n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got)
+ 	}
+ }
+ 
+-/* One FREQ_REQ and its FREQ_GET read-back; false = dead. */
++/* One FREQ_REQ (v459: the reply is the confirmation; with a trusted PLL read-back it must also reach khz, else a mismatch
++ * is counted); false = dead. */
+ static bool
+ n10_dvfs_set(uint32_t cl, uint32_t khz)
+ {
+-	uint32_t word = 0, idx = N10_IDX_CL0 + cl;
++	uint32_t rep[3] = { 0, 0, 0 }, idx = N10_IDX_CL0 + cl;
+ 
+ 	if (n10_opp_index(cl, khz) < 0) {
+ 		n10_dvfs_die(N10_D_REQUEST, idx, khz, 0);
+ 		return false;
+ 	}
+-	uint32_t why = n10_acpm(idx, khz, N10_FREQ_REQ, &word);
+-	if (why == N10_D_NONE) {
+-		n10_req++;
+-		word = 0;
+-		why = n10_acpm(idx, 0, N10_FREQ_GET, &word);
+-	}
++	uint32_t why = n10_acpm(idx, khz, N10_FREQ_REQ, rep);
+ 	if (why != N10_D_NONE) {
+ 		n10_dvfs_die(why, idx, khz, 0);
+ 		return false;
+ 	}
+-	if (n10_opp_index(cl, word) < 0) {
+-		n10_dvfs_die(N10_D_REPLY, idx, khz, word);
+-		return false;
+-	}
+-	n10_ring_add(cl, n10_cur[cl], word);
+-	n10_cur[cl] = word;
+-	if (word != khz && ++n10_mm >= N10_MISMATCH_MAX) {
+-		n10_dvfs_die(N10_D_MISMATCH, idx, khz, word);
++	n10_req++;
++	bool rb = n10_rb_ok(cl, khz);
++	n10_ring_add(cl, n10_cur[cl], khz);
++	n10_cur[cl] = khz;
++	if (!rb && ++n10_mm >= N10_MISMATCH_MAX) {
++		n10_dvfs_die(N10_D_MISMATCH, idx, khz, n10_rb_src[cl] < 0 ? 0u : n10_cl_khz(cl, (uint32_t)n10_rb_src[cl]));
+ 		return false;
+ 	}
+ 	return true;
+@@ -1026,6 +1256,37 @@ n10_dvfs_govern(uint64_t now)
+ 	}
+ }
+ 
++/*
++ * v459: the one late retry of an init proof that timed out (dead == N10_D_TIMEOUT, n10_retry 1), at N10_RETRY_S, only when
++ * the firmware has drained the send queue (rear == front), else why = N10_D_BUSY. On success the governor starts as after
++ * a good init (beat first, then the dead flag); on failure the dead flag stays (fb_ok follows the proof as in init).
++ */
++static void
++n10_dvfs_retry(uint64_t now)
++{
++	char ub[64];
++	uint32_t r1[3] = { 0, 0, 0 }, r0[3] = { 0, 0, 0 }, k[3] = { 0, 0, 0 }, pm[N10_DVFS_CLUSTERS];
++	uint32_t sr = n10_rd(n10_sram, n10_snd_rear), sf = n10_rd(n10_sram, n10_snd_front);
++	uint32_t why = N10_D_BUSY;
++
++	n10_retry = 2u;
++	if (sr == sf) {
++		why = n10_dvfs_proof(r1, r0, k);
++	}
++	int n = snprintf(ub, sizeof(ub) - 2, "N459R t=%u why=%u q=%x\n", n10_secs(now), why, (sr & 0xffffu) << 16 | (sf & 0xffffu));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	if (why == N10_D_NONE) {
++		n10_prev_abs = now;
++		n10_dvfs_busy(&n10_gov_busy, pm);               /* baseline */
++		__atomic_store_n(&n10_beat, mach_absolute_time(), __ATOMIC_RELAXED);
++		__atomic_store_n(&n10_dead, N10_D_NONE, __ATOMIC_RELEASE);
++	} else if (n10_proof_fb == 0u) {
++		__atomic_store_n(&n10_fb_ok, 0u, __ATOMIC_RELAXED);
++	}
++}
++
+ #endif /* N10_GOV_ON */
+ 
+ void
+@@ -1043,6 +1304,8 @@ n10_dvfs_tick(uint64_t now)
+ 		if (n10_dead == N10_D_NONE) {
+ 			__atomic_store_n(&n10_beat, mach_absolute_time(), __ATOMIC_RELAXED);
+ 		}
++	} else if (n10_dead == N10_D_TIMEOUT && n10_retry == 1u && n10_secs(now) >= N10_RETRY_S) {
++		n10_dvfs_retry(now);                            /* v459: once */
+ 	}
+ #else
+ 	int t = n10_tmu_read_max();                     /* v456: only the N455F maximum */
+@@ -1137,6 +1400,9 @@ n10_dvfs_final(void)
+ 	n10_ring_final();                               /* v458 N458C */
+ 	if (n10_inited) {
+ 		n10_pk_line(1, n10_secs(mach_absolute_time()));
++		if (n10_q_seen) {
++			n10_q_dump(1);                          /* v459: only after a p 0 dump */
++		}
+ 	}
+ #else
+ 	char ub[64];
