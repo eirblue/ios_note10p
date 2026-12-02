@@ -1,0 +1,233 @@
+diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
+index b314aec..6798b19 100644
+--- a/osfmk/arm64/note10/n10_dvfs.c
++++ b/osfmk/arm64/note10/n10_dvfs.c
+@@ -53,6 +53,14 @@
+  * like acpm_ipc.c (retry_cnt > 5). A timeout dumps the queue / doorbell / log state (N459Q); a first request that timed
+  * out is retried once at 30 s when the firmware has drained the send queue (N459R). Records: N459A (init proof), N459Q,
+  * N459R, N458K with the cl0 APLL (a0).
++ *
++ * v460 (0125): v459 showed ch0 never consumed (send front moved, rear stayed, no log entry in ~597 s). Offline the request
++ * is correct, so the delivery side is open: a lost INTGR0 edge or an APM that no longer services AP IPC. Added: the
++ * existing doorbell write (INTGR0 = 1 << 16, same register and value) repeated every 15 ms (K IPC_TIMEOUT) at most 5 extra
++ * times per request while no reply matched (no re-send, no new seq, queue / slot / front untouched); read-only records
++ * at a timeout, at the init and at the window end: N460M (mailbox INTSR0 / INTMR0 / INTMSR0 / INTSR1 / INTMR1 / INTMSR1 /
++ * SR0..3, the INTSR0 values just before and after the first doorbell, rings made), N460C (every AP channel: id, send
++ * rear/front, receive rear/front), N460L (the newest 8 APM log entries). Writes list: unchanged plus the INTGR0 repeat.
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ #include <stdint.h>
+@@ -71,8 +79,14 @@
+ #define N10_MBOX_PA             0x15900000ull
+ #define N10_MBOX_BYTES          0x1000u
+ #define N10_INTGR0              0x08u
++#define N10_INTMR0              0x10u           /* v460: read only (K acpm_ipc.h) */
++#define N10_INTSR0              0x14u
++#define N10_INTMSR0             0x18u
+ #define N10_INTCR1              0x20u
++#define N10_INTMR1              0x24u
+ #define N10_INTSR1              0x28u
++#define N10_INTMSR1             0x2Cu
++#define N10_SR0                 0x80u           /* v460: SR0..SR3 at +0 / 4 / 8 / 0xC */
+ #define N10_SRAM_PA             0x02039000ull
+ #define N10_SRAM_BYTES          0x30000u
+ #define N10_INITDATA            0x7000u         /* DT acpm_ipc initdata-base */
+@@ -90,6 +104,14 @@
+ #define N10_APLL0_CON0          0x100u          /* v459: PLL_CON0_APLL_CPUCL0 (K cmucal-sfr.c) */
+ #define N10_PLL_SETTLE_NS       2000000ull
+ #define N10_RETRY_S             30u
++#define N10_DB_BIT              (1u << (16 + N10_CH))   /* v460: INTSR0 bit of the ch0 doorbell */
++#define N10_RING_NS             15000000ull     /* v460: K IPC_TIMEOUT: doorbell repeat period */
++#define N10_RING_MAX            5u              /* v460: extra rings per request (total <= 6 = the 6 Linux windows) */
++#define N10_LOG_N               8u              /* v460: N460L entries */
++#define N10_LOG_DATA_OFF        60u             /* struct acpm_framework words 15 / 16 / 17 */
++#define N10_LOG_SIZE_OFF        64u
++#define N10_LOG_LEN_OFF         68u
++#define N10_CHD_PER_LINE        4u              /* v460: N460C channels per line */
+ #define N10_LOG_REAR_OFF        52u             /* struct acpm_framework words 13 / 14: log_buf_rear / log_buf_front */
+ #define N10_LOG_FRONT_OFF       56u
+ #define N10_MID0                1157000u        /* v456: cl0 / cl1 middle level */
+@@ -240,6 +262,9 @@ static int n10_rb_src[2] = { -1, -1 };          /* v459: trusted PLL read-back s
+ static uint32_t n10_retry;                      /* v459: late retry of a timed-out init: 0 none, 1 pending, 2 done */
+ static uint32_t n10_q_s0, n10_q_c;              /* v459: send queue rear << 16 | front and idx << 8 | cmd before the last request */
+ static uint32_t n10_q_n0, n10_q_seen;           /* v459: N459Q p 0 lines printed (max 2), any printed */
++static uint32_t n10_db_b, n10_db_a, n10_db_n;   /* v460: INTSR0 before / after the first doorbell of the last request, rings made for it */
++static uint32_t n10_m_n;                        /* v460: N460M lines printed (max 4) */
++static uint32_t n10_d_n;                        /* v460: N460C / N460L dump sets printed (max 2) */
+ #endif /* N10_GOV_ON */
+ 
+ static inline uint32_t
+@@ -340,9 +365,13 @@ n10_q_dump(uint32_t p)
+ 	}
+ }
+ 
++static void n10_mb_line(uint32_t p);
++static void n10_apm_dump(uint32_t p);
++
+ /*
+  * One ACPM FREQ_REQ on channel 0 (N10_CH) and its reply (rep = reply words 1..3, recorded only). 0 = ok, else the dead
+  * reason. Busy-polls at most N10_TIMEOUT_NS. v459: FREQ_GET is gone (Linux never sends it; no reply was seen to it).
++ * v460: the doorbell is repeated every N10_RING_NS (at most N10_RING_MAX extra) while no reply matched.
+  */
+ static uint32_t
+ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t rep[3])
+@@ -370,13 +399,19 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t rep[3])
+ 	__builtin_arm_dsb(0xf);
+ 	n10_wr(n10_sram, n10_snd_front, next);
+ 	__builtin_arm_dsb(0xf);
++	n10_db_b = n10_rd(n10_mbox, N10_INTSR0);
++	n10_db_n = 1u;
+ 	n10_wr(n10_mbox, N10_INTGR0, (1u << N10_CH) << 16);
++	__builtin_arm_dsb(0xf);
++	n10_db_a = n10_rd(n10_mbox, N10_INTSR0);
+ 
+-	uint64_t deadline;
++	uint64_t deadline, ring_abs, last_ring = mach_absolute_time();
+ 	nanoseconds_to_absolutetime(N10_TIMEOUT_NS, &deadline);
+-	deadline += mach_absolute_time();
++	nanoseconds_to_absolutetime(N10_RING_NS, &ring_abs);
++	deadline += last_ring;
+ 	for (;;) {
+-		bool late = mach_absolute_time() > deadline;
++		uint64_t now = mach_absolute_time();
++		bool late = now > deadline;
+ 		if (n10_rd(n10_mbox, N10_INTSR1) & (1u << N10_CH)) {
+ 			uint32_t rf = n10_rd(n10_sram, n10_rcv_front), rr = n10_rd(n10_sram, n10_rcv_rear);
+ 			if (rf >= n10_qlen || rr >= n10_qlen) {
+@@ -402,8 +437,16 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t rep[3])
+ 		}
+ 		if (late) {
+ 			n10_q_dump(0);
++			n10_mb_line(0);                 /* v460 read-only records */
++			n10_apm_dump(0);
+ 			return N10_D_TIMEOUT;
+ 		}
++		if (n10_db_n <= N10_RING_MAX && now - last_ring >= ring_abs) {
++			__builtin_arm_dsb(0xf);
++			n10_wr(n10_mbox, N10_INTGR0, (1u << N10_CH) << 16);     /* v460: the same doorbell again */
++			n10_db_n++;
++			last_ring = now;
++		}
+ 		__asm__ volatile ("yield");     /* IRQs masked: no WFE-based delay() */
+ 	}
+ }
+@@ -470,6 +513,102 @@ n10_ipc_init(uint32_t *ap_poll)
+ 	return N10_D_NONE;
+ }
+ 
++#if N10_GOV_ON
++/*
++ * v460 N460M, read only: mailbox state. p 0 = after a request without a reply, 1 = window end, 2 = before the init proof.
++ * b / a = INTSR0 just before / after the first doorbell of the last request, i0 / m0 / s0 = INTSR0 / INTMR0 / INTMSR0 now,
++ * i1 / m1 / s1 = INTSR1 / INTMR1 / INTMSR1 now, sr = SR0..SR3, db = doorbells rung for the last request. Never reads the
++ * write-only / write-1-to-clear INTGR* / INTCR* registers. At most 4 lines.
++ */
++static void
++n10_mb_line(uint32_t p)
++{
++	char ub[200];
++
++	if (n10_mbox == 0 || n10_m_n >= 4u) {
++		return;
++	}
++	n10_m_n++;
++	int n = snprintf(ub, sizeof(ub) - 2, "N460M p=%u b=%x a=%x i0=%x m0=%x s0=%x i1=%x m1=%x s1=%x sr=%x %x %x %x db=%u\n", p,
++	    n10_db_b, n10_db_a, n10_rd(n10_mbox, N10_INTSR0), n10_rd(n10_mbox, N10_INTMR0), n10_rd(n10_mbox, N10_INTMSR0),
++	    n10_rd(n10_mbox, N10_INTSR1), n10_rd(n10_mbox, N10_INTMR1), n10_rd(n10_mbox, N10_INTMSR1),
++	    n10_rd(n10_mbox, N10_SR0), n10_rd(n10_mbox, N10_SR0 + 4u), n10_rd(n10_mbox, N10_SR0 + 8u),
++	    n10_rd(n10_mbox, N10_SR0 + 12u), n10_db_n);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/*
++ * v460 N460C + N460L, read only, at most two sets (p 0: the first timeout only, p 1: window end). N460C: every AP channel
++ * (same ap_max / table checks as n10_ipc_init), per channel id:send rear/front:receive rear/front (16-bit index values,
++ * ffff = offset outside SRAM), 4 channels per line (k = first index). N460L: the newest N10_LOG_N APM log entries ending
++ * at the log front - 1 (framework header words 15 / 16 / 17 = data / entry size / entry count), 4 raw words each:
++ * header (id 31:28, level 19, tidx 24:20, tick 15:0), 8 string bytes, value.
++ */
++static void
++n10_apm_dump(uint32_t p)
++{
++	char ub[200];
++
++	if (n10_sram == 0 || n10_d_n >= 2u || (p == 0 && n10_d_n != 0)) {
++		return;
++	}
++	n10_d_n++;
++	uint32_t ap_max = n10_rd(n10_sram, N10_INITDATA + N10_FW_IPC_AP_MAX);
++	uint32_t table = n10_rd(n10_sram, N10_INITDATA + N10_FW_IPC_CHANNELS);
++	if (ap_max >= 1 && ap_max <= 32 && (table & 3u) == 0 && table < N10_SRAM_BYTES &&
++	    (uint32_t)sizeof(struct ipc_channel) * ap_max < N10_SRAM_BYTES - table) {
++		for (uint32_t k = 0; k < ap_max; k += N10_CHD_PER_LINE) {
++			int n = snprintf(ub, sizeof(ub) - 2, "N460C p=%u k=%u", p, k);
++			for (uint32_t i = k; i < ap_max && i < k + N10_CHD_PER_LINE; i++) {
++				uint32_t e = table + i * (uint32_t)sizeof(struct ipc_channel), x[4], v[4];
++#define N10_G(f) n10_rd(n10_sram, e + (uint32_t)__builtin_offsetof(struct ipc_channel, f))
++				x[0] = N10_G(ch.rx_rear);
++				x[1] = N10_G(ch.rx_front);
++				x[2] = N10_G(ch.tx_rear);
++				x[3] = N10_G(ch.tx_front);
++				uint32_t id = N10_G(id);
++#undef N10_G
++				for (uint32_t j = 0; j < 4u; j++) {
++					v[j] = n10_sram_word(x[j]) ? (n10_rd(n10_sram, x[j]) & 0xffffu) : 0xffffu;
++				}
++				n += snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %x:%x/%x:%x/%x", id, v[0], v[1], v[2], v[3]);
++			}
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				ub[n++] = '\n';
++				n10_dsslog_final(ub, n);
++			}
++		}
++	}
++	uint32_t data = n10_rd(n10_sram, N10_INITDATA + N10_LOG_DATA_OFF);
++	uint32_t size = n10_rd(n10_sram, N10_INITDATA + N10_LOG_SIZE_OFF);
++	uint32_t len = n10_rd(n10_sram, N10_INITDATA + N10_LOG_LEN_OFF);
++	uint32_t foff = n10_rd(n10_sram, N10_INITDATA + N10_LOG_FRONT_OFF);
++	uint32_t front = n10_sram_word(foff) ? n10_rd(n10_sram, foff) : 0xffffffffu;
++	bool ok = size == 16u && len >= 1u && len <= 1024u && front < len && data < N10_SRAM_BYTES;
++	for (uint32_t k = 0; ok && k < N10_LOG_N; k++) {
++		uint32_t j = (front + N10_LOG_N * len - N10_LOG_N + k) % len;
++		ok = n10_sram_word(data + 16u * j + 12u);
++	}
++	if (!ok) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N460L p=%u bad=%x/%x/%x\n", p, data, size, len);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++		return;
++	}
++	for (uint32_t k = 0; k < N10_LOG_N; k++) {
++		uint32_t j = (front + N10_LOG_N * len - N10_LOG_N + k) % len, at = data + 16u * j;
++		int n = snprintf(ub, sizeof(ub) - 2, "N460L p=%u j=%x w=%x %x %x %x\n", p, j, n10_rd(n10_sram, at),
++		    n10_rd(n10_sram, at + 4u), n10_rd(n10_sram, at + 8u), n10_rd(n10_sram, at + 12u));
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++#endif /* N10_GOV_ON */
++
+ /*
+  * v456 (F81): read-only copy of the live ACPM framework header (24 words), every AP channel entry (18 words, at most 32)
+  * and, for the entry with id 5, its four queue indices and the first 4 words at its two queue bases. 32-bit loads from
+@@ -868,6 +1007,7 @@ n10_dvfs_init(uint64_t now)
+ #if N10_GOV_ON
+ 	/* v459 protocol proof: FREQ_REQ of cl1 and cl0 one level below the middle levels (no FREQ_GET), PLL read-backs. */
+ 	if (why == N10_D_NONE) {
++		n10_mb_line(2);                         /* v460: mailbox state before the first request */
+ 		why = n10_dvfs_proof(r1, r0, k);
+ 	}
+ 	if (why == N10_D_NONE) {
+@@ -1402,6 +1542,8 @@ n10_dvfs_final(void)
+ 		n10_pk_line(1, n10_secs(mach_absolute_time()));
+ 		if (n10_q_seen) {
+ 			n10_q_dump(1);                          /* v459: only after a p 0 dump */
++			n10_mb_line(1);                         /* v460 read-only records */
++			n10_apm_dump(1);
+ 		}
+ 	}
+ #else
