@@ -1,0 +1,526 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index dc5b2e7..03b63ed 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -503,6 +503,9 @@ extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c
+ extern void n10_buddy_lookup_final(void);       /* v435: bsd/vfs/vfs_lookup.c N435R */
+ extern void n10_abort_final(void);              /* v435: bsd/kern/kern_exit.c N435A */
+ extern void n10_skill_final(void);              /* v439: bsd/kern/kern_sig.c N439W */
++extern void n10_xr_final(void);                 /* v457 R1: bsd/kern/kern_exit.c N457X / D / F / A / Z */
++extern void n10_tr_final(void);                 /* v457 R2: iokit/Kernel/NoteFramebuffer.cpp N457T */
++extern void n10_lm_final(void);                 /* v457 R4: iokit/Kernel/IOUserClient.cpp N457W */
+ void n10_cpu_sample(void);
+ #define N10_445_M_TICKS         40u             /* v445 N445M: every 10 s of 250 ms ticks */
+ static void n10_445_main_sample(void);
+@@ -2593,7 +2596,10 @@ n10_sb_final(void)
+ 	N10_BOOKED(n10_buddy_lookup_final);                       /* v435 N435R (bsd/vfs/vfs_lookup.c) */
+ 	n10_abort_final();                              /* v435 N435A (bsd/kern/kern_exit.c) */
+ 	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
++	n10_xr_final();                                 /* v457 N457X (bsd/kern/kern_exit.c) */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
++	n10_tr_final();                                 /* v457 N457T (iokit/Kernel/NoteFramebuffer.cpp) */
++	n10_lm_final();                                 /* v457 N457W (iokit/Kernel/IOUserClient.cpp) */
+ 	N10_BOOKED(n10_swc_final);                                /* v430 N430W */
+ 	N10_BOOKED(n10_446_final);                                /* v446 N446N / N446E / N446Q / N446T */
+ 	N10_BOOKED(n10_447_final);                                /* v447 N447H / N447E / N447S */
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b91690a..ca2dd57 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -402,6 +402,192 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+ 	    (unsigned long long)ut->uu_subcode, wpc, wlr, wf0, wf1);
+ }
+ 
++/*
++ * Note10 (v457, R1): exit ring of the watched processes (ten names, at most 8 exits each, 32 in all). The trace is
++ * silent after the quiet point, so each exit is kept in RAM (time on the N421H clock, pid, signal / status, exit reason,
++ * description, frames, last touch, frame hash, abort text) and printed by n10_xr_final at the window end. No lock: a
++ * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
++ * in timer interrupt context with acquire loads only (no copyin). Read-only.
++ */
++#define N10_XR_SLOTS            32u
++#define N10_XR_PER_NAME         8u
++#define N10_XR_NAMES            10u
++extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
++extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
++extern void n10_tr_last(uint32_t *ms, uint32_t *xy);    /* iokit/Kernel/NoteFramebuffer.cpp (v457): last touch */
++void n10_xr_final(void);
++static const char *const n10_xr_watch[N10_XR_NAMES] = {
++	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
++	"wifid", "CommCenter"
++};
++static struct {
++	uint32_t ready, ms;
++	int pid;
++	char comm[17];
++	int sig, st;
++	uint32_t ns;
++	uint64_t code;
++	char desc[49];
++	uint64_t sc;
++	uint64_t f[4];
++	char ab[161];
++	uint32_t fh, tp, lms, lxy;
++} n10_xr[N10_XR_SLOTS];
++static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
++
++static void
++n10_xr_clean(char *s)
++{
++	for (; *s != '\0'; s++) {
++		if ((unsigned char)*s < 0x20 || *s == 0x7f) {
++			*s = ' ';
++		}
++	}
++}
++
++/* Claims a slot for a watched process: slot + 1, or 0 (not watched / caps reached). */
++static uint32_t
++n10_xr_begin(proc_t p, int rv, const char *desc)
++{
++	uint32_t k, i;
++	uint64_t ns = 0;
++
++	for (k = 0; k < N10_XR_NAMES; k++) {
++		if (strncmp(p->p_comm, n10_xr_watch[k], MAXCOMLEN) == 0) {
++			break;
++		}
++	}
++	if (k == N10_XR_NAMES) {
++		return 0;
++	}
++	__atomic_fetch_add(&n10_xr_seen, 1u, __ATOMIC_RELAXED);
++	if (__atomic_fetch_add(&n10_xr_name[k], 1u, __ATOMIC_RELAXED) >= N10_XR_PER_NAME ||
++	    (i = __atomic_fetch_add(&n10_xr_n, 1u, __ATOMIC_RELAXED)) >= N10_XR_SLOTS) {
++		__atomic_fetch_add(&n10_xr_over, 1u, __ATOMIC_RELAXED);
++		return 0;
++	}
++	uint32_t hc, press, ts[5];
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_xr[i].ms = (uint32_t)(ns / 1000000ull);
++	n10_xr[i].pid = proc_getpid(p);
++	strlcpy(n10_xr[i].comm, p->p_comm, sizeof(n10_xr[i].comm));
++	n10_xr[i].sig = WIFSIGNALED(rv) ? WTERMSIG(rv) : 0;
++	n10_xr[i].st = WEXITSTATUS(rv);
++	n10_xr[i].ns = PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u;
++	n10_xr[i].code = PROC_HAS_EXITREASON(p) ? (uint64_t)p->p_exit_reason->osr_code : 0ull;
++	strlcpy(n10_xr[i].desc, desc != NULL ? desc : "", sizeof(n10_xr[i].desc));
++	n10_xr_clean(n10_xr[i].desc);
++	n10_disp_hbq(&n10_xr[i].fh, &hc, &n10_xr[i].tp, &press, ts);
++	n10_tr_last(&n10_xr[i].lms, &n10_xr[i].lxy);
++	return i + 1u;
++}
++
++static void
++n10_xr_end(uint32_t slot)
++{
++	if (slot != 0) {
++		__atomic_store_n(&n10_xr[slot - 1u].ready, 1u, __ATOMIC_RELEASE);
++	}
++}
++
++/* First non-empty crash annotation text (message, message2, signature) into the slot; independent of n10_abort_note_ok. */
++static void
++n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
++{
++	for (uint32_t i = 0; i < sizeof(n10_crash_info_off) / sizeof(n10_crash_info_off[0]); i++) {
++		uint64_t ann[5];
++		if (copyin((user_addr_t)(sc + n10_crash_info_off[i]), ann, sizeof(ann)) != 0 ||
++		    ann[0] == 0 || ann[0] > 7) {
++			continue;
++		}
++		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
++		for (uint32_t k = 0; k < 3; k++) {
++			char text[161];
++			size_t done = 0;
++			int err;
++			if (ptrs[k] == 0) {
++				continue;
++			}
++			err = copyinstr((user_addr_t)ptrs[k], text, sizeof(text) - 1, &done);
++			if (err != 0 && err != ENAMETOOLONG) {
++				continue;
++			}
++			text[sizeof(text) - 1] = '\0';
++			n10_xr_clean(text);
++			if (text[0] != '\0') {
++				strlcpy(n10_xr[slot - 1u].ab, text, sizeof(n10_xr[slot - 1u].ab));
++				return;
++			}
++		}
++	}
++}
++
++static void
++n10_xr_frame(char *buf, size_t len, uint64_t f, uint64_t sc)
++{
++	if (sc != 0 && f >= sc && f - sc < N10_SC_SPAN) {
++		snprintf(buf, len, "+%llx", (unsigned long long)(f - sc));
++	} else {
++		snprintf(buf, len, "%llx", (unsigned long long)f);
++	}
++}
++
++/* Window end (n10_sb_final, timer interrupt): plain / acquire loads only, no copyin, no lock. */
++void
++n10_xr_final(void)
++{
++	char ub[200];
++	int n;
++
++	for (uint32_t i = 0; i < N10_XR_SLOTS; i++) {
++		if (__atomic_load_n(&n10_xr[i].ready, __ATOMIC_ACQUIRE) == 0) {
++			continue;
++		}
++		uint32_t lxy = n10_xr[i].lxy, lms = n10_xr[i].lms, ms = n10_xr[i].ms;
++		n = snprintf(ub, sizeof(ub) - 2,
++		    "N457X i=%u t=%u.%03u p=%d %.16s s=%d st=%d ns=%u c=0x%llx fh=%08x tp=%u lt=%u.%03u l=%c%u,%u\n", i,
++		    ms / 1000u, ms % 1000u, n10_xr[i].pid, n10_xr[i].comm, n10_xr[i].sig, n10_xr[i].st, n10_xr[i].ns,
++		    (unsigned long long)n10_xr[i].code, n10_xr[i].fh, n10_xr[i].tp, lms / 1000u, lms % 1000u,
++		    lms == 0 ? '-' : ((lxy >> 31) != 0 ? 'R' : 'P'), (lxy >> 16) & 0x7fffu, lxy & 0xffffu);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++		if (n10_xr[i].desc[0] != '\0') {
++			n = snprintf(ub, sizeof(ub) - 2, "N457D i=%u %.48s\n", i, n10_xr[i].desc);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
++		if (n10_xr[i].sc != 0) {
++			char fb[4][24];
++			for (uint32_t k = 0; k < 4; k++) {
++				n10_xr_frame(fb[k], sizeof(fb[k]), n10_xr[i].f[k], n10_xr[i].sc);
++			}
++			n = snprintf(ub, sizeof(ub) - 2, "N457F i=%u sc=%llx f=%s,%s,%s,%s\n", i,
++			    (unsigned long long)n10_xr[i].sc, fb[0], fb[1], fb[2], fb[3]);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
++		if (n10_xr[i].ab[0] != '\0') {
++			size_t len = strlen(n10_xr[i].ab);
++			for (size_t at = 0; at < len && at < 160; at += 150) {
++				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
++				    n10_xr[i].ab + at);
++				if (n > 0 && n < (int)sizeof(ub) - 2) {
++					n10_dsslog_final(ub, n);
++				}
++			}
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N457Z n=%u over=%u\n", __atomic_load_n(&n10_xr_seen, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n10_xr_over, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ /*
+  * Note10 (v383): for a crash signal taken by the exiting thread itself
+  * (abort, fault, trap), one "N383A" line with the user PC and up to six
+@@ -409,7 +595,7 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+  * host can symbolize where SpringBoard/backboardd/mediaserverd died.
+  */
+ static void
+-n10_exit_frames(proc_t p, int sig)
++n10_exit_frames(proc_t p, int sig, uint32_t slot)
+ {
+ 	uintptr_t bt[7] = { 0 };
+ 	struct backtrace_user_info info = BTUINFO_INIT;
+@@ -432,6 +618,15 @@ n10_exit_frames(proc_t p, int sig)
+ 	n10_dsslog_trace("N383A pid=%d sig=%d n=%u pc=%lx f=%lx,%lx,%lx,%lx,%lx,%lx sc=%llx",
+ 	    proc_getpid(p), sig, n, bt[0], bt[1], bt[2], bt[3], bt[4], bt[5], bt[6],
+ 	    (unsigned long long)sc);
++	if (slot != 0) {                                /* v457 R1 */
++		n10_xr[slot - 1u].sc = (uint64_t)sc;
++		for (uint32_t k = 0; k < 4; k++) {
++			n10_xr[slot - 1u].f[k] = (uint64_t)bt[k];
++		}
++		if (sc != 0 && (sig == SIGABRT || sig == SIGTRAP || sig == SIGILL)) {
++			n10_xr_abort(slot, sc);
++		}
++	}
+ 	if (sc != 0 && (sig == SIGABRT || sig == SIGTRAP || sig == SIGILL)) {
+ 		n10_crash_messages(p, sc);
+ 	}
+@@ -2308,14 +2503,16 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	{
+ 		/* Note10 (v376): every process exit with its signal/status and exit reason. */
+ 		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
++		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
+ 		n10_dsslog_trace("N376X pid=%d %s sig=%d st=%d ns=%u code=0x%llx %.48s",
+ 		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
+ 		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
+ 		    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ull,
+ 		    n10_desc ? n10_desc : "");
+ 		if (WIFSIGNALED(rv) && p == current_proc()) {
+-			n10_exit_frames(p, WTERMSIG(rv));
++			n10_exit_frames(p, WTERMSIG(rv), n10_xs);
+ 		}
++		n10_xr_end(n10_xs);                     /* v457 R1 */
+ 		n10_churn_exit(p, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),       /* v424 N424C */
+ 		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
+ 		    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ull, NULL, NULL);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 169fe1c..34af02c 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2761,6 +2761,72 @@ static uint32_t n10_iokit_seen[N10_IOKIT_SEEN];
+ static uint32_t n10_iokit_next;
+ static uint32_t n10_iokit_lines;
+ 
++/*
++ * Note10 (v457, R4): lookups that miss after the quiet point (120 s) are dropped by the trace; the first N10_LM_SLOTS
++ * of them (same text as the N389I / N394P line, cut at 110 bytes, N421H second) are kept and printed at the window end
++ * by n10_lm_final (N457W). Passive: the lookup and its result are unchanged.
++ */
++#define N10_LM_SLOTS    24u
++extern "C" uint32_t n10_dss_quiet;              /* osfmk/arm64/note10/n10_dsslog.c */
++extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++extern "C" void n10_dsslog_final(const char *s, int n);
++extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
++extern "C" uint64_t mach_absolute_time(void);
++extern "C" void n10_lm_final(void);
++static struct {
++	uint32_t ready, t;
++	char txt[111];
++} n10_lm[N10_LM_SLOTS];
++static uint32_t n10_lm_n;
++
++/* Slot index, or -1 (not in the quiet phase / ring full). */
++static int
++n10_lm_claim(void)
++{
++	uint64_t ns = 0;
++	uint32_t i;
++
++	if (n10_dss_quiet == 0 || __atomic_load_n(&n10_lm_n, __ATOMIC_RELAXED) >= N10_LM_SLOTS) {
++		return -1;
++	}
++	i = __atomic_fetch_add(&n10_lm_n, 1u, __ATOMIC_RELAXED);
++	if (i >= N10_LM_SLOTS) {
++		return -1;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_lm[i].t = (uint32_t)(ns / 1000000000ull);
++	return (int)i;
++}
++
++static void
++n10_lm_end(int i)
++{
++	__atomic_store_n(&n10_lm[i].ready, 1u, __ATOMIC_RELEASE);
++}
++
++/* Window end (n10_sb_final, timer interrupt): acquire loads only. */
++extern "C" void
++n10_lm_final(void)
++{
++	char ub[200];
++	int n;
++	uint32_t claims = __atomic_load_n(&n10_lm_n, __ATOMIC_RELAXED);
++
++	for (uint32_t i = 0; i < N10_LM_SLOTS; i++) {
++		if (__atomic_load_n(&n10_lm[i].ready, __ATOMIC_ACQUIRE) == 0) {
++			continue;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N457W t=%u %.110s\n", n10_lm[i].t, n10_lm[i].txt);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N457W n=%u kept=%u\n", claims, claims < N10_LM_SLOTS ? claims : N10_LM_SLOTS);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ static const char *
+ n10_iokit_str(OSObject *o)
+ {
+@@ -2848,6 +2914,12 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ 	}
+ 	n10_dsslog_trace("N389I %s %c c=%.36s n=%.28s r=%.20s b=%.8s p=%.20s=%.12s k=%u",
+ 	    name, op, cls, nm, res, bsd, pk, pv, dict->getCount());
++	int lm = n10_lm_claim();                        /* v457 R4 */
++	if (lm >= 0) {
++		snprintf(n10_lm[lm].txt, sizeof(n10_lm[lm].txt), "N389I %s %c c=%.36s n=%.28s r=%.20s b=%.8s p=%.20s=%.12s k=%u",
++		    name, op, cls, nm, res, bsd, pk, pv, dict->getCount());
++		n10_lm_end(lm);
++	}
+ }
+ 
+ /*
+@@ -2911,6 +2983,11 @@ n10_path_miss(const char *path, uint32_t ool)
+ 	}
+ 	__atomic_store_n(&n10_path_seen[n], h, __ATOMIC_RELAXED);
+ 	n10_dsslog_trace("N394P %s o=%u p=%.100s", name, ool, path);
++	int lm = n10_lm_claim();                        /* v457 R4 */
++	if (lm >= 0) {
++		snprintf(n10_lm[lm].txt, sizeof(n10_lm[lm].txt), "N394P %s o=%u p=%.100s", name, ool, path);
++		n10_lm_end(lm);
++	}
+ }
+ 
+ /*
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 54e699c..1b4f2b5 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -357,6 +357,8 @@ extern "C" int darkboot;                        /* v438 F27: bsd/kern/bsd_init.c
+ extern "C" uint32_t n10_ui_floor_hits;          /* osfmk/kern/thread_policy.c (v432 F8) */
+ extern "C" void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
+ extern "C" void n10_disp_final(void);
++extern "C" void n10_tr_last(uint32_t *ms, uint32_t *xy);     /* v457 R1 / R2 */
++extern "C" void n10_tr_final(void);
+ extern "C" void n10_disp_contrast_final(void);   /* v448 */
+ extern "C" void n10_dsslog_grid(const char *s, int n);  /* v448: osfmk/arm64/note10/n10_dsslog.c */
+ 
+@@ -1757,6 +1759,54 @@ n10_pb_sample(void)
+ 	n10_pb_t = (uint32_t)(ns / NSEC_PER_SEC);
+ }
+ 
++/*
++ * v457 (R2): touch ring. The first N10_TR_MAX press / release events (slot, raw position, N421H ms, frame hash of the
++ * last copied frame, moves since the press) are kept and printed at the window end (n10_tr_final); the trace is silent
++ * by then. Moves only count. n10_tr_last gives the last press / release (also past the ring) to the exit ring. Written
++ * by the touch poll path only (plain stores, count published with release); read in timer interrupt context.
++ */
++#define N10_TR_MAX              192u
++struct n10_tr_rec {
++	uint32_t ms, fh;
++	uint16_t x, y, mv;
++	uint8_t act, slot;
++};
++static struct n10_tr_rec n10_tr[N10_TR_MAX];
++static uint16_t n10_tr_mv[N10_TS_SLOTS];
++static uint32_t n10_tr_n, n10_tr_total, n10_tr_lms, n10_tr_lxy;
++
++static void
++n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
++{
++	uint32_t fh, hc, tp, te, ts[5], n = n10_tr_n;
++	uint64_t ns = 0;
++
++	if (act == 'M') {
++		if (n10_tr_mv[slot] != 0xffffu) {
++			n10_tr_mv[slot]++;
++		}
++		return;
++	}
++	if (act == 'P') {
++		n10_tr_mv[slot] = 0;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_tr_total++;
++	n10_tr_lms = (uint32_t)(ns / NSEC_PER_MSEC);
++	n10_tr_lxy = ((act == 'R' ? 1u : 0u) << 31) | ((x & 0x7fffu) << 16) | (y & 0xffffu);
++	if (n < N10_TR_MAX) {
++		n10_disp_hbq(&fh, &hc, &tp, &te, ts);
++		n10_tr[n].ms = n10_tr_lms;
++		n10_tr[n].fh = fh;
++		n10_tr[n].x = (uint16_t)x;
++		n10_tr[n].y = (uint16_t)y;
++		n10_tr[n].mv = n10_tr_mv[slot];
++		n10_tr[n].act = (uint8_t)act;
++		n10_tr[n].slot = (uint8_t)slot;
++		__atomic_store_n(&n10_tr_n, n + 1u, __ATOMIC_RELEASE);
++	}
++}
++
+ /* One 16-byte event (Linux sec_ts_read_event semantics; coordinates as the reviewed note10_y771d_decode). */
+ static void
+ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -1815,6 +1865,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 		act = 'R';
+ 	}
+ 	n10_ts_events++;
++	n10_tr_note(act, tid - 1u, sl->x, sl->y);       /* v457 R2: R keeps the last accepted position */
+ 	if (n10_ts_tlines < N10_TS_T_LINES && (n10_ts_tlines < 64u || act != 'M')) {
+ 		n10_ts_tlines++;
+ 		n10_dsslog_trace("N404T slot=%u act=%c raw=%u,%u pt=%u,%u left=%u", tid - 1u, act, x, y,
+@@ -3908,6 +3959,42 @@ n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events,
+ 	ts[4] = n10_ts_frames;
+ }
+ 
++/* v457: the last press / release for the exit ring (two plain loads). */
++extern "C" void
++n10_tr_last(uint32_t *ms, uint32_t *xy)
++{
++	*ms = n10_tr_lms;
++	*xy = n10_tr_lxy;
++}
++
++/* v457 R2: window-end N457T lines (n10_sb_final, timer interrupt): a header, then 5 events per line. */
++extern "C" void
++n10_tr_final(void)
++{
++	char ub[200];
++	uint32_t n = __atomic_load_n(&n10_tr_n, __ATOMIC_ACQUIRE), i = 0;
++	int len = snprintf(ub, sizeof(ub) - 2, "N457T n=%u kept=%u mx=%u/%u\n", n10_tr_total, n, n10_ts_max_x,
++	    n10_ts_max_y);
++
++	if (len > 0 && len < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, len);
++	}
++	while (i < n) {
++		len = snprintf(ub, sizeof(ub) - 2, "N457T");
++		for (uint32_t j = 0; j < 5u && i < n; j++, i++) {
++			int m = snprintf(ub + len, sizeof(ub) - 2 - (size_t)len, " %u.%03u:%c%u:%u,%u:%08x:%u", n10_tr[i].ms / 1000u,
++			    n10_tr[i].ms % 1000u, (char)n10_tr[i].act, (uint32_t)n10_tr[i].slot, (uint32_t)n10_tr[i].x,
++			    (uint32_t)n10_tr[i].y, n10_tr[i].fh, (uint32_t)n10_tr[i].mv);
++			if (m <= 0 || len + m >= (int)sizeof(ub) - 2) {
++				break;
++			}
++			len += m;
++		}
++		ub[len++] = '\n';
++		n10_dsslog_final(ub, len);
++	}
++}
++
+ /* v432: window-end line (n10_sb_final, timer interrupt); ht = N421H-clock second of the last hash change, 0 = none. */
+ extern "C" void
+ n10_disp_final(void)
+diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
+index b72cbee..3fc04dc 100644
+--- a/osfmk/arm64/note10/n10_dvfs.c
++++ b/osfmk/arm64/note10/n10_dvfs.c
+@@ -46,6 +46,7 @@
+ #include "n10_dvfs.h"
+ 
+ #define N10_GOV_ON              0               /* v456: 1 = the v455 ACPM governor */
++#define N10_ACPM_DUMP           0               /* v457: 1 = the v456 F81 dump (N456H / N456C / N456Q) */
+ 
+ #define N10_MBOX_PA             0x15900000ull
+ #define N10_MBOX_BYTES          0x1000u
+@@ -351,7 +352,7 @@ n10_ipc_init(uint32_t *ap_poll)
+  * and, for the entry with id 5, its four queue indices and the first 4 words at its two queue bases. 32-bit loads from
+  * the SRAM mapping, every offset bounds checked; m = which of those 12 words were inside SRAM. p 0 = init, 1 = end.
+  */
+-static void
++static void __unused
+ n10_dvfs_dump(uint32_t p)
+ {
+ 	char ub[200];                   /* one dss line each (N10_DSS_LINE) */
+@@ -592,7 +593,9 @@ n10_dvfs_init(uint64_t now)
+ 	}
+ #endif /* N10_GOV_ON */
+ 	uint32_t chk = why;                             /* v456: result of the checks above */
++#if N10_ACPM_DUMP
+ 	n10_dvfs_dump(0);                               /* v456 F81 */
++#endif
+ #if !N10_GOV_ON
+ 	why = N10_D_OFF;
+ #endif
+@@ -859,6 +862,8 @@ n10_dvfs_final(void)
+ 		n10_dsslog_final(ub, n);
+ 	}
+ #endif
++#if N10_ACPM_DUMP
+ 	n10_dvfs_dump(1);                               /* v456 F81 */
++#endif
+ }
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
