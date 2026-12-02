@@ -331,7 +331,7 @@ OVERLAY = (
      ('osfmk/arm64/note10/n10_dvfs.c', 'osfmk/arm64/note10/n10_dvfs.h', 'osfmk/arm64/note10/n10_smp.c')),
     ('0124-exynos9825-n10-acpmfix.patch',
      'b5f3fd36366d13f90b0d734b38afd4d6976421cc96bddd4c402d06bad717534f',
-     ('osfmk/arm64/note10/n10_dvfs.c')),
+     ('osfmk/arm64/note10/n10_dvfs.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
