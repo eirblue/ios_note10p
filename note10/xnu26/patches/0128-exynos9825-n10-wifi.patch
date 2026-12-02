@@ -78,7 +78,7 @@ index 5185865..3f6e480 100644
  
 diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
 new file mode 100644
-index 0000000..740fdb4
+index 0000000..094ec73
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_wifi.c
 @@ -0,0 +1,553 @@
@@ -270,7 +270,7 @@ index 0000000..740fdb4
 +}
 +
 +static bool
-+n462w_gate_off(uint32_t v)
++n462w_gate_off_bits(uint32_t v)
 +{
 +	return (v & MANUAL) != 0 && (v & CG_VAL) == 0;
 +}
@@ -398,10 +398,10 @@ index 0000000..740fdb4
 +	}
 +	n462w_step = 4;                                                 /* G: gates; PCIe is not touched before they are on */
 +	for (unsigned int i = 0; i < 7; i++) {
-+		if (n462w_gate_off(n462w_g[i])) {
++		if (n462w_gate_off_bits(n462w_g[i])) {
 +			n462w_gate(CMU(n462w_gate_off[i]));
 +			n462w_wmask |= 1u << i;
-+			if (n462w_gate_off(n462w_rd(CMU(n462w_gate_off[i])))) {
++			if (n462w_gate_off_bits(n462w_rd(CMU(n462w_gate_off[i])))) {
 +				gates_ok = false;
 +			}
 +		}
