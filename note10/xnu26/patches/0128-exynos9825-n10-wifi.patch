@@ -1,0 +1,646 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 1b4f2b5..d287679 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -345,6 +345,7 @@
+ /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
+ extern "C" void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
+ extern "C" void n10_iomfb_publish(void);
++extern "C" void n10_wifi_start(void);        /* v462 (0128): n10_wifi.c */
+ /*
+  * v432 (F7): UI state after the quiet point. Every copied frame stores its sample hash (n10_disp_hlast; changes counted
+  * with the time of the last one); the non-black bounding box of iOS frames is kept as a stored value too (scan at most
+@@ -2798,6 +2799,17 @@ static const char n10_dt8_buttons[] =
+ static const char n10_dt8_pearl[] =
+ 	"\x11" "compatible" "\0" "biosensor,pearl\0";
+ 
++/*
++ * v462 (0128, W1): registry-only /arm-io/wlan so that launchd loads wifid (com.apple.wifid.plist _LimitLoadToDeviceTree
++ * ["wlan", "marconi-wifi"]; launchd asks io_device_tree_entry_exists_with_name). One property (18 byte value + length
++ * byte), no registerService, no hardware; no marconi-wifi / AAPL,ignore / local-mac-address. N462WD wlan=1 kept, 2
++ * created, 0 failed, -1 no parent.
++ */
++#define N462W_DT 1
++#define N462W_W3 1
++static const char n462w_wlan[] =
++	"\x13" "compatible" "\0" "wlan-pcie,bcm4375\0";
++
+ static int
+ n10_dt8_node(IORegistryEntry *parent, const char *name, const char *device_type, const char *p, unsigned int *props)
+ {
+@@ -2841,6 +2853,14 @@ n10_dt8_publish(IORegistryEntry *armio)
+ 
+ 	OSSafeReleaseNULL(root);
+ 	n10_dsslog_trace("N408D publish buttons=%d pearl-sep=%d props=%u", buttons, pearl, props);
++#if N462W_DT
++	{
++		unsigned int wp = 0;
++		int w = n10_dt8_node(armio, "wlan", "wlan", n462w_wlan, &wp);
++
++		n10_dsslog_trace("N462WD wlan=%d props=%u", w, wp);
++	}
++#endif
+ }
+ 
+ /* Existing u32 value of a property of e, -1 when absent or not 4 bytes. */
+@@ -4219,6 +4239,9 @@ n10_iomfb_publish(void)
+ 	}
+ 	n10_dsslog_trace("N402S timer=%u first_s=%u period_ms=%u ticks=%u", n10_disp_tmr != NULL ? 1u : 0u,
+ 	    N10_DISP_TMR_FIRST_S, (uint32_t)(N10_DISP_TMR_NS / 1000000ull), N10_DISP_TMR_TICKS);
++#if N462W_W3
++	n10_wifi_start();                               /* v462 (0128): W3 PCIe0 thread, once */
++#endif
+ }
+ 
+ /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index 7e40567..04d67f2 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -26,4 +26,6 @@ uint32_t n10_dvfs_unsafe(uint64_t now, int *temp, int *cpu, uint32_t *mhz);
+ uint32_t n10_smp_mhz(unsigned int cpu); /* n10_smp.c: bring-up estimate, 0 = not measured */
+ uint32_t n10_smp_up_mask(void);         /* n10_smp.c (v458): bit = XNU cpu in state UP */
+ void n10_dvfs_final(void);              /* window end: N455F */
++void n10_wifi_start(void);              /* v462 (0128), n10_wifi.c: W3 thread, once (thread context) */
++void n10_wifi_final(void);              /* v462 (0128): window-end lines N462W* */
+ #endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 5185865..3f6e480 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -1086,6 +1086,7 @@ n10_smp_final(void)
+ 		n10_dsslog_final(ub, n);
+ 	}
+ 	n10_dvfs_final();                               /* v455 N455F */
++	n10_wifi_final();                               /* v462 (0128) N462W* */
+ 	n10_tl_final();                                 /* v455 N455T / N455P (n10_wdt.c) */
+ }
+ 
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+new file mode 100644
+index 0000000..740fdb4
+--- /dev/null
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -0,0 +1,553 @@
++/*
++ * Note10 (EXYNOS9825) v462 (0128): osfmk/arm64/note10/n10_wifi.c. W3 of the Wi-Fi plan (v462b DESIGN 3): one-shot
++ * PCIe0 root complex bring-up for the BCM4375 (WL_REG_ON, PERST, PHY / RC tables of the Linux 4.14 driver
++ * pcie-exynos-host-v0.c + pci-exynos9820_cal.c), read of the endpoint id through the outbound config window, full
++ * teardown. No DMA (bus master stays off), no endpoint config write, no PMIC, no sysmmu, no IA, no MSI, no IRQ enable.
++ *
++ * n10_wifi_start() (called once from n10_iomfb_publish, thread context) starts a kernel thread that sleeps until
++ * N462W_T0_S seconds after the watchdog start, binds to CPU 7 when it is up, runs the sequence once and exits.
++ * A bus stall on an unclocked block hangs only that core. Results are kept in statics and printed by n10_wifi_final()
++ * at the window end (trace lines are dropped in the quiet phase): N462WR / N462WP / N462WQ (reads before any write),
++ * N462WS (last step / abort code), N462WC (endpoint id), N462WH (LTSSM history, link timeout only), N462WE (teardown
++ * readback). Every line is < 190 bytes (one dss line is 200).
++ *
++ * Every write goes through n462w_wr (address allowlist, DESIGN 6 S1) or n462w_gate (CMU gate bit 21 only). The steps
++ * after the first write always end in the teardown at label out (T1..T7, reverse order).
++ */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#include <stdint.h>
++#include <stdbool.h>
++#include <mach/vm_types.h>
++#include <machine/machine_routines.h>
++#include <kern/clock.h>
++#include <kern/processor.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <string.h>
++#include "n10_dvfs.h"
++
++extern void n10_dsslog_final(const char *s, int n);
++extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
++extern uint64_t n10_wdt_start_abs;              /* n10_wdt.c */
++
++#define N462W_T0_S      450u                    /* W3 start: seconds after the watchdog start */
++
++/* physical addresses (DESIGN 3.1 / 3.2 / 3.3) */
++#define CMU(o)          (0x13C00000ull + (o))
++#define SYS(o)          (0x13C10000ull + (o))
++#define GPF_CON         0x13C40020ull           /* gpf2: CON / DAT / PUD / DRV */
++#define GPF_DAT         0x13C40024ull
++#define GPF_PUD         0x13C40028ull
++#define GPF_DRV         0x13C4002Cull
++#define GPG_CON         0x10430080ull           /* gpg0 */
++#define GPG_DAT         0x10430084ull
++#define GPG_PUD         0x10430088ull
++#define GPG_DRV         0x1043008Cull
++#define GPA_CON         0x15850000ull           /* gpa0 (read only) */
++#define GPA_DAT         0x15850004ull
++#define GPA_PUD         0x15850008ull
++#define PMU_PHYCTL      0x1586071Cull           /* PMU PCIE_PHY_CONTROL ch0 */
++#define SYS_PHY0        0x13C11044ull
++#define SYS_PHY1        0x13C11050ull
++#define SYS_SHARE       0x13C10700ull           /* read only */
++#define ELBI(o)         (0x13ED0000ull + (o))
++#define PCS(o)          (0x13EE0000ull + (o))
++#define PHY(o)          (0x13EF0000ull + (o))
++#define DBI(o)          (0x13F00000ull + (o))
++#define CFG(o)          (0x14FFE000ull + (o))
++#define MANUAL          (1u << 20)
++#define CG_VAL          (1u << 21)
++
++enum { R_CMU, R_SYS, R_GF, R_GG, R_GA, R_PMU, R_ELBI, R_PCS, R_PHY, R_DBI, R_CFG, R_N };
++static const struct { uint64_t pa; uint32_t bytes; } n462w_reg[R_N] = {
++	{ 0x13C00000ull, 0x4000u }, { 0x13C10000ull, 0x2000u }, { 0x13C40000ull, 0x1000u }, { 0x10430000ull, 0x1000u },
++	{ 0x15850000ull, 0x1000u }, { 0x15860000ull, 0x1000u }, { 0x13ED0000ull, 0x1000u }, { 0x13EE0000ull, 0x1000u },
++	{ 0x13EF0000ull, 0x1000u }, { 0x13F00000ull, 0x1000u }, { 0x14FFE000ull, 0x1000u } };
++static vm_offset_t n462w_va[R_N];
++
++/* CMU_FSYS1 gates (REFCLK_IN, DBI_ACLK, PHY SCL_APB, MSTR_ACLK, SUB_CTRL APB, PIPE2 APB, SLV_ACLK) and the IA gate */
++static const uint32_t n462w_gate_off[8] = { 0x2000, 0x2030, 0x2034, 0x2038, 0x203c, 0x2040, 0x2044, 0x2048 };
++static const uint32_t n462w_qch_off[6] = { 0x3034, 0x3038, 0x303c, 0x3040, 0x3044, 0x3048 };
++
++/* PHY tables "26MHz gen2" ch0, verbatim from K pci-exynos9820_cal.c exynos_pcie_phy_config */
++static const uint8_t n462w_cmn[48] = {
++	0x01, 0xe1, 0x05, 0x00, 0x88, 0x88, 0x88, 0x0c,
++	0x61, 0x45, 0x65, 0x24, 0x33, 0x18, 0xe3, 0xfc,
++	0xd8, 0x05, 0xe6, 0x80, 0x00, 0x00, 0x00, 0x00,
++	0x60, 0x11, 0x00, 0xa0, 0x05, 0x04, 0x18, 0x88,
++	0xc0, 0xff, 0x9b, 0x52, 0x22, 0x30, 0x4f, 0xdc,
++	0x40, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x80,
++};
++static const uint8_t n462w_trsv[80] = {
++	0x31, 0x40, 0x37, 0x99, 0x85, 0x00, 0xc0, 0xff,
++	0xff, 0x3f, 0x8c, 0xc8, 0x02, 0x01, 0x88, 0x80,
++	0x06, 0x90, 0x6c, 0x66, 0x09, 0x61, 0x42, 0x44,
++	0xc6, 0x50, 0x0a, 0x33, 0x58, 0xe7, 0x20, 0x22,
++	0x80, 0x38, 0x05, 0x85, 0x00, 0x00, 0x00, 0x7e,
++	0x00, 0x00, 0x55, 0x15, 0xac, 0xaa, 0x3e, 0x00,
++	0x00, 0x00, 0x20, 0x3f, 0x00, 0x03, 0x01, 0x00,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++	0x05, 0x85, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++/* results (written by the W3 thread, read by n10_wifi_final) */
++static volatile uint32_t n462w_started, n462w_done, n462w_step, n462w_why = 8, n462w_try, n462w_lk, n462w_polls, n462w_pre,
++    n462w_t, n462w_wmask, n462w_have_pre, n462w_have_p6, n462w_have_id, n462w_have_te, n462w_wrote;
++static volatile uint32_t n462w_g[8], n462w_q[6], n462w_co, n462w_pmu, n462w_f2[4], n462w_g0[4], n462w_a0[3], n462w_sr[3],
++    n462w_e[4], n462w_p[3], n462w_h[2];
++static volatile uint32_t n462w_id, n462w_cr, n462w_b0, n462w_b1, n462w_spd, n462w_hist[8], n462w_te[5];
++static uint32_t n462w_once;
++
++static volatile uint32_t *
++n462w_ptr(uint64_t pa)
++{
++	for (unsigned int i = 0; i < R_N; i++) {
++		if (n462w_va[i] != 0 && pa >= n462w_reg[i].pa && pa + 4u <= n462w_reg[i].pa + n462w_reg[i].bytes) {
++			return (volatile uint32_t *)(n462w_va[i] + (vm_offset_t)(pa - n462w_reg[i].pa));
++		}
++	}
++	return NULL;
++}
++
++static uint32_t
++n462w_rd(uint64_t pa)
++{
++	volatile uint32_t *p = n462w_ptr(pa);
++
++	return p != NULL ? *p : 0xffffffffu;
++}
++
++/* DESIGN 6 S1: the write allowlist (no gpf3 0x13C40040+, no gpa0 page, no config window, no IA, no other CMU / SYSREG) */
++static bool
++n462w_allowed(uint64_t pa)
++{
++	return (pa >= 0x13C40020ull && pa <= 0x13C4002Cull) || (pa >= 0x10430080ull && pa <= 0x1043008Cull) ||
++	       pa == PMU_PHYCTL || pa == SYS_PHY0 || pa == SYS_PHY1 ||
++	       (pa >= 0x13ED0000ull && pa <= 0x13ED0FFCull) || (pa >= 0x13EE0000ull && pa <= 0x13EE01F8ull) ||
++	       (pa >= 0x13EF0000ull && pa <= 0x13EF01FCull) || (pa >= 0x13F00000ull && pa <= 0x13F00FFCull);
++}
++
++static void
++n462w_wr(uint64_t pa, uint32_t v)
++{
++	volatile uint32_t *p = n462w_allowed(pa) ? n462w_ptr(pa) : NULL;
++
++	if (p == NULL) {
++		return;         /* outside the allowlist or not mapped: no write */
++	}
++	n462w_wrote = 1;
++	*p = v;
++}
++
++static void
++n462w_rmw(uint64_t pa, uint32_t mask, uint32_t v)
++{
++	n462w_wr(pa, (n462w_rd(pa) & ~mask) | (v & mask));
++}
++
++/* CMU gate: bit 21 only (W0) */
++static void
++n462w_gate(uint64_t pa)
++{
++	volatile uint32_t *p = n462w_ptr(pa);
++	uint32_t cur;
++
++	if (p == NULL) {
++		return;
++	}
++	cur = *p;
++	n462w_wrote = 1;
++	*p = cur | CG_VAL;
++}
++
++static void
++n462w_us(uint32_t us)
++{
++	delay((int)us);
++}
++
++static void
++n462w_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++/* three-step reset pulse: 1, 10 us, 0, 10 us, 1, last us */
++static void
++n462w_pulse(uint64_t pa, uint32_t last_us)
++{
++	n462w_wr(pa, 1);
++	n462w_us(10);
++	n462w_wr(pa, 0);
++	n462w_us(10);
++	n462w_wr(pa, 1);
++	n462w_us(last_us);
++}
++
++static bool
++n462w_gate_off(uint32_t v)
++{
++	return (v & MANUAL) != 0 && (v & CG_VAL) == 0;
++}
++
++/* L1..L24 once; returns true when the link came up (polls / last 0x074 stored) */
++static bool
++n462w_link_try(void)
++{
++	uint32_t v, lk = 0, polls = 0;
++	bool up = false;
++
++	n462w_step = 13;
++	n462w_rmw(PCS(0xEC), 1u << 3, 1u << 3);                         /* L1 IGNORE_ELECIDLE */
++	n462w_wr(ELBI(0x1D0), 0);                                       /* L2 SOFT_CORE_RESET */
++	n462w_us(20);
++	n462w_wr(ELBI(0x1D0), 1);
++	n462w_rmw(GPF_DAT, 1u << 2, 1u << 2);                           /* L3 PERST high */
++	n462w_ms(20);
++	n462w_wr(ELBI(0x0F4), n462w_rd(ELBI(0x0F4)) | 0x11u);          /* L4 APP_REQ_EXIT_L1_MODE */
++	n462w_wr(ELBI(0x1B8), 0x2);
++	n462w_wr(ELBI(0x2C8), n462w_rd(ELBI(0x2C8)) & ~0xfffu);        /* L5 QCH_SEL */
++	n462w_wr(SYS_PHY0, n462w_rd(SYS_PHY0) | (1u << 1));            /* L6 PCS_HIGH_SPEED */
++	v = n462w_rd(SYS_PHY1);                                         /* L7 lane0 enable */
++	v = ((v & ~(0xfu << 4) & ~(0xfu << 2)) | (0x3u << 2)) & ~(1u << 1);
++	n462w_wr(SYS_PHY1, v);
++	n462w_wr(SYS_PHY1, n462w_rd(SYS_PHY1) | (1u << 12));
++	n462w_pulse(ELBI(0x288), 10);                                   /* L8 pcs_g_rst */
++	for (unsigned int i = 0; i < 48; i++) {                         /* L9 cmn */
++		n462w_wr(PHY(4u * i), n462w_cmn[i]);
++	}
++	for (unsigned int i = 0; i < 80; i++) {                         /* L10 trsv */
++		n462w_wr(PHY(0xc0u + 4u * i), n462w_trsv[i]);
++	}
++	n462w_wr(PCS(0xF8), 0x70);                                      /* L11 */
++	n462w_wr(PCS(0x100), 0x87);
++	n462w_wr(PCS(0x104), 0x50);
++	n462w_wr(PCS(0x00C), (n462w_rd(PCS(0x00C)) & ~(1u << 1)) | (1u << 4));
++	n462w_pulse(ELBI(0x290), 10);                                   /* L12 MAC rst, PCS / PMA rst */
++	n462w_pulse(ELBI(0x28C), 100);
++	v = n462w_rd(PCS(0xD0));                                        /* L13 CDR reset */
++	n462w_wr(PCS(0xD0), v | (3u << 6));
++	n462w_us(20);
++	v = n462w_rd(PCS(0xD0));
++	v = (v & ~(3u << 6)) | (2u << 6);
++	n462w_wr(PCS(0xD0), v);
++	v &= ~(3u << 6);
++	n462w_wr(PCS(0xD0), v);
++	n462w_wr(ELBI(0x018), n462w_rd(ELBI(0x018)) & ~(1u << 1));     /* L14 SW_WAKE */
++	n462w_rmw(DBI(0x710), 0x3fu << 16, 0x1u << 16);                 /* L15 num lanes 1 */
++	n462w_rmw(DBI(0x80C), 0x1fu << 8, 0x1u << 8);
++	n462w_wr(DBI(0x10), 0x4);                                       /* L16 */
++	n462w_wr(DBI(0x14), 0x0);
++	n462w_wr(DBI(0x8BC), n462w_rd(DBI(0x8BC)) | 1u);               /* L17 interrupt pin */
++	n462w_wr(DBI(0x3C), (n462w_rd(DBI(0x3C)) & 0xffff00ffu) | 0x100u);
++	n462w_wr(DBI(0x8BC), n462w_rd(DBI(0x8BC)) & ~1u);
++	n462w_wr(DBI(0x18), (n462w_rd(DBI(0x18)) & 0xff000000u) | 0x00ff0100u);   /* L18 bus numbers */
++	n462w_wr(DBI(0x04), (n462w_rd(DBI(0x04)) & 0xffff0000u) | 0x103u);      /* L19 COMMAND: IO, MEM, SERR; no bus master */
++	n462w_wr(DBI(0x10), 0x0);                                       /* L20 */
++	n462w_wr(DBI(0x8BC), 0x1);                                      /* L21 */
++	n462w_rmw(DBI(0x7C), (0x7u << 15) | 0x3f0u | 0xfu, (0x7u << 15) | 0x10u | 0x2u);
++	n462w_wr(DBI(0xB40), 0x1A);                                     /* L22 */
++	n462w_wr(DBI(0xB44), 0xEA);
++	n462w_wr(DBI(0x44), 0x0);
++	n462w_wr(DBI(0x80), n462w_rd(DBI(0x80)) | 0x20u);
++	n462w_rmw(DBI(0xA0), 0xfu, 0x1u);
++	n462w_rmw(PCS(0xEC), 1u << 3, 0);                               /* L23 ENABLE_ELECIDLE */
++	n462w_wr(ELBI(0x02C), 0x1);                                     /* L24 LTSSM enable, poll link */
++	for (polls = 0; polls < 2000u; polls++) {
++		lk = n462w_rd(ELBI(0x074)) & 0x1fu;
++		if (lk >= 0x0du && lk <= 0x14u) {
++			up = true;
++			break;
++		}
++		n462w_us(10);
++	}
++	n462w_lk = lk;
++	n462w_polls = polls;
++	return up;
++}
++
++/* whole W3 sequence; every exit after the first write passes the teardown at out */
++static void
++n462w_run(void)
++{
++	uint32_t v, why = 0, prog = 0;
++	bool pre = false, gates_ok = true;
++
++	n462w_step = 2;
++	for (unsigned int i = 0; i < R_N; i++) {
++		n462w_va[i] = ml_io_map((vm_offset_t)n462w_reg[i].pa, (vm_size_t)n462w_reg[i].bytes);
++		if (n462w_va[i] == 0) {
++			n462w_why = 3;
++			return;
++		}
++	}
++	n462w_step = 3;                                                 /* P1..P5: reads only */
++	for (unsigned int i = 0; i < 8; i++) {
++		n462w_g[i] = n462w_rd(CMU(n462w_gate_off[i]));
++	}
++	for (unsigned int i = 0; i < 6; i++) {
++		n462w_q[i] = n462w_rd(CMU(n462w_qch_off[i]));
++	}
++	n462w_co = n462w_rd(CMU(0x800));
++	n462w_pmu = n462w_rd(PMU_PHYCTL);
++	n462w_f2[0] = n462w_rd(GPF_CON);
++	n462w_f2[1] = n462w_rd(GPF_DAT);
++	n462w_f2[2] = n462w_rd(GPF_PUD);
++	n462w_f2[3] = n462w_rd(GPF_DRV);
++	n462w_g0[0] = n462w_rd(GPG_CON);
++	n462w_g0[1] = n462w_rd(GPG_DAT);
++	n462w_g0[2] = n462w_rd(GPG_PUD);
++	n462w_g0[3] = n462w_rd(GPG_DRV);
++	n462w_a0[0] = n462w_rd(GPA_CON);
++	n462w_a0[1] = n462w_rd(GPA_DAT);
++	n462w_a0[2] = n462w_rd(GPA_PUD);
++	n462w_sr[0] = n462w_rd(SYS_PHY0);
++	n462w_sr[1] = n462w_rd(SYS_PHY1);
++	n462w_sr[2] = n462w_rd(SYS_SHARE);
++	n462w_have_pre = 1;
++	v = n462w_f2[0];
++	if (((v & 0xfu) != 0 && (v & 0xfu) != 2) || (((v >> 8) & 0xfu) != 0 && ((v >> 8) & 0xfu) != 1) ||
++	    (((n462w_g0[0] >> 20) & 0xfu) != 0 && ((n462w_g0[0] >> 20) & 0xfu) != 1)) {
++		n462w_why = 7;                                          /* unknown pin owner: no write */
++		return;
++	}
++	n462w_step = 4;                                                 /* G: gates; PCIe is not touched before they are on */
++	for (unsigned int i = 0; i < 7; i++) {
++		if (n462w_gate_off(n462w_g[i])) {
++			n462w_gate(CMU(n462w_gate_off[i]));
++			n462w_wmask |= 1u << i;
++			if (n462w_gate_off(n462w_rd(CMU(n462w_gate_off[i])))) {
++				gates_ok = false;
++			}
++		}
++	}
++	if (!gates_ok) {
++		n462w_why = 2;
++		return;
++	}
++	n462w_step = 5;                                                 /* P6: first PCIe reads */
++	n462w_e[0] = n462w_rd(ELBI(0x074));
++	n462w_e[1] = n462w_rd(ELBI(0x02C));
++	n462w_e[2] = n462w_rd(ELBI(0x2C8));
++	n462w_e[3] = n462w_rd(ELBI(0x2F0));
++	n462w_p[0] = n462w_rd(PCS(0xEC));
++	n462w_p[1] = n462w_rd(PCS(0x100));
++	n462w_p[2] = n462w_rd(PCS(0x104));
++	n462w_h[0] = n462w_rd(PHY(0x080));
++	n462w_h[1] = n462w_rd(PHY(0x15C));
++	n462w_have_p6 = 1;
++	pre = (n462w_e[1] & 1u) != 0 && (n462w_e[0] & 0x1fu) >= 0x0du && (n462w_e[0] & 0x1fu) <= 0x14u;
++	n462w_pre = pre ? 1u : 0u;
++	if (!pre) {
++		n462w_step = 6;                                         /* S1 */
++		prog = 1;
++		n462w_wr(ELBI(0x2F0), 0x0);
++		n462w_step = 7;                                         /* S2: PERST low, clkreq / perst pins */
++		n462w_rmw(GPF_DAT, 1u << 2, 0);
++		n462w_rmw(GPF_CON, (0xfu << 0) | (0xfu << 8), (0x2u << 0) | (0x1u << 8));
++		n462w_rmw(GPF_PUD, 0xfu << 0, 0x3u << 0);
++		n462w_rmw(GPF_DRV, (0xfu << 0) | (0xfu << 8), (0x3u << 0) | (0x3u << 8));
++		n462w_step = 8;                                         /* S3: WL_REG_ON pin */
++		n462w_rmw(GPG_PUD, 0xfu << 20, 0x0);
++		n462w_rmw(GPG_DRV, 0xfu << 20, 0x3u << 20);
++		n462w_rmw(GPG_DAT, 1u << 5, 0);
++		n462w_rmw(GPG_CON, 0xfu << 20, 0x1u << 20);
++		n462w_step = 9;                                         /* S4: WL_REG_ON high, 200 ms */
++		n462w_rmw(GPG_DAT, 1u << 5, 1u << 5);
++		n462w_ms(200);
++		n462w_step = 10;                                        /* S5 */
++		n462w_wr(PMU_PHYCTL, n462w_rd(PMU_PHYCTL) | 1u);
++		n462w_step = 11;                                        /* S6: PHY power-down clear */
++		prog = 2;
++		n462w_wr(PCS(0x100), n462w_rd(PCS(0x100)) & ~(1u << 6));
++		n462w_wr(PCS(0x104), n462w_rd(PCS(0x104)) & ~(1u << 7));
++		n462w_wr(PHY(0x080), 0xC0);
++		n462w_wr(PHY(0x15C), 0x7E);
++		n462w_step = 12;                                        /* S7 */
++		n462w_wr(ELBI(0x274), 0x0);
++		n462w_wr(ELBI(0x274), 0x3);
++		n462w_wr(ELBI(0x2BC), 0x200000);
++		n462w_wr(ELBI(0x2C0), 0xffffffffu);
++		for (uint32_t k = 1; k <= 3; k++) {
++			n462w_try = k;
++			if (n462w_link_try()) {
++				break;
++			}
++			n462w_wr(GPF_DAT, n462w_rd(GPF_DAT) & ~(1u << 2));     /* L25: PERST low, LTSSM off, retry */
++			n462w_wr(ELBI(0x02C), 0x0);
++			why = 4;
++			if (k == 3) {
++				break;
++			}
++			why = 0;
++		}
++		if (why == 4) {
++			for (unsigned int i = 0; i < 8; i++) {
++				n462w_hist[i] = (n462w_rd(ELBI(0x138u + 4u * i)) >> 16) & 0x3fu;
++			}
++			n462w_why = 4;
++			goto out;
++		}
++	}
++	n462w_step = 14;                                                /* S10: outbound config window (cfg0) */
++	prog = prog != 0 ? prog : 3;
++	n462w_wr(DBI(0x900), 0x1);
++	n462w_wr(DBI(0x90C), 0x14FFE000u);
++	n462w_wr(DBI(0x910), 0x0);
++	n462w_wr(DBI(0x914), 0x14FFEFFFu);
++	n462w_wr(DBI(0x918), 0x01000000u);
++	n462w_wr(DBI(0x91C), 0x0);
++	n462w_wr(DBI(0x904), 0x4);
++	n462w_wr(DBI(0x908), 0x80000000u);
++	n462w_step = 15;                                                /* S11: read only; the endpoint may answer late */
++	for (unsigned int k = 0; k < 5; k++) {
++		n462w_id = n462w_rd(CFG(0x0));
++		if (n462w_id != 0xffffffffu && n462w_id != 0xffff0001u) {
++			break;
++		}
++		n462w_ms(20);
++	}
++	n462w_cr = n462w_rd(CFG(0x08));
++	n462w_b0 = n462w_rd(CFG(0x10));
++	n462w_b1 = n462w_rd(CFG(0x14));
++	n462w_spd = (n462w_rd(DBI(0x80)) >> 16) & 0xfu;
++	n462w_have_id = 1;
++	if (n462w_id == 0xffffffffu) {
++		why = 5;
++	} else if ((n462w_id & 0xffffu) != 0x14e4u) {
++		why = 6;
++	}
++	n462w_why = why;
++out:
++	/* teardown, reverse order (T1..T7); prog: 0 nothing written, 1 pins / PMU, 2 PCIe registers, 3 link was up before */
++	if (prog != 0) {
++		n462w_step = 16;
++		if (prog >= 2) {
++			n462w_wr(DBI(0x900), 0x1);                      /* T1 ATU index 1 off */
++			n462w_wr(DBI(0x908), 0x0);
++		}
++		if (prog == 2) {
++			n462w_wr(ELBI(0x02C), 0x0);                     /* T2 LTSSM off */
++			n462w_wr(GPF_DAT, n462w_rd(GPF_DAT) & ~(1u << 2));     /* T3 PERST low */
++			n462w_wr(PHY(0x15C), 0xFE);                     /* T4 PHY power-down */
++			n462w_wr(PHY(0x080), 0xC1);
++			n462w_wr(PCS(0x100), n462w_rd(PCS(0x100)) | (1u << 6));
++			n462w_wr(PCS(0x104), n462w_rd(PCS(0x104)) | (1u << 7));
++			n462w_wr(ELBI(0x274), n462w_rd(ELBI(0x274)) & ~0x3u);  /* T5 NCLK off */
++			n462w_wr(ELBI(0x2F0), 0x4);
++		}
++		if (prog == 1 || prog == 2) {
++			n462w_rmw(GPG_DAT, 1u << 5, n462w_g0[1]);       /* T6 WL_REG_ON back, then the pin fields */
++			n462w_rmw(GPG_CON, 0xfu << 20, n462w_g0[0]);
++			n462w_rmw(GPG_PUD, 0xfu << 20, n462w_g0[2]);
++			n462w_rmw(GPG_DRV, 0xfu << 20, n462w_g0[3]);
++			n462w_rmw(GPF_DAT, 1u << 2, n462w_f2[1]);
++			n462w_rmw(GPF_CON, (0xfu << 0) | (0xfu << 8), n462w_f2[0]);
++			n462w_rmw(GPF_PUD, 0xfu << 0, n462w_f2[2]);
++			n462w_rmw(GPF_DRV, (0xfu << 0) | (0xfu << 8), n462w_f2[3]);
++			n462w_rmw(PMU_PHYCTL, 1u, n462w_pmu);           /* T7 */
++			n462w_rmw(SYS_PHY0, 1u << 1, n462w_sr[0]);
++			n462w_rmw(SYS_PHY1, 0x10feu, n462w_sr[1]);
++		}
++		n462w_te[0] = n462w_rd(GPG_DAT);
++		n462w_te[1] = n462w_rd(GPF_DAT);
++		n462w_te[2] = n462w_rd(PMU_PHYCTL);
++		n462w_te[3] = prog == 2 ? n462w_rd(PHY(0x080)) : 0xffffffffu;
++		n462w_te[4] = prog == 2 ? n462w_rd(PHY(0x15C)) : 0xffffffffu;
++		n462w_have_te = 1;
++	}
++	if (n462w_why == 8) {
++		n462w_why = why;
++	}
++}
++
++static void
++n462w_thread(void *arg, wait_result_t w)
++{
++	uint64_t ns = (uint64_t)N462W_T0_S * 1000000000ull, abs = 0, now_ns;
++
++	(void)arg;
++	(void)w;
++	nanoseconds_to_absolutetime(ns, &abs);
++	clock_delay_until(n10_wdt_start_abs + abs);
++	if ((n10_smp_up_mask() & 0x80u) != 0 && processor_array[7] != NULL) {
++		(void)thread_bind(processor_array[7]);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &now_ns);
++	n462w_t = (uint32_t)(now_ns / 1000000000ull);
++	n462w_started = 1;
++	n462w_step = 1;
++	n462w_run();
++	n462w_done = 1;
++	thread_terminate_self();
++}
++
++void
++n10_wifi_start(void)
++{
++	thread_t th = THREAD_NULL;
++
++	if (__atomic_exchange_n(&n462w_once, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	if (kernel_thread_start(n462w_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++static void
++n462w_line(const char *s, int n)
++{
++	if (n > 0 && n < 190) {
++		char ub[200];
++
++		memcpy(ub, s, (size_t)n);
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/* window end (CPU0, from n10_smp_final): bounded lines, each < 190 bytes */
++void
++n10_wifi_final(void)
++{
++	char ub[200];
++	int n;
++	uint32_t why = n462w_started == 0 ? 1u : (n462w_done == 0 ? 8u : n462w_why);
++
++	if (n462w_have_pre != 0) {
++		n = snprintf(ub, 190, "N462WR g=%x,%x,%x,%x,%x,%x,%x,%x q=%x,%x,%x,%x,%x,%x co=%x", n462w_g[0], n462w_g[1], n462w_g[2],
++		    n462w_g[3], n462w_g[4], n462w_g[5], n462w_g[6], n462w_g[7], n462w_q[0], n462w_q[1], n462w_q[2], n462w_q[3],
++		    n462w_q[4], n462w_q[5], n462w_co);
++		n462w_line(ub, n);
++		n = snprintf(ub, 190, "N462WP pmu=%x f2=%x/%x/%x/%x g0=%x/%x/%x/%x a0=%x/%x/%x sr=%x,%x,%x", n462w_pmu, n462w_f2[0],
++		    n462w_f2[1], n462w_f2[2], n462w_f2[3], n462w_g0[0], n462w_g0[1], n462w_g0[2], n462w_g0[3], n462w_a0[0],
++		    n462w_a0[1], n462w_a0[2], n462w_sr[0], n462w_sr[1], n462w_sr[2]);
++		n462w_line(ub, n);
++	}
++	if (n462w_have_p6 != 0) {
++		n = snprintf(ub, 190, "N462WQ e=%x,%x,%x,%x p=%x,%x,%x h=%x,%x", n462w_e[0], n462w_e[1], n462w_e[2], n462w_e[3],
++		    n462w_p[0], n462w_p[1], n462w_p[2], n462w_h[0], n462w_h[1]);
++		n462w_line(ub, n);
++	}
++	n = snprintf(ub, 190, "N462WS st=%u why=%u try=%u lk=%x n=%u pre=%u t=%u w0=%x", n462w_step, why, n462w_try, n462w_lk,
++	    n462w_polls, n462w_pre, n462w_t, n462w_wmask);
++	n462w_line(ub, n);
++	if (n462w_have_id != 0) {
++		n = snprintf(ub, 190, "N462WC id=%08x cr=%08x b0=%08x b1=%08x spd=%u", n462w_id, n462w_cr, n462w_b0, n462w_b1, n462w_spd);
++		n462w_line(ub, n);
++	}
++	if (n462w_why == 4) {
++		n = snprintf(ub, 190, "N462WH l=%02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x", n462w_hist[0], n462w_hist[1], n462w_hist[2],
++		    n462w_hist[3], n462w_hist[4], n462w_hist[5], n462w_hist[6], n462w_hist[7]);
++		n462w_line(ub, n);
++	}
++	if (n462w_have_te != 0) {
++		n = snprintf(ub, 190, "N462WE g0d=%x f2d=%x pmu=%x phy=%x,%x", n462w_te[0], n462w_te[1], n462w_te[2], n462w_te[3],
++		    n462w_te[4]);
++		n462w_line(ub, n);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index c9af0e4..2cce062 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -151,3 +151,4 @@ osfmk/arm64/note10/n10_wdt.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_dsslog.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_smp.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_dvfs.c optional config_note10_native_bootstrap
++osfmk/arm64/note10/n10_wifi.c optional config_note10_native_bootstrap

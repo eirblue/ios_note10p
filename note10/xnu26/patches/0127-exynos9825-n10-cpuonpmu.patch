@@ -1,0 +1,174 @@
+diff --git a/osfmk/arm64/note10/n10_smp.c b/osfmk/arm64/note10/n10_smp.c
+index 55770d6..5185865 100644
+--- a/osfmk/arm64/note10/n10_smp.c
++++ b/osfmk/arm64/note10/n10_smp.c
+@@ -95,6 +95,9 @@
+  * (interrupts masked, no WFE / WFI) until n10_smp_go, set after the last CPU_ON; a parked core spins the same way
+  * before its WFE loop. Both spins end after N10_SMP_HOLD_NS (N452X, the held core parks). CPU0 then waits per held core
+  * for UP. N452A: PSCI AFFINITY_INFO (read only) for a core that never entered.
++ * v462 (0127): per-core PMU "online" sequence on each secondary (Linux pmucal_cpu_enable: CPU_INFORM 0, GRP2 bid off +
++ * pend clear, INT_EN bit3 0) so its WFI no longer starts an APM DOWN sequence (APM fault PC 0x14ab2 since v418);
++ * N462B / N462I / N462P.
+  * Fail-safe: nothing here waits for a secondary except that bounded per-core wait. A core that never comes online stays PROCESSOR_START (never
+  * dispatched to; timeshare threads use the shared pset run queue) and only costs its N412T line; XNU continues on
+  * the CPUs that came up. The watchdog pet stays a CPU0 timer call (n10_wdt.c: armed on CPU0 before any secondary
+@@ -386,6 +389,131 @@ n10_smp_register(const ml_topology_cpu_t *c)
+ 
+ extern void pe_note10_gate_rec(unsigned int cpu, uint64_t r[7]);       /* v450 */
+ 
++/*
++ * v462 (0127): per-core PMU "online" sequence (K pmucal_cpu_enable). Registers and values: v462a DESIGN 4.1 / 5.
++ * Writes only on the running secondary itself (its INFORM word, its bit of GRP2_INTR_BID_ENABLE / _CLEAR, its
++ * INT_EN word); CPU0 is never written. n10_pmu_snap is read only.
++ */
++#define N10_PMU_PA          0x15860000ull   /* PMU (K flexpmu_cal_cpu_exynos9820.h) */
++#define N10_PMU_BYTES       0x2000u         /* covers 0x0860..0x087c and 0x1044..0x15c4 */
++#define N10_PMUI_PA         0x15870000ull   /* PMU_INTR_GEN */
++#define N10_PMUI_BYTES      0x1000u
++#define N10_PMU_INFORM(n)   (0x0860u + 4u * (n))        /* CPU_INFORM n = 0..7 */
++#define N10_PMUI_G1_EN      0x0100u         /* read only (snapshot) */
++#define N10_PMUI_G1_PEND    0x0108u         /* read only (snapshot) */
++#define N10_PMUI_G2_EN      0x0200u         /* GRP2_INTR_BID_ENABLE */
++#define N10_PMUI_G2_PEND    0x0208u         /* GRP2_INTR_BID pending (cond of CLEAR_PEND) */
++#define N10_PMUI_G2_CLR     0x020cu         /* GRP2_INTR_BID_CLEAR */
++#define N10_PMU_INT_EN_BIT  (1u << 3)
++#define N10_PMU_LOCK_TRIES  100000u
++static const uint16_t n10_pmu_int_en[8] = { 0x1044, 0x10c4, 0x1144, 0x11c4, 0x1344, 0x13c4, 0x1544, 0x15c4 };
++static const uint16_t n10_pmu_part[8] = { 0xd05, 0xd05, 0xd05, 0xd05, 0xd0a, 0xd0a, 0, 0 };  /* MIDR part; 6,7 = impl 0x53 */
++static vm_offset_t n10_pmu, n10_pmui;           /* 0 = not mapped: no read, no write */
++static uint32_t n10_pmu_lk;                     /* bounded spin lock of the shared GRP2 read-modify-write */
++
++static inline uint32_t
++n10_pmu_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++n10_pmu_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++/*
++ * CPU0, read only: N462B (INT_EN words, GRP2 / GRP1 EN / PEND) and N462I (CPU_INFORM words). p = 0: trace line (early
++ * bring-up); p = 1: window-end line (n10_dsslog_final; trace lines are dropped in the quiet phase from 120 s).
++ */
++static void
++n10_pmu_snap(uint32_t p)
++{
++	uint32_t ie[8], inf[8];
++	char ub[200];
++	int n;
++
++	if (n10_pmu == 0 || n10_pmui == 0) {
++		return;
++	}
++	for (unsigned int k = 0; k < 8; k++) {
++		ie[k] = n10_pmu_rd(n10_pmu, n10_pmu_int_en[k]);
++		inf[k] = n10_pmu_rd(n10_pmu, N10_PMU_INFORM(k));
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N462B p=%u ie=%x/%x/%x/%x/%x/%x/%x/%x g2=%x/%x g1=%x/%x", p, ie[0], ie[1], ie[2], ie[3],
++	    ie[4], ie[5], ie[6], ie[7], n10_pmu_rd(n10_pmui, N10_PMUI_G2_EN), n10_pmu_rd(n10_pmui, N10_PMUI_G2_PEND),
++	    n10_pmu_rd(n10_pmui, N10_PMUI_G1_EN), n10_pmu_rd(n10_pmui, N10_PMUI_G1_PEND));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		if (p == 0) {
++			n10_dsslog_trace("%s", ub);
++		} else {
++			ub[n++] = '\n';
++			n10_dsslog_final(ub, n);
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N462I p=%u inf=%x/%x/%x/%x/%x/%x/%x/%x", p, inf[0], inf[1], inf[2], inf[3], inf[4],
++	    inf[5], inf[6], inf[7]);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		if (p == 0) {
++			n10_dsslog_trace("%s", ub);
++		} else {
++			ub[n++] = '\n';
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++
++/* runs on the secondary itself, first statement of n10_smp_gate (IRQs masked, before any WFE / WFI / hold / park) */
++static void
++n10_pmu_online(unsigned int cpu)
++{
++	uint64_t midr;
++	uint32_t inf0, inf1, ie0, ie1, g20, g21, pd0, bit = 1u << cpu;
++	bool got = false;
++	bool midr_ok;
++
++	if (cpu == 0 || cpu >= 8 || n10_pmu == 0 || n10_pmui == 0) {
++		return;
++	}
++	__asm__ volatile ("mrs %0, midr_el1" : "=r" (midr));
++	if (cpu < 6) {
++		midr_ok = ((midr >> 4) & 0xfffu) == n10_pmu_part[cpu];
++	} else {
++		midr_ok = (midr >> 24) == 0x53u;
++	}
++	if (!midr_ok) {
++		n10_dsslog_trace("N462P cpu=%u ok=0 skip=m midr=%llx", cpu, (unsigned long long)midr);
++		return;
++	}
++	inf0 = n10_pmu_rd(n10_pmu, N10_PMU_INFORM(cpu));
++	ie0 = n10_pmu_rd(n10_pmu, n10_pmu_int_en[cpu]);
++	g20 = n10_pmu_rd(n10_pmui, N10_PMUI_G2_EN);
++	pd0 = n10_pmu_rd(n10_pmui, N10_PMUI_G2_PEND);
++	n10_pmu_wr(n10_pmu, N10_PMU_INFORM(cpu), 0);                    /* W1 */
++	for (uint32_t tries = 0; tries < N10_PMU_LOCK_TRIES; tries++) {
++		if (__atomic_exchange_n(&n10_pmu_lk, 1u, __ATOMIC_ACQUIRE) == 0) {
++			got = true;
++			break;
++		}
++		__asm__ volatile ("yield");
++	}
++	if (!got) {
++		n10_dsslog_trace("N462P cpu=%u ok=0 skip=l", cpu);
++		return;
++	}
++	n10_pmu_wr(n10_pmui, N10_PMUI_G2_EN, n10_pmu_rd(n10_pmui, N10_PMUI_G2_EN) & ~bit);     /* W2 */
++	n10_pmu_wr(n10_pmui, N10_PMUI_G2_CLR, n10_pmu_rd(n10_pmui, N10_PMUI_G2_PEND) & bit);   /* W3 (0 = no-op) */
++	__atomic_store_n(&n10_pmu_lk, 0u, __ATOMIC_RELEASE);
++	n10_pmu_wr(n10_pmu, n10_pmu_int_en[cpu], n10_pmu_rd(n10_pmu, n10_pmu_int_en[cpu]) & ~N10_PMU_INT_EN_BIT);   /* W4 */
++	__asm__ volatile ("dsb sy" : : : "memory");
++	inf1 = n10_pmu_rd(n10_pmu, N10_PMU_INFORM(cpu));
++	ie1 = n10_pmu_rd(n10_pmu, n10_pmu_int_en[cpu]);
++	g21 = n10_pmu_rd(n10_pmui, N10_PMUI_G2_EN);
++	n10_dsslog_trace("N462P cpu=%u ok=%u inf=%x>%x ie=%x>%x g2=%x>%x pd=%x", cpu,
++	    (uint32_t)((ie1 & N10_PMU_INT_EN_BIT) == 0 && (g21 & bit) == 0 && inf1 == 0), inf0, inf1, ie0, ie1, g20, g21, pd0);
++}
++
+ void
+ n10_smp_boot(void)
+ {
+@@ -406,6 +534,10 @@ n10_smp_boot(void)
+ 	}
+ 	n10_smp_started = true;
+ 	n10_dsslog_trace("N412B cpus=%u boot=%u t=%u", ti->num_cpus, boot, n10_smp_ms(mach_absolute_time()));
++	/* v462 (0127): PMU maps (thread context, before the first CPU_ON) and the read-only snapshot p=0 */
++	n10_pmu = ml_io_map((vm_offset_t)N10_PMU_PA, (vm_size_t)N10_PMU_BYTES);
++	n10_pmui = ml_io_map((vm_offset_t)N10_PMUI_PA, (vm_size_t)N10_PMUI_BYTES);
++	n10_pmu_snap(0);
+ 	/*
+ 	 * v413: the boot CPU is not re-registered (v412 stopped inside processor_boot(master) -> cpu_start(0)). It only
+ 	 * becomes a valid cpu_signal target: InitState | StartedState, SIGPdisabled cleared, interrupts masked meanwhile.
+@@ -536,6 +668,7 @@ n10_smp_park(unsigned int cpu)
+ void
+ n10_smp_gate(unsigned int cpu)
+ {
++	n10_pmu_online(cpu);            /* v462 (0127): first, before pe_note10_cpu_init and any WFE / WFI / hold / park */
+ 	uint32_t o[5] = { 0x3fe, 0, 0, 0, 0x3fe }, g[7];
+ 	uint64_t midr, mpidr, vbar, sctlr, cpacr, el, spsel, spv, daif, r[7], ticks = 0;
+ 	bool waited_for = cpu < MAX_CPUS && n10_smp_cas(cpu, N10_SMP_PENDING, N10_SMP_GATE);
+@@ -904,6 +1037,8 @@ n10_smp_final(void)
+ 	int n, m;
+ 	unsigned int count = ml_get_topology_info()->num_cpus;
+ 
++	n10_pmu_snap(1);                /* v462 (0127): read only, first */
++
+ 	n = snprintf(ub, sizeof(ub) - 2, "N412F run=%u bad=%u", sched_run_buckets[TH_BUCKET_RUN], n10_smp_bad);
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " early=%u seen=0x%x", n10_smp_ipi_early, n10_smp_seen_logged);
