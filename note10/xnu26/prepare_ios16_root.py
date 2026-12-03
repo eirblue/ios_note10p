@@ -352,7 +352,7 @@ OVERLAY = (
      '3d055c465ddce8868bb1ab654fa5c6138ea37876a022f9f4888fe9e0ec2f9536',
      ('bsd/net/if.c', 'iokit/Kernel/IOUserClient.cpp', 'iokit/Kernel/NoteFramebuffer.cpp')),
     ('0131-exynos9825-n10-wifi-msgbuf.patch',
-     '5fe4b132055092a67cc6a8c1fb3294d22c21f63d19f6724cb6ee4cf0033361e3',
+     'd84f632788f661fd9dbf5054584ab67913e68c6d3aaad5c88337af4cc2e2af9e',
      ('iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dvfs.h', 'osfmk/arm64/note10/n10_wifi.c',
       'osfmk/arm64/note10/n10_wifi_mb.c', 'osfmk/conf/files.arm64')),
     ('0132-exynos9825-n10-wifi-iface.patch',

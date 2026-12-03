@@ -341,10 +341,10 @@ index 41c3d6c..10f6f86 100644
  	if ((n10_smp_up_mask() & 0x80u) != 0 && processor_array[7] != NULL) {
 diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
 new file mode 100644
-index 0000000..9069313
+index 0000000..209b652
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_wifi_mb.c
-@@ -0,0 +1,1401 @@
+@@ -0,0 +1,1402 @@
 +/*
 + * Note10 (EXYNOS9825) v464 (0131): osfmk/arm64/note10/n10_wifi_mb.c. W4b: BCM4375 PCIe "msgbuf" protocol over chip DMA.
 + * Entered from n463w_run() (n10_wifi.c, same CPU7 thread) after the v463 firmware boot succeeded (N463WL why=0): one
@@ -1173,7 +1173,8 @@ index 0000000..9069313
 +n464w_ioctl(uint32_t cmd, uint32_t len)
 +{
 +	n464w_ioctl_req_t m;
-+	uint32_t addr, why;
++	n464w_addr_t addr;
++	uint32_t why;
 +	uint64_t t0;
 +
 +	if (len > N464W_IOCTL_MAX_RQST || !n464w_dma(N464W_OFF_REQ, N464W_REQ_LEN, &addr)) {
