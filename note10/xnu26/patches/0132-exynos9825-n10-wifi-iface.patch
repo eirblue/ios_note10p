@@ -1,0 +1,437 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f796d87..514d1a4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -168,6 +168,7 @@ bsd/net/bpf_filter.c			optional bpfilter bound-checks
+ bsd/net/if_bridge.c			optional if_bridge bound-checks
+ bsd/net/bridgestp.c			optional bridgestp
+ bsd/net/if.c				optional networking bound-checks
++bsd/net/n10_wlan_if.c			optional networking
+ bsd/net/init.c				optional sockets bound-checks
+ bsd/net/dlil.c				optional networking bound-checks
+ bsd/net/dlil_ctl.c          optional networking bound-checks
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+new file mode 100644
+index 0000000..96a9743
+--- /dev/null
++++ b/bsd/net/n10_wlan_if.c
+@@ -0,0 +1,267 @@
++/*
++ * Note10 (EXYNOS9825) v464 (0132): bsd/net/n10_wlan_if.c. W5b-1, software only: one ethernet ifnet "en0" without a data
++ * path and the IOService that iOS binds an 802.11 interface by (n464f_iface_publish, NoteFramebuffer.cpp), so that wifid
++ * shows which Apple80211 requests it makes. No hardware is touched. The interface is never marked running; its output
++ * drops every packet. The link address is a locally administered placeholder, not the chip address.
++ * Apple80211 request numbers and structure layouts are guesses from public headers: a request is answered only when its
++ * length equals the size of the structure below; everything else returns EOPNOTSUPP.
++ * Lines: N464FN (once), N464FA (one per distinct direction and request type, 48 at most; no payload).
++ */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/sockio_private.h>
++#include <net/ethernet.h>
++#include <net/if.h>
++#include <net/if_private.h>
++#include <net/if_dl.h>
++#include <net/if_types.h>
++#include <net/if_media.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <net/if_ether.h>
++#include <kern/clock.h>
++#include <string.h>
++
++extern uint64_t n10_wdt_start_abs;                              /* n10_wdt.c */
++extern void n10_wifi_note(const char *s, int n);                /* n10_wifi.c */
++extern int n464f_iface_publish(const uint8_t *mac);             /* NoteFramebuffer.cpp: 1 registered, 0 not */
++void n10_wlan_if_start(void);
++
++#define N464F_SIOCSA80211       0xC02869C8ul
++#define N464F_SIOCGA80211       0xC02869C9ul
++#define N464F_MAX_LEN           4096u
++
++/* LP64 apple80211req (public headers; the ioctl command value in the N463FI / N464FA trace confirms the 40 bytes) */
++struct n464f_req {
++	char name[IFNAMSIZ];
++	uint32_t type;
++	int32_t val;
++	uint32_t len;
++	uint32_t pad;
++	uint64_t data;                          /* user address */
++};
++_Static_assert(sizeof(struct n464f_req) == 40, "apple80211req");
++
++/* request types and answer layouts (guesses, see above) */
++#define N464F_T_STATE           13u
++#define N464F_T_OP_MODE         15u
++#define N464F_T_POWER           19u
++#define N464F_T_DRIVER_VERSION  43u
++#define N464F_T_HW_VERSION      44u
++#define N464F_T_COUNTRY_CODE    51u
++#define N464F_VERSION           1u
++
++struct n464f_u32pair {                          /* state data {version, INIT = 1}; opmode data {version, STA = 1} */
++	uint32_t version;
++	uint32_t value;
++};
++struct n464f_power {
++	uint32_t version;
++	uint32_t num_radios;
++	uint32_t power_state[4];                /* 0 = off */
++};
++struct n464f_country {
++	uint32_t version;
++	uint8_t cc[3];
++};
++struct n464f_version {
++	uint32_t version;
++	uint16_t string_len;
++	char string[256];
++};
++union n464f_answer {
++	struct n464f_u32pair pair;
++	struct n464f_power power;
++	struct n464f_country country;
++	struct n464f_version ver;
++};
++
++static const uint8_t n464f_mac[ETHER_ADDR_LEN] = { 0x02, 0x4e, 0x31, 0x30, 0x00, 0x01 };
++static ifnet_t n464f_ifp;
++static uint32_t n464f_once;
++static uint32_t n464f_power_set[4];             /* last accepted POWER set (drives nothing) */
++
++#define N464F_SEEN_MAX  48u
++static uint32_t n464f_seen[N464F_SEEN_MAX];
++
++/* one line per distinct (direction, type) */
++static void
++n464f_note(unsigned long cmd, const struct n464f_req *r, int ret)
++{
++	uint32_t set = cmd == N464F_SIOCSA80211 ? 1u : 0u;
++	uint32_t key = ((r->type & 0x3fffffffu) << 1 | set) + 1u;
++	char line[112];
++	int n;
++
++	for (uint32_t i = 0; i < N464F_SEEN_MAX; i++) {
++		uint32_t cur = 0;
++
++		if (__atomic_compare_exchange_n(&n464f_seen[i], &cur, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			n = snprintf(line, sizeof(line), "N464FA d=%c t=%d v=%d len=%u ret=%d", set != 0u ? 's' : 'g', (int)r->type,
++			    (int)r->val, r->len, ret);
++			n10_wifi_note(line, n);
++			return;
++		}
++		if (cur == key) {
++			return;
++		}
++	}
++}
++
++/* our answer for a get request; returns its size, 0 = not answered */
++static uint32_t
++n464f_get(uint32_t type, union n464f_answer *a)
++{
++	static const char drv_ver[] = "N10 BCM4375";
++
++	memset(a, 0, sizeof(*a));
++	switch (type) {
++	case N464F_T_POWER:
++		a->power.version = N464F_VERSION;
++		a->power.num_radios = 1;
++		return (uint32_t)sizeof(a->power);
++	case N464F_T_OP_MODE:
++	case N464F_T_STATE:
++		a->pair.version = N464F_VERSION;
++		a->pair.value = 1;
++		return (uint32_t)sizeof(a->pair);
++	case N464F_T_COUNTRY_CODE:
++		a->country.version = N464F_VERSION;
++		memcpy(a->country.cc, "KR", 3);
++		return (uint32_t)sizeof(a->country);
++	case N464F_T_DRIVER_VERSION:
++	case N464F_T_HW_VERSION:
++		a->ver.version = N464F_VERSION;
++		a->ver.string_len = (uint16_t)(sizeof(drv_ver) - 1u);
++		memcpy(a->ver.string, drv_ver, sizeof(drv_ver));
++		return (uint32_t)sizeof(a->ver);
++	default:
++		return 0;
++	}
++}
++
++static int
++n464f_apple80211(unsigned long cmd, const struct n464f_req *r)
++{
++	union n464f_answer a;
++	uint32_t size;
++	int error;
++
++	if (r->len > N464F_MAX_LEN || r->data == 0) {
++		return EOPNOTSUPP;
++	}
++	if (cmd == N464F_SIOCGA80211) {
++		size = n464f_get(r->type, &a);
++		if (size == 0 || r->len != size) {
++			return EOPNOTSUPP;
++		}
++		return copyout(&a, (user_addr_t)r->data, size);
++	}
++	if (r->type != N464F_T_POWER || r->len != (uint32_t)sizeof(a.power)) {
++		return EOPNOTSUPP;
++	}
++	error = copyin((user_addr_t)r->data, &a.power, sizeof(a.power));
++	if (error == 0) {
++		memcpy(n464f_power_set, a.power.power_state, sizeof(n464f_power_set));
++	}
++	return error;
++}
++
++static errno_t
++n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	(void)ifp;
++	if (data == NULL) {
++		return EOPNOTSUPP;
++	}
++	if (cmd == SIOCGIFMEDIA32 || cmd == SIOCGIFMEDIA64) {
++		struct ifmediareq32 *m = data;          /* the fields used here are common to both layouts */
++
++		m->ifm_current = IFM_IEEE80211 | IFM_AUTO;
++		m->ifm_mask = 0;
++		m->ifm_status = IFM_AVALID;             /* valid, not active */
++		m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
++		m->ifm_count = 0;
++		return 0;
++	}
++	if (cmd == N464F_SIOCSA80211 || cmd == N464F_SIOCGA80211) {
++		struct n464f_req r;
++		int ret;
++
++		memcpy(&r, data, sizeof(r));
++		ret = n464f_apple80211(cmd, &r);
++		n464f_note(cmd, &r, ret);
++		return ret;
++	}
++	return EOPNOTSUPP;
++}
++
++static errno_t
++n464f_output(ifnet_t ifp, mbuf_t m)
++{
++	(void)ifp;
++	mbuf_freem_list(m);                             /* no data path */
++	return ENETDOWN;
++}
++
++/* kernel thread context, once (n462w_thread, 60 s after the watchdog start) */
++void
++n10_wlan_if_start(void)
++{
++	struct ifnet_init_eparams init;
++	struct sockaddr_dl sdl;
++	uint64_t ns = 0;
++	errno_t error;
++	int svc = 0, n;
++	char line[112];
++
++	if (__atomic_exchange_n(&n464f_once, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	memset(&init, 0, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	init.name = "en";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.type = IFT_ETHER;
++	init.output = n464f_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = n464f_ioctl;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++	error = ifnet_allocate_extended(&init, &n464f_ifp);
++	if (error == 0) {
++		memset(&sdl, 0, sizeof(sdl));
++		sdl.sdl_len = sizeof(sdl);
++		sdl.sdl_family = AF_LINK;
++		sdl.sdl_type = IFT_ETHER;
++		sdl.sdl_alen = ETHER_ADDR_LEN;
++		memcpy(LLADDR(&sdl), n464f_mac, ETHER_ADDR_LEN);
++		error = ifnet_attach(n464f_ifp, &sdl);
++		if (error != 0) {
++			(void)ifnet_release(n464f_ifp);
++			n464f_ifp = NULL;
++		}
++	}
++	if (error == 0) {
++		svc = n464f_iface_publish(n464f_mac);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n = snprintf(line, sizeof(line), "N464FN if=%d svc=%d t=%u", error == 0 ? 1 : -(int)error, svc,
++	    (uint32_t)(ns / 1000000000ull));
++	n10_wifi_note(line, n);
++}
++
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 1406347..0b8c8b9 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4762,10 +4762,12 @@ is_io_service_set_authorization_id(
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+-/* v463 (0130, W5a A2): IOServiceOpen of the service named wlan, one line per distinct (comm, type, ret), 8 at most. */
++/* v463 (0130, W5a A2): IOServiceOpen of the service named wlan, one line per distinct (comm, type, ret), 8 at most.
++ * v464 (0132): also en0 (N464FO), its own 8. */
+ extern "C" void n10_wifi_note(const char *s, int n);
+ #define N463F_OPEN_MAX  8u
+ static uint32_t n463f_open_seen[N463F_OPEN_MAX];
++static uint32_t n464f_open_seen[N463F_OPEN_MAX];       /* v464 (0132): the same for the service named en0 */
+ 
+ static void
+ n463f_open(IOService *service, uint32_t type, IOReturn res)
+@@ -4774,9 +4776,11 @@ n463f_open(IOService *service, uint32_t type, IOReturn res)
+ 	char comm[MAXCOMLEN + 1];
+ 	char line[112];
+ 
+-	if (nm == NULL || strncmp(nm, "wlan", 5) != 0) {
++	if (nm == NULL || (strncmp(nm, "wlan", 5) != 0 && strncmp(nm, "en0", 4) != 0)) {
+ 		return;
+ 	}
++	bool en0 = nm[0] == 'e';
++	uint32_t *seen = en0 ? n464f_open_seen : n463f_open_seen;
+ 	proc_selfname(comm, sizeof(comm));
+ 	uint32_t h = 2166136261u;
+ 	h = n10_iokit_hash(h, comm);
+@@ -4786,8 +4790,9 @@ n463f_open(IOService *service, uint32_t type, IOReturn res)
+ 	for (uint32_t i = 0; i < N463F_OPEN_MAX; i++) {
+ 		uint32_t cur = 0;
+ 
+-		if (__atomic_compare_exchange_n(&n463f_open_seen[i], &cur, h, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+-			int n = snprintf(line, sizeof(line), "N463FO %s n=wlan t=%u ret=0x%x", comm, type, res);
++		if (__atomic_compare_exchange_n(&seen[i], &cur, h, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			int n = en0 ? snprintf(line, sizeof(line), "N464FO %s n=en0 t=%u ret=0x%x", comm, type, res) :
++			    snprintf(line, sizeof(line), "N463FO %s n=wlan t=%u ret=0x%x", comm, type, res);
+ 			n10_wifi_note(line, n);
+ 			return;
+ 		}
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 7df4ba0..11a4701 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2949,6 +2949,8 @@ n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, ui
+  * arm-io is not in the service plane) and registered. No driver, no user client class, no hardware. "N463FN nub=" 1
+  * registered / 0 failed, par= 1 arm-io / 2 resources.
+  */
++static IOService *n464f_wlan;           /* v464 (0132): the registered nub, retained: parent of the en0 service */
++
+ static void
+ n463f_nub_publish(IORegistryEntry *armio)
+ {
+@@ -2965,6 +2967,8 @@ n463f_nub_publish(IORegistryEntry *armio)
+ 		svc->setProperty("IOName", "wlan");
+ 		if (svc->start(parent)) {
+ 			svc->registerService();
++			svc->retain();
++			n464f_wlan = svc;
+ 			ok = 1;
+ 		} else {
+ 			svc->detach(parent);
+@@ -2975,6 +2979,43 @@ n463f_nub_publish(IORegistryEntry *armio)
+ }
+ #endif
+ 
++/*
++ * v464 (0132, W5b-1): one plain IOService named en0 under the wlan nub with the properties iOS matches an 802.11
++ * interface by; registered. No driver, no user client class (an open fails), no hardware. mac: 6 bytes, the placeholder
++ * link address of bsd/net/n10_wlan_if.c. Thread context. 1 registered, 0 not.
++ */
++extern "C" int n464f_iface_publish(const uint8_t *mac);
++
++extern "C" int
++n464f_iface_publish(const uint8_t *mac)
++{
++	int ok = 0;
++#if N463F_NUB
++	IOService *parent = n464f_wlan;
++	IOService *svc = OSTypeAlloc(IOService);
++
++	if (svc != NULL && parent != NULL && svc->init() && svc->attach(parent)) {
++		svc->setName("en0");
++		svc->setProperty("IO80211InterfaceRole", "Infrastructure");
++		svc->setProperty("IOInterfaceName", "en0");
++		svc->setProperty("IOInterfaceNamePrefix", "en");
++		svc->setProperty("IOInterfaceUnit", 0ULL, 32);
++		svc->setProperty("BSD Name", "en0");
++		svc->setProperty("IOMACAddress", const_cast<uint8_t *>(mac), 6);
++		if (svc->start(parent)) {
++			svc->registerService();
++			ok = 1;
++		} else {
++			svc->detach(parent);
++		}
++	}
++	OSSafeReleaseNULL(svc);
++#else
++	(void)mac;
++#endif
++	return ok;
++}
++
+ static void
+ n10_dt8_publish(IORegistryEntry *armio)
+ {
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index 1929986..5226b5b 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -57,4 +57,11 @@ void n464w_pool_alloc(void);
+  * for (else: bytes to get past), never freed; 0, or -1 with *pa = a refused address (or unchanged) */
+ int n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, uint64_t *pa);
+ #endif /* N464W_W4B */
++
++#ifndef N464F_IF
++#define N464F_IF        1               /* v464 (0132): W5b-1 en0 interface probe; 0 = no en0 */
++#endif
++#if N464F_IF
++void n10_wlan_if_start(void);           /* bsd/net/n10_wlan_if.c: thread context, once */
++#endif
+ #endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 10f6f86..9b04ed0 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1543,6 +1543,11 @@ n462w_thread(void *arg, wait_result_t w)
+ 	nanoseconds_to_absolutetime(60ull * 1000000000ull, &abs);	   /* v464 (0131): DMA pool early, before RAM fragments */
+ 	clock_delay_until(n10_wdt_start_abs + abs);
+ 	n464w_pool_alloc();
++#endif
++#if N464F_IF
++	nanoseconds_to_absolutetime(60ull * 1000000000ull, &abs);       /* v464 (0132, W5b-1): software only */
++	clock_delay_until(n10_wdt_start_abs + abs);
++	n10_wlan_if_start();
+ #endif
+ 	nanoseconds_to_absolutetime(ns, &abs);
+ 	clock_delay_until(n10_wdt_start_abs + abs);
+@@ -1575,8 +1580,8 @@ n10_wifi_start(void)
+ 	}
+ }
+ 
+-/* v463: W5a lines (N463FO / N463FI). Before the quiet phase they are ordinary trace lines; later ones are kept (32). */
+-#define N463F_NOTES     32u
++/* v463: W5a lines (N463FO / N463FI). Before the quiet phase they are ordinary trace lines; later ones are kept (96). */
++#define N463F_NOTES     96u             /* v464 (0132): N464FA (48), N464FN, N464FO added */
+ #define N463F_NOTE_LEN  128u
+ static char n463f_note[N463F_NOTES][N463F_NOTE_LEN];
+ static uint32_t n463f_note_len[N463F_NOTES], n463f_notes;

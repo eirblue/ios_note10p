@@ -1,0 +1,1757 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 7e10a35..7df4ba0 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2844,6 +2844,105 @@ n10_dt8_node(IORegistryEntry *parent, const char *name, const char *device_type,
+ 	return 2;
+ }
+ 
++/*
++ * v464 (0131, W4b): the Wi-Fi DMA pool for osfmk/arm64/note10/n10_wifi_mb.c: one physically contiguous, write combined
++ * (Normal non-cacheable) buffer in XNU RAM, [gPhysBase, gPhysBase + gPhysSize) (all of it is above 4 GiB: the chip gets
++ * 64 bit addresses) whose address pa_skip() (n10_wifi_mb.c: one 4 GiB frame, harmless low 32 bit alias) answers 0 for.
++ * A refused candidate is held and contiguous filler blocks are allocated and held behind it until the allocator (which
++ * resumes ascending after its last find) is past the pa_skip() bytes, then the next candidate is tried: at most
++ * N10_WIFI_DMA_TRIES candidates and N10_WIFI_DMA_FILLS filler blocks, refused + filler memory at most N10_WIFI_DMA_HELD,
++ * all released before the return (never given to the chip). Every allocation may fail. Thread context. The returned
++ * buffer is never freed (the chip may hold its address), so a late DMA cannot hit reused memory. 0, or -1 with *pa = the
++ * last refused address (unchanged when there was none).
++ */
++#define N10_WIFI_DMA_TRIES	  8u
++#define N10_WIFI_DMA_FILLS	  12u
++#define N10_WIFI_DMA_FILL	   (16ULL << 20)
++#define N10_WIFI_DMA_HELD	   (192ULL << 20)
++
++extern "C" unsigned long gPhysBase, gPhysSize;  /* osfmk/mach/arm/vm_param.h (MACH_KERNEL_PRIVATE only) */
++extern "C" int n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, uint64_t *pa);
++
++/* one contiguous kernel buffer inside XNU RAM and its physical address, or NULL */
++static IOBufferMemoryDescriptor *
++n10_wifi_dma_block(uint64_t size, IOOptionBits cache, uint64_t *phys)
++{
++	IOBufferMemoryDescriptor *md;
++	IOByteCount len = 0;
++	uint64_t p;
++
++	md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIOMemoryPhysicallyContiguous | cache | kIODirectionInOut, size, 0);
++	if (md == NULL) {
++		return NULL;
++	}
++	p = md->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++	if (p == 0 || len < size || (p & 0xfffULL) != 0 || size == 0 || size > gPhysSize || p < gPhysBase ||
++	    p - gPhysBase > gPhysSize - size || md->getBytesNoCopy() == NULL) {
++		md->release();					  /* never given to the chip */
++		return NULL;
++	}
++	*phys = p;
++	return md;
++}
++
++extern "C" int
++n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, uint64_t *pa)
++{
++	IOBufferMemoryDescriptor *md, *held[N10_WIFI_DMA_TRIES + N10_WIFI_DMA_FILLS];
++	uint64_t phys = 0, fphys = 0, skip, target, reach, chunk, bytes = 0;
++	unsigned int nheld = 0, fills = 0;
++	int ret = -1;
++
++	for (unsigned int attempt = 0; attempt < N10_WIFI_DMA_TRIES; attempt++) {
++		md = n10_wifi_dma_block(size, kIOMapWriteCombineCache, &phys);
++		if (md == NULL) {
++			break;
++		}
++		skip = pa_skip(phys);
++		*pa = phys;
++		if (skip == 0) {
++			*va = (uint8_t *)md->getBytesNoCopy();
++			ret = 0;
++			break;
++		}
++		if (bytes + size > N10_WIFI_DMA_HELD) {
++			md->release();
++			break;
++		}
++		held[nheld++] = md;
++		bytes += size;
++		/* fill from behind the candidate to the end of what refused it (not past the end of XNU RAM) */
++		target = skip < gPhysBase + gPhysSize - phys ? phys + skip : gPhysBase + gPhysSize;
++		reach = phys + size;
++		while (reach < target && fills < N10_WIFI_DMA_FILLS && bytes < N10_WIFI_DMA_HELD) {
++			chunk = target - reach;
++			if (chunk > N10_WIFI_DMA_FILL) {
++				chunk = N10_WIFI_DMA_FILL;
++			}
++			if (chunk > N10_WIFI_DMA_HELD - bytes) {
++				chunk = N10_WIFI_DMA_HELD - bytes;
++			}
++			chunk = (chunk + PAGE_MASK) & ~(uint64_t)PAGE_MASK;	 /* every term is a page multiple: stays in budget */
++			md = n10_wifi_dma_block(chunk, 0, &fphys);			  /* cacheable, never accessed */
++			if (md == NULL) {
++				break;
++			}
++			held[nheld++] = md;
++			bytes += chunk;
++			fills++;
++			if (fphys < phys) {
++				break;					  /* the allocator wrapped to the start of XNU RAM */
++			}
++			reach = fphys + chunk;
++		}
++	}
++	for (unsigned int i = 0; i < nheld; i++) {
++		held[i]->release();
++	}
++	return ret;
++}
++
+ #if N463F_NUB
+ /*
+  * v463 (0130, W5a A1): one plain IOService nub named wlan, attached under the arm-io service (the resources service when
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index 008410f..1929986 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -6,6 +6,7 @@
+ #ifndef N10_DVFS_H
+ #define N10_DVFS_H
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ #define N10_DVFS_CPUS           8
+ #define N10_DVFS_CLUSTERS       3       /* cpu 0-3, 4-5, 6-7 */
+@@ -31,4 +32,29 @@ void n10_wifi_final(void);              /* v462 (0128): window-end lines N462W*
+ void n10_wifi_note(const char *s, int n);       /* v463: one bounded W5a line (trace; kept for the window end when quiet) */
+ /* v463 (0129), bsd/kern/n10_wififw.c: thread context, after root mount; 0 or errno. len 0 = size only */
+ int n10_wififw_read(const char *path, uint64_t off, void *buf, uint32_t len, uint32_t *got, uint64_t *size);
++
++#ifndef N464W_W4B
++#define N464W_W4B       1               /* v464 (0131): W4b msgbuf / DMA / escan; 0 = v463 behaviour */
++#endif
++#if N464W_W4B
++/* n10_wifi_mb.c */
++bool n464w_run(uint32_t sh, uint32_t core, uint32_t corerev, uint32_t con);
++void n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t pmu);
++/* n10_wifi.c: the chip / PCIe accesses n10_wifi_mb.c may use */
++bool n464w_tcm_range(uint32_t addr, uint32_t bytes);
++uint32_t n464w_tcm_rd32(uint32_t addr);
++void n464w_tcm_wr32(uint32_t addr, uint32_t v);
++uint32_t n464w_core_rd(uint32_t core, uint32_t off);
++void n464w_doorbell(uint32_t core, uint32_t off);
++uint32_t n464w_sysmmu_gate(void);
++bool n464w_sysmmu_gated(uint32_t gate);
++void n464w_bme_on(uint32_t *rc, uint32_t *ep);
++uint32_t n464w_bme_off(void);
++uint32_t n464w_halt(uint32_t *rc);
++/* n10_wifi_mb.c: allocate the DMA pool, once, thread context, early (before RAM fragments) */
++void n464w_pool_alloc(void);
++/* iokit/Kernel/NoteFramebuffer.cpp: one contiguous write combined buffer in XNU RAM at an address pa_skip() answers 0
++ * for (else: bytes to get past), never freed; 0, or -1 with *pa = a refused address (or unchanged) */
++int n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, uint64_t *pa);
++#endif /* N464W_W4B */
+ #endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 41c3d6c..10f6f86 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -297,6 +297,9 @@ n462w_line(const char *s, int n)
+ #ifndef N463W_W4A
+ #define N463W_W4A       1               /* 0 = v462 behaviour */
+ #endif
++#if N464W_W4B && !N463W_W4A
++#error "N464W_W4B needs N463W_W4A"
++#endif
+ 
+ #if N463W_W4A
+ /* data volume (mounted at /private/var): the H2 image stages these under its usr/share/n10wifi */
+@@ -397,17 +400,26 @@ static uint32_t n463w_nv[(N463W_NV_MAX + 16u) / 4u];
+ 
+ static vm_offset_t n463w_va0, n463w_va2;        /* BAR0, TCM BAR */
+ static uint32_t n463w_cr4wrap2, n463w_cr4wrap3, n463w_tcmwin;
++#if N464W_W4B
++static uint32_t n463w_pcierev, n464w_bme_allowed;      /* v464 (0131): PCIe2 core revision; set only inside n464w_bme_on */
++#endif
+ 
+-/* S13: the only endpoint config writes; COMMAND is 0x2 (MEM) or 0, never bus master */
++/* S13: the only endpoint config writes; COMMAND is 0x2 (MEM) or 0; 0x6 (bus master) only from the v464 W4b M5 */
+ static void
+ n463w_cfgw(uint32_t off, uint32_t v)
+ {
+ 	volatile uint32_t *p;
+ 
+ 	if (off == N463W_CFG_CMD) {
++#if N464W_W4B
++		if (v != 0x2u && v != 0u && !(v == 0x6u && n464w_bme_allowed != 0u)) {
++			return;
++		}
++#else
+ 		if (v != 0x2u && v != 0u) {
+ 			return;
+ 		}
++#endif
+ 	} else if (!(off == 0x10u || off == 0x14u || off == 0x18u || off == 0x1Cu || off == N463W_CFG_WIN2 ||
+ 	    off == N463W_CFG_WIN || off == N463W_CFG_TCMW)) {
+ 		return;
+@@ -554,6 +566,102 @@ n463w_tcm_rd(uint32_t addr)
+ 	return *n463w_tcm(addr & ~3u);
+ }
+ 
++#if N464W_W4B
++/* ---- v464 (0131): the only chip / PCIe accesses of n10_wifi_mb.c (prototypes in n10_dvfs.h) ------------------------ */
++
++bool
++n464w_tcm_range(uint32_t addr, uint32_t bytes)
++{
++	return n463w_in_ram(addr, bytes);
++}
++
++uint32_t
++n464w_tcm_rd32(uint32_t addr)
++{
++	return (addr & 3u) == 0u && n463w_in_ram(addr, 4u) ? n463w_tcm_rd(addr) : 0xffffffffu;
++}
++
++/* S24: TCM only (never the reset vector) */
++void
++n464w_tcm_wr32(uint32_t addr, uint32_t v)
++{
++	if (n463w_in_ram(addr, 4u)) {
++		n463w_tcm_wr(addr, v);
++	}
++}
++
++/* PCIe2 core register read through the BAR0 window */
++uint32_t
++n464w_core_rd(uint32_t core, uint32_t off)
++{
++	if (core != n463w_pcie || off > 0xffcu || (off & 3u) != 0u) {
++		return 0xffffffffu;
++	}
++	n463w_cfgw(N463W_CFG_WIN, core);
++	return n463w_r0(off);
++}
++
++/* S23: the only added BAR0 writes: PCIH2D_MailBox (0x140) and PCIH2D_DB1 (0x144) of the PCIe2 core */
++void
++n464w_doorbell(uint32_t core, uint32_t off)
++{
++	if (core != n463w_pcie || (off != 0x140u && off != 0x144u)) {
++		return;
++	}
++	n463w_cfgw(N463W_CFG_WIN, core);
++	*(volatile uint32_t *)(n463w_va0 + off) = 0x12345678u;
++	__builtin_arm_dsb(0xf);
++}
++
++/* CMU_FSYS1 gate of the PCIe0 sysmmu clock (K cmucal-sfr.c CLK_CON_GAT ... SYSMMU_FSYS1); read only */
++uint32_t
++n464w_sysmmu_gate(void)
++{
++	return n462w_rd(CMU(0x2080));
++}
++
++bool
++n464w_sysmmu_gated(uint32_t gate)
++{
++	return n462w_gate_off_bits(gate);
++}
++
++/* S22: bus master on (root port command, then endpoint command); readbacks */
++void
++n464w_bme_on(uint32_t *rc, uint32_t *ep)
++{
++	n462w_wr(DBI(0x04), (n462w_rd(DBI(0x04)) & 0xffff0000u) | 0x107u);
++	n464w_bme_allowed = 1;
++	n463w_cfgw(N463W_CFG_CMD, 0x6u);
++	n464w_bme_allowed = 0;
++	*rc = n462w_rd(DBI(0x04)) & 0xffffu;
++	*ep = n462w_rd(CFG(N463W_CFG_CMD)) & 0xffffu;
++}
++
++/* endpoint command back to MEM only; readback */
++uint32_t
++n464w_bme_off(void)
++{
++	n463w_cfgw(N463W_CFG_CMD, 0x2u);
++	return n462w_rd(CFG(N463W_CFG_CMD)) & 0xffffu;
++}
++
++/* ARM halt (as v463 out), then the root port command without bus master; returns 1 when the wrapper reads halted */
++uint32_t
++n464w_halt(uint32_t *rc)
++{
++	uint32_t io, rs;
++
++	n463w_cr4_reset(N463W_CPUHALT, N463W_CPUHALT);
++	n463w_cfgw(N463W_CFG_WIN2, n463w_cr4wrap);
++	io = n463w_wrap_rd(N463W_IOCTRL);
++	rs = n463w_wrap_rd(N463W_RESETCTRL);
++	n462w_wr(DBI(0x04), (n462w_rd(DBI(0x04)) & 0xffff0000u) | 0x103u);
++	*rc = n462w_rd(DBI(0x04)) & 0xffffu;
++	return io != 0xffffffffu && (io & N463W_CPUHALT) != 0u && (rs & 1u) == 0u ? 1u : 0u;
++}
++#endif /* N464W_W4B */
++
+ /* F0: firmware size / CRC / first word, default NVRAM present; without it the run stops with why 10 */
+ static void
+ n463w_f0(void)
+@@ -733,6 +841,9 @@ n463w_scan(uint32_t erombase)
+ 			n463w_cr4wrap3 = w[2];
+ 		} else if (cid == N463W_PCIE2_ID && n463w_pcie == 0u) {
+ 			n463w_pcie = base;
++#if N464W_W4B
++			n463w_pcierev = (cib & 0xff000000u) >> 24;      /* K aidmp.h CIB_REV */
++#endif
+ 		}
+ 	}
+ 	return n463w_cr4base != 0u && n463w_cr4wrap != 0u;
+@@ -1141,6 +1252,11 @@ n463w_run(void)
+ 		}
+ 	}
+ 	n463w_step = 34;                                                /* D4 = the ARM halt at out */
++#if N464W_W4B
++	if (n464w_run(n463w_sh, n463w_pcie, n463w_pcierev, n463w_con)) {
++		cr4_found = false;                      /* v464 (0131): bus master was on, its teardown halted the ARM */
++	}
++#endif
+ out:
+ 	/* S17 teardown on every exit after E1: ARM halt, EP COMMAND 0, BARs / windows 0, ATU index 0 off, bridge window back */
+ 	if (cr4_found) {
+@@ -1210,6 +1326,9 @@ n463w_final(uint32_t stage1)
+ 		    n462w_te[3], n462w_te[4], n463w_tcmd, n463w_tatu);
+ 		n462w_line(ub, n);
+ 	}
++#if N464W_W4B
++	n464w_final(why, n463w_tcmd, n462w_te[0], n462w_te[1], n462w_te[2]);
++#endif
+ }
+ #endif /* N463W_W4A */
+ 
+@@ -1420,6 +1539,11 @@ n462w_thread(void *arg, wait_result_t w)
+ 
+ 	(void)arg;
+ 	(void)w;
++#if N464W_W4B
++	nanoseconds_to_absolutetime(60ull * 1000000000ull, &abs);	   /* v464 (0131): DMA pool early, before RAM fragments */
++	clock_delay_until(n10_wdt_start_abs + abs);
++	n464w_pool_alloc();
++#endif
+ 	nanoseconds_to_absolutetime(ns, &abs);
+ 	clock_delay_until(n10_wdt_start_abs + abs);
+ 	if ((n10_smp_up_mask() & 0x80u) != 0 && processor_array[7] != NULL) {
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+new file mode 100644
+index 0000000..9069313
+--- /dev/null
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -0,0 +1,1401 @@
++/*
++ * Note10 (EXYNOS9825) v464 (0131): osfmk/arm64/note10/n10_wifi_mb.c. W4b: BCM4375 PCIe "msgbuf" protocol over chip DMA.
++ * Entered from n463w_run() (n10_wifi.c, same CPU7 thread) after the v463 firmware boot succeeded (N463WL why=0): one
++ * contiguous 256 KiB pool in XNU RAM (above 4 GiB: 64 bit chip addresses; allocated at t=60 s by n464w_pool_alloc(),
++ * never freed), PCIe0 sysmmu required in bypass (read only), the five common rings, the ioctl
++ * path, CLM download, country KR/48, WLC_UP, one escan, WLC_DOWN, then bus master off and the ARM halted before the v463
++ * and v462 teardowns. No interrupts: the D2H write index is polled every 1 ms.
++ * Every address the chip sees comes from n464w_dma(). Completions are matched by a range checked packet id; the host never
++ * dereferences a chip supplied address. Never sent: OTP / SROM / flash iovars, association, flow ring create, rx data
++ * buffers, any country other than KR/48.
++ * Structures and constants are ports of K bcmdhd_101_16 (include/bcmpcie.h, include/bcmmsgbuf.h, include/bcmevent.h,
++ * include/bcmeth.h, include/wlioctl.h, include/wlioctl_defs.h, include/hnd_armtrap.h, include/hnd_cons.h, dhd_msgbuf.c,
++ * dhd_common.c, wl_cfgscan.c; Copyright (C) Broadcom, GPL-2).
++ * Results: N464W* lines from n464w_final(). N464WX lines carry scan results (SSID / BSSID): private log only.
++ */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <mach/vm_types.h>
++#include <machine/machine_routines.h>
++#include <kern/clock.h>
++#include <string.h>
++#include "n10_dvfs.h"
++
++#if N464W_W4B
++
++extern void n10_dsslog_final(const char *s, int n);
++extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
++
++/* ---- K structures (verbatim field order and widths) --------------------------------------------------------------- */
++
++typedef struct {                                        /* bcmpcie.h sh_addr_t / bcmutils bcm_addr64_t (low, high) */
++	uint32_t low_addr;
++	uint32_t high_addr;
++} n464w_addr_t;
++
++typedef struct {                                        /* bcmpcie.h ring_mem_t */
++	uint16_t idx;
++	uint8_t type;
++	uint8_t rsvd;
++	uint16_t max_item;
++	uint16_t len_items;
++	n464w_addr_t base_addr;
++} n464w_ring_mem_t;
++
++typedef struct {                                        /* bcmpcie.h ring_info_t (up to max_vdevs) */
++	uint32_t ringmem_ptr;
++	uint32_t h2d_w_idx_ptr;
++	uint32_t h2d_r_idx_ptr;
++	uint32_t d2h_w_idx_ptr;
++	uint32_t d2h_r_idx_ptr;
++	n464w_addr_t h2d_w_idx_hostaddr;
++	n464w_addr_t h2d_r_idx_hostaddr;
++	n464w_addr_t d2h_w_idx_hostaddr;
++	n464w_addr_t d2h_r_idx_hostaddr;
++	uint16_t max_tx_flowrings;
++	uint16_t max_submission_queues;
++	uint16_t max_completion_rings;
++	uint16_t max_vdevs;
++} n464w_ring_info_t;
++
++typedef struct {                                        /* bcmpcie.h pciedev_shared_t (up to host_trap_addr) */
++	uint32_t flags;
++	uint32_t trap_addr;
++	uint32_t assert_exp_addr;
++	uint32_t assert_file_addr;
++	uint32_t assert_line;
++	uint32_t console_addr;
++	uint32_t msgtrace_addr;
++	uint32_t fwid;
++	uint16_t total_lfrag_pkt_cnt;
++	uint16_t max_host_rxbufs;
++	uint32_t dma_rxoffset;
++	uint32_t h2d_mb_data_ptr;
++	uint32_t d2h_mb_data_ptr;
++	uint32_t rings_info_ptr;
++	uint32_t host_dma_scratch_buffer_len;
++	n464w_addr_t host_dma_scratch_buffer;
++	n464w_addr_t host_scb_addr;
++	uint32_t host_scb_size;
++	uint32_t buzz_dbg_ptr;
++	uint32_t flags2;
++	uint32_t host_cap;
++	n464w_addr_t host_trap_addr;
++} n464w_shared_t;
++
++typedef struct {                                        /* bcmmsgbuf.h cmn_msg_hdr_t */
++	uint8_t msg_type;
++	uint8_t if_id;
++	uint8_t flags;
++	uint8_t epoch;
++	uint32_t request_id;
++} n464w_cmn_t;
++
++typedef struct {                                        /* bcmmsgbuf.h compl_msg_hdr_t */
++	int16_t status;
++	uint16_t ring_id;
++} n464w_compl_t;
++
++typedef struct {                                        /* bcmmsgbuf.h ioctl_req_msg_t */
++	n464w_cmn_t cmn_hdr;
++	uint32_t cmd;
++	uint16_t trans_id;
++	uint16_t input_buf_len;
++	uint16_t output_buf_len;
++	uint16_t rsvd[3];
++	n464w_addr_t host_input_buf_addr;
++	uint32_t rsvd1[2];
++} n464w_ioctl_req_t;
++
++typedef struct {                                        /* bcmmsgbuf.h ioctl_resp_evt_buf_post_msg_t */
++	n464w_cmn_t cmn_hdr;
++	uint16_t host_buf_len;
++	uint16_t reserved[3];
++	n464w_addr_t host_buf_addr;
++	uint32_t rsvd[4];
++} n464w_buf_post_t;
++
++typedef struct {                                        /* bcmmsgbuf.h ioctl_comp_resp_msg_t */
++	n464w_cmn_t cmn_hdr;
++	n464w_compl_t compl_hdr;
++	uint16_t resp_len;
++	uint16_t trans_id;
++	uint32_t cmd;
++	uint32_t marker;
++} n464w_ioctl_cmplt_t;
++
++typedef struct {                                        /* bcmmsgbuf.h ioctl_req_ack_msg_t */
++	n464w_cmn_t cmn_hdr;
++	n464w_compl_t compl_hdr;
++	uint32_t cmd;
++	uint32_t rsvd;
++	uint32_t marker;
++} n464w_ioctl_ack_t;
++
++typedef struct {                                        /* bcmmsgbuf.h wlevent_req_msg_t */
++	n464w_cmn_t cmn_hdr;
++	n464w_compl_t compl_hdr;
++	uint16_t event_data_len;
++	uint16_t seqnum;
++	uint32_t rsvd;
++	uint32_t marker;
++} n464w_wlevent_t;
++
++typedef struct __attribute__((packed)) {                /* ether_header 14 + bcmeth_hdr_t + wl_event_msg_t */
++	uint8_t eth[12];
++	uint16_t ether_type;
++	uint16_t subtype;
++	uint16_t length;
++	uint8_t version;
++	uint8_t oui[3];
++	uint16_t usr_subtype;
++	uint16_t ev_version;
++	uint16_t ev_flags;
++	uint32_t event_type;
++	uint32_t status;
++	uint32_t reason;
++	uint32_t auth_type;
++	uint32_t datalen;
++	uint8_t addr[6];
++	char ifname[16];
++	uint8_t ifidx;
++	uint8_t bsscfgidx;
++} n464w_event_t;
++
++typedef struct {                                        /* wlioctl.h wl_escan_result_v109_t, header */
++	uint32_t buflen;
++	uint32_t version;
++	uint16_t sync_id;
++	uint16_t bss_count;
++} n464w_escan_result_t;
++
++typedef struct {                                        /* wlioctl.h wl_bss_info_v109_t, up to RSSI */
++	uint32_t version;
++	uint32_t length;
++	uint8_t BSSID[6];
++	uint16_t beacon_period;
++	uint16_t capability;
++	uint8_t SSID_len;
++	uint8_t SSID[32];
++	uint8_t bcnflags;
++	struct {
++		uint32_t count;
++		uint8_t rates[16];
++	} rateset;
++	uint16_t chanspec;
++	uint16_t atim_window;
++	uint8_t dtim_period;
++	uint8_t accessnet;
++	int16_t RSSI;
++} n464w_bss_info_t;
++
++typedef struct {                                        /* wlioctl.h wl_country_t */
++	char country_abbrev[4];
++	int32_t rev;
++	char ccode[4];
++} n464w_country_t;
++
++typedef struct {                                        /* wlioctl.h struct wl_dload_data, header */
++	uint16_t flag;
++	uint16_t dload_type;
++	uint32_t len;
++	uint32_t crc;
++} n464w_dload_t;
++
++typedef struct {                                        /* wlioctl.h wlc_ssid_t */
++	uint32_t SSID_len;
++	uint8_t SSID[32];
++} n464w_ssid_t;
++
++typedef struct {                                        /* wlioctl.h wl_escan_params_t (wl_scan_params v1) */
++	uint32_t version;
++	uint16_t action;
++	uint16_t sync_id;
++	n464w_ssid_t ssid;
++	uint8_t bssid[6];
++	int8_t bss_type;
++	uint8_t scan_type;
++	int32_t nprobes;
++	int32_t active_time;
++	int32_t passive_time;
++	int32_t home_time;
++	int32_t channel_num;
++} n464w_escan_v1_t;
++
++typedef struct {                                        /* wlioctl.h wl_escan_params_v2_t (wl_scan_params_v2) */
++	uint32_t version;
++	uint16_t action;
++	uint16_t sync_id;
++	uint16_t params_version;
++	uint16_t params_length;
++	n464w_ssid_t ssid;
++	uint8_t bssid[6];
++	int8_t bss_type;
++	uint8_t pad;
++	uint32_t scan_type;
++	int32_t nprobes;
++	int32_t active_time;
++	int32_t passive_time;
++	int32_t home_time;
++	int32_t channel_num;
++} n464w_escan_v2_t;
++
++_Static_assert(sizeof(n464w_ring_mem_t) == 16 && sizeof(n464w_ring_info_t) == 60, "K ring layout");
++_Static_assert(offsetof(n464w_shared_t, dma_rxoffset) == 36 && offsetof(n464w_shared_t, rings_info_ptr) == 48 &&
++    offsetof(n464w_shared_t, host_dma_scratch_buffer) == 56 && offsetof(n464w_shared_t, flags2) == 80 &&
++    offsetof(n464w_shared_t, host_cap) == 84 && offsetof(n464w_shared_t, host_trap_addr) == 88, "K shared layout");
++_Static_assert(sizeof(n464w_ioctl_req_t) == 40 && sizeof(n464w_buf_post_t) == 40 && sizeof(n464w_ioctl_cmplt_t) == 24 &&
++    sizeof(n464w_ioctl_ack_t) == 24 && sizeof(n464w_wlevent_t) == 24, "K item sizes");
++_Static_assert(sizeof(n464w_event_t) == 72 && offsetof(n464w_event_t, event_type) == 28 &&
++    offsetof(n464w_event_t, datalen) == 44, "K event layout");
++_Static_assert(offsetof(n464w_bss_info_t, SSID) == 19 && offsetof(n464w_bss_info_t, chanspec) == 72 &&
++    offsetof(n464w_bss_info_t, RSSI) == 78 && sizeof(n464w_escan_result_t) == 12, "K bss layout");
++_Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80 && sizeof(n464w_country_t) == 12 &&
++    sizeof(n464w_dload_t) == 12, "K iovar layouts");
++
++/* ---- K constants -------------------------------------------------------------------------------------------------- */
++
++/* bcmpcie.h */
++#define N464W_SH_VER_MASK       0x000ffu
++#define N464W_SH_TRAP           0x00400u
++#define N464W_SH_DMA_INDEX      0x10000u
++#define N464W_SH_XORCSUM        0x40000u
++#define N464W_SH_2BYTE          0x100000u
++#define N464W_SH_IDMA           0x400000u
++#define N464W_SH_IFRM           0x1000000u
++#define N464W_SH_DAR            0x80000000u
++#define N464W_SH2_HSCB          0x800u
++#define N464W_SH2_EDL           0x1000u
++#define N464W_IPC_VER           7u
++#define N464W_HOSTCAP_HOSTRDY   0x00000400u
++#define N464W_HOSTCAP_NO_OOB_DW 0x00001000u
++#define N464W_HOSTCAP_EXT_TRAP  0x00020000u
++#define N464W_HOSTCAP_UR_NOTRAP 0x00800000u
++/* bcmmsgbuf.h */
++#define N464W_T_GEN_STATUS      0x1u
++#define N464W_T_RING_STATUS     0x2u
++#define N464W_T_IOCTL_REQ       0x9u
++#define N464W_T_IOCTL_ACK       0xAu
++#define N464W_T_RESP_POST       0xBu
++#define N464W_T_IOCTL_CMPLT     0xCu
++#define N464W_T_EVENT_POST      0xDu
++#define N464W_T_WL_EVENT        0xEu
++#define N464W_PHASE_INIT        0x80u
++#define N464W_EPOCH_MOD         253u
++#define N464W_EPOCH_INIT        (N464W_EPOCH_MOD + 1u)
++#define N464W_IOCTL_PKTID       0xFFFEu
++#define N464W_IOCTL_MAX_RQST    2008u
++/* pcie_core.h */
++#define N464W_PCIE_MBMASK       0x4Cu           /* PCIMailBoxMask */
++#define N464W_PCIE_MBMASK_64    0xC34u          /* corerev >= 64 */
++#define N464W_PCIE_DB0          0x140u          /* PCIH2D_MailBox */
++#define N464W_PCIE_DB1          0x144u          /* PCIH2D_DB1: hostready */
++/* wlioctl_defs.h / wlioctl.h / bcmevent.h / dhd_common.c */
++#define N464W_CLM_PATH          "/private/var/usr/share/n10wifi/clm.blob"
++#define N464W_WLC_GET_VERSION   1u
++#define N464W_WLC_UP            2u
++#define N464W_WLC_DOWN          3u
++#define N464W_WLC_GET_VAR       262u
++#define N464W_WLC_SET_VAR       263u
++#define N464W_CLM_CHUNK         1408u           /* MAX_CHUNK_LEN */
++#define N464W_DL_FLAG_VER       (1u << 12)      /* DLOAD_HANDLER_VER << DLOAD_FLAG_VER_SHIFT */
++#define N464W_DL_BEGIN          0x0002u
++#define N464W_DL_END            0x0004u
++#define N464W_DL_TYPE_CLM       2u
++#define N464W_EVMASK_LEN        16u
++#define N464W_E_ESCAN           69u
++#define N464W_STATUS_SUCCESS    0u
++#define N464W_STATUS_PARTIAL    8u
++#define N464W_ETHER_BRCM        0x886cu
++#define N464W_USR_SUBTYPE_EVENT 1u
++#define N464W_BSS_VERSION       109u
++#define N464W_SCAN_SYNC         0x1234u
++
++/* ---- DMA pool (DESIGN 3): the only host memory the chip is given ------------------------------------------------- */
++
++#define N464W_POOL_SIZE         0x40000u
++#define N464W_DMA_LIMIT         0x35000u        /* 0x35000.. is a guard, never given to the chip */
++#define N464W_OFF_H2D_CTRL      0x00000u        /* 64 x 40 */
++#define N464W_OFF_D2H_CTRL      0x01000u        /* 64 x 24 */
++#define N464W_OFF_H2D_RXP       0x02000u        /* 512 x 32, no buffer is ever posted */
++#define N464W_OFF_D2H_TX        0x06000u        /* 1024 x 24 */
++#define N464W_OFF_D2H_RX        0x0C000u        /* 512 x 40 */
++#define N464W_OFF_SCRATCH       0x11000u
++#define N464W_SCRATCH_LEN       8u
++#define N464W_OFF_TRAP          0x12000u
++#define N464W_TRAP_LEN          0x1000u
++#define N464W_OFF_REQ           0x13000u
++#define N464W_REQ_LEN           0x2000u
++#define N464W_OFF_RESP          0x15000u
++#define N464W_RESP_LEN          0x2000u
++#define N464W_N_RESP            8u
++#define N464W_OFF_EVT           0x25000u
++#define N464W_EVT_LEN           0x800u
++#define N464W_N_EVT             32u
++#define N464W_N_BUF             (N464W_N_RESP + N464W_N_EVT)
++
++_Static_assert(N464W_OFF_RESP + N464W_N_RESP * N464W_RESP_LEN == N464W_OFF_EVT, "resp buffers");
++_Static_assert(N464W_OFF_EVT + N464W_N_EVT * N464W_EVT_LEN == N464W_DMA_LIMIT, "event buffers end at the limit");
++_Static_assert(N464W_DMA_LIMIT <= N464W_POOL_SIZE, "pool");
++_Static_assert(N464W_OFF_D2H_RX + 512u * 40u <= N464W_OFF_SCRATCH && N464W_OFF_D2H_TX + 1024u * 24u <= N464W_OFF_D2H_RX &&
++    N464W_OFF_H2D_RXP + 512u * 32u <= N464W_OFF_D2H_TX && N464W_OFF_D2H_CTRL + 64u * 24u <= N464W_OFF_H2D_RXP &&
++    N464W_OFF_H2D_CTRL + 64u * 40u <= N464W_OFF_D2H_CTRL, "rings do not overlap");
++
++#define N464W_H2D_CTRL_MAX      64u
++#define N464W_D2H_CTRL_MAX      64u
++#define N464W_BSS_MAX           32u
++
++/* ---- state -------------------------------------------------------------------------------------------------------- */
++
++static uint8_t *n464w_va;
++static uint64_t n464w_pa, n464w_pa_refused;
++static uint32_t n464w_sh, n464w_core, n464w_con;
++static uint32_t n464w_h2d_w_ptr, n464w_h2d_r_ptr, n464w_d2h_w_ptr, n464w_d2h_r_ptr, n464w_rxoff;
++static uint32_t n464w_wr, n464w_phase, n464w_hseq = N464W_EPOCH_INIT, n464w_rd, n464w_dseq = N464W_EPOCH_INIT;
++static uint32_t n464w_posted[N464W_N_BUF], n464w_trans;
++static uint32_t n464w_ack, n464w_done_ioctl, n464w_cur_cmd, n464w_rlen;
++static int32_t n464w_ist, n464w_ackst;
++static uint32_t n464w_req[N464W_IOCTL_MAX_RQST / 4u];
++static uint32_t n464w_rsp[N464W_RESP_LEN / 4u];
++static uint32_t n464w_evt[N464W_EVT_LEN / 4u];
++static uint32_t n464w_clmbuf[N464W_CLM_CHUNK / 4u];
++static uint32_t n464w_iobuf[(12u + N464W_CLM_CHUNK + 8u) / 4u];
++
++static struct {
++	uint8_t bssid[6];
++	uint8_t ssid_len;
++	uint8_t band5;
++	int16_t rssi;
++	uint16_t ch;
++	char ssid[33];
++} n464w_bss[N464W_BSS_MAX];
++
++/* results (written by the W3 thread, read by n464w_final) */
++static volatile uint32_t n464w_entered, n464w_finished, n464w_step, n464w_why = 8, n464w_have_m, n464w_have_r, n464w_have_i,
++    n464w_have_t, n464w_have_v, n464w_have_te;
++static volatile uint32_t n464w_smmu = 0xffffffffu, n464w_gate, n464w_bcr, n464w_mbm, n464w_fl2, n464w_ri, n464w_sq,
++    n464w_cq, n464w_hc, n464w_evb, n464w_rbme, n464w_ebme;
++static volatile uint32_t n464w_wlcver, n464w_escan_st = 255, n464w_n, n464w_uniq, n464w_ms_scan, n464w_ev, n464w_gs;
++static volatile int32_t n464w_clm = -1, n464w_up = -1, n464w_gsst;
++static volatile uint32_t n464w_trap_type, n464w_trap_pc, n464w_trap_lr;
++static volatile uint32_t n464w_te_bme, n464w_te_rc, n464w_te_halt;
++static char n464w_fwver[49], n464w_cc[4], n464w_text[164];
++static int32_t n464w_ccrev = -1;
++static uint8_t n464w_mac[3];
++
++/* ---- helpers ------------------------------------------------------------------------------------------------------ */
++
++static void
++n464w_line(const char *s, int n)
++{
++	if (n > 0 && n < 190) {
++		char ub[200];
++
++		memcpy(ub, s, (size_t)n);
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++}
++
++static uint64_t
++n464w_now_ms(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
++}
++
++static void
++n464w_sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++/* S21: the only source of a chip visible address (both halves; the pool does not cross a 4 GiB boundary) */
++static bool
++n464w_dma(uint32_t off, uint32_t len, n464w_addr_t *addr)
++{
++	uint64_t a;
++
++	if (n464w_pa == 0 || len > N464W_DMA_LIMIT || off > N464W_DMA_LIMIT - len) {
++		return false;
++	}
++	a = n464w_pa + off;
++	addr->low_addr = (uint32_t)a;
++	addr->high_addr = (uint32_t)(a >> 32);
++	return true;
++}
++
++/*
++ * Should the upper address bits of a chip access be lost, it lands at PA & 0xffffffff. A pool whose low 32 bit alias
++ * [lo, lo + size) touches one of these ranges (not DRAM, firmware, or memory that something still uses) is refused.
++ */
++static const struct {
++	uint64_t lo, end;
++} n464w_alias[] = {
++	{ 0x00000000ull, 0x80001000ull },	   /* below DRAM: MMIO / SRAM; DT sec_debug_magic */
++	{ 0x91200000ull, 0x91201000ull },	   /* DT mm_debug */
++	{ 0xBAB00000ull, 0xC0080000ull },	   /* not Linux System RAM (firmware); DT seclog_mem */
++	{ 0xC9000000ull, 0xCA000000ull },	   /* TIMA / secure info (loader contract) */
++	{ 0xD0000000ull, 0xD9801000ull },	   /* modem spare, s5100 IPC, CP to CP, MSI */
++	{ 0xE0000000ull, 0xE1900000ull },	   /* not Linux System RAM (no-map) */
++	{ 0xE2000000ull, 0xE2100000ull },	   /* loader reserved block: n10_ufs DMA (+0x48000), SMP trampolines (+0xFC000) */
++	{ 0xEB308000ull, 0xED210000ull },	   /* ramoops, debug snapshot s2d / arraydump */
++	{ 0xF0000000ull, 0x100000000ull },	  /* modem if, CP log, debug snapshot header .. kevents (the dss log) */
++};
++
++/*
++ * The pool address rules: 4 KiB aligned, one 4 GiB frame, harmless low 32 bit alias. 0: pa is acceptable; else the number
++ * of bytes from pa to the end of what refuses it (the allocation retry gets past them).
++ */
++static uint64_t
++n464w_pool_skip(uint64_t pa)
++{
++	uint64_t lo = pa & 0xffffffffull, skip = 0;
++
++	if (pa == 0 || (pa & 0xfffull) != 0 || pa + N464W_POOL_SIZE <= pa) {
++		return N464W_POOL_SIZE;
++	}
++	if ((pa >> 32) != ((pa + N464W_POOL_SIZE - 1u) >> 32)) {
++		skip = 0x100000000ull - lo;
++	}
++	for (uint32_t i = 0; i < sizeof(n464w_alias) / sizeof(n464w_alias[0]); i++) {
++		if (lo < n464w_alias[i].end && n464w_alias[i].lo < lo + N464W_POOL_SIZE && n464w_alias[i].end - lo > skip) {
++			skip = n464w_alias[i].end - lo;
++		}
++	}
++	return skip;
++}
++
++static bool
++n464w_pool_pa_ok(uint64_t pa)
++{
++	return n464w_pool_skip(pa) == 0;
++}
++
++/*
++ * t=60 s, thread context, once. PCIe0 IO coherency is on (Linux leaves SYSREG 0x13C10700 bits 9:8 = 3; N462WP sr[2];
++ * not written), so chip accesses may snoop the CPU caches. The pool is Normal non-cacheable for the CPU; lines left from
++ * its cacheable past are cleaned and invalidated here, so a snoop finds nothing and both sides see DRAM.
++ */
++void
++n464w_pool_alloc(void)
++{
++	uint8_t *va = NULL;
++	uint64_t pa = 0;
++
++	if (n464w_va != NULL) {
++		return;
++	}
++	if (n10_wifi_dma_pool(N464W_POOL_SIZE, n464w_pool_skip, &va, &pa) != 0 || va == NULL || !n464w_pool_pa_ok(pa)) {
++		n464w_pa_refused = pa;				  /* log only (N464WM pool=<pa>/0), never given to the chip */
++		return;
++	}
++	for (uint32_t off = 0; off < N464W_POOL_SIZE; off += 64u) {
++		__asm__ volatile ("dc civac, %0" :: "r" ((uintptr_t)(va + off)) : "memory");
++	}
++	__builtin_arm_dsb(0xf);
++	n464w_va = va;
++	n464w_pa = pa;
++}
++
++/* pool access: 32 bit loads / stores only, offsets are host values */
++static void
++n464w_pool_wr(uint32_t off, const uint32_t *src, uint32_t words)
++{
++	if ((off & 3u) != 0u || words > N464W_POOL_SIZE / 4u || off > N464W_POOL_SIZE - 4u * words) {
++		return;
++	}
++	for (uint32_t i = 0; i < words; i++) {
++		*(volatile uint32_t *)(void *)(n464w_va + off + 4u * i) = src != NULL ? src[i] : 0u;
++	}
++}
++
++static void
++n464w_pool_rd(uint32_t off, uint32_t *dst, uint32_t words)
++{
++	if ((off & 3u) != 0u || words > N464W_POOL_SIZE / 4u || off > N464W_POOL_SIZE - 4u * words) {
++		return;
++	}
++	for (uint32_t i = 0; i < words; i++) {
++		dst[i] = *(volatile uint32_t *)(void *)(n464w_va + off + 4u * i);
++	}
++}
++
++static uint32_t
++n464w_idx_rd(uint32_t ptr, uint32_t i)
++{
++	return n464w_tcm_rd32(ptr + 4u * i) & 0xffffu;
++}
++
++static uint32_t
++n464w_be32(uint32_t v)
++{
++	return __builtin_bswap32(v);
++}
++
++/* ---- H2D control submit ring -------------------------------------------------------------------------------------- */
++
++/* one 40 byte item; the write index is published by n464w_h2d_kick(). 0 or why */
++static uint32_t
++n464w_h2d_post(void *item)
++{
++	n464w_cmn_t *h = item;
++	uint32_t r = 0, t;
++
++	for (t = 0; t < 200u; t++) {
++		r = n464w_idx_rd(n464w_h2d_r_ptr, 0u);
++		if (r >= N464W_H2D_CTRL_MAX) {
++			return r == 0xffffu ? 14u : 26u;
++		}
++		if ((n464w_wr + 1u) % N464W_H2D_CTRL_MAX != r) {
++			break;
++		}
++		n464w_sleep_ms(1);
++	}
++	if (t == 200u) {
++		return 24u;
++	}
++	if (n464w_wr == 0u) {                                   /* K dhd_prot_alloc_ring_space: phase at the ring base */
++		n464w_phase = n464w_phase != 0u ? 0u : N464W_PHASE_INIT;
++	}
++	h->flags = (uint8_t)n464w_phase;
++	h->epoch = (uint8_t)(n464w_hseq % N464W_EPOCH_MOD);
++	n464w_hseq++;
++	n464w_pool_wr(N464W_OFF_H2D_CTRL + 40u * n464w_wr, item, 10u);
++	n464w_wr = (n464w_wr + 1u) % N464W_H2D_CTRL_MAX;
++	return 0;
++}
++
++static void
++n464w_h2d_kick(void)
++{
++	__builtin_arm_dsb(0xf);
++	n464w_tcm_wr32(n464w_h2d_w_ptr + 0u, n464w_wr);          /* ring id 0 */
++	n464w_doorbell(n464w_core, N464W_PCIE_DB0);
++}
++
++/* buffer i (0..7 ioctl response, 8..39 event); packet id = i + 1 */
++static uint32_t
++n464w_post_buf(uint32_t i)
++{
++	n464w_buf_post_t m;
++	uint32_t off, len;
++	n464w_addr_t addr;
++
++	if (i >= N464W_N_BUF) {
++		return 21;
++	}
++	off = i < N464W_N_RESP ? N464W_OFF_RESP + i * N464W_RESP_LEN : N464W_OFF_EVT + (i - N464W_N_RESP) * N464W_EVT_LEN;
++	len = i < N464W_N_RESP ? N464W_RESP_LEN : N464W_EVT_LEN;
++	if (!n464w_dma(off, len, &addr)) {
++		return 21;
++	}
++	memset(&m, 0, sizeof(m));
++	m.cmn_hdr.msg_type = i < N464W_N_RESP ? N464W_T_RESP_POST : N464W_T_EVENT_POST;
++	m.cmn_hdr.request_id = i + 1u;
++	m.host_buf_len = (uint16_t)len;
++	m.host_buf_addr = addr;
++	n464w_posted[i] = 1;
++	return n464w_h2d_post(&m);
++}
++
++/* ---- events and scan results -------------------------------------------------------------------------------------- */
++
++static void
++n464w_bss_add(const n464w_bss_info_t *bi)
++{
++	uint32_t i, len;
++
++	n464w_n++;
++	for (i = 0; i < n464w_uniq; i++) {
++		if (memcmp(n464w_bss[i].bssid, bi->BSSID, 6) == 0) {
++			break;
++		}
++	}
++	if (i == n464w_uniq) {
++		if (n464w_uniq >= N464W_BSS_MAX) {
++			return;
++		}
++		memcpy(n464w_bss[i].bssid, bi->BSSID, 6);
++		n464w_uniq++;
++	}
++	len = bi->SSID_len > 32u ? 32u : bi->SSID_len;
++	for (uint32_t k = 0; k < len; k++) {
++		uint8_t c = bi->SSID[k];
++
++		n464w_bss[i].ssid[k] = (c >= 0x20u && c < 0x7fu) ? (char)c : '.';
++	}
++	n464w_bss[i].ssid[len] = 0;
++	n464w_bss[i].ssid_len = (uint8_t)len;
++	n464w_bss[i].ch = (uint16_t)(bi->chanspec & 0xffu);
++	n464w_bss[i].band5 = (uint8_t)((bi->chanspec & 0xc000u) == 0xc000u ? 1u : ((bi->chanspec & 0xc000u) == 0u ? 0u : 2u));
++	n464w_bss[i].rssi = bi->RSSI;
++}
++
++/* d: escan result of n bytes (copied, kernel memory) */
++static void
++n464w_escan_result(const uint8_t *d, uint32_t n, uint32_t status)
++{
++	n464w_escan_result_t r;
++	uint32_t off = (uint32_t)sizeof(r);
++
++	if (n < sizeof(r)) {
++		return;
++	}
++	memcpy(&r, d, sizeof(r));
++	if (r.sync_id != N464W_SCAN_SYNC) {
++		return;
++	}
++	n464w_escan_st = status;
++	if (status != N464W_STATUS_PARTIAL) {
++		return;
++	}
++	for (uint32_t k = 0; k < r.bss_count && k < 16u; k++) {
++		n464w_bss_info_t bi;
++
++		if (off > n || n - off < sizeof(bi)) {
++			return;
++		}
++		memcpy(&bi, d + off, sizeof(bi));
++		if (bi.version != N464W_BSS_VERSION || bi.length < sizeof(bi) || bi.length > n - off) {
++			return;
++		}
++		n464w_bss_add(&bi);
++		off += bi.length;
++	}
++}
++
++/* len bytes of event data are in n464w_evt */
++static void
++n464w_event(uint32_t len)
++{
++	const uint8_t *p = (const uint8_t *)n464w_evt;
++	n464w_event_t e;
++	uint32_t datalen;
++
++	n464w_ev++;
++	if (len < sizeof(e)) {
++		return;
++	}
++	memcpy(&e, p, sizeof(e));
++	if (__builtin_bswap16(e.ether_type) != N464W_ETHER_BRCM || e.oui[0] != 0x00u || e.oui[1] != 0x10u ||
++	    e.oui[2] != 0x18u || __builtin_bswap16(e.usr_subtype) != N464W_USR_SUBTYPE_EVENT ||
++	    n464w_be32(e.event_type) != N464W_E_ESCAN) {
++		return;
++	}
++	datalen = n464w_be32(e.datalen);
++	if (datalen > len - (uint32_t)sizeof(e)) {
++		return;
++	}
++	n464w_escan_result(p + sizeof(e), datalen, n464w_be32(e.status));
++}
++
++/* ---- D2H control completion ring ---------------------------------------------------------------------------------- */
++
++/* w: one 24 byte item (kernel copy). repost: buffer index to post again, or N464W_N_BUF. 0 or why */
++static uint32_t
++n464w_d2h_item(const uint32_t *w, uint32_t *repost)
++{
++	n464w_cmn_t h;
++	uint32_t i, len;
++
++	*repost = N464W_N_BUF;
++	memcpy(&h, w, sizeof(h));
++	if (h.msg_type == N464W_T_IOCTL_ACK) {
++		n464w_ioctl_ack_t m;
++
++		memcpy(&m, w, sizeof(m));
++		if (m.cmn_hdr.request_id == N464W_IOCTL_PKTID && m.cmd == n464w_cur_cmd) {
++			n464w_ack = 1;
++			n464w_ackst = m.compl_hdr.status;
++		}
++	} else if (h.msg_type == N464W_T_IOCTL_CMPLT) {
++		n464w_ioctl_cmplt_t m;
++
++		memcpy(&m, w, sizeof(m));
++		i = m.cmn_hdr.request_id - 1u;                  /* S25: range checked packet id */
++		if (m.cmn_hdr.request_id == 0u || i >= N464W_N_RESP || n464w_posted[i] == 0u) {
++			return 26;
++		}
++		n464w_posted[i] = 0;
++		*repost = i;
++		if (m.trans_id == (uint16_t)n464w_trans && m.cmd == n464w_cur_cmd) {
++			len = m.resp_len > N464W_RESP_LEN ? N464W_RESP_LEN : m.resp_len;
++			memset(n464w_rsp, 0, sizeof(n464w_rsp));
++			n464w_pool_rd(N464W_OFF_RESP + i * N464W_RESP_LEN, n464w_rsp, (len + 3u) / 4u);
++			n464w_rlen = len;
++			n464w_ist = m.compl_hdr.status;
++			n464w_done_ioctl = 1;
++		}
++	} else if (h.msg_type == N464W_T_WL_EVENT) {
++		n464w_wlevent_t m;
++
++		memcpy(&m, w, sizeof(m));
++		i = m.cmn_hdr.request_id - 1u;
++		if (m.cmn_hdr.request_id == 0u || i < N464W_N_RESP || i >= N464W_N_BUF || n464w_posted[i] == 0u) {
++			return 26;
++		}
++		n464w_posted[i] = 0;
++		*repost = i;
++		len = m.event_data_len;
++		if (len <= N464W_EVT_LEN - n464w_rxoff) {       /* n464w_rxoff < N464W_EVT_LEN, checked at M1 */
++			memset(n464w_evt, 0, sizeof(n464w_evt));
++			n464w_pool_rd(N464W_OFF_EVT + (i - N464W_N_RESP) * N464W_EVT_LEN, n464w_evt, N464W_EVT_LEN / 4u);
++			if (n464w_rxoff != 0u) {
++				memmove(n464w_evt, (const uint8_t *)n464w_evt + n464w_rxoff, len);
++			}
++			n464w_event(len);
++		}
++	} else if (h.msg_type == N464W_T_GEN_STATUS || h.msg_type == N464W_T_RING_STATUS) {
++		n464w_compl_t c;
++
++		memcpy(&c, w + 2, sizeof(c));
++		n464w_gs++;
++		n464w_gsst = c.status;
++	}                                                       /* other types (D2H mailbox data, ...) are ignored */
++	return 0;
++}
++
++/* fw trap check, then every new D2H control completion. 0 or why */
++static uint32_t
++n464w_poll(void)
++{
++	uint32_t fl, w, why = 0, n = 0, posted = 0;
++
++	fl = n464w_tcm_rd32(n464w_sh + (uint32_t)offsetof(n464w_shared_t, flags));
++	if (fl == 0xffffffffu) {
++		return 14;
++	}
++	if ((fl & N464W_SH_TRAP) != 0u) {
++		uint32_t t = n464w_tcm_rd32(n464w_sh + (uint32_t)offsetof(n464w_shared_t, trap_addr));
++
++		if ((t & 3u) == 0u && n464w_tcm_range(t, 80u)) {  /* K hnd_armtrap.h trap_t: type 0, epc 4, r14 72 */
++			n464w_trap_type = n464w_tcm_rd32(t);
++			n464w_trap_pc = n464w_tcm_rd32(t + 4u);
++			n464w_trap_lr = n464w_tcm_rd32(t + 72u);
++		}
++		n464w_have_t = 1;
++		return 31;
++	}
++	w = n464w_idx_rd(n464w_d2h_w_ptr, 0u);                  /* D2H index 0 = ring id 2, control completion */
++	if (w >= N464W_D2H_CTRL_MAX) {
++		return w == 0xffffu ? 14u : 26u;
++	}
++	while (n464w_rd != w && why == 0u && n++ < N464W_D2H_CTRL_MAX) {
++		uint32_t item[6], repost, x = 1, tries;
++
++		/* K dhd_prot_d2h_sync_xorcsum: epoch = sequence number mod 253 and the XOR of all words is 0 */
++		for (tries = 0; tries < 2000u; tries++) {
++			__builtin_arm_dsb(0xf);
++			n464w_pool_rd(N464W_OFF_D2H_CTRL + 24u * n464w_rd, item, 6u);
++			x = item[0] ^ item[1] ^ item[2] ^ item[3] ^ item[4] ^ item[5];
++			if (((item[0] >> 24) & 0xffu) == (n464w_dseq % N464W_EPOCH_MOD) && x == 0u) {
++				break;
++			}
++			delay(5);
++		}
++		if (tries == 2000u) {
++			return 26;
++		}
++		n464w_dseq++;
++		n464w_rd = (n464w_rd + 1u) % N464W_D2H_CTRL_MAX;
++		why = n464w_d2h_item(item, &repost);
++		if (why == 0u && repost < N464W_N_BUF) {
++			why = n464w_post_buf(repost);
++			posted = 1;
++		}
++	}
++	if (n != 0u) {
++		n464w_tcm_wr32(n464w_d2h_r_ptr + 0u, n464w_rd);
++	}
++	if (posted != 0u) {
++		n464w_h2d_kick();
++	}
++	return why;
++}
++
++/* ---- ioctl path --------------------------------------------------------------------------------------------------- */
++
++/* S26: request = n464w_req[0 .. len) (len <= 2008). 0 (fw status in n464w_ist, response in n464w_rsp) or why 14/24/26/31 */
++static uint32_t
++n464w_ioctl(uint32_t cmd, uint32_t len)
++{
++	n464w_ioctl_req_t m;
++	uint32_t addr, why;
++	uint64_t t0;
++
++	if (len > N464W_IOCTL_MAX_RQST || !n464w_dma(N464W_OFF_REQ, N464W_REQ_LEN, &addr)) {
++		return 21;
++	}
++	n464w_pool_wr(N464W_OFF_REQ, NULL, N464W_REQ_LEN / 4u);
++	n464w_pool_wr(N464W_OFF_REQ, n464w_req, (len + 3u) / 4u);
++	n464w_trans = (n464w_trans + 1u) & 0xffffu;
++	n464w_cur_cmd = cmd;
++	n464w_ack = 0;
++	n464w_done_ioctl = 0;
++	n464w_ackst = 0;
++	n464w_ist = 0;
++	n464w_rlen = 0;
++	memset(&m, 0, sizeof(m));
++	m.cmn_hdr.msg_type = N464W_T_IOCTL_REQ;
++	m.cmn_hdr.request_id = N464W_IOCTL_PKTID;
++	m.cmd = cmd;
++	m.trans_id = (uint16_t)n464w_trans;
++	m.input_buf_len = (uint16_t)len;
++	m.output_buf_len = (uint16_t)len;
++	m.host_input_buf_addr = addr;
++	why = n464w_h2d_post(&m);
++	if (why != 0u) {
++		return why;
++	}
++	n464w_h2d_kick();
++	t0 = n464w_now_ms();
++	do {
++		why = n464w_poll();
++		if (why != 0u) {
++			return why;
++		}
++		if (n464w_ack != 0u && (n464w_done_ioctl != 0u || n464w_ackst != 0)) {
++			if (n464w_done_ioctl == 0u) {
++				n464w_ist = n464w_ackst;
++			}
++			return 0;
++		}
++		n464w_sleep_ms(1);
++	} while (n464w_now_ms() - t0 < 2000ull);
++	return 24;
++}
++
++/* K bcm_mkiovar: name, NUL, data; the rest of the buffer is zero. returns the offset of the data, 0 = does not fit */
++static uint32_t
++n464w_mkiovar(const char *name, const void *data, uint32_t datalen, uint32_t len)
++{
++	uint32_t nl = (uint32_t)strlen(name) + 1u;
++	uint8_t *p = (uint8_t *)n464w_req;
++
++	if (len > sizeof(n464w_req) || datalen > len || nl > len - datalen) {
++		return 0;
++	}
++	memset(n464w_req, 0, sizeof(n464w_req));
++	memcpy(p, name, nl);
++	if (datalen != 0u) {
++		memcpy(p + nl, data, datalen);
++	}
++	return nl;
++}
++
++static uint32_t
++n464w_get_var(const char *name, uint32_t len)
++{
++	if (n464w_mkiovar(name, NULL, 0u, len) == 0u) {
++		return 21;
++	}
++	return n464w_ioctl(N464W_WLC_GET_VAR, len);
++}
++
++static uint32_t
++n464w_set_var(const char *name, const void *data, uint32_t datalen)
++{
++	uint32_t len = (uint32_t)strlen(name) + 1u + datalen;
++
++	if (n464w_mkiovar(name, data, datalen, len) == 0u) {
++		return 21;
++	}
++	return n464w_ioctl(N464W_WLC_SET_VAR, len);
++}
++
++/* WLC_UP / WLC_DOWN / WLC_GET_VERSION: one zeroed word */
++static uint32_t
++n464w_word_ioctl(uint32_t cmd)
++{
++	memset(n464w_req, 0, sizeof(n464w_req));
++	return n464w_ioctl(cmd, 4u);
++}
++
++/* I3, K dhd_download_blob / dhd_download_2_dongle. 0 or why */
++static uint32_t
++n464w_clm_load(void)
++{
++	uint64_t size = 0, other = 0;
++	uint32_t off, got = 0, why;
++	uint16_t flag = N464W_DL_BEGIN;
++
++	if (n10_wififw_read(N464W_CLM_PATH, 0, NULL, 0, &got, &size) != 0 || size == 0 || size > 0x10000ull) {
++		return 27;
++	}
++	for (off = 0; off < (uint32_t)size; off += got) {
++		uint32_t want = (uint32_t)size - off > N464W_CLM_CHUNK ? N464W_CLM_CHUNK : (uint32_t)size - off;
++		n464w_dload_t d;
++
++		memset(n464w_clmbuf, 0, sizeof(n464w_clmbuf));
++		if (n10_wififw_read(N464W_CLM_PATH, off, n464w_clmbuf, want, &got, &other) != 0 || got != want) {
++			return 27;
++		}
++		if (off + want == (uint32_t)size) {
++			flag |= N464W_DL_END;
++		}
++		d.flag = (uint16_t)(N464W_DL_FLAG_VER | flag);
++		d.dload_type = N464W_DL_TYPE_CLM;
++		d.len = want;
++		d.crc = 0;
++		memset(n464w_iobuf, 0, sizeof(n464w_iobuf));
++		memcpy(n464w_iobuf, &d, sizeof(d));
++		memcpy((uint8_t *)n464w_iobuf + sizeof(d), n464w_clmbuf, want);
++		why = n464w_set_var("clmload", n464w_iobuf, ((uint32_t)sizeof(d) + want + 7u) & ~7u);
++		if (why != 0u) {
++			return why;
++		}
++		if (n464w_ist != 0) {
++			n464w_clm = n464w_ist;
++			return 27;
++		}
++		flag = (uint16_t)(flag & ~N464W_DL_BEGIN);
++	}
++	why = n464w_get_var("clmload_status", 32u);
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0 || n464w_rlen < 4u) {
++		return 27;
++	}
++	n464w_clm = (int32_t)n464w_rsp[0];
++	return n464w_clm == 0 ? 0u : 27u;
++}
++
++/* I2..I6, S1..S3. 0 or why */
++static uint32_t
++n464w_sequence(void)
++{
++	const uint8_t *rsp = (const uint8_t *)n464w_rsp;
++	n464w_country_t c;
++	uint8_t mask[N464W_EVMASK_LEN];
++	uint32_t why, v2;
++	uint64_t t0;
++
++	n464w_step = 11;                                                /* I2: first round trip over DMA */
++	why = n464w_word_ioctl(N464W_WLC_GET_VERSION);
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0 || n464w_rlen < 4u) {
++		return 25;
++	}
++	n464w_wlcver = n464w_rsp[0];
++	n464w_have_i = 1;
++	why = n464w_get_var("ver", 256u);
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0) {
++		return 25;
++	}
++	for (uint32_t i = 0; i < sizeof(n464w_fwver) - 1u && rsp[i] != 0u; i++) {
++		n464w_fwver[i] = (rsp[i] >= 0x20u && rsp[i] < 0x7fu) ? (char)rsp[i] : ' ';
++	}
++	n464w_step = 12;                                                /* chip OTP MAC; only the OUI is kept */
++	why = n464w_get_var("cur_etheraddr", 32u);
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0) {
++		return 25;
++	}
++	memcpy(n464w_mac, rsp, 3);
++	n464w_step = 13;                                                /* I3 */
++	why = n464w_clm_load();
++	if (why != 0u) {
++		return why;
++	}
++	n464w_step = 14;                                                /* I4, S27: KR/48 (K dhd_custom_sec.c) */
++	memset(&c, 0, sizeof(c));
++	memcpy(c.country_abbrev, "KR", 3);
++	c.rev = 48;
++	memcpy(c.ccode, "KR", 3);
++	why = n464w_set_var("country", &c, (uint32_t)sizeof(c));
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0) {
++		return 28;
++	}
++	why = n464w_get_var("country", 32u);
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0 || n464w_rlen < sizeof(c)) {
++		return 28;
++	}
++	memcpy(&c, rsp, sizeof(c));
++	for (uint32_t i = 0; i < 3u; i++) {
++		char a = c.ccode[i];
++
++		n464w_cc[i] = (a >= 0x20 && a < 0x7f) ? a : 0;
++	}
++	n464w_ccrev = c.rev;
++	if (c.rev != 48 || memcmp(c.ccode, "KR", 3) != 0 || memcmp(c.country_abbrev, "KR", 3) != 0) {
++		return 28;
++	}
++	n464w_step = 15;                                                /* I5 */
++	why = n464w_word_ioctl(N464W_WLC_UP);
++	if (why != 0u) {
++		return why;
++	}
++	n464w_up = n464w_ist;
++	if (n464w_ist != 0) {
++		return 29;
++	}
++	n464w_step = 16;                                                /* I6 */
++	why = n464w_get_var("event_msgs", 32u);
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0 || n464w_rlen < N464W_EVMASK_LEN) {
++		return 25;
++	}
++	memcpy(mask, rsp, sizeof(mask));
++	mask[N464W_E_ESCAN / 8u] |= (uint8_t)(1u << (N464W_E_ESCAN % 8u));
++	why = n464w_set_var("event_msgs", mask, (uint32_t)sizeof(mask));
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0) {
++		return 25;
++	}
++	n464w_step = 21;                                                /* S1: scan_ver decides the parameter version (K) */
++	why = n464w_get_var("scan_ver", 32u);
++	if (why != 0u) {
++		return why;
++	}
++	v2 = n464w_ist == 0 ? 1u : 0u;
++	n464w_step = 22;                                                /* S1: escan START, all channels allowed by CLM + KR */
++	t0 = n464w_now_ms();
++	if (v2 != 0u) {
++		n464w_escan_v2_t p;
++
++		memset(&p, 0, sizeof(p));
++		p.version = 2;                                          /* ESCAN_REQ_VERSION_V2 */
++		p.action = 1;                                           /* WL_SCAN_ACTION_START */
++		p.sync_id = N464W_SCAN_SYNC;
++		p.params_version = 2;                                   /* WL_SCAN_PARAMS_VERSION_V2 */
++		p.params_length = 76;                                   /* sizeof(wl_scan_params_v2_t) */
++		memset(p.bssid, 0xff, sizeof(p.bssid));
++		p.bss_type = 2;                                         /* DOT11_BSSTYPE_ANY */
++		p.nprobes = -1;
++		p.active_time = -1;
++		p.passive_time = -1;
++		p.home_time = -1;
++		why = n464w_set_var("escan", &p, (uint32_t)sizeof(p));
++	} else {
++		n464w_escan_v1_t p;
++
++		memset(&p, 0, sizeof(p));
++		p.version = 1;                                          /* ESCAN_REQ_VERSION */
++		p.action = 1;
++		p.sync_id = N464W_SCAN_SYNC;
++		memset(p.bssid, 0xff, sizeof(p.bssid));
++		p.bss_type = 2;
++		p.nprobes = -1;
++		p.active_time = -1;
++		p.passive_time = -1;
++		p.home_time = -1;
++		why = n464w_set_var("escan", &p, (uint32_t)sizeof(p));
++	}
++	if (why != 0u) {
++		return why;
++	}
++	if (n464w_ist != 0) {
++		return 25;
++	}
++	n464w_step = 23;                                                /* S2: until SUCCESS, 10 s */
++	for (;;) {
++		n464w_ms_scan = (uint32_t)(n464w_now_ms() - t0);
++		if (n464w_escan_st != 255u && n464w_escan_st != N464W_STATUS_PARTIAL) {
++			break;
++		}
++		if (n464w_ms_scan >= 10000u) {
++			return 30;
++		}
++		why = n464w_poll();
++		if (why != 0u) {
++			return why;
++		}
++		n464w_sleep_ms(1);
++	}
++	return n464w_escan_st == N464W_STATUS_SUCCESS ? 0u : 30u;
++}
++
++/* last console text (K hnd_cons_t log: buf +8, buf_size +12, idx +16), at most 160 characters before idx */
++static void
++n464w_console(void)
++{
++	uint32_t buf, size, idx, take, n = 0;
++
++	if ((n464w_con & 3u) != 0u || !n464w_tcm_range(n464w_con, 20u)) {
++		return;
++	}
++	buf = n464w_tcm_rd32(n464w_con + 8u);
++	size = n464w_tcm_rd32(n464w_con + 12u);
++	idx = n464w_tcm_rd32(n464w_con + 16u);
++	if ((buf & 3u) != 0u || size < 160u || size > 0x10000u || idx >= size || !n464w_tcm_range(buf, size)) {
++		return;
++	}
++	take = 160u;
++	for (uint32_t i = 0; i < take; i++) {
++		uint32_t at = (idx + size - take + i) % size;
++		uint32_t c = (n464w_tcm_rd32(buf + (at & ~3u)) >> (8u * (at & 3u))) & 0xffu;
++
++		if (c != 0u) {
++			n464w_text[n++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
++		}
++	}
++	n464w_text[n] = 0;
++	n464w_have_v = 1;
++}
++
++/*
++ * W4b (DESIGN 4). sh: pciedev_shared address (validated by v463 D1), core / corerev: PCIe2 core from the EROM scan,
++ * con: console structure. returns true when bus master was enabled: then the ARM is already halted and RC command
++ * restored; false: nothing was enabled and the caller halts the ARM.
++ */
++bool
++n464w_run(uint32_t sh, uint32_t core, uint32_t corerev, uint32_t con)
++{
++	n464w_ring_info_t ri;
++	uint32_t why = 0, fl, fl2, rip, rxoff;
++	n464w_addr_t trapaddr = { 0, 0 }, scratch = { 0, 0 }, base[5];
++	vm_offset_t smmu;
++	bool enabled = false;
++
++	n464w_sh = sh;
++	n464w_core = core;
++	n464w_con = con;
++	n464w_entered = 1;
++	n464w_step = 1;                                                 /* M0: sysmmu must be in bypass (option A) */
++	n464w_bcr = corerev;
++	if (core == 0u || (core & 0xfffu) != 0u) {
++		why = 23;
++		goto out;
++	}
++	n464w_gate = n464w_sysmmu_gate();
++	if (n464w_gate == 0xffffffffu || n464w_sysmmu_gated(n464w_gate)) {
++		why = 20;
++		goto out;
++	}
++	smmu = ml_io_map((vm_offset_t)0x13C20000ull, (vm_size_t)0x1000u);       /* read only: MMU_CTRL +0 */
++	if (smmu == 0) {
++		why = 20;
++		goto out;
++	}
++	n464w_smmu = *(volatile uint32_t *)smmu;
++	n464w_mbm = n464w_core_rd(core, corerev >= 64u ? N464W_PCIE_MBMASK_64 : N464W_PCIE_MBMASK);
++	n464w_have_m = 1;
++	if (n464w_smmu == 0xffffffffu || (n464w_smmu & 1u) != 0u) {
++		why = 20;
++		goto out;
++	}
++	n464w_step = 2;                                                 /* M1: shared area */
++	if (!n464w_tcm_range(sh, (uint32_t)sizeof(n464w_shared_t))) {
++		why = 22;
++		goto out;
++	}
++	fl = n464w_tcm_rd32(sh + (uint32_t)offsetof(n464w_shared_t, flags));
++	fl2 = n464w_tcm_rd32(sh + (uint32_t)offsetof(n464w_shared_t, flags2));
++	rip = n464w_tcm_rd32(sh + (uint32_t)offsetof(n464w_shared_t, rings_info_ptr));
++	rxoff = n464w_tcm_rd32(sh + (uint32_t)offsetof(n464w_shared_t, dma_rxoffset));
++	n464w_fl2 = fl2;
++	n464w_ri = rip;
++	n464w_have_r = 1;
++	if (fl == 0xffffffffu) {
++		why = 14;
++		goto out;
++	}
++	if ((fl & N464W_SH_TRAP) != 0u) {
++		why = n464w_poll();                             /* trap header, why 31 */
++		goto out;
++	}
++	if ((fl & N464W_SH_VER_MASK) != N464W_IPC_VER || (fl & N464W_SH_XORCSUM) == 0u ||
++	    (fl & (N464W_SH_DMA_INDEX | N464W_SH_2BYTE | N464W_SH_IDMA | N464W_SH_IFRM | N464W_SH_DAR)) != 0u ||
++	    (fl2 & (N464W_SH2_HSCB | N464W_SH2_EDL)) != 0u || (rxoff & 3u) != 0u || rxoff > 256u) {
++		why = 22;
++		goto out;
++	}
++	n464w_rxoff = rxoff;
++	n464w_step = 3;                                                 /* M2: ring info, all pointers inside the TCM */
++	if ((rip & 3u) != 0u || !n464w_tcm_range(rip, (uint32_t)sizeof(ri))) {
++		why = 23;
++		goto out;
++	}
++	{
++		uint32_t w[sizeof(ri) / 4u];
++
++		for (uint32_t i = 0; i < sizeof(ri) / 4u; i++) {
++			w[i] = n464w_tcm_rd32(rip + 4u * i);
++		}
++		memcpy(&ri, w, sizeof(ri));
++	}
++	n464w_sq = ri.max_submission_queues;
++	n464w_cq = ri.max_completion_rings;
++	if (ri.max_submission_queues < 2u || ri.max_completion_rings < 3u ||
++	    ((ri.ringmem_ptr | ri.h2d_w_idx_ptr | ri.h2d_r_idx_ptr | ri.d2h_w_idx_ptr | ri.d2h_r_idx_ptr) & 3u) != 0u ||
++	    !n464w_tcm_range(ri.ringmem_ptr, 5u * (uint32_t)sizeof(n464w_ring_mem_t)) ||
++	    !n464w_tcm_range(ri.h2d_w_idx_ptr, 8u) || !n464w_tcm_range(ri.h2d_r_idx_ptr, 8u) ||
++	    !n464w_tcm_range(ri.d2h_w_idx_ptr, 12u) || !n464w_tcm_range(ri.d2h_r_idx_ptr, 12u)) {
++		why = 23;
++		goto out;
++	}
++	n464w_h2d_w_ptr = ri.h2d_w_idx_ptr;
++	n464w_h2d_r_ptr = ri.h2d_r_idx_ptr;
++	n464w_d2h_w_ptr = ri.d2h_w_idx_ptr;
++	n464w_d2h_r_ptr = ri.d2h_r_idx_ptr;
++	n464w_step = 4;                                                 /* M3: pool, host capabilities */
++	if (n464w_va == NULL || !n464w_pool_pa_ok(n464w_pa)) {		  /* allocated at t=60 s */
++		n464w_pa = 0;
++		why = 21;
++		goto out;
++	}
++	n464w_pool_wr(0u, NULL, N464W_POOL_SIZE / 4u);
++	if (!n464w_dma(N464W_OFF_TRAP, N464W_TRAP_LEN, &trapaddr) || !n464w_dma(N464W_OFF_SCRATCH, N464W_SCRATCH_LEN, &scratch) ||
++	    !n464w_dma(N464W_OFF_H2D_CTRL, 64u * 40u, &base[0]) || !n464w_dma(N464W_OFF_H2D_RXP, 512u * 32u, &base[1]) ||
++	    !n464w_dma(N464W_OFF_D2H_CTRL, 64u * 24u, &base[2]) || !n464w_dma(N464W_OFF_D2H_TX, 1024u * 24u, &base[3]) ||
++	    !n464w_dma(N464W_OFF_D2H_RX, 512u * 40u, &base[4])) {
++		why = 21;
++		goto out;
++	}
++	n464w_hc = N464W_IPC_VER | N464W_HOSTCAP_HOSTRDY | N464W_HOSTCAP_NO_OOB_DW | N464W_HOSTCAP_EXT_TRAP |
++	    N464W_HOSTCAP_UR_NOTRAP;
++	n464w_tcm_wr32(sh + (uint32_t)offsetof(n464w_shared_t, host_cap), n464w_hc);
++	n464w_tcm_wr32(sh + (uint32_t)offsetof(n464w_shared_t, host_trap_addr), trapaddr.low_addr);
++	n464w_tcm_wr32(sh + (uint32_t)offsetof(n464w_shared_t, host_trap_addr) + 4u, trapaddr.high_addr);
++	n464w_step = 5;                                                 /* M4: ring descriptors, indices 0, scratch */
++	for (uint32_t id = 0; id < 5u; id++) {
++		/* id: 0 H2D ctrl, 1 H2D rxpost, 2 D2H ctrl, 3 D2H tx, 4 D2H rx (K common ring ids) */
++		uint32_t max = id == 0u || id == 2u ? 64u : (id == 3u ? 1024u : 512u);
++		uint32_t item = id == 0u || id == 4u ? 40u : (id == 1u ? 32u : 24u);
++		uint32_t m = ri.ringmem_ptr + id * (uint32_t)sizeof(n464w_ring_mem_t);
++
++		n464w_tcm_wr32(m + (uint32_t)offsetof(n464w_ring_mem_t, max_item), max | (item << 16));
++		n464w_tcm_wr32(m + (uint32_t)offsetof(n464w_ring_mem_t, base_addr), base[id].low_addr);
++		n464w_tcm_wr32(m + (uint32_t)offsetof(n464w_ring_mem_t, base_addr) + 4u, base[id].high_addr);
++	}
++	for (uint32_t i = 0; i < 2u; i++) {                             /* K dhd_prot_ring_init: WR and RD of every ring */
++		n464w_tcm_wr32(ri.h2d_w_idx_ptr + 4u * i, 0u);
++		n464w_tcm_wr32(ri.h2d_r_idx_ptr + 4u * i, 0u);
++	}
++	for (uint32_t i = 0; i < 3u; i++) {
++		n464w_tcm_wr32(ri.d2h_w_idx_ptr + 4u * i, 0u);
++		n464w_tcm_wr32(ri.d2h_r_idx_ptr + 4u * i, 0u);
++	}
++	n464w_tcm_wr32(sh + (uint32_t)offsetof(n464w_shared_t, host_dma_scratch_buffer), scratch.low_addr);
++	n464w_tcm_wr32(sh + (uint32_t)offsetof(n464w_shared_t, host_dma_scratch_buffer) + 4u, scratch.high_addr);
++	n464w_tcm_wr32(sh + (uint32_t)offsetof(n464w_shared_t, host_dma_scratch_buffer_len), N464W_SCRATCH_LEN);
++	__builtin_arm_dsb(0xf);
++	n464w_step = 6;                                                 /* M5, S22: bus master on; every exit below passes T */
++	enabled = true;
++	{
++		uint32_t rc = 0, ep = 0;
++
++		n464w_bme_on(&rc, &ep);
++		n464w_rbme = rc;
++		n464w_ebme = ep;
++		if ((ep & 0x6u) != 0x6u || (rc & 0x6u) != 0x6u) {
++			why = 21;
++			goto out;
++		}
++	}
++	n464w_step = 7;                                                 /* M6: hostready */
++	n464w_doorbell(core, N464W_PCIE_DB1);
++	n464w_step = 8;                                                 /* M7: 8 ioctl response + 32 event buffers */
++	n464w_evb = N464W_N_EVT;                                        /* the K minimum of the firmware limit is 32 */
++	for (uint32_t i = 0; i < N464W_N_BUF; i++) {
++		why = n464w_post_buf(i);
++		if (why != 0u) {
++			goto out;
++		}
++	}
++	n464w_h2d_kick();
++	why = n464w_sequence();
++	if (why != 14u && why != 24u && why != 26u && why != 31u && n464w_up == 0) {
++		uint32_t down;
++
++		n464w_step = 25;                                        /* S4: result ignored */
++		down = n464w_word_ioctl(N464W_WLC_DOWN);
++		(void)down;
++	}
++out:
++	if (enabled) {
++		uint32_t rc = 0;
++
++		n464w_step = 30;                                        /* T: BME off first, then the ARM, then the RC */
++		n464w_te_bme = n464w_bme_off();
++		n464w_sleep_ms(10);
++		n464w_console();
++		n464w_te_halt = n464w_halt(&rc);
++		n464w_te_rc = rc;
++		n464w_have_te = 1;                                      /* the pool stays allocated (never freed) */
++	}
++	n464w_why = why;
++	n464w_finished = 1;
++	return enabled;
++}
++
++/* window end (from n10_wifi_final): prior = the N463WL why; cmd / g0d / f2d / pmu = readbacks of the v463 / v462 teardown */
++void
++n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t pmu)
++{
++	char ub[200];
++	int n;
++	uint32_t why = n464w_entered == 0u ? prior : (n464w_finished == 0u ? 8u : n464w_why);
++	uint32_t b24 = 0, b5 = 0, uniq = n464w_uniq > N464W_BSS_MAX ? N464W_BSS_MAX : n464w_uniq;
++
++	for (uint32_t i = 0; i < uniq; i++) {
++		b24 += n464w_bss[i].band5 == 0u ? 1u : 0u;
++		b5 += n464w_bss[i].band5 == 1u ? 1u : 0u;
++	}
++	if (n464w_have_m != 0u) {
++		n = snprintf(ub, 190, "N464WM smmu=%x g=%x bcr=%u mbm=%x pool=%llx/%x", n464w_smmu, n464w_gate, n464w_bcr, n464w_mbm,
++		    n464w_pa != 0 ? n464w_pa : n464w_pa_refused, n464w_pa != 0 ? N464W_POOL_SIZE : 0u);
++		n464w_line(ub, n);
++	}
++	if (n464w_have_r != 0u) {
++		n = snprintf(ub, 190, "N464WR fl2=%08x ri=%08x sq=%u cq=%u hc=%08x evb=%u rbme=%x ebme=%x", n464w_fl2, n464w_ri,
++		    n464w_sq, n464w_cq, n464w_hc, n464w_evb, n464w_rbme, n464w_ebme);
++		n464w_line(ub, n);
++	}
++	if (n464w_have_i != 0u) {
++		n = snprintf(ub, 190, "N464WI v=%u fw=%.48s mac=%02x:%02x:%02x:xx:xx:xx clm=%d cc=%.3s/%d up=%d", n464w_wlcver,
++		    n464w_fwver, n464w_mac[0], n464w_mac[1], n464w_mac[2], n464w_clm, n464w_cc[0] != 0 ? n464w_cc : "-", n464w_ccrev,
++		    n464w_up);
++		n464w_line(ub, n);
++	}
++	n = snprintf(ub, 190, "N464WS st=%u why=%u n=%u uniq=%u b24=%u b5=%u ms=%u ev=%u step=%u gs=%u/%d", n464w_escan_st, why,
++	    n464w_n, uniq, b24, b5, n464w_ms_scan, n464w_ev, n464w_step, n464w_gs, n464w_gsst);
++	n464w_line(ub, n);
++	for (uint32_t i = 0; i < uniq; i++) {                   /* PRIVATE: scan results */
++		const uint8_t *b = n464w_bss[i].bssid;
++
++		n = snprintf(ub, 190, "N464WX i=%u ch=%u rssi=%d bss=%02x:%02x:%02x:%02x:%02x:%02x ssid=%.32s", i,
++		    (uint32_t)n464w_bss[i].ch, (int)n464w_bss[i].rssi, b[0], b[1], b[2], b[3], b[4], b[5], n464w_bss[i].ssid);
++		n464w_line(ub, n);
++	}
++	if (n464w_have_t != 0u) {
++		n = snprintf(ub, 190, "N464WT trap=%08x pc=%08x lr=%08x", n464w_trap_type, n464w_trap_pc, n464w_trap_lr);
++		n464w_line(ub, n);
++	}
++	if (n464w_have_v != 0u) {
++		n = snprintf(ub, 190, "N464WV %.160s", n464w_text);
++		n464w_line(ub, n);
++	}
++	if (n464w_have_te != 0u) {
++		n = snprintf(ub, 190, "N464WE bme=%x cmd=%x rc=%x halt=%u g0d=%x f2d=%x pmu=%x", n464w_te_bme, cmd, n464w_te_rc,
++		    n464w_te_halt, g0d, f2d, pmu);
++		n464w_line(ub, n);
++	}
++}
++
++#endif /* N464W_W4B */
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 2cce062..c261e85 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -152,3 +152,4 @@ osfmk/arm64/note10/n10_dsslog.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_smp.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_dvfs.c optional config_note10_native_bootstrap
+ osfmk/arm64/note10/n10_wifi.c optional config_note10_native_bootstrap
++osfmk/arm64/note10/n10_wifi_mb.c optional config_note10_native_bootstrap
