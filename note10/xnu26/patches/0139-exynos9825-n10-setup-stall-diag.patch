@@ -1,0 +1,774 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 03b63ed..e25c431 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -2572,6 +2572,185 @@ n10_sbf_final(void)
+ 	}
+ }
+ 
++#ifndef N471F_DIAG
++#define N471F_DIAG      1               /* v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics; 0 = v470 */
++#endif
++#if N471F_DIAG
++/*
++ * v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics. One kernel thread wakes every 500 ms (N421H clock):
++ * IOKit busy walk (N471Q) at 30 / 90 / 200 s; thread wait snapshots (N471WK / N471W) at 150 / 300 s (why=s) and, once,
++ * 20 / 90 s after a touch release whose screen stopped changing: no frame change from N471S_GRACE_MS after the release
++ * until N471S_STILL_MS after it (why=t). Rows are kept in RAM and printed at the window end (n471_final).
++ */
++#define N471S_ROWS      128
++#define N471S_PER       32
++#define N471S_SNAPS     4
++#define N471S_LEN       144
++#define N471S_GRACE_MS  3000u
++#define N471S_STILL_MS  18000u
++extern int n471w_task(void *tk, int mains, const char *pre, char (*out)[N471S_LEN], int max, unsigned int *idle);
++extern void n471p_print(int key);                       /* bsd/kern/kern_exit.c */
++extern void n471q_walk(uint32_t k, uint32_t t);         /* iokit/Kernel/NoteFramebuffer.cpp */
++extern void n471q_final(void);
++extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
++extern void n10_tr_last(uint32_t *ms, uint32_t *xy);
++void n471s_start(void);
++static const char *const n471s_names[] = {
++	"Setup", "SpringBoard", "backboardd", "wifid", "configd", "budd", "lockdownd", "locationd", "runningboardd",
++	"cfprefsd"
++};
++static char n471s_rows[N471S_ROWS][N471S_LEN];
++static char n471s_hdr[N471S_SNAPS][96];
++static uint32_t n471s_end[N471S_SNAPS];                 /* rows used after snapshot k */
++static uint32_t n471s_k, n471s_used, n471s_once;
++
++struct n471s_ctx {
++	const char *name;
++	uint32_t k, t, base, max, used, more, procs;
++	unsigned int idle;
++	int mains;
++};
++
++static int
++n471s_visit(proc_t p, void *arg)
++{
++	struct n471s_ctx *c = arg;
++	char pre[64];
++	int room = (int)(c->max - c->used), got;
++
++	if (strncmp(p->p_comm, c->name, MAXCOMLEN) != 0) {
++		return PROC_RETURNED;
++	}
++	if (c->mains) {
++		c->procs++;
++	}
++	snprintf(pre, sizeof(pre), "k=%u t=%u %.13s p=%d", c->k, c->t, p->p_comm, proc_getpid(p));
++	got = n471w_task(proc_task(p), c->mains, pre, &n471s_rows[c->base + c->used], room, &c->idle);
++	if (got > room) {
++		c->more += (uint32_t)(got - room);
++		got = room;
++	}
++	c->used += (uint32_t)got;
++	return PROC_RETURNED;
++}
++
++static void
++n471s_snap(uint32_t t, char why)
++{
++	struct n471s_ctx c;
++	uint32_t k = n471s_k;
++
++	if (k >= N471S_SNAPS) {
++		return;
++	}
++	memset(&c, 0, sizeof(c));
++	c.k = k;
++	c.t = t;
++	c.base = n471s_used;
++	c.max = N471S_ROWS - n471s_used < N471S_PER ? N471S_ROWS - n471s_used : N471S_PER;
++	for (c.mains = 1; c.mains >= 0; c.mains--) {            /* main threads of every target first */
++		for (uint32_t i = 0; i < sizeof(n471s_names) / sizeof(n471s_names[0]); i++) {
++			c.name = n471s_names[i];
++			proc_iterate(PROC_ALLPROCLIST, n471s_visit, &c, NULL, NULL);
++		}
++	}
++	n471s_used += c.used;
++	snprintf(n471s_hdr[k], sizeof(n471s_hdr[k]), "N471WK k=%u t=%u why=%c n=%u more=%u idle=%u procs=%u\n", k, t,
++	    why, c.used, c.more, c.idle, c.procs);
++	n471s_end[k] = n471s_used;
++	__atomic_store_n(&n471s_k, k + 1u, __ATOMIC_RELEASE);
++}
++
++static void
++n471s_thread(void *arg, wait_result_t wr)
++{
++	uint32_t q = 0, s = 0, hc = 0, hc_ms = 0, cand = 0, anchor = 0, a = 0;
++
++	(void)arg;
++	(void)wr;
++	for (;;) {
++		uint32_t hash, chg, press, ev, ts[5], lms, lxy, ms, t;
++		uint64_t ns = 0;
++
++		assert_wait_timeout((event_t)&n471s_once, THREAD_UNINT, 500, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		ms = (uint32_t)(ns / NSEC_PER_MSEC);
++		t = ms / 1000u;
++		n10_disp_hbq(&hash, &chg, &press, &ev, ts);
++		if (chg != hc) {
++			hc = chg;
++			hc_ms = ms;
++		}
++		if ((q == 0 && t >= 30u) || (q == 1 && t >= 90u) || (q == 2 && t >= 200u)) {
++			n471q_walk(q++, t);
++		}
++		if ((s == 0 && t >= 150u) || (s == 1 && t >= 300u)) {
++			s++;
++			n471s_snap(t, 's');
++		}
++		if (anchor == 0) {
++			n10_tr_last(&lms, &lxy);
++			if ((lxy >> 31) != 0 && lms != 0 && lms != cand && lms > a) {
++				cand = lms;
++				a = lms;
++			}
++			if (cand != 0 && hc_ms > cand + N471S_GRACE_MS) {
++				cand = 0;
++			} else if (cand != 0 && ms >= cand + N471S_STILL_MS) {
++				anchor = cand;
++				cand = 0;
++				a = 0;
++			}
++		} else if ((a == 0 && ms >= anchor + 20000u) || (a == 1 && ms >= anchor + 90000u)) {
++			a++;
++			n471s_snap(t, 't');
++		}
++	}
++}
++
++/* NoteFramebuffer.cpp n10_iomfb_publish, once */
++void
++n471s_start(void)
++{
++	thread_t th = THREAD_NULL;
++
++	if (__atomic_exchange_n(&n471s_once, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	if (kernel_thread_start(n471s_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++static void
++n471s_line(const char *s, int cap)
++{
++	int n = (int)strnlen(s, (size_t)cap);
++
++	if (n > 0 && n < cap) {
++		n10_dsslog_final(s, n);
++	}
++}
++
++/* window end (n10_sb_final): SpringBoard / Setup / backboardd events first, so a full area drops the rest */
++static void
++n471_final(void)
++{
++	uint32_t k = __atomic_load_n(&n471s_k, __ATOMIC_ACQUIRE), r = 0;
++
++	n471p_print(1);
++	n471q_final();
++	for (uint32_t i = 0; i < k && i < N471S_SNAPS; i++) {
++		n471s_line(n471s_hdr[i], (int)sizeof(n471s_hdr[i]));
++		for (; r < n471s_end[i] && r < N471S_ROWS; r++) {
++			n471s_line(n471s_rows[r], N471S_LEN);
++		}
++	}
++	n471p_print(0);
++}
++#endif /* N471F_DIAG */
++
+ void
+ n10_sb_final(void)
+ {
+@@ -2606,6 +2785,9 @@ n10_sb_final(void)
+ 	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
+ 	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
+ 	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
++#if N471F_DIAG
++	n471_final();                                   /* v471 (0139) N471PH / N471P / N471Q / N471W */
++#endif
+ 	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
+ }
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 94be5bd..271a4fb 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -478,6 +478,12 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+ /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
+ extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
+ extern void n10_churn_exec(proc_t p);           /* v424: bsd/dev/arm/systemcalls.c N424C */
++#ifndef N471F_DIAG
++#define N471F_DIAG      1               /* v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics; 0 = v470 */
++#endif
++#if N471F_DIAG
++extern void n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code);     /* kern_exit.c N471P */
++#endif
+ #endif
+ 
+ /*
+@@ -2831,6 +2837,9 @@ cleanup_rosetta_fp:
+ 	n10_dsslog_trace("N376E pid=%d ppid=%d %.96s", proc_getpid(p), p->p_ppid,
+ 	    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
+ 	n10_churn_exec(p);                      /* v424 N424C */
++#if N471F_DIAG
++	n471p_note(p, 'e', 0, 0, 0);            /* v471 (0139) N471P */
++#endif
+ #endif
+ 	/*
+ 	 * mark as execed
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index ca2dd57..1e78c76 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -446,6 +446,96 @@ n10_xr_clean(char *s)
+ 	}
+ }
+ 
++#ifndef N471F_DIAG
++#define N471F_DIAG      1               /* v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics; 0 = v470 */
++#endif
++#if N471F_DIAG
++/*
++ * v471 (0139, ios16_setupdiag_0139) N471P: every exec and exit from N471P_FROM_MS on (N421H clock): the first
++ * N471P_FIRST and the last N471P_LAST are kept in RAM and printed at the window end (n471_final). No lock: an atomic
++ * claim, publication by the ready word (event number + 1); the reader uses acquire loads only.
++ */
++#define N471P_FROM_MS   100000u
++#define N471P_FIRST     64u
++#define N471P_LAST      192u
++static struct {
++	uint32_t ready, ms;
++	int pid, ppid, sig;
++	uint32_t ns;
++	uint64_t code;
++	char comm[17];
++	char ev;
++} n471p[N471P_FIRST + N471P_LAST];
++static uint32_t n471p_n;
++void n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code);
++void n471p_print(int key);
++
++void
++n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code)
++{
++	uint64_t at = 0;
++	uint32_t k, i;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &at);
++	if (at / 1000000ull < N471P_FROM_MS) {
++		return;
++	}
++	k = __atomic_fetch_add(&n471p_n, 1u, __ATOMIC_RELAXED);
++	i = k < N471P_FIRST ? k : N471P_FIRST + (k - N471P_FIRST) % N471P_LAST;
++	__atomic_store_n(&n471p[i].ready, 0u, __ATOMIC_RELEASE);
++	n471p[i].ms = (uint32_t)(at / 1000000ull);
++	n471p[i].pid = proc_getpid(p);
++	n471p[i].ppid = p->p_ppid;
++	n471p[i].sig = sig;
++	n471p[i].ns = ns;
++	n471p[i].code = code;
++	strlcpy(n471p[i].comm, p->p_comm, sizeof(n471p[i].comm));
++	n10_xr_clean(n471p[i].comm);
++	n471p[i].ev = ev;
++	__atomic_store_n(&n471p[i].ready, k + 1u, __ATOMIC_RELEASE);
++}
++
++/* window end: key != 0 prints the header and the SpringBoard / Setup / backboardd events, key == 0 the others */
++void
++n471p_print(int key)
++{
++	uint32_t total = __atomic_load_n(&n471p_n, __ATOMIC_ACQUIRE);
++	char ub[112];
++	int n;
++
++	if (key != 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N471PH n=%u kept=%u\n", total,
++		    total < N471P_FIRST + N471P_LAST ? total : N471P_FIRST + N471P_LAST);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	for (uint32_t k = 0; k < total; k++) {
++		uint32_t i;
++		int w;
++
++		if (k >= N471P_FIRST && total - k > N471P_LAST) {
++			k = total - N471P_LAST;
++		}
++		i = k < N471P_FIRST ? k : N471P_FIRST + (k - N471P_FIRST) % N471P_LAST;
++		if (__atomic_load_n(&n471p[i].ready, __ATOMIC_ACQUIRE) != k + 1u) {
++			continue;
++		}
++		w = strncmp(n471p[i].comm, "SpringBoard", 17) == 0 || strncmp(n471p[i].comm, "Setup", 17) == 0 ||
++		    strncmp(n471p[i].comm, "backboardd", 17) == 0;
++		if (w != (key != 0)) {
++			continue;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N471P %u.%03u %c pid=%d pp=%d %.16s s=%d ns=%u c=%llx\n",
++		    n471p[i].ms / 1000u, n471p[i].ms % 1000u, n471p[i].ev, n471p[i].pid, n471p[i].ppid, n471p[i].comm,
++		    n471p[i].sig, n471p[i].ns, (unsigned long long)n471p[i].code);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++#endif /* N471F_DIAG */
++
+ /* Claims a slot for a watched process: slot + 1, or 0 (not watched / caps reached). */
+ static uint32_t
+ n10_xr_begin(proc_t p, int rv, const char *desc)
+@@ -2513,6 +2603,11 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 			n10_exit_frames(p, WTERMSIG(rv), n10_xs);
+ 		}
+ 		n10_xr_end(n10_xs);                     /* v457 R1 */
++#if N471F_DIAG
++		n471p_note(p, 'x', WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,        /* v471 (0139) N471P */
++		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
++		    PROC_HAS_EXITREASON(p) ? (uint64_t)p->p_exit_reason->osr_code : 0ull);
++#endif
+ 		n10_churn_exit(p, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),       /* v424 N424C */
+ 		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
+ 		    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ull, NULL, NULL);
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index 51bd2e8..71434a5 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -11,6 +11,8 @@
+  * kernel events; SCAN_RESULT is refused (only its length / version are recorded), joins are always refused and nothing
+  * reaches the chip. Lines: N470FA (one per distinct caller, direction, type, length, 64; ver = the first word of the
+  * user buffer, no other payload), N470FE (one per event code), N470FS (window end, per request type counts).
++ * v471 (0139, ios16_setupdiag_0139, N471F_DIAG): N471FT (window end, per request type and direction: count, count from
++ * 330 s on, first and last ms on the N421H clock).
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 
+@@ -232,6 +234,44 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+ 	}
+ }
+ 
++#ifndef N471F_DIAG
++#define N471F_DIAG      1               /* v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics; 0 = v470 */
++#endif
++#if N471F_DIAG
++#define N471F_TIMES     64u
++#define N471F_LATE_MS   330000u
++static struct {
++	uint32_t key;                           /* (type << 1 | set) + 1; 0 = free */
++	uint32_t n, late, first, last;
++} n471f_times[N471F_TIMES];
++
++static void
++n471f_time(uint32_t set, uint32_t type)
++{
++	uint32_t key = ((type & 0x3fffffffu) << 1 | set) + 1u, ms;
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	ms = (uint32_t)(ns / 1000000ull);
++	for (uint32_t i = 0; i < N471F_TIMES; i++) {
++		uint32_t cur = 0;
++		bool won = __atomic_compare_exchange_n(&n471f_times[i].key, &cur, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++
++		if (won || cur == key) {
++			if (won) {
++				__atomic_store_n(&n471f_times[i].first, ms, __ATOMIC_RELAXED);
++			}
++			(void)__atomic_fetch_add(&n471f_times[i].n, 1u, __ATOMIC_RELAXED);
++			if (ms >= N471F_LATE_MS) {
++				(void)__atomic_fetch_add(&n471f_times[i].late, 1u, __ATOMIC_RELAXED);
++			}
++			__atomic_store_n(&n471f_times[i].last, ms, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++}
++#endif /* N471F_DIAG */
++
+ /* window end (n10_wifi_final): atomic loads only */
+ void
+ n470f_final(void)
+@@ -253,6 +293,24 @@ n470f_final(void)
+ 			n10_dsslog_final(line, n);
+ 		}
+ 	}
++#if N471F_DIAG
++	for (uint32_t i = 0; i < N471F_TIMES; i++) {
++		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
++
++		if (key == 0u) {
++			continue;
++		}
++		n = snprintf(line, sizeof(line) - 1, "N471FT t=%u d=%c n=%u n330=%u f=%u l=%u", (key - 1u) >> 1,
++		    ((key - 1u) & 1u) != 0u ? 's' : 'g', __atomic_load_n(&n471f_times[i].n, __ATOMIC_RELAXED),
++		    __atomic_load_n(&n471f_times[i].late, __ATOMIC_RELAXED),
++		    __atomic_load_n(&n471f_times[i].first, __ATOMIC_RELAXED),
++		    __atomic_load_n(&n471f_times[i].last, __ATOMIC_RELAXED));
++		if (n > 0 && n < (int)sizeof(line) - 1) {
++			line[n++] = '\n';
++			n10_dsslog_final(line, n);
++		}
++	}
++#endif
+ }
+ #else /* !N470F_BRIDGE */
+ static uint32_t n464f_power_set[4];             /* last accepted POWER set (drives nothing) */
+@@ -417,6 +475,9 @@ n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ 		}
+ 		ret = n464f_apple80211(cmd, &r);
+ 		n470f_count(set, r.type, ret);
++#if N471F_DIAG
++		n471f_time(set, r.type);
++#endif
+ 		n470f_note(set, &r, ver, ret);
+ #else
+ 		ret = n464f_apple80211(cmd, &r);
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 0934571..614586f 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -346,6 +346,12 @@
+ extern "C" void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
+ extern "C" void n10_iomfb_publish(void);
+ extern "C" void n10_wifi_start(void);        /* v462 (0128): n10_wifi.c */
++#ifndef N471F_DIAG
++#define N471F_DIAG      1               /* v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics; 0 = v470 */
++#endif
++#if N471F_DIAG
++extern "C" void n471s_start(void);           /* v471 (0139): bsd/dev/arm/systemcalls.c */
++#endif
+ /*
+  * v432 (F7): UI state after the quiet point. Every copied frame stores its sample hash (n10_disp_hlast; changes counted
+  * with the time of the last one); the non-black bounding box of iOS frames is kept as a stored value too (scan at most
+@@ -4197,6 +4203,69 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+ 	__atomic_store_n(&n10_disp_busy, 0u, __ATOMIC_RELEASE);
+ }
+ 
++#if N471F_DIAG
++/*
++ * v471 (0139, ios16_setupdiag_0139) N471Q: IOKit busy state of the service plane (root plus at most N471Q_UP busy
++ * services, N471Q_MAX entries read). n471s thread, thread context; the lines are printed at the window end.
++ */
++#define N471Q_WALKS     3u
++#define N471Q_UP        8u
++#define N471Q_MAX       4000u
++static char n471q[N471Q_WALKS][N471Q_UP + 1u][96];
++static uint32_t n471q_done;
++
++extern "C" void
++n471q_walk(uint32_t k, uint32_t t)
++{
++	IOService *root = IOService::getServiceRoot();
++	IORegistryIterator *it;
++	uint32_t seen = 0, busy = 0;
++
++	if (k >= N471Q_WALKS || root == NULL) {
++		return;
++	}
++	it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	while (it != NULL && seen < N471Q_MAX) {
++		OSObject *e = it->getNextObject();
++		IOService *s;
++		uint32_t b;
++
++		if (e == NULL) {
++			break;
++		}
++		seen++;
++		s = OSDynamicCast(IOService, e);
++		b = s != NULL ? s->getBusyState() : 0u;
++		if (b == 0) {
++			continue;
++		}
++		if (busy < N471Q_UP) {
++			snprintf(n471q[k][1u + busy], sizeof(n471q[k][0]), "N471QE t=%u i=%u cls=%.24s name=%.24s busy=%u\n", t, busy,
++			    s->getMetaClass()->getClassName(), s->getName(), b);
++		}
++		busy++;
++	}
++	OSSafeReleaseNULL(it);
++	snprintf(n471q[k][0], sizeof(n471q[k][0]), "N471Q t=%u root=%u n=%u\n", t, (uint32_t)root->getBusyState(), busy);
++	__atomic_store_n(&n471q_done, k + 1u, __ATOMIC_RELEASE);
++}
++
++extern "C" void
++n471q_final(void)
++{
++	uint32_t done = __atomic_load_n(&n471q_done, __ATOMIC_ACQUIRE);
++
++	for (uint32_t k = 0; k < done && k < N471Q_WALKS; k++) {
++		for (uint32_t i = 0; i <= N471Q_UP; i++) {
++			int n = (int)strnlen(n471q[k][i], sizeof(n471q[k][i]));
++			if (n > 0 && n < (int)sizeof(n471q[k][i])) {
++				n10_dsslog_final(n471q[k][i], n);
++			}
++		}
++	}
++}
++#endif /* N471F_DIAG */
++
+ /* v432: plain loads only (the N421H heartbeat runs in timer interrupt context). */
+ extern "C" void
+ n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts)
+@@ -4475,6 +4544,9 @@ n10_iomfb_publish(void)
+ #if N462W_W3
+ 	n10_wifi_start();                               /* v462 (0128): W3 PCIe0 thread, once */
+ #endif
++#if N471F_DIAG
++	n471s_start();                                  /* v471 (0139): Setup stall diagnostics thread, once */
++#endif
+ }
+ 
+ /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index f6165c1..92f7259 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -54,6 +54,12 @@
+ #include <sys/kdebug.h>
+ 
+ #include <sys/syscall.h>
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#include <kern/ipc_kobject.h>                   /* v471 (0139) N471W */
++#include <arm64/proc_reg.h>
++#include <sys/ulock.h>
++#include <mach/message.h>
++#endif
+ 
+ #if CONFIG_MACF
+ #include <security/mac_mach_internal.h>
+@@ -219,6 +225,226 @@ n10_task_stuck(thread_t th, uint32_t *name, uint32_t *qn, int max)
+ 	return n;
+ }
+ 
++#ifndef N471F_DIAG
++#define N471F_DIAG      1               /* v471 (0139, ios16_setupdiag_0139): Setup stall diagnostics; 0 = v470 */
++#endif
++#if N471F_DIAG
++/*
++ * v471 (0139, ios16_setupdiag_0139): long-waiting threads of one task and what each waits on, for the N471W rows
++ * (bsd/dev/arm/systemcalls.c n471s thread; thread context, one caller, so the thread array is static). Under SMP no
++ * lock-free walk: the thread list is read under task_lock (a reference per thread), each thread's state under
++ * thread_lock, ports under their own locks, the sync link under the thread mutex. Only waiting threads (TH_WAIT and
++ * not TH_RUN) at least N471W_AGE_MS off CPU with an SVC frame are decoded. Read only: no right or port state changes.
++ * mains != 0: only the first (lowest id) thread, whatever it waits on; else the other threads, idle receives left out
++ * (counted in *idle). Rows are N471W_LEN bytes with the newline; returns the eligible count, stores at most max.
++ */
++#define N471W_THREADS   96
++#define N471W_AGE_MS    5000u
++#define N471W_LEN       144
++extern void proc_name(int pid, char *buf, int size);
++int n471w_task(void *tk, int mains, const char *pre, char (*out)[N471W_LEN], int max, unsigned int *idle);
++
++static void
++n471w_owner(ipc_port_t port, int *pid, char *comm, int len)     /* port locked */
++{
++	ipc_space_t space = ip_get_receiver(port);
++	task_t task = space != NULL ? space->is_task : TASK_NULL;
++	void *bp = task != TASK_NULL ? get_bsdtask_info(task) : NULL;
++	const char *nm = bp != NULL ? proc_name_address(bp) : NULL;
++	int k = 0;
++
++	*pid = task != TASK_NULL ? task_pid(task) : -2;
++	for (; nm != NULL && k < len - 1 && nm[k] != '\0'; k++) {
++		comm[k] = nm[k];
++	}
++	comm[k] = '\0';
++}
++
++int
++n471w_task(void *tk, int mains, const char *pre, char (*out)[N471W_LEN], int max, unsigned int *idle)
++{
++	static thread_t ths[N471W_THREADS];
++	task_t task = (task_t)tk;
++	ipc_space_t space = IS_NULL;
++	thread_t th;
++	uint64_t main_tid = ~0ull;
++	int cnt = 0, n = 0, got = 0;
++
++	if (task == TASK_NULL || pre == NULL || out == NULL || idle == NULL) {
++		return 0;
++	}
++	task_lock(task);
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		if (cnt == N471W_THREADS) {
++			break;
++		}
++		thread_reference(th);
++		ths[cnt++] = th;
++	}
++	task_unlock(task);
++	for (int i = 0; i < cnt; i++) {
++		if (thread_tid(ths[i]) < main_tid) {
++			main_tid = thread_tid(ths[i]);
++		}
++	}
++	itk_lock(task);
++	if (task->ipc_active && task->itk_space != IS_NULL) {
++		space = task->itk_space;
++		is_reference(space);
++	}
++	itk_unlock(task);
++	for (int i = 0; i < cnt; i++) {
++		struct arm_saved_state *ss;
++		uint64_t lrt, tid, ns = 0, a[6], ot = 0;
++		const char *w = "sys";
++		char comm[17];
++		uint32_t opt = 0, rem = 0, id = 0, rcvname = 0;
++		int state, num, lp = -1, quiet = 0, m;
++		spl_t s;
++
++		th = ths[i];
++		tid = thread_tid(th);
++		m = tid == main_tid;
++		if (m != (mains != 0)) {
++			continue;
++		}
++		s = splsched();
++		thread_lock(th);
++		state = th->state;
++		lrt = th->last_run_time;
++		thread_unlock(th);
++		splx(s);
++		if ((state & (TH_WAIT | TH_RUN)) != TH_WAIT) {
++			continue;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - lrt, &ns);
++		if (ns < N471W_AGE_MS * 1000000ull) {
++			continue;
++		}
++		ss = get_user_regs(th);
++		if (ss == NULL || ESR_EC(get_saved_state_esr(ss)) != ESR_EC_SVC_64) {
++			continue;
++		}
++		num = (int)get_saved_state_reg(ss, 16);
++		for (unsigned int r = 0; r < 6; r++) {
++			a[r] = (uint64_t)get_saved_state_reg(ss, r);
++		}
++		comm[0] = '\0';
++		if (num == -47) {                       /* mach_msg2: x1 options, x3 remote, x4 id, x5 receive name */
++			int send = (a[1] & MACH_SEND_MSG) != 0, rcv = (a[1] & MACH_RCV_MSG) != 0;
++			opt = (uint32_t)a[1];
++			rem = send ? (uint32_t)a[3] : 0;
++			id = send ? (uint32_t)(a[4] >> 32) : 0;
++			rcvname = (uint32_t)(a[5] >> 32);
++			if (send && rcv) {
++				w = "call";
++			} else if (rcv && (opt & 0x4000u) != 0) {       /* MACH_RCV_SYNC_WAIT */
++				w = "rsync";
++			} else if (send) {
++				w = "send";
++			} else if (rcv) {
++				w = "rcv";
++				quiet = 1;
++			} else {
++				w = "msg";
++			}
++		} else if (num == -31 || num == -32) {
++			opt = (uint32_t)a[1];
++			w = "msg1";
++			quiet = (opt & (MACH_SEND_MSG | MACH_RCV_MSG)) == MACH_RCV_MSG;
++		} else if (num == 515 || num == 544) {          /* ulock_wait: x0 op, x1 address, x2 value */
++			opt = (uint32_t)a[0];
++			w = "ulock";
++			if ((opt & UL_OPCODE_MASK) == UL_UNFAIR_LOCK) {
++				rem = ulock_owner_value_to_port_name((uint32_t)a[2]);
++			}
++		} else if (num <= -36 && num >= -39) {
++			w = "sem";
++		} else if (num == 301) {
++			w = "mutex";
++		} else if (num == 305) {
++			w = "cv";
++		} else if (num == 334) {
++			w = "semw";
++		} else if (num == 363 || num == 368 || num == 369 || num == 374 || num == 375) {
++			w = "idle";
++			quiet = 1;
++		}
++		if (quiet && !mains) {
++			(*idle)++;
++			continue;
++		}
++		if (space != IS_NULL && rem != 0 && (num == 515 || num == 544)) {
++			ipc_port_t port = IP_NULL;
++			if (ipc_port_translate_send(space, (mach_port_name_t)rem, &port) == KERN_SUCCESS) {
++				if (ip_type(port) == IKOT_THREAD_CONTROL) {
++					thread_t o = (thread_t)ipc_kobject_get_locked(port, IKOT_THREAD_CONTROL);
++					if (o != THREAD_NULL) {
++						ot = thread_tid(o);
++					}
++				}
++				ip_mq_unlock(port);
++			}
++		} else if (space != IS_NULL && rem != 0) {
++			ipc_port_t port = IP_NULL;
++			if (ipc_port_translate_send(space, (mach_port_name_t)rem, &port) == KERN_SUCCESS) {
++				n471w_owner(port, &lp, comm, (int)sizeof(comm));
++				ip_mq_unlock(port);
++			}
++		} else if (num == -47 && w[0] == 'r' && w[1] == 's') {  /* rsync: who the special reply port pushes */
++			ipc_port_t port;
++			int pid_only = 0;
++
++			thread_mtx_lock(th);
++			port = th->ith_special_reply_port;
++			if (IP_VALID(port)) {
++				ip_mq_lock(port);
++				if (ip_active(port) && ip_is_special_reply_port(port)) {
++					if (port->ip_sync_link_state == PORT_SYNC_LINK_PORT &&
++					    port->ip_sync_inheritor_port != IP_NULL) {
++						ipc_port_t inh = port->ip_sync_inheritor_port;
++						if (ip_mq_lock_try(inh)) {
++							n471w_owner(inh, &lp, comm, (int)sizeof(comm));
++							ip_mq_unlock(inh);
++						}
++					} else {
++						lp = port->ip_pid;
++						pid_only = 1;
++					}
++				}
++				ip_mq_unlock(port);
++			}
++			thread_mtx_unlock(th);
++			if (pid_only && lp > 0) {
++				proc_name(lp, comm, (int)sizeof(comm));
++			}
++		}
++		got++;
++		if (n < max) {
++			int len = snprintf(out[n], N471W_LEN - 1,
++			    "N471W %s tid=%llx m=%d w=%s n=%d o=%x r=%x id=%x lp=%d %.13s ot=%llx a=%u", pre,
++			    (unsigned long long)tid, m, w, num, opt, rem != 0 ? rem : rcvname, id, lp,
++			    comm[0] != '\0' ? comm : "-", (unsigned long long)ot, (unsigned int)(ns / 1000000000ull));
++			if (len > 0) {
++				if (len > N471W_LEN - 3) {
++					len = N471W_LEN - 3;
++				}
++				out[n][len] = '\n';
++				out[n][len + 1] = '\0';
++				n++;
++			}
++		}
++	}
++	if (space != IS_NULL) {
++		is_release(space);
++	}
++	for (int i = 0; i < cnt; i++) {
++		thread_deallocate(ths[i]);
++	}
++	return got;
++}
++#endif /* N471F_DIAG */
++
+ /*
+  * v446 N446Q (bsd/dev/arm/systemcalls.c, window end, timer interrupt): th's special reply port. The thread holds a
+  * reference on it; the lock is only tried. 0 = none, -1 = locked, 1 = read: queued messages, special reply flag, sync

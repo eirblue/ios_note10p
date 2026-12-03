@@ -384,6 +384,21 @@ OVERLAY = (
       'osfmk/arm64/note10/n10_dvfs.h',
       'osfmk/arm64/note10/n10_wifi.c',
       'osfmk/arm64/note10/n10_wifi_mb.c')),
+    ('0139-exynos9825-n10-setup-stall-diag.patch',
+     '504a9a16082508f9dedcea001f672da3ce6b0c537a63ae47b8007aebdec934b0',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/kern/kern_exec.c',
+      'bsd/kern/kern_exit.c',
+      'bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/arm64/bsd_arm64.c')),
+    ('0140-exynos9825-n10-wifi-early-en0-scan.patch',
+     'befc6f623e710d40108738783caf6ff1629ac6d8f43b5227cddadb8fe27842c4',
+     ('bsd/kern/bsd_init.c',
+      'bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/arm64/note10/n10_wifi.c',
+      'osfmk/arm64/note10/n10_wifi_mb.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

@@ -1,0 +1,785 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index b3002b6..a532afc 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1102,6 +1102,13 @@ bsd_init(void)
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#ifndef N471F_EARLY_EN0
++#define N471F_EARLY_EN0         1       /* v471 (0140, ios16_wifi5b_0140): en0 before launchd; 0 = v470 */
++#endif
++#if N471F_EARLY_EN0 && defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++extern void n471f_wlan_early(void);             /* bsd/net/n10_wlan_if.c */
++#endif
++
+ void
+ bsdinit_task(void)
+ {
+@@ -1128,6 +1135,9 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if N471F_EARLY_EN0 && defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n471f_wlan_early();                             /* v471 (0140): en0 exists when launchd starts */
++#endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index 71434a5..41b7927 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -13,6 +13,10 @@
+  * user buffer, no other payload), N470FE (one per event code), N470FS (window end, per request type counts).
+  * v471 (0139, ios16_setupdiag_0139, N471F_DIAG): N471FT (window end, per request type and direction: count, count from
+  * 330 s on, first and last ms on the N421H clock).
++ * v471 (0140, ios16_wifi5b_0140): en0 before launchd (N471F_EARLY_EN0, line N471EN, path b = bsd_init, t = 60 s
++ * thread); get requests without a data buffer answered in the request's value word, PHY_MODE and a 3 byte COUNTRY_CODE
++ * (N471F_ANSWERS); SCAN_REQ of the iOS 16 length starts the one scan (N471F_SCANREQ) and SCAN_RESULT hands out the
++ * cached entries one per request by copyout only, then EIO (the IO80211 end of list). Line N471SR (counts only).
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 
+@@ -36,6 +40,7 @@
+ #include <sys/kern_event_private.h>
+ #include <sys/proc.h>
+ #include <kern/clock.h>
++#include <stddef.h>
+ #include <string.h>
+ 
+ #ifndef N470F_BRIDGE
+@@ -47,6 +52,23 @@ extern void n10_wifi_note(const char *s, int n);                /* n10_wifi.c */
+ extern void n10_dsslog_final(const char *s, int n);             /* n10_dsslog.c */
+ extern int n464f_iface_publish(const uint8_t *mac);             /* NoteFramebuffer.cpp: 1 registered, 0 not */
+ void n10_wlan_if_start(void);
++#ifndef N471F_EARLY_EN0
++#define N471F_EARLY_EN0         1       /* v471 (0140, ios16_wifi5b_0140): en0 before launchd; 0 = v470 */
++#endif
++#ifndef N471F_ANSWERS
++#define N471F_ANSWERS           1       /* v471 (0140): scalar / SCAN_RESULT answers; 0 = v470 */
++#endif
++#ifndef N471F_SCANREQ
++#define N471F_SCANREQ           1       /* v471 (0140): the one scan on request from 90 s; 0 = at 450 s */
++#endif
++#if N471F_EARLY_EN0
++extern int n471f_wlan_ready(void);                              /* NoteFramebuffer.cpp */
++extern int n471f_ctl_ok(void);
++void n471f_wlan_early(void);                                    /* bsd_init.c, before launchd */
++#endif
++#if N470F_BRIDGE && N471F_SCANREQ
++extern void n471f_scan_kick(void);                              /* n10_wifi.c */
++#endif
+ #if N470F_BRIDGE
+ void n470f_scan_done(uint32_t uniq);                            /* called by n10_wifi_mb.c */
+ void n470f_final(void);                                         /* called by n10_wifi_final */
+@@ -70,6 +92,7 @@ struct n464f_req {
+ 	uint64_t data;                          /* user address */
+ };
+ _Static_assert(sizeof(struct n464f_req) == 40, "apple80211req");
++_Static_assert(offsetof(struct n464f_req, val) == 20, "apple80211req value");
+ 
+ /* request types and answer layouts (guesses, see above) */
+ #define N464F_T_STATE           13u
+@@ -116,7 +139,7 @@ static uint32_t n464f_once;
+ #define N470F_CAPS_MAX          128u
+ #define N470F_EV_POWER          1u              /* APPLE80211_M_POWER_CHANGED */
+ #define N470F_EV_SCAN_DONE      10u             /* APPLE80211_M_SCAN_DONE */
+-#define N470F_EV_MAX            16u             /* posts per boot */
++#define N470F_EV_MAX            (N471F_ANSWERS ? 64u : 16u)     /* posts per boot (v471: 64) */
+ #define N470F_SEEN_MAX          64u
+ #define N470F_TYPES             40u
+ _Static_assert(sizeof(struct n464f_u32pair) == 8 && sizeof(struct n464f_power) == 24 &&
+@@ -202,6 +225,100 @@ n470f_count(uint32_t set, uint32_t type, int ret)
+ 	}
+ }
+ 
++#if N471F_ANSWERS
++#define N471F_T_SCAN_RESULT     11u
++#define N471F_T_PHY_MODE        14u
++#define N471F_SCANREQ_LEN       5456u           /* iOS 16.7.16 scan request (N470FA) */
++#define N471F_RESULT_LEN        1164u           /* IO80211.framework _Apple80211Scan: SCAN_RESULT get length */
++extern uint32_t n471f_scan_count(void);                         /* n10_wifi_mb.c */
++extern int n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len);
++static uint32_t n471f_cursor, n471f_served, n471f_ends;
++
++/* one cached entry per call; after the last one EIO and the cursor starts over. Entry bytes only cross by copyout. */
++static int
++n471f_result(user_addr_t to)
++{
++	uint8_t buf[N471F_RESULT_LEN];
++	uint32_t at;
++	int error;
++
++	if (__atomic_load_n(&n470f_cache_ready, __ATOMIC_SEQ_CST) != 0u) {
++		at = __atomic_fetch_add(&n471f_cursor, 1u, __ATOMIC_RELAXED);
++		if (n471f_scan_result(at, buf, N471F_RESULT_LEN) != 0) {
++			error = copyout(buf, to, N471F_RESULT_LEN);
++			if (error == 0) {
++				(void)__atomic_fetch_add(&n471f_served, 1u, __ATOMIC_RELAXED);
++			}
++			return error;
++		}
++	}
++	__atomic_store_n(&n471f_cursor, 0u, __ATOMIC_RELAXED);
++	(void)__atomic_fetch_add(&n471f_ends, 1u, __ATOMIC_RELAXED);
++	return EIO;
++}
++
++/*
++ * v471 (0140): the requests answered before the v470 length and buffer checks. data = the kernel copy of the request
++ * (the value word of a get goes back with it). -1 = not one of these.
++ */
++static int
++n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
++{
++	if (cmd == N464F_SIOCGA80211) {
++		if (r->len == 0u) {
++			int32_t v;
++
++			switch (r->type) {
++			case N464F_T_OP_MODE:
++				v = 1;                          /* station */
++				break;
++			case N464F_T_STATE:                     /* INIT */
++			case 5u:                                /* AUTH_TYPE */
++			case 8u:                                /* RATE */
++			case 18u:                               /* the other value-only gets of the v470 N470FA list */
++			case 57u:
++				v = 0;
++				break;
++			default:
++				return -1;
++			}
++			memcpy(data + offsetof(struct n464f_req, val), &v, sizeof(v));
++			return 0;
++		}
++		if (r->data == 0) {
++			return -1;
++		}
++		if (r->type == N471F_T_PHY_MODE && r->len == 12u) {
++			const uint32_t phy[3] = { N464F_VERSION, 0x9eu, 0u };
++
++			return copyout(phy, (user_addr_t)r->data, sizeof(phy));
++		}
++		if (r->type == N464F_T_COUNTRY_CODE && r->len == 3u) {
++			return copyout("KR", (user_addr_t)r->data, 3);
++		}
++		if (r->type == N471F_T_SCAN_RESULT && r->len == N471F_RESULT_LEN) {
++			return n471f_result((user_addr_t)r->data);
++		}
++		return -1;
++	}
++	if (r->type == N470F_T_SCAN_REQ && r->len == N471F_SCANREQ_LEN && r->data != 0) {
++		uint32_t version = 0;
++		int error = copyin((user_addr_t)r->data, &version, sizeof(version));
++
++		if (error != 0) {
++			return error;
++		}
++		__atomic_store_n(&n471f_cursor, 0u, __ATOMIC_RELAXED);
++		n470f_scan_req();                               /* the scan parameters are not read */
++#if N471F_SCANREQ
++		n471f_scan_kick();
++#endif
++		return 0;
++	}
++	return -1;
++}
++#endif /* N471F_ANSWERS */
++
+ /* one line per distinct (caller, direction, type, length) */
+ static void
+ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+@@ -293,6 +410,15 @@ n470f_final(void)
+ 			n10_dsslog_final(line, n);
+ 		}
+ 	}
++#if N471F_ANSWERS
++	n = snprintf(line, sizeof(line) - 1, "N471SR n=%u served=%u len=%u end=%u", n471f_scan_count(),
++	    __atomic_load_n(&n471f_served, __ATOMIC_RELAXED), N471F_RESULT_LEN,
++	    __atomic_load_n(&n471f_ends, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++#endif
+ #if N471F_DIAG
+ 	for (uint32_t i = 0; i < N471F_TIMES; i++) {
+ 		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
+@@ -381,12 +507,20 @@ n464f_get(uint32_t type, union n464f_answer *a)
+ }
+ 
+ static int
+-n464f_apple80211(unsigned long cmd, const struct n464f_req *r)
++n464f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+ {
+ 	union n464f_answer a;
+ 	uint32_t size;
+ 	int error;
+ 
++#if N470F_BRIDGE && N471F_ANSWERS
++	error = n471f_apple80211(cmd, r, data);
++	if (error >= 0) {
++		return error;
++	}
++#else
++	(void)data;
++#endif
+ 	if (r->len > N464F_MAX_LEN || r->data == 0) {
+ 		return EOPNOTSUPP;
+ 	}
+@@ -469,18 +603,19 @@ n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ #if N470F_BRIDGE
+ 		uint32_t set = cmd == N464F_SIOCSA80211 ? 1u : 0u, ver = 0;
+ 
+-		if (r.len >= 4u && r.len <= N464F_MAX_LEN && r.data != 0 &&
++		if (r.len >= 4u && (r.len <= N464F_MAX_LEN ||
++		    (N471F_ANSWERS && set != 0u && r.type == N470F_T_SCAN_REQ && r.len == 5456u)) && r.data != 0 &&
+ 		    copyin((user_addr_t)r.data, &ver, sizeof(ver)) != 0) {    /* before a get overwrites it */
+ 			ver = 0;
+ 		}
+-		ret = n464f_apple80211(cmd, &r);
++		ret = n464f_apple80211(cmd, &r, data);
+ 		n470f_count(set, r.type, ret);
+ #if N471F_DIAG
+ 		n471f_time(set, r.type);
+ #endif
+ 		n470f_note(set, &r, ver, ret);
+ #else
+-		ret = n464f_apple80211(cmd, &r);
++		ret = n464f_apple80211(cmd, &r, data);
+ 		n464f_note(cmd, &r, ret);
+ #endif
+ 		return ret;
+@@ -496,9 +631,9 @@ n464f_output(ifnet_t ifp, mbuf_t m)
+ 	return ENETDOWN;
+ }
+ 
+-/* kernel thread context, once (n462w_thread, 60 s after the watchdog start) */
+-void
+-n10_wlan_if_start(void)
++/* thread context, once: path 't' = n462w_thread 60 s after the watchdog start, 'b' = bsd_init before launchd */
++static void
++n471f_start(char path)
+ {
+ 	struct ifnet_init_eparams init;
+ 	struct sockaddr_dl sdl;
+@@ -556,6 +691,33 @@ n10_wlan_if_start(void)
+ 	n = snprintf(line, sizeof(line), "N464FN if=%d svc=%d t=%u", error == 0 ? 1 : -(int)error, svc,
+ 	    (uint32_t)(ns / 1000000000ull));
+ 	n10_wifi_note(line, n);
++#if N471F_EARLY_EN0
++	n = snprintf(line, sizeof(line), "N471EN t=%u path=%c if=%d svc=%d ctl=%d", (uint32_t)(ns / 1000000000ull), path,
++	    error == 0 ? 1 : -(int)error, svc, n471f_ctl_ok());
++	if (n > 0 && n < (int)sizeof(line) - 1) {       /* at once: bsd_init is long before the window end */
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++#else
++	(void)path;
++#endif
+ }
+ 
++void
++n10_wlan_if_start(void)
++{
++	n471f_start('t');
++}
++
++#if N471F_EARLY_EN0
++/* without the wlan nub nothing happens here (the once flag stays free for the 60 s start) */
++void
++n471f_wlan_early(void)
++{
++	if (n471f_wlan_ready() != 0) {
++		n471f_start('b');
++	}
++}
++#endif
++
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 614586f..9bde411 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -1814,6 +1814,206 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ 	}
+ }
+ 
++#ifndef N471F_AUTOTOUCH
++#define N471F_AUTOTOUCH         1       /* v471 (0140): scripted replay of the v470 touches; 0 = none */
++#endif
++#if N471F_AUTOTOUCH
++/*
++ * v471 (0140, ios16_wifi5b_0140) N471AT: replay of the user's v470 touches (N457T 329.939 .. 334.070) that led to the
++ * Setup spinner: Hello swipe up, language row tap, top right confirm tap. The events leave through the path of real
++ * touches (slot state, n10_ts_emit, the HID queue) as the finger of slot N471AT_SLOT (N457T P9 / R9). Each step waits
++ * for its screen: the hash of the last copied frame, unchanged for stable_ms, display on, HID client open, no finger
++ * down. Each step once, plus one retry N471AT_RETRY_NS later: the swipe if the language list was never seen, a tap if
++ * no frame changed since it. No other screen is touched; the steps run in order and never restart. Any hardware contact
++ * stops the replay. Poll thread call only. Lines: N471AT (per gesture, N471AT_POST_NS after its release: time of the
++ * press, step, try, positions, frame hash before / after), "N471AT t= off=real", and N471AT end at the window end.
++ */
++#define N471AT_SLOT             9u
++#define N471AT_STEPS            3u
++#define N471AT_POST_NS          1500000000ull
++#define N471AT_RETRY_NS         8000000000ull
++static const struct {
++	uint32_t fh;
++	uint16_t x0, y0, x1, y1;
++	uint16_t stable_ms, dur_ms;
++} n471at_s[N471AT_STEPS] = {
++	{ 0x756a268du, 2293, 3971, 3740, 1317, 250, 328 },     /* Hello: swipe up */
++	{ 0xa02b5f83u, 1417, 3471, 1419, 3469, 1500, 35 },     /* language list: row */
++	{ 0xd9b29423u, 3097, 1161, 3104, 1158, 1000, 36 },     /* selected: top right */
++};
++static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
++static uint32_t n471at_next, n471at_tries[N471AT_STEPS], n471at_step, n471at_active, n471at_end_seen, n471at_log;
++static uint32_t n471at_hc, n471at_pre_h, n471at_pre_hc, n471at_seen_list;
++static uint64_t n471at_hc_at, n471at_t0, n471at_t1;
++
++static uint32_t
++n471at_ms(uint64_t abs)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(abs, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++static void
++n471at_release(void)
++{
++	struct n10_ts_slot *sl = &n10_ts_slots[N471AT_SLOT];
++
++	if (sl->down) {
++		sl->down = 0;
++		sl->chg = 3;
++		n10_tr_note('R', N471AT_SLOT, sl->x, sl->y);
++		n10_ts_emit();
++	}
++	n471at_active = 0;
++	n471at_t1 = mach_absolute_time();
++}
++
++static void
++n471at_stop(void)
++{
++	char ub[64];
++	int n;
++
++	n471at_real = 1;
++	if (n471at_active != 0) {
++		n471at_release();
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N471AT t=%u off=real next=%u\n",
++	    n471at_ms(mach_absolute_time() - n10_wdt_start_abs) / 1000u, n471at_next);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++static void
++n471at_start(uint32_t step, uint32_t hash, uint32_t hchg)
++{
++	struct n10_ts_slot *sl = &n10_ts_slots[N471AT_SLOT];
++
++	n471at_step = step;
++	n471at_tries[step]++;
++	n471at_pre_h = hash;
++	n471at_pre_hc = hchg;
++	n471at_active = 1;
++	n471at_end_seen = 0;
++	n471at_log = 1;
++	n471at_t0 = mach_absolute_time();
++	sl->x = n471at_s[step].x0;
++	sl->y = n471at_s[step].y0;
++	sl->down = 1;
++	sl->chg = 1;
++	n10_tr_note('P', N471AT_SLOT, sl->x, sl->y);
++	n10_ts_emit();
++}
++
++static void
++n471at_move(void)
++{
++	struct n10_ts_slot *sl = &n10_ts_slots[N471AT_SLOT];
++	uint32_t i = n471at_step, ms = n471at_ms(mach_absolute_time() - n471at_t0), dur = n471at_s[i].dur_ms;
++
++	if (!sl->down) {                                /* released by the driver (failed tick / invalid event) */
++		n471at_active = 0;
++		n471at_t1 = mach_absolute_time();
++		return;
++	}
++	if (n471at_end_seen != 0) {
++		n471at_release();
++		return;
++	}
++	if (ms >= dur) {
++		ms = dur;
++		n471at_end_seen = 1;                    /* the end position first, the release one tick later */
++	}
++	sl->x = (uint16_t)((int)n471at_s[i].x0 + ((int)n471at_s[i].x1 - (int)n471at_s[i].x0) * (int)ms / (int)dur);
++	sl->y = (uint16_t)((int)n471at_s[i].y0 + ((int)n471at_s[i].y1 - (int)n471at_s[i].y0) * (int)ms / (int)dur);
++	sl->chg = 2;
++	n10_tr_note('M', N471AT_SLOT, sl->x, sl->y);
++	n10_ts_emit();
++}
++
++static void
++n471at_tick(void)
++{
++	uint32_t hash, hchg, press, ev, ts[5], p, stable;
++	uint64_t now = mach_absolute_time();
++	char ub[160];
++	int n;
++	bool client;
++
++	if (n471at_real != 0) {
++		return;
++	}
++	n10_disp_hbq(&hash, &hchg, &press, &ev, ts);
++	if (hchg != n471at_hc || n471at_hc_at == 0) {
++		n471at_hc = hchg;
++		n471at_hc_at = now;
++	}
++	if (n471at_tries[0] != 0 && hash == n471at_s[1].fh) {
++		n471at_seen_list = 1;
++	}
++	if (n471at_active != 0) {
++		n471at_move();
++		return;
++	}
++	if (n471at_log != 0) {
++		if (n471at_ms(now - n471at_t1) < N471AT_POST_NS / 1000000ull) {
++			return;
++		}
++		n471at_log = 0;
++		p = n471at_step;
++		n = snprintf(ub, sizeof(ub) - 2, "N471AT t=%u.%03u step=%u try=%u x=%u,%u..%u,%u h=%08x>%08x hc=%u>%u\n",
++		    n471at_ms(n471at_t0 - n10_wdt_start_abs) / 1000u, n471at_ms(n471at_t0 - n10_wdt_start_abs) % 1000u, p,
++		    n471at_tries[p], n471at_s[p].x0, n471at_s[p].y0, n10_ts_slots[N471AT_SLOT].x, n10_ts_slots[N471AT_SLOT].y,
++		    n471at_pre_h, hash, n471at_pre_hc, hchg);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	if (__atomic_load_n(&n10_disp_pwr_seen, __ATOMIC_ACQUIRE) != 0 && __atomic_load_n(&n10_disp_pwr, __ATOMIC_RELAXED) == 0) {
++		return;                                 /* display off: no replay (no wake either) */
++	}
++	IOLockLock(n10_ts_lock);
++	client = n10_ts_opened != 0 && n10_ts_owner != NULL;
++	IOLockUnlock(n10_ts_lock);
++	if (!client) {
++		return;
++	}
++	for (uint32_t s = 0; s < N10_TS_SLOTS; s++) {
++		if (n10_ts_slots[s].down || n10_ts_slots[s].chg != 0) {
++			return;
++		}
++	}
++	stable = n471at_ms(now - n471at_hc_at);
++	if (n471at_next < N471AT_STEPS && hash == n471at_s[n471at_next].fh && stable >= n471at_s[n471at_next].stable_ms) {
++		n471at_start(n471at_next++, hash, hchg);
++		return;
++	}
++	if (n471at_next == 0) {
++		return;
++	}
++	p = n471at_next - 1u;
++	if (n471at_tries[p] == 1u && n471at_ms(now - n471at_t1) >= N471AT_RETRY_NS / 1000000ull && hash == n471at_s[p].fh &&
++	    stable >= n471at_s[p].stable_ms && (p == 0 ? n471at_seen_list == 0 : hchg == n471at_pre_hc)) {
++		n471at_start(p, hash, hchg);
++	}
++}
++
++extern "C" void
++n471at_final(void)
++{
++	char ub[96];
++	int n = snprintf(ub, sizeof(ub) - 2, "N471AT end next=%u tries=%u,%u,%u real=%u\n", n471at_next, n471at_tries[0],
++	    n471at_tries[1], n471at_tries[2], n471at_real);
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++#endif /* N471F_AUTOTOUCH */
++
+ /* One 16-byte event (Linux sec_ts_read_event semantics; coordinates as the reviewed note10_y771d_decode). */
+ static void
+ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -1842,6 +2042,11 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 	}
+ 	uint32_t x = ((uint32_t)p[1] << 4) | (p[3] >> 4), y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
+ 	struct n10_ts_slot *sl = &n10_ts_slots[tid - 1u];
++#if N471F_AUTOTOUCH
++	if (n471at_real == 0) {
++		n471at_stop();                          /* v471 (0140): releases a replayed finger first */
++	}
++#endif
+ 	if (a == 1u || (a == 2u && !sl->down)) {        /* press; Linux non-strict: move on an idle slot opens it */
+ 		if (sl->chg == 3u) {
+ 			n10_ts_emit();                  /* release of this batch first */
+@@ -2058,6 +2263,9 @@ n10_ts_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 		} else {
+ 			n10_ts_poll();
+ 		}
++#if N471F_AUTOTOUCH
++		n471at_tick();                          /* v471 (0140) */
++#endif
+ 	}
+ 	if ((t % 625u == 0 || n10_ts_state == 2) && n10_ts_slines < N10_TS_S_LINES) {      /* ~10 s, and once at a stop */
+ 		n10_ts_slines++;
+@@ -3023,6 +3231,31 @@ OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
+  * link address of bsd/net/n10_wlan_if.c. Thread context. 1 registered, 0 not.
+  */
+ extern "C" int n464f_iface_publish(const uint8_t *mac);
++#ifndef N471F_EARLY_EN0
++#define N471F_EARLY_EN0         1       /* v471 (0140, ios16_wifi5b_0140): en0 before launchd; 0 = v470 */
++#endif
++#if N471F_EARLY_EN0
++static int n471f_ctl;                           /* 1: the wlanctl controller of the last publish is registered */
++extern "C" int n471f_wlan_ready(void);
++extern "C" int n471f_ctl_ok(void);
++
++/* v471 (0140, ios16_wifi5b_0140): is the wlan nub there (en0 can be published)? */
++extern "C" int
++n471f_wlan_ready(void)
++{
++#if N463F_NUB
++	return n464f_wlan != NULL ? 1 : 0;
++#else
++	return 0;
++#endif
++}
++
++extern "C" int
++n471f_ctl_ok(void)
++{
++	return n471f_ctl;
++}
++#endif
+ 
+ extern "C" int
+ n464f_iface_publish(const uint8_t *mac)
+@@ -3066,6 +3299,9 @@ n464f_iface_publish(const uint8_t *mac)
+ 	OSSafeReleaseNULL(svc);
+ #if N470F_CTL
+ 	OSSafeReleaseNULL(ctl);                                 /* the registry keeps an attached controller */
++#if N471F_EARLY_EN0
++	n471f_ctl = cok;
++#endif
+ 	{
+ 		char line[64];
+ 		int n = snprintf(line, sizeof(line), "N470FC ctl=%d svc=%d", cok, ok);
+@@ -4293,6 +4529,9 @@ n10_tr_last(uint32_t *ms, uint32_t *xy)
+ extern "C" void
+ n10_tr_final(void)
+ {
++#if N471F_AUTOTOUCH
++	n471at_final();                                 /* v471 (0140) */
++#endif
+ 	char ub[200];
+ 	uint32_t n = __atomic_load_n(&n10_tr_n, __ATOMIC_ACQUIRE), i = 0;
+ 	int len = snprintf(ub, sizeof(ub) - 2, "N457T n=%u kept=%u mx=%u/%u\n", n10_tr_total, n, n10_ts_max_x,
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 34332fd..64300bd 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1534,6 +1534,55 @@ out:
+ 
+ static void n465w_results(void);               /* v465 (0133) */
+ 
++#ifndef N471F_SCANREQ
++#define N471F_SCANREQ           1       /* v471 (0140): the one scan on request from 90 s; 0 = at 450 s */
++#endif
++#if N471F_SCANREQ
++#define N471F_SCAN_FROM_S       90u             /* v471 (0140): a request starts the scan from here on */
++static uint32_t n471f_scan_state;               /* 0 waiting, 1 requested, 2 the thread went on */
++void n471f_scan_kick(void);
++
++/* bsd/net/n10_wlan_if.c SCAN_REQ: thread context */
++void
++n471f_scan_kick(void)
++{
++	uint64_t ns = 0;
++	uint32_t idle = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	if (ns >= N471F_SCAN_FROM_S * 1000000000ull &&
++	    __atomic_compare_exchange_n(&n471f_scan_state, &idle, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&n471f_scan_state);
++	}
++}
++
++/* the W3 thread: until the first accepted request, at the latest until deadline */
++static void
++n471f_scan_wait(uint64_t deadline)
++{
++	char line[48];
++	uint64_t ns = 0;
++	uint32_t was;
++	int n;
++
++	while (__atomic_load_n(&n471f_scan_state, __ATOMIC_SEQ_CST) == 0u && mach_absolute_time() < deadline) {
++		(void)assert_wait_deadline((event_t)&n471f_scan_state, THREAD_UNINT, deadline);
++		if (__atomic_load_n(&n471f_scan_state, __ATOMIC_SEQ_CST) != 0u) {
++			(void)clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++	was = __atomic_exchange_n(&n471f_scan_state, 2u, __ATOMIC_SEQ_CST);
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n = snprintf(line, sizeof(line), "N471SC t=%u why=%s", (uint32_t)(ns / 1000000000ull),
++	    was == 1u ? "req" : "deadline");
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++}
++#endif
++
+ static void
+ n462w_thread(void *arg, wait_result_t w)
+ {
+@@ -1550,7 +1599,11 @@ n462w_thread(void *arg, wait_result_t w)
+ 	n10_wlan_if_start();
+ #endif
+ 	nanoseconds_to_absolutetime(ns, &abs);
++#if N471F_SCANREQ && N464F_IF && N470F_BRIDGE
++	n471f_scan_wait(n10_wdt_start_abs + abs);       /* v471 (0140): one scan, on request or at N462W_T0_S */
++#else
+ 	clock_delay_until(n10_wdt_start_abs + abs);
++#endif
+ 	if ((n10_smp_up_mask() & 0x80u) != 0 && processor_array[7] != NULL) {
+ 		(void)thread_bind(processor_array[7]);
+ 		thread_block(THREAD_CONTINUE_NULL);
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index 0b57854..aa5421b 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -377,6 +377,8 @@ static struct {
+ 	int16_t rssi;
+ 	uint16_t ch;
+ 	char ssid[33];
++	uint16_t chanspec, cap;                 /* v471 (0140): for SCAN_RESULT */
++	uint8_t raw[32];                        /* the SSID bytes as received: copyout only */
+ } n464w_bss[N464W_BSS_MAX];
+ 
+ /* results (written by the W3 thread, read by n464w_final) */
+@@ -659,8 +661,113 @@ n464w_bss_add(const n464w_bss_info_t *bi)
+ 	n464w_bss[i].ch = (uint16_t)(bi->chanspec & 0xffu);
+ 	n464w_bss[i].band5 = (uint8_t)((bi->chanspec & 0xc000u) == 0xc000u ? 1u : ((bi->chanspec & 0xc000u) == 0u ? 0u : 2u));
+ 	n464w_bss[i].rssi = bi->RSSI;
++	n464w_bss[i].chanspec = bi->chanspec;
++	n464w_bss[i].cap = bi->capability;
++	memset(n464w_bss[i].raw, 0, sizeof(n464w_bss[i].raw));
++	memcpy(n464w_bss[i].raw, bi->SSID, len);
+ }
+ 
++#ifndef N471F_ANSWERS
++#define N471F_ANSWERS           1       /* v471 (0140): scalar / SCAN_RESULT answers; 0 = v470 */
++#endif
++#if N471F_ANSWERS
++/*
++ * v471 (0140, ios16_wifi5b_0140): the legacy apple80211 scan result as IO80211.framework 16.7.16 reads it (_Apple80211Scan:
++ * length 1164, ie capacity 1024). Read after the scan ended (n470f_scan_done). Entries without a name (empty or all zero)
++ * or outside 2.4 / 5 GHz are left out. Channel flags: 20 MHz 0x2 | 2 GHz 0x8 or 5 GHz 0x10.
++ */
++struct n471f_scan_result {
++	uint32_t version;
++	struct {
++		uint32_t version, channel, flags;
++	} ch;
++	int16_t unused, noise, snr, rssi;
++	uint16_t beacon_int, cap;
++	uint8_t bssid[6];
++	uint8_t nrates, pad0;
++	uint32_t rates[15];
++	uint8_t ssid_len;
++	uint8_t ssid[32];
++	uint8_t pad1[3];
++	uint32_t age;
++	uint16_t flags, ie_len;
++	uint8_t ie[1024];
++};
++_Static_assert(sizeof(struct n471f_scan_result) == 1164 && offsetof(struct n471f_scan_result, rssi) == 22 &&
++    offsetof(struct n471f_scan_result, bssid) == 28 && offsetof(struct n471f_scan_result, ssid_len) == 96 &&
++    offsetof(struct n471f_scan_result, age) == 132 && offsetof(struct n471f_scan_result, ie_len) == 138, "scan result");
++
++uint32_t n471f_scan_count(void);
++int n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len);
++
++static bool
++n471f_usable(uint32_t i)
++{
++	uint8_t any = 0;
++
++	for (uint32_t k = 0; k < n464w_bss[i].ssid_len && k < 32u; k++) {
++		any |= n464w_bss[i].raw[k];
++	}
++	return any != 0 && n464w_bss[i].band5 <= 1u;
++}
++
++/* chanspec: low byte the center channel, bits 8..10 the 20 MHz side band, bits 11..13 the width */
++static uint32_t
++n471f_primary(uint16_t cs)
++{
++	uint32_t c = cs & 0xffu, sb = (cs >> 8) & 7u, bw = cs & 0x3800u;
++	uint32_t span = bw == 0x1800u ? 2u : bw == 0x2000u ? 6u : bw == 0x2800u ? 14u : 0u;
++
++	return span != 0u && c > span ? c - span + 4u * sb : c;
++}
++
++uint32_t
++n471f_scan_count(void)
++{
++	uint32_t uniq = n464w_uniq > N464W_BSS_MAX ? N464W_BSS_MAX : n464w_uniq, n = 0;
++
++	for (uint32_t i = 0; i < uniq; i++) {
++		n += n471f_usable(i) ? 1u : 0u;
++	}
++	return n;
++}
++
++/* the at-th usable entry into buf (len = 1164); 0 = no such entry */
++int
++n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
++{
++	uint32_t uniq = n464w_uniq > N464W_BSS_MAX ? N464W_BSS_MAX : n464w_uniq, n = 0;
++	struct n471f_scan_result *r = (struct n471f_scan_result *)(void *)buf;
++
++	if (len != sizeof(*r)) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < uniq; i++) {
++		uint32_t sl;
++
++		if (!n471f_usable(i) || n++ != at) {
++			continue;
++		}
++		sl = n464w_bss[i].ssid_len > 32u ? 32u : n464w_bss[i].ssid_len;
++		memset(buf, 0, len);
++		r->version = 1;
++		r->ch.version = 1;
++		r->ch.channel = n471f_primary(n464w_bss[i].chanspec);
++		r->ch.flags = 0x2u | (n464w_bss[i].band5 == 1u ? 0x10u : 0x8u);
++		r->noise = -90;
++		r->snr = (int16_t)(n464w_bss[i].rssi + 90);
++		r->rssi = n464w_bss[i].rssi;
++		r->beacon_int = 100;
++		r->cap = n464w_bss[i].cap;
++		memcpy(r->bssid, n464w_bss[i].bssid, 6);
++		r->ssid_len = (uint8_t)sl;
++		memcpy(r->ssid, n464w_bss[i].raw, sl);
++		return 1;
++	}
++	return 0;
++}
++#endif /* N471F_ANSWERS */
++
+ /* d: escan result of n bytes (copied, kernel memory) */
+ static void
+ n464w_escan_result(const uint8_t *d, uint32_t n, uint32_t status)
