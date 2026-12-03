@@ -1,0 +1,709 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index e25c431..1a1c20d 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -2582,9 +2582,24 @@ n10_sbf_final(void)
+  * 20 / 90 s after a touch release whose screen stopped changing: no frame change from N471S_GRACE_MS after the release
+  * until N471S_STILL_MS after it (why=t). Rows are kept in RAM and printed at the window end (n471_final).
+  */
++#ifndef N471F_AUTOTOUCH
++#define N471F_AUTOTOUCH 1               /* v471 (0140): scripted replay (iokit/Kernel/NoteFramebuffer.cpp) */
++#endif
++#ifndef N472F_AUTOTOUCH
++#define N472F_AUTOTOUCH 1               /* v472 (0141, ios16_wifi5c_0141): replay v2; 0 = v471 */
++#endif
++#define N472S_REPLAY    (N471F_AUTOTOUCH && N472F_AUTOTOUCH)
+ #define N471S_ROWS      128
++#if N472S_REPLAY
++/* v472 (0141): snapshots at 150 s (why=s) and 5 s after replay releases (why=r, 4 at most: drag 1, tap one 1, tap two 2) */
++#define N471S_PER       25
++#define N471S_SNAPS     5
++#define N472S_AFTER_MS  5000u
++extern int n472at_rel(uint32_t i, uint32_t *ms, uint32_t *step);        /* iokit/Kernel/NoteFramebuffer.cpp */
++#else
+ #define N471S_PER       32
+ #define N471S_SNAPS     4
++#endif
+ #define N471S_LEN       144
+ #define N471S_GRACE_MS  3000u
+ #define N471S_STILL_MS  18000u
+@@ -2664,12 +2679,20 @@ n471s_snap(uint32_t t, char why)
+ static void
+ n471s_thread(void *arg, wait_result_t wr)
+ {
++#if N472S_REPLAY
++	uint32_t q = 0, s = 0, r = 0, taken[3] = { 0, 0, 0 };
++#else
+ 	uint32_t q = 0, s = 0, hc = 0, hc_ms = 0, cand = 0, anchor = 0, a = 0;
++#endif
+ 
+ 	(void)arg;
+ 	(void)wr;
+ 	for (;;) {
++#if N472S_REPLAY
++		uint32_t ms, t, rms = 0, step = 0;
++#else
+ 		uint32_t hash, chg, press, ev, ts[5], lms, lxy, ms, t;
++#endif
+ 		uint64_t ns = 0;
+ 
+ 		assert_wait_timeout((event_t)&n471s_once, THREAD_UNINT, 500, NSEC_PER_MSEC);
+@@ -2677,14 +2700,29 @@ n471s_thread(void *arg, wait_result_t wr)
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+ 		ms = (uint32_t)(ns / NSEC_PER_MSEC);
+ 		t = ms / 1000u;
++#if !N472S_REPLAY
+ 		n10_disp_hbq(&hash, &chg, &press, &ev, ts);
+ 		if (chg != hc) {
+ 			hc = chg;
+ 			hc_ms = ms;
+ 		}
++#endif
+ 		if ((q == 0 && t >= 30u) || (q == 1 && t >= 90u) || (q == 2 && t >= 200u)) {
+ 			n471q_walk(q++, t);
+ 		}
++#if N472S_REPLAY
++		if (s == 0 && t >= 150u) {
++			s++;
++			n471s_snap(t, 's');
++		}
++		while (n472at_rel(r, &rms, &step) != 0 && ms >= rms + N472S_AFTER_MS) {
++			if (step < 3u && taken[step] < (step == 2u ? 2u : 1u)) {
++				taken[step]++;
++				n471s_snap(t, 'r');
++			}
++			r++;
++		}
++#else
+ 		if ((s == 0 && t >= 150u) || (s == 1 && t >= 300u)) {
+ 			s++;
+ 			n471s_snap(t, 's');
+@@ -2706,6 +2744,7 @@ n471s_thread(void *arg, wait_result_t wr)
+ 			a++;
+ 			n471s_snap(t, 't');
+ 		}
++#endif
+ 	}
+ }
+ 
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index a532afc..10be98a 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1108,6 +1108,12 @@ bsd_init(void)
+ #if N471F_EARLY_EN0 && defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ extern void n471f_wlan_early(void);             /* bsd/net/n10_wlan_if.c */
+ #endif
++#ifndef N472F_NETSTACK
++#define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
++#endif
++#if N472F_NETSTACK && defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++extern void n472ns_publish(void);               /* iokit/Kernel/NoteFramebuffer.cpp */
++#endif
+ 
+ void
+ bsdinit_task(void)
+@@ -1137,6 +1143,9 @@ bsdinit_task(void)
+ 
+ #if N471F_EARLY_EN0 && defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 	n471f_wlan_early();                             /* v471 (0140): en0 exists when launchd starts */
++#endif
++#if N472F_NETSTACK && defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n472ns_publish();                               /* v472 (0141): IONetworkStack before configd's setup */
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 1e78c76..c00520e 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -470,6 +470,20 @@ static uint32_t n471p_n;
+ void n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code);
+ void n471p_print(int key);
+ 
++#ifndef N472F_RINGFILTER
++#define N472F_RINGFILTER 1              /* v472 (0141, ios16_wifi5c_0141): 4 noisy names left out of N471P; 0 = v471 */
++#endif
++#if N472F_RINGFILTER
++static uint32_t n472ps_n;               /* events left out (N472PS) */
++
++static int
++n472ps_noise(const char *comm)
++{
++	return strcmp(comm, "xpcproxy") == 0 || strcmp(comm, "fairplayd.H2") == 0 ||
++	       strcmp(comm, "liveactivitiesd") == 0 || strcmp(comm, "wifip2pd") == 0;
++}
++#endif
++
+ void
+ n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code)
+ {
+@@ -480,6 +494,12 @@ n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code)
+ 	if (at / 1000000ull < N471P_FROM_MS) {
+ 		return;
+ 	}
++#if N472F_RINGFILTER
++	if (n472ps_noise(p->p_comm)) {
++		__atomic_fetch_add(&n472ps_n, 1u, __ATOMIC_RELAXED);
++		return;
++	}
++#endif
+ 	k = __atomic_fetch_add(&n471p_n, 1u, __ATOMIC_RELAXED);
+ 	i = k < N471P_FIRST ? k : N471P_FIRST + (k - N471P_FIRST) % N471P_LAST;
+ 	__atomic_store_n(&n471p[i].ready, 0u, __ATOMIC_RELEASE);
+@@ -509,6 +529,12 @@ n471p_print(int key)
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
++#if N472F_RINGFILTER
++		n = snprintf(ub, sizeof(ub) - 2, "N472PS n=%u\n", __atomic_load_n(&n472ps_n, __ATOMIC_RELAXED));
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++#endif
+ 	}
+ 	for (uint32_t k = 0; k < total; k++) {
+ 		uint32_t i;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 1bfa807..0ee24ee 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2952,6 +2952,13 @@ n470f_ip(IORegistryEntry *entry, const char *key, bool found, kern_return_t kr)
+ /* bsd/dev/arm/systemcalls.c (v430): arm the sleep skip of fsck / mount / backboardd for this lookup. */
+ extern "C" void n10_fs_arm(const char *cls);
+ 
++#ifndef N472F_NETSTACK
++#define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
++#endif
++#if N472F_NETSTACK
++extern "C" void n472ns_lookup(void);    /* iokit/Kernel/NoteFramebuffer.cpp N472NC */
++#endif
++
+ static void
+ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ {
+@@ -2960,6 +2967,11 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ 	if (op == 'g') {
+ 		n10_fs_arm(cls);                        /* v430: before the line cap and the dedupe */
+ 	}
++#if N472F_NETSTACK
++	if (op == 'g' && strcmp(cls, "IONetworkInterface") == 0) {
++		n472ns_lookup();                        /* v472 (0141): before the line cap; configd's setup uses 'n' */
++	}
++#endif
+ 	bool spent = __atomic_load_n(&n10_iokit_lines, __ATOMIC_RELAXED) >= N10_IOKIT_MAX;
+ 	bool wifid = false;
+ #if N470F_DIAG
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 9bde411..580d794 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -1817,7 +1817,279 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ #ifndef N471F_AUTOTOUCH
+ #define N471F_AUTOTOUCH         1       /* v471 (0140): scripted replay of the v470 touches; 0 = none */
+ #endif
+-#if N471F_AUTOTOUCH
++#ifndef N472F_AUTOTOUCH
++#define N472F_AUTOTOUCH         1       /* v472 (0141, ios16_wifi5c_0141): replay v2; 0 = the v471 replay */
++#endif
++#if N471F_AUTOTOUCH && N472F_AUTOTOUCH
++/*
++ * v472 (0141, ios16_wifi5c_0141) N472AT: scripted replay, three steps, in the finger path of real touches (slot state,
++ * n10_ts_emit, the HID queue), slot 0. S0: drag from the bottom home bar to the top on Hello: gate = display on for
++ * 5 s, 756a268d seen since display on, the current frame none of the later screens, the language list never seen; at
++ * most 6 tries, 15 s apart. S1: tap the Korean row on the language list (a02b5f83 unchanged for 1500 ms). S2: tap the
++ * Korea row on the next screen (d9b29423 unchanged for 1000 ms, only after S1). A tap is tried once more 8 s later if
++ * no frame changed. Nothing after S2. Each step needs the HID client open and no finger down. Any hardware contact
++ * stops the replay for the boot. Poll thread call only. Lines: N472AT (per gesture, 1500 ms after its release, 10 at
++ * most; q = queue entries ok / full / no client from press to release), "N472AT t= off=real", N472AT end.
++ */
++#define N472AT_SLOT             0u
++#define N472AT_STEPS            3u
++#define N472AT_F_HELLO          0x756a268du
++#define N472AT_F_LIST           0xa02b5f83u
++#define N472AT_F_COUNTRY        0xd9b29423u
++#define N472AT_F_LOCK           0x4fa73055u     /* with the next one: no drag on these frames */
++#define N472AT_F_SPIN           0x5d05bc0fu
++#define N472AT_ON_MS            5000u
++#define N472AT_DRAG_TRIES       6u
++#define N472AT_TAP_TRIES        2u
++#define N472AT_DRAG_AGAIN_MS    15000u
++#define N472AT_TAP_AGAIN_MS     8000u
++#define N472AT_LIST_STABLE_MS   1500u
++#define N472AT_COUNTRY_STABLE_MS 1000u
++#define N472AT_DRAG_MS          300u
++#define N472AT_TAP_TICKS        3u              /* press, two ticks without a change, release on the third (~48 ms) */
++#define N472AT_POST_MS          1500u
++#define N472AT_LINES            10u
++#define N472AT_RELS             (N472AT_DRAG_TRIES + 2u * N472AT_TAP_TRIES)
++static const struct {
++	uint16_t x0, y0, x1, y1;
++} n472at_p[N472AT_STEPS] = {
++	{ 2048, 4060, 2048, 500 },                      /* Hello: home bar to the top */
++	{ 2048, 3480, 2048, 3480 },                     /* language list: Korean row */
++	{ 3193, 1201, 3193, 1201 },                     /* next screen: Korea row */
++};
++static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
++static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
++static uint32_t n472at_hello, n472at_list, n472at_hc, n472at_pre_h, n472at_pre_hc, n472at_q0[3], n472at_q[3];
++static uint64_t n472at_hc_at, n472at_on_at, n472at_t0, n472at_t1;
++static uint32_t n472at_rel_ms[N472AT_RELS], n472at_rel_step[N472AT_RELS], n472at_rel_n;
++
++static uint32_t
++n472at_ms(uint64_t abs)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(abs, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++/* The gesture is over (released here or by the driver): queue deltas, and the release time for the N471W snapshot. */
++static void
++n472at_done(void)
++{
++	uint32_t k = n472at_rel_n;
++
++	n472at_active = 0;
++	n472at_t1 = mach_absolute_time();
++	n472at_q[0] = n10_ts_frames - n472at_q0[0];
++	n472at_q[1] = n10_ts_full - n472at_q0[1];
++	n472at_q[2] = n10_ts_noclient - n472at_q0[2];
++	if (k < N472AT_RELS) {
++		n472at_rel_ms[k] = n472at_ms(n472at_t1 - n10_wdt_start_abs);
++		n472at_rel_step[k] = n472at_step;
++		__atomic_store_n(&n472at_rel_n, k + 1u, __ATOMIC_RELEASE);
++	}
++}
++
++/* bsd/dev/arm/systemcalls.c: replay release i (N421H ms, step); 0 = not there yet */
++extern "C" int
++n472at_rel(uint32_t i, uint32_t *ms, uint32_t *step)
++{
++	if (i >= __atomic_load_n(&n472at_rel_n, __ATOMIC_ACQUIRE) || i >= N472AT_RELS) {
++		return 0;
++	}
++	*ms = n472at_rel_ms[i];
++	*step = n472at_rel_step[i];
++	return 1;
++}
++
++static void
++n472at_release(void)
++{
++	struct n10_ts_slot *sl = &n10_ts_slots[N472AT_SLOT];
++
++	if (sl->down) {
++		sl->down = 0;
++		sl->chg = 3;
++		n10_tr_note('R', N472AT_SLOT, sl->x, sl->y);
++		n10_ts_emit();
++	}
++	n472at_done();
++}
++
++static void
++n471at_stop(void)
++{
++	char ub[64];
++	int n;
++
++	n471at_real = 1;
++	if (n472at_active != 0) {
++		n472at_release();
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N472AT t=%u off=real\n", n472at_ms(mach_absolute_time() - n10_wdt_start_abs) / 1000u);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++static void
++n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
++{
++	struct n10_ts_slot *sl = &n10_ts_slots[N472AT_SLOT];
++
++	n472at_step = step;
++	n472at_tries[step]++;
++	n472at_pre_h = hash;
++	n472at_pre_hc = hchg;
++	n472at_q0[0] = n10_ts_frames;
++	n472at_q0[1] = n10_ts_full;
++	n472at_q0[2] = n10_ts_noclient;
++	n472at_active = 1;
++	n472at_ticks = 0;
++	n472at_log = 1;
++	n472at_t0 = mach_absolute_time();
++	sl->x = n472at_p[step].x0;
++	sl->y = n472at_p[step].y0;
++	sl->down = 1;
++	sl->chg = 1;
++	n10_tr_note('P', N472AT_SLOT, sl->x, sl->y);
++	n10_ts_emit();
++}
++
++static void
++n472at_move(void)
++{
++	struct n10_ts_slot *sl = &n10_ts_slots[N472AT_SLOT];
++	uint32_t i = n472at_step, ms;
++
++	if (!sl->down) {                                /* released by the driver (failed tick / invalid event) */
++		n472at_done();
++		return;
++	}
++	if (i != 0) {                                   /* tap: no move records */
++		if (++n472at_ticks >= N472AT_TAP_TICKS) {
++			n472at_release();
++		}
++		return;
++	}
++	ms = n472at_ms(mach_absolute_time() - n472at_t0);
++	if (ms >= N472AT_DRAG_MS) {                     /* the release carries the end position: no still tick */
++		sl->x = n472at_p[i].x1;
++		sl->y = n472at_p[i].y1;
++		n472at_release();
++		return;
++	}
++	sl->x = (uint16_t)((int)n472at_p[i].x0 + ((int)n472at_p[i].x1 - (int)n472at_p[i].x0) * (int)ms / (int)N472AT_DRAG_MS);
++	sl->y = (uint16_t)((int)n472at_p[i].y0 + ((int)n472at_p[i].y1 - (int)n472at_p[i].y0) * (int)ms / (int)N472AT_DRAG_MS);
++	sl->chg = 2;
++	n10_tr_note('M', N472AT_SLOT, sl->x, sl->y);
++	n10_ts_emit();
++}
++
++static void
++n471at_tick(void)
++{
++	uint32_t hash, hchg, press, ev, ts[5], p, stable;
++	uint64_t now = mach_absolute_time();
++	char ub[160];
++	int n;
++	bool off, client;
++
++	if (n471at_real != 0) {
++		return;
++	}
++	n10_disp_hbq(&hash, &hchg, &press, &ev, ts);
++	if (hchg != n472at_hc || n472at_hc_at == 0) {
++		n472at_hc = hchg;
++		n472at_hc_at = now;
++	}
++	off = __atomic_load_n(&n10_disp_pwr_seen, __ATOMIC_ACQUIRE) != 0 && __atomic_load_n(&n10_disp_pwr, __ATOMIC_RELAXED) == 0;
++	if (off) {
++		n472at_on_at = 0;
++		n472at_hello = 0;
++	} else {
++		if (n472at_on_at == 0) {
++			n472at_on_at = now;
++		}
++		if (hash == N472AT_F_HELLO) {
++			n472at_hello = 1;
++		}
++	}
++	if (hash == N472AT_F_LIST) {
++		n472at_list = 1;
++	}
++	if (n472at_active != 0) {
++		n472at_move();
++		return;
++	}
++	if (n472at_log != 0) {
++		if (n472at_ms(now - n472at_t1) < N472AT_POST_MS) {
++			return;
++		}
++		n472at_log = 0;
++		p = n472at_step;
++		n = snprintf(ub, sizeof(ub) - 2, "N472AT t=%u.%03u step=%u try=%u x=%u,%u>%u,%u h=%08x>%08x hc=%u>%u q=%u/%u/%u\n",
++		    n472at_ms(n472at_t0 - n10_wdt_start_abs) / 1000u, n472at_ms(n472at_t0 - n10_wdt_start_abs) % 1000u, p,
++		    n472at_tries[p], n472at_p[p].x0, n472at_p[p].y0, n10_ts_slots[N472AT_SLOT].x, n10_ts_slots[N472AT_SLOT].y,
++		    n472at_pre_h, hash, n472at_pre_hc, hchg, n472at_q[0], n472at_q[1], n472at_q[2]);
++		if (n472at_lines < N472AT_LINES && n > 0 && n < (int)sizeof(ub) - 2) {
++			n472at_lines++;
++			n10_dsslog_final(ub, n);
++		}
++	}
++	if (off) {
++		return;                                 /* display off: no replay (no wake either) */
++	}
++	IOLockLock(n10_ts_lock);
++	client = n10_ts_opened != 0 && n10_ts_owner != NULL;
++	IOLockUnlock(n10_ts_lock);
++	if (!client) {
++		return;
++	}
++	for (uint32_t s = 0; s < N10_TS_SLOTS; s++) {
++		if (n10_ts_slots[s].down || n10_ts_slots[s].chg != 0) {
++			return;
++		}
++	}
++	stable = n472at_ms(now - n472at_hc_at);
++	if (hash == N472AT_F_COUNTRY) {
++		if (n472at_tries[1] != 0 && stable >= N472AT_COUNTRY_STABLE_MS && (n472at_tries[2] == 0 ||
++		    (n472at_tries[2] < N472AT_TAP_TRIES && n472at_step == 2u && hchg == n472at_pre_hc &&
++		    n472at_ms(now - n472at_t1) >= N472AT_TAP_AGAIN_MS))) {
++			n472at_start(2u, hash, hchg);
++		}
++		return;
++	}
++	if (n472at_tries[2] != 0) {
++		return;                                 /* nothing after the third step */
++	}
++	if (hash == N472AT_F_LIST) {
++		if (stable >= N472AT_LIST_STABLE_MS && (n472at_tries[1] == 0 ||
++		    (n472at_tries[1] < N472AT_TAP_TRIES && n472at_step == 1u && hchg == n472at_pre_hc &&
++		    n472at_ms(now - n472at_t1) >= N472AT_TAP_AGAIN_MS))) {
++			n472at_start(1u, hash, hchg);
++		}
++		return;
++	}
++	if (n472at_list == 0 && n472at_hello != 0 && hash != N472AT_F_LOCK && hash != N472AT_F_SPIN &&
++	    n472at_tries[0] < N472AT_DRAG_TRIES && n472at_ms(now - n472at_on_at) >= N472AT_ON_MS &&
++	    (n472at_tries[0] == 0 || n472at_ms(now - n472at_t1) >= N472AT_DRAG_AGAIN_MS)) {
++		n472at_start(0u, hash, hchg);
++	}
++}
++
++extern "C" void
++n471at_final(void)
++{
++	char ub[96];
++	int n = snprintf(ub, sizeof(ub) - 2, "N472AT end s0=%u s1=%u s2=%u list=%u real=%u\n", n472at_tries[0],
++	    n472at_tries[1], n472at_tries[2], n472at_list, n471at_real);
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++#elif N471F_AUTOTOUCH
+ /*
+  * v471 (0140, ios16_wifi5b_0140) N471AT: replay of the user's v470 touches (N457T 329.939 .. 334.070) that led to the
+  * Setup spinner: Hello swipe up, language row tap, top right confirm tap. The events leave through the path of real
+@@ -3225,6 +3497,217 @@ class IO80211Controller : public IOEthernetController {
+ OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
+ #endif
+ 
++#ifndef N472F_NETSTACK
++#define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
++#endif
++#if N472F_NETSTACK
++/*
++ * v472 (0141, ios16_wifi5c_0141) N472NS: configd's InterfaceNamer waits 300 s while no IONetworkStack service exists.
++ * One service of that class name on IOResources, registered before launchd; IOServiceOpen type 0 gives a user client
++ * that answers unsupported to every request (our en0 is no IONetworkInterface, so no naming call is expected). No
++ * hardware, no shared memory, no notification port. Lines (N421H clock, no property value but the integer command):
++ * N472NS pub (once), open (6; busy = root busy count), set (6), ext (6), close (4), end (window end); N472NC once: the
++ * first get lookup of class IONetworkInterface by configd after a successful open (v471: made when the namer was done).
++ */
++#define N472NS_OPEN_LINES       6u
++#define N472NS_SET_LINES        6u
++#define N472NS_EXT_LINES        6u
++#define N472NS_CLOSE_LINES      4u
++static uint32_t n472ns_once, n472ns_opens, n472ns_sets, n472ns_exts, n472ns_closes, n472ns_opened, n472ns_nc;
++
++extern "C" void n472ns_publish(void);           /* bsd/kern/bsd_init.c, before launchd */
++extern "C" void n472ns_lookup(void);            /* iokit/Kernel/IOUserClient.cpp */
++extern "C" void n472ns_final(void);
++
++static uint32_t
++n472ns_ms(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++static void
++n472ns_line(const char *s, int n, int cap)
++{
++	if (n > 0 && n < cap) {
++		n10_dsslog_final(s, n);
++	}
++}
++
++class IONetworkStackUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IONetworkStackUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++IOReturn
++IONetworkStackUserClient::clientClose(void)
++{
++	char ub[80];
++
++	if (__atomic_fetch_add(&n472ns_closes, 1u, __ATOMIC_RELAXED) < N472NS_CLOSE_LINES) {
++		uint32_t ms = n472ns_ms();
++
++		n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS close t=%u.%03u pid=%d\n", ms / 1000u, ms % 1000u,
++		    proc_selfpid()), (int)sizeof(ub) - 2);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IONetworkStackUserClient::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *c = d != NULL ? OSDynamicCast(OSNumber, d->getObject("IONetworkStackUserCommand")) : NULL;
++	IOReturn rc = kIOReturnUnsupported;
++	char name[MAXCOMLEN + 1] = { 0 };
++	char ub[128];
++
++	if (__atomic_fetch_add(&n472ns_sets, 1u, __ATOMIC_RELAXED) < N472NS_SET_LINES) {
++		uint32_t ms = n472ns_ms();
++
++		proc_selfname(name, sizeof(name));
++		n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS set t=%u.%03u pid=%d %.16s keys=%u cmd=%d rc=0x%x\n",
++		    ms / 1000u, ms % 1000u, proc_selfpid(), name, d != NULL ? d->getCount() : 0u,
++		    c != NULL ? (int)c->unsigned32BitValue() : -1, rc), (int)sizeof(ub) - 2);
++	}
++	return rc;
++}
++
++IOReturn
++IONetworkStackUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++	char ub[48];
++
++	(void)args;
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++	if (__atomic_fetch_add(&n472ns_exts, 1u, __ATOMIC_RELAXED) < N472NS_EXT_LINES) {
++		n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS ext sel=%u\n", selector), (int)sizeof(ub) - 2);
++	}
++	return kIOReturnUnsupported;
++}
++
++class IONetworkStack : public IOService {
++	OSDeclareDefaultStructors(IONetworkStack);
++
++public:
++	using IOService::newUserClient;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++/* the entry IOServiceOpen calls; overridden here, so no IOUserClientClass fallback exists for another type */
++IOReturn
++IONetworkStack::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++    IOUserClient **handler)
++{
++	IOService *root = IOService::getServiceRoot();
++	IOUserClient *c = NULL;
++	IOReturn rc = kIOReturnUnsupported;
++	char name[MAXCOMLEN + 1] = { 0 };
++	char ub[128];
++
++	if (type == 0) {
++		rc = kIOReturnNoMemory;
++		c = OSTypeAlloc(IONetworkStackUserClient);
++		if (c != NULL && c->initWithTask(owningTask, securityID, type, properties) && c->attach(this)) {
++			if (c->start(this)) {
++				rc = kIOReturnSuccess;
++			} else {
++				c->detach(this);
++			}
++		}
++		if (rc != kIOReturnSuccess) {
++			OSSafeReleaseNULL(c);
++		}
++	}
++	*handler = c;
++	if (rc == kIOReturnSuccess) {
++		__atomic_store_n(&n472ns_opened, 1u, __ATOMIC_RELEASE);
++	}
++	if (__atomic_fetch_add(&n472ns_opens, 1u, __ATOMIC_RELAXED) < N472NS_OPEN_LINES) {
++		uint32_t ms = n472ns_ms();
++
++		proc_selfname(name, sizeof(name));
++		n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS open t=%u.%03u pid=%d %.16s type=%u rc=0x%x busy=%u\n",
++		    ms / 1000u, ms % 1000u, proc_selfpid(), name, (uint32_t)type, rc,
++		    root != NULL ? (uint32_t)root->getBusyState() : 0xffffffffu), (int)sizeof(ub) - 2);
++	}
++	return rc;
++}
++
++extern "C" void
++n472ns_publish(void)
++{
++	IOService *resources = IOService::getResourceService();
++	IOService *s;
++	char ub[48];
++	int ok = 0;
++
++	if (__atomic_exchange_n(&n472ns_once, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	s = OSTypeAlloc(IONetworkStack);
++	if (s != NULL && resources != NULL && s->init() && s->attach(resources)) {
++		s->setName("IONetworkStack");
++		s->setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
++		if (s->start(resources)) {
++			s->registerService();
++			ok = 1;
++		} else {
++			s->detach(resources);
++		}
++	}
++	OSSafeReleaseNULL(s);                           /* the registry keeps an attached service */
++	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS pub=%d t=%u\n", ok, n472ns_ms() / 1000u), (int)sizeof(ub) - 2);
++}
++
++extern "C" void
++n472ns_lookup(void)
++{
++	char comm[MAXCOMLEN + 1] = { 0 };
++	char ub[48];
++	uint32_t ms;
++
++	if (__atomic_load_n(&n472ns_opened, __ATOMIC_ACQUIRE) == 0) {
++		return;
++	}
++	proc_selfname(comm, sizeof(comm));
++	if (strcmp(comm, "configd") != 0 || __atomic_exchange_n(&n472ns_nc, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	ms = n472ns_ms();
++	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
++}
++
++/* window end (n10_tr_final): plain loads */
++extern "C" void
++n472ns_final(void)
++{
++	char ub[80];
++
++	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS end opens=%u sets=%u exts=%u closes=%u\n",
++	    __atomic_load_n(&n472ns_opens, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_sets, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n472ns_exts, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_closes, __ATOMIC_RELAXED)),
++	    (int)sizeof(ub) - 2);
++}
++#endif /* N472F_NETSTACK */
++
+ /*
+  * v464 (0132, W5b-1): one plain IOService named en0 under the wlan nub with the properties iOS matches an 802.11
+  * interface by; registered. No driver, no user client class (an open fails), no hardware. mac: 6 bytes, the placeholder
+@@ -4531,6 +5014,9 @@ n10_tr_final(void)
+ {
+ #if N471F_AUTOTOUCH
+ 	n471at_final();                                 /* v471 (0140) */
++#endif
++#if N472F_NETSTACK
++	n472ns_final();                                 /* v472 (0141) */
+ #endif
+ 	char ub[200];
+ 	uint32_t n = __atomic_load_n(&n10_tr_n, __ATOMIC_ACQUIRE), i = 0;

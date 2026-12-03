@@ -399,6 +399,13 @@ OVERLAY = (
       'iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/arm64/note10/n10_wifi.c',
       'osfmk/arm64/note10/n10_wifi_mb.c')),
+    ('0141-exynos9825-n10-netstack-touch2-ring.patch',
+     '5b141ad5e1ca7e1c7574ef1bfee18f711f30e888b29d80c8ff1a93a8266a55c0',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/kern/bsd_init.c',
+      'bsd/kern/kern_exit.c',
+      'iokit/Kernel/IOUserClient.cpp',
+      'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
