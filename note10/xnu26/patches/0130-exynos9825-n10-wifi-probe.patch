@@ -1,0 +1,178 @@
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+index a7e643c..d7d985d 100644
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -3314,6 +3314,46 @@ null_proto_input(ifnet_t ifp, protocol_family_t protocol, mbuf_t packet,
+  * consume too much stack space; this is the reason for the "noinline"
+  * attribute used on those routines.
+  */
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * v463 (0130, W5a A3): one "N463FI" line per distinct ioctl command of wifid (24 at most): group, number, interface
++ * name, apple80211 request type (SIOCSA80211 / SIOCGA80211: group i, 200 / 201; else -1), error. No payload.
++ */
++extern void n10_wifi_note(const char *__unsafe_indexable s, int n);
++#define N463F_IOC_MAX   24u
++static u_long n463f_ioc_seen[N463F_IOC_MAX];
++
++static __attribute__((noinline)) void
++n463f_ioctl_note(u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data, const char *__null_terminated ifname, int error)
++{
++	char comm[MAXCOMLEN + 1] = { 0 };
++	char line[112];
++	unsigned int group = (unsigned int)IOCGROUP(cmd), nr = (unsigned int)(cmd & 0xff);
++	int req = -1, n;
++
++	proc_selfname(comm, (int)sizeof(comm));
++	if (memcmp(comm, "wifid", 6) != 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < N463F_IOC_MAX; i++) {
++		u_long cur = 0;
++
++		if (__atomic_compare_exchange_n(&n463f_ioc_seen[i], &cur, cmd, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			break;                                  /* new command */
++		}
++		if (cur == cmd || i + 1 == N463F_IOC_MAX) {
++			return;                                 /* seen, or the table is full */
++		}
++	}
++	if (group == 'i' && (nr == 200 || nr == 201) && IOCPARM_LEN(cmd) >= IFNAMSIZ + sizeof(req)) {
++		memcpy(&req, data + IFNAMSIZ, sizeof(req));    /* apple80211req.req_type */
++	}
++	n = snprintf(line, sizeof(line), "N463FI cmd=%lx g=%c n=%u if=%.15s t=%d err=%d", cmd,
++	    (group >= 0x20 && group < 0x7f) ? (int)group : '?', nr, ifname, req, error);
++	n10_wifi_note(line, n);
++}
++#endif
++
+ int
+ ifioctl(struct socket *so, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data, struct proc *p)
+ {
+@@ -3808,6 +3848,9 @@ ifioctl(struct socket *so, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data
+ 	}
+ 
+ done:
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n463f_ioctl_note(cmd, data, __unsafe_null_terminated_from_indexable(ifname), error);  /* v463 W5a */
++#endif
+ 	if (ifs != NULL) {
+ 		kfree_type(struct ifstat, ifs);
+ 	}
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 34af02c..1406347 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4761,6 +4761,43 @@ is_io_service_set_authorization_id(
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/* v463 (0130, W5a A2): IOServiceOpen of the service named wlan, one line per distinct (comm, type, ret), 8 at most. */
++extern "C" void n10_wifi_note(const char *s, int n);
++#define N463F_OPEN_MAX  8u
++static uint32_t n463f_open_seen[N463F_OPEN_MAX];
++
++static void
++n463f_open(IOService *service, uint32_t type, IOReturn res)
++{
++	const char *nm = service->getName();
++	char comm[MAXCOMLEN + 1];
++	char line[112];
++
++	if (nm == NULL || strncmp(nm, "wlan", 5) != 0) {
++		return;
++	}
++	proc_selfname(comm, sizeof(comm));
++	uint32_t h = 2166136261u;
++	h = n10_iokit_hash(h, comm);
++	h = (h ^ type) * 16777619u;
++	h = (h ^ (uint32_t)res) * 16777619u;
++	h = h == 0 ? 1u : h;
++	for (uint32_t i = 0; i < N463F_OPEN_MAX; i++) {
++		uint32_t cur = 0;
++
++		if (__atomic_compare_exchange_n(&n463f_open_seen[i], &cur, h, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			int n = snprintf(line, sizeof(line), "N463FO %s n=wlan t=%u ret=0x%x", comm, type, res);
++			n10_wifi_note(line, n);
++			return;
++		}
++		if (cur == h) {
++			return;
++		}
++	}
++}
++#endif
++
+ /* Routine io_service_open_ndr */
+ kern_return_t
+ is_io_service_open_extended(
+@@ -4834,6 +4871,7 @@ is_io_service_open_extended(
+ 		if (res != kIOReturnSuccess) {
+ 			n10_open_fail(service, connect_type, res);
+ 		}
++		n463f_open(service, connect_type, res);         /* v463 W5a */
+ #endif
+ 
+ 		if (propertiesDict) {
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index d287679..7e10a35 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2807,6 +2807,7 @@ static const char n10_dt8_pearl[] =
+  */
+ #define N462W_DT 1
+ #define N462W_W3 1
++#define N463F_NUB 1                     /* v463 (0130, W5a): 0 = no wlan nub */
+ static const char n462w_wlan[] =
+ 	"\x13" "compatible" "\0" "wlan-pcie,bcm4375\0";
+ 
+@@ -2843,6 +2844,38 @@ n10_dt8_node(IORegistryEntry *parent, const char *name, const char *device_type,
+ 	return 2;
+ }
+ 
++#if N463F_NUB
++/*
++ * v463 (0130, W5a A1): one plain IOService nub named wlan, attached under the arm-io service (the resources service when
++ * arm-io is not in the service plane) and registered. No driver, no user client class, no hardware. "N463FN nub=" 1
++ * registered / 0 failed, par= 1 arm-io / 2 resources.
++ */
++static void
++n463f_nub_publish(IORegistryEntry *armio)
++{
++	IOService *parent = OSDynamicCast(IOService, armio);
++	IOService *svc = OSTypeAlloc(IOService);
++	int ok = 0, par = 1;
++
++	if (parent == NULL || !parent->inPlane(gIOServicePlane)) {
++		parent = IOService::getResourceService();
++		par = 2;
++	}
++	if (svc != NULL && parent != NULL && svc->init() && svc->attach(parent)) {
++		svc->setName("wlan");
++		svc->setProperty("IOName", "wlan");
++		if (svc->start(parent)) {
++			svc->registerService();
++			ok = 1;
++		} else {
++			svc->detach(parent);
++		}
++	}
++	OSSafeReleaseNULL(svc);
++	n10_dsslog_trace("N463FN nub=%d par=%d", ok, par);
++}
++#endif
++
+ static void
+ n10_dt8_publish(IORegistryEntry *armio)
+ {
+@@ -2861,6 +2894,9 @@ n10_dt8_publish(IORegistryEntry *armio)
+ 		n10_dsslog_trace("N462WD wlan=%d props=%u", w, wp);
+ 	}
+ #endif
++#if N463F_NUB
++	n463f_nub_publish(armio);
++#endif
+ }
+ 
+ /* Existing u32 value of a property of e, -1 when absent or not 4 bytes. */

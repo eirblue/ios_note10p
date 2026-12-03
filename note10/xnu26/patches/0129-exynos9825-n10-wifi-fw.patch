@@ -1,0 +1,1138 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4138871..f796d87 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/n10_ufs.c			standard
++bsd/kern/n10_wififw.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/kern/n10_wififw.c b/bsd/kern/n10_wififw.c
+new file mode 100644
+index 0000000..1ae8ec7
+--- /dev/null
++++ b/bsd/kern/n10_wififw.c
+@@ -0,0 +1,53 @@
++/*
++ * Note10 (EXYNOS9825) v463 (0129): bsd/kern/n10_wififw.c. Read-only access to the staged vendor Wi-Fi files for
++ * osfmk/arm64/note10/n10_wifi.c (W4a). Kernel thread context only, after the data volume is mounted. One open, at most
++ * one read of up to 64 KiB, one close per call; nothing is written.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/vm.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++
++int n10_wififw_read(const char *path, uint64_t off, void *buf, uint32_t len, uint32_t *got, uint64_t *size);
++
++int
++n10_wififw_read(const char *path, uint64_t off, void *buf, uint32_t len, uint32_t *got, uint64_t *size)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	off_t fsize = 0;
++	int resid = 0;
++	errno_t error;
++
++	*got = 0;
++	*size = 0;
++	error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	if (vnode_vtype(vp) != VREG) {
++		error = EINVAL;
++	} else {
++		error = vnode_size(vp, &fsize, ctx);
++	}
++	if (error == 0 && fsize >= 0) {
++		*size = (uint64_t)fsize;
++		if (len != 0 && len <= 0x10000u && off < (uint64_t)fsize) {
++			resid = (int)len;
++			error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, (off_t)off, UIO_SYSSPACE, 0,
++			    kauth_cred_get(), &resid, current_proc());
++			if (error == 0 && resid >= 0 && (uint32_t)resid <= len) {
++				*got = len - (uint32_t)resid;
++			}
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return error;
++}
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index 04d67f2..008410f 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -28,4 +28,7 @@ uint32_t n10_smp_up_mask(void);         /* n10_smp.c (v458): bit = XNU cpu in st
+ void n10_dvfs_final(void);              /* window end: N455F */
+ void n10_wifi_start(void);              /* v462 (0128), n10_wifi.c: W3 thread, once (thread context) */
+ void n10_wifi_final(void);              /* v462 (0128): window-end lines N462W* */
++void n10_wifi_note(const char *s, int n);       /* v463: one bounded W5a line (trace; kept for the window end when quiet) */
++/* v463 (0129), bsd/kern/n10_wififw.c: thread context, after root mount; 0 or errno. len 0 = size only */
++int n10_wififw_read(const char *path, uint64_t off, void *buf, uint32_t len, uint32_t *got, uint64_t *size);
+ #endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 094ec73..41c3d6c 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1,4 +1,6 @@
+ /*
++ * v463 (0129) adds W4a after the id read (block comment at N463W_W4A).
++ *
+  * Note10 (EXYNOS9825) v462 (0128): osfmk/arm64/note10/n10_wifi.c. W3 of the Wi-Fi plan (v462b DESIGN 3): one-shot
+  * PCIe0 root complex bring-up for the BCM4375 (WL_REG_ON, PERST, PHY / RC tables of the Linux 4.14 driver
+  * pcie-exynos-host-v0.c + pci-exynos9820_cal.c), read of the endpoint id through the outbound config window, full
+@@ -24,11 +26,15 @@
+ #include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <string.h>
++#include <libkern/crc.h>
+ #include "n10_dvfs.h"
+ 
+ extern void n10_dsslog_final(const char *s, int n);
+ extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+ extern uint64_t n10_wdt_start_abs;              /* n10_wdt.c */
++extern uint32_t n10_dss_quiet;                  /* n10_dsslog.c */
++extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
++extern void read_random(void *buffer, unsigned int numBytes);
+ 
+ #define N462W_T0_S      450u                    /* W3 start: seconds after the watchdog start */
+ 
+@@ -267,6 +273,946 @@ n462w_link_try(void)
+ 	return up;
+ }
+ 
++static void
++n462w_line(const char *s, int n)
++{
++	if (n > 0 && n < 190) {
++		char ub[200];
++
++		memcpy(ub, s, (size_t)n);
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/*
++ * v463 (0129): W4a. After the v462 stage 1 reached link up with a Broadcom endpoint: assign the two endpoint BARs through an
++ * outbound MEM window (ATU index 0), endpoint COMMAND = MEM only (bus master stays off: no DMA possible), read chipcommon,
++ * scan the enumeration ROM, read the OTP shadow CIS (reads only), halt the ARM CR4, copy the vendor firmware and NVRAM into
++ * the chip TCM with 32 bit stores, release the ARM, poll the shared area pointer, read the shared header and console text,
++ * halt the ARM and tear everything down. Sequences are ports of K bcmdhd_101_16 (aiutils.c, siutils.c si_tcm_size,
++ * bcmutils.c process_nvram_vars, dhd_pcie.c, dhd_custom_cis.c; GPL-2). Never written: OTP / SROM control, PCIe core
++ * mailbox / interrupt registers, any host memory address. Results: N463W* lines from n10_wifi_final().
++ */
++#ifndef N463W_W4A
++#define N463W_W4A       1               /* 0 = v462 behaviour */
++#endif
++
++#if N463W_W4A
++/* data volume (mounted at /private/var): the H2 image stages these under its usr/share/n10wifi */
++#define N463W_FW_PATH   "/private/var/usr/share/n10wifi/fw.bin"
++#define N463W_NV_DEF    "/private/var/usr/share/n10wifi/nv_default.txt"
++#define N463W_NV_FMT    "/private/var/usr/share/n10wifi/nv_%s.txt"
++#define N463W_FW_MAX    0x200000u
++#define N463W_NV_MAX    0x10000u
++#define N463W_CHUNK     0x4000u
++#define N463W_MEM_BASE  0x14000000u     /* outbound MEM window (PCIe address = CPU address) */
++#define N463W_MEM_END   0x14FF0000u     /* ATU index 0 limit + 1 (the config window is above) */
++#define N463W_RAMBASE   0x170000u       /* K sbchipc.h CR4_4369_RAM_BASE (used for 4375) */
++#define N463W_RAM_MAX   0x400000u
++#define N463W_ENUM      0x18000000u     /* chipcommon */
++#define N463W_CIS_PAGE  0x18011000u     /* K dhd_custom_cis.c BCM4375 CIS 0x18011120..0x18011177 */
++#define N463W_CIS_OFF   0x120u
++#define N463W_CIS_WORDS 22u
++#define N463W_CR4_ID    0x83eu
++#define N463W_PCIE2_ID  0x83cu
++#define N463W_CFG_CMD   0x04u
++#define N463W_CFG_WIN2  0x70u           /* BAR0 + 0x1000 window (wrapper) */
++#define N463W_CFG_WIN   0x80u           /* BAR0 window */
++#define N463W_CFG_TCMW  0x84u           /* TCM BAR window */
++#define N463W_IOCTRL    0x408u
++#define N463W_RESETCTRL 0x800u
++#define N463W_RESETSTAT 0x804u
++#define N463W_CPUHALT   0x20u
++#define N463W_RNG_SIG   0xFEEDC0DEu
++#define N463W_RNG_BYTES 128u
++
++/* K dhd_custom_cis.c vid_info (BCM4375, SUPPORT_MIXED_MODULES), verbatim: CIS vendor id bytes -> module string */
++static const struct {
++	uint8_t vid_length;
++	uint8_t vid[2];
++	const char *cid_info;
++} n463w_vid_info[] = {
++	{ 3, { 0x11, 0x33 }, "semco_sky_e41_es11" },
++	{ 3, { 0x33, 0x33 }, "semco_sem_e43_es33" },
++	{ 3, { 0x34, 0x33 }, "semco_sem_e43_es34" },
++	{ 3, { 0x35, 0x33 }, "semco_sem_e43_es35" },
++	{ 3, { 0x36, 0x33 }, "semco_sem_e43_es36" },
++	{ 3, { 0x41, 0x33 }, "semco_sem_e43_cs41" },
++	{ 3, { 0x51, 0x33 }, "semco_sem_e43_cs51" },
++	{ 3, { 0x53, 0x33 }, "semco_sem_e43_cs53" },
++	{ 3, { 0x61, 0x33 }, "semco_sky_e43_cs61" },
++	{ 3, { 0x10, 0x22 }, "murata_mur_1rh_es10" },
++	{ 3, { 0x11, 0x22 }, "murata_mur_1rh_es11" },
++	{ 3, { 0x12, 0x22 }, "murata_mur_1rh_es12" },
++	{ 3, { 0x13, 0x22 }, "murata_mur_1rh_es13" },
++	{ 3, { 0x20, 0x22 }, "murata_mur_1rh_es20" },
++	{ 3, { 0x32, 0x22 }, "murata_mur_1rh_es32" },
++	{ 3, { 0x41, 0x22 }, "murata_mur_1rh_es41" },
++	{ 3, { 0x42, 0x22 }, "murata_mur_1rh_es42" },
++	{ 3, { 0x43, 0x22 }, "murata_mur_1rh_es43" },
++	{ 3, { 0x44, 0x22 }, "murata_mur_1rh_es44" },
++};
++
++/* K dhd_custom_cis.c bcm4375_naming_table, verbatim: { cid_ext, nvram_ext } */
++static const struct {
++	const char *cid_ext;
++	const char *nvram_ext;
++} n463w_naming[] = {
++	{ "", "" },
++	{ "e41_es11", "_ES00_semco_b0" },
++	{ "e43_es33", "_ES01_semco_b0" },
++	{ "e43_es34", "_ES02_semco_b0" },
++	{ "e43_es35", "_ES02_semco_b0" },
++	{ "e43_es36", "_ES03_semco_b0" },
++	{ "e43_cs41", "_CS00_semco_b1" },
++	{ "e43_cs51", "_CS01_semco_b1" },
++	{ "e43_cs53", "_CS01_semco_b1" },
++	{ "e43_cs61", "_CS00_skyworks_b1" },
++	{ "1rh_es10", "_1rh_es10_b0" },
++	{ "1rh_es11", "_1rh_es11_b0" },
++	{ "1rh_es12", "_1rh_es12_b0" },
++	{ "1rh_es13", "_1rh_es13_b0" },
++	{ "1rh_es20", "_1rh_es20_b0" },
++	{ "1rh_es32", "_1rh_es32_b0" },
++	{ "1rh_es41", "_1rh_es41_b1" },
++	{ "1rh_es42", "_1rh_es42_b1" },
++	{ "1rh_es43", "_1rh_es43_b1" },
++	{ "1rh_es44", "_1rh_es44_b1" },
++};
++
++/* results (written by the W3 thread, read by n10_wifi_final) */
++static volatile uint32_t n463w_step, n463w_why = 8, n463w_have_f, n463w_have_b, n463w_have_i, n463w_have_o, n463w_have_s,
++    n463w_have_v, n463w_have_te;
++static volatile uint32_t n463w_fwsize, n463w_fwcrc, n463w_nvsize, n463w_pv;
++static volatile uint32_t n463w_bsz0, n463w_bsz2, n463w_at0, n463w_at2, n463w_cmd;
++static volatile uint32_t n463w_cc, n463w_cap, n463w_erom, n463w_cr4base, n463w_cr4wrap, n463w_pcie, n463w_ramsize;
++static volatile uint32_t n463w_src, n463w_otpl, n463w_cis;
++static volatile uint32_t n463w_wr_bytes, n463w_bad, n463w_badoff, n463w_ri, n463w_tok;
++static volatile uint32_t n463w_sh, n463w_shms, n463w_fl, n463w_con, n463w_trap;
++static volatile uint32_t n463w_tcmd, n463w_tatu;
++static char n463w_nvsel[32], n463w_tag[32], n463w_text[164];
++static uint32_t n463w_chunk[N463W_CHUNK / 4u];
++static uint32_t n463w_nv[(N463W_NV_MAX + 16u) / 4u];
++
++static vm_offset_t n463w_va0, n463w_va2;        /* BAR0, TCM BAR */
++static uint32_t n463w_cr4wrap2, n463w_cr4wrap3, n463w_tcmwin;
++
++/* S13: the only endpoint config writes; COMMAND is 0x2 (MEM) or 0, never bus master */
++static void
++n463w_cfgw(uint32_t off, uint32_t v)
++{
++	volatile uint32_t *p;
++
++	if (off == N463W_CFG_CMD) {
++		if (v != 0x2u && v != 0u) {
++			return;
++		}
++	} else if (!(off == 0x10u || off == 0x14u || off == 0x18u || off == 0x1Cu || off == N463W_CFG_WIN2 ||
++	    off == N463W_CFG_WIN || off == N463W_CFG_TCMW)) {
++		return;
++	}
++	p = n462w_ptr(CFG(off));
++	if (p != NULL) {
++		*p = v;
++		__builtin_arm_dsb(0xf);
++		(void)*p;
++		__builtin_arm_dsb(0xf);
++	}
++}
++
++static uint32_t
++n463w_r0(uint32_t off)
++{
++	return *(volatile uint32_t *)(n463w_va0 + off);
++}
++
++/* backplane read through the BAR0 window (page of addr) */
++static uint32_t
++n463w_bp_rd(uint32_t addr)
++{
++	n463w_cfgw(N463W_CFG_WIN, addr & ~0xfffu);
++	return n463w_r0(addr & 0xfffu);
++}
++
++/* S14: BAR0 writes are only these wrapper registers (through WIN2) and the CR4 BANKIDX register in n463w_tcm_size */
++static void
++n463w_wrap_wr(uint32_t reg, uint32_t v)
++{
++	if (reg == N463W_IOCTRL || reg == N463W_RESETCTRL) {
++		*(volatile uint32_t *)(n463w_va0 + 0x1000u + reg) = v;
++		__builtin_arm_dsb(0xf);
++	}
++}
++
++static uint32_t
++n463w_wrap_rd(uint32_t reg)
++{
++	return n463w_r0(0x1000u + reg);
++}
++
++/* K SPINWAIT(resetstatus != 0, us) */
++static void
++n463w_spin_status(uint32_t us)
++{
++	for (uint32_t t = 0; t < us && n463w_wrap_rd(N463W_RESETSTAT) != 0u; t += 10u) {
++		n462w_us(10);
++	}
++}
++
++/* K aiutils.c _ai_core_reset(bits, resetbits) on the wrapper selected by WIN2 */
++static void
++n463w_reset_wrap(uint32_t wrap, uint32_t bits, uint32_t resetbits)
++{
++	uint32_t loop = 10;
++
++	n463w_cfgw(N463W_CFG_WIN2, wrap);
++	n463w_spin_status(300);
++	n463w_wrap_wr(N463W_RESETCTRL, 1u);                     /* AIRC_RESET */
++	n462w_us(10);
++	n463w_spin_status(300);
++	n463w_wrap_wr(N463W_IOCTRL, bits | resetbits | 0x3u);   /* SICF_FGC | SICF_CLOCK_EN */
++	(void)n463w_wrap_rd(N463W_IOCTRL);
++	n463w_spin_status(300);
++	while (n463w_wrap_rd(N463W_RESETCTRL) != 0u && --loop != 0u) {
++		n463w_spin_status(300);
++		n463w_wrap_wr(N463W_RESETCTRL, 0u);
++		n463w_spin_status(300);
++	}
++	n463w_wrap_wr(N463W_IOCTRL, bits | 0x1u);               /* SICF_CLOCK_EN */
++	(void)n463w_wrap_rd(N463W_IOCTRL);
++	n462w_us(1);
++}
++
++/* K ai_core_reset on the CR4: the third and second wrapper first, then the primary one */
++static void
++n463w_cr4_reset(uint32_t bits, uint32_t resetbits)
++{
++	if (n463w_cr4wrap3 != 0u) {
++		n463w_reset_wrap(n463w_cr4wrap3, bits, resetbits);
++	}
++	if (n463w_cr4wrap2 != 0u) {
++		n463w_reset_wrap(n463w_cr4wrap2, bits, resetbits);
++	}
++	n463w_reset_wrap(n463w_cr4wrap, bits, resetbits);
++}
++
++/* K si_tcm_size (the CR4 is out of reset and halted) */
++static uint32_t
++n463w_tcm_size(void)
++{
++	uint32_t cap, totb, size = 0;
++
++	n463w_cfgw(N463W_CFG_WIN, n463w_cr4base);
++	cap = n463w_r0(0x04u);                                          /* SI_CR4_CAP */
++	if (cap == 0xffffffffu) {
++		return 0;
++	}
++	totb = (cap & 0xfu) + ((cap & 0xf0u) >> 4);
++	for (uint32_t idx = 0; idx < totb; idx++) {
++		uint32_t info;
++
++		*(volatile uint32_t *)(n463w_va0 + 0x40u) = idx;        /* SI_CR4_BANKIDX */
++		__builtin_arm_dsb(0xf);
++		info = n463w_r0(0x44u);                                 /* SI_CR4_BANKINFO */
++		size += ((info & 0x7fu) + 1u) * ((info & 0x200u) != 0u ? 1024u : 8192u);
++	}
++	return size;
++}
++
++/* TCM address -> mapped pointer; the TCM BAR window moves only when the BAR is smaller than the address */
++static volatile uint32_t *
++n463w_tcm(uint32_t addr)
++{
++	uint32_t win = addr & ~(n463w_bsz2 - 1u);
++
++	if (win != n463w_tcmwin) {
++		n463w_cfgw(N463W_CFG_TCMW, win);
++		n463w_tcmwin = win;
++	}
++	return (volatile uint32_t *)(n463w_va2 + (addr - win));
++}
++
++static bool
++n463w_in_ram(uint32_t addr, uint32_t bytes)
++{
++	return addr >= N463W_RAMBASE && bytes <= n463w_ramsize && addr - N463W_RAMBASE <= n463w_ramsize - bytes;
++}
++
++/* S15: TCM writes only inside [rambase, rambase + ramsize) and at address 0 (reset vector); 32 bit stores */
++static void
++n463w_tcm_wr(uint32_t addr, uint32_t v)
++{
++	if ((addr & 3u) == 0u && (addr == 0u || n463w_in_ram(addr, 4u))) {
++		*n463w_tcm(addr) = v;
++	}
++}
++
++static uint32_t
++n463w_tcm_rd(uint32_t addr)
++{
++	return *n463w_tcm(addr & ~3u);
++}
++
++/* F0: firmware size / CRC / first word, default NVRAM present; without it the run stops with why 10 */
++static void
++n463w_f0(void)
++{
++	uint64_t size = 0, other = 0;
++	uint32_t got = 0, crc = 0, off;
++
++	n463w_step = 1;
++	if (n10_wififw_read(N463W_FW_PATH, 0, NULL, 0, &got, &size) != 0 || size < 4u || size > N463W_FW_MAX) {
++		return;
++	}
++	for (off = 0; off < (uint32_t)size; off += got) {
++		uint32_t want = (uint32_t)size - off > N463W_CHUNK ? N463W_CHUNK : (uint32_t)size - off;
++
++		memset(n463w_chunk, 0, sizeof(n463w_chunk));
++		if (n10_wififw_read(N463W_FW_PATH, off, n463w_chunk, want, &got, &other) != 0 || got != want) {
++			return;
++		}
++		if (off == 0u) {
++			n463w_ri = n463w_chunk[0];                      /* K: resetinstr = first firmware word */
++		}
++		crc = crc32(crc, n463w_chunk, got);
++	}
++	if (n10_wififw_read(N463W_NV_DEF, 0, NULL, 0, &got, &other) != 0 || other < 4u || other > N463W_NV_MAX) {
++		return;
++	}
++	n463w_fwsize = (uint32_t)size;
++	n463w_fwcrc = crc;
++	n463w_have_f = 1;
++}
++
++/* K aiutils.c get_erom_ent (reads only; the EROM pointer is a backplane address) */
++static uint32_t
++n463w_erom_ent(uint32_t *ptr, uint32_t mask, uint32_t match)
++{
++	uint32_t ent, size = 0;
++
++	for (;;) {
++		ent = n463w_bp_rd(*ptr);
++		*ptr += 4u;
++		if (mask == 0u) {
++			break;
++		}
++		if ((ent & 1u) != 0u && (ent == 0xfu || (ent & mask) == match)) {       /* ER_END | ER_VALID, or wanted */
++			break;
++		}
++		size += 4u;
++		if (size >= 4096u) {                                    /* ER_SZ_MAX */
++			break;
++		}
++	}
++	return ent;
++}
++
++/* K aiutils.c get_asd */
++static uint32_t
++n463w_asd(uint32_t *ptr, uint32_t sp, uint32_t st, uint32_t *addrl, uint32_t *sizel, uint32_t *sizeh)
++{
++	uint32_t asd, sz, szd;
++
++	asd = n463w_erom_ent(ptr, 1u, 1u);
++	if ((asd & 0x6u) != 0x4u || ((asd & 0xf00u) >> 8) != sp || (asd & 0xc0u) != st) {
++		*ptr -= 4u;                                             /* not wanted: push back */
++		return 0;
++	}
++	*addrl = asd & 0xfffff000u;
++	if ((asd & 0x8u) != 0u) {                                       /* AD_AG32 */
++		(void)n463w_erom_ent(ptr, 0u, 0u);
++	}
++	*sizeh = 0;
++	sz = asd & 0x30u;
++	if (sz == 0x30u) {                                              /* AD_SZ_SZD */
++		szd = n463w_erom_ent(ptr, 0u, 0u);
++		*sizel = szd & 0xfffff000u;
++		if ((szd & 0x8u) != 0u) {
++			*sizeh = n463w_erom_ent(ptr, 0u, 0u);
++		}
++	} else {
++		*sizel = 0x1000u << (sz >> 4);
++	}
++	return asd;
++}
++
++/* E8: K ai_scan, subset: record the CR4 register base and wrappers and the PCIE2 base; false = why 16 */
++static bool
++n463w_scan(uint32_t erombase)
++{
++	uint32_t ptr = erombase, lim = erombase + 0xe00u;       /* ER_REMAPCONTROL */
++
++	while (ptr < lim) {
++		uint32_t cia, cib, cid, mfg, nmw, nsw, nmp, nsp, asd, addrl = 0, sizel = 0, sizeh = 0, base = 0;
++		uint32_t w[3] = { 0, 0, 0 };
++
++		cia = n463w_erom_ent(&ptr, 0xeu, 0u);                    /* ER_TAG == ER_CI */
++		if (cia == 0xfu || cia == 0xffffffffu) {
++			break;
++		}
++		cib = n463w_erom_ent(&ptr, 0u, 0u);
++		if ((cib & 0xeu) != 0u) {
++			break;
++		}
++		cid = (cia & 0x000fff00u) >> 8;
++		mfg = (cia & 0xfff00000u) >> 20;
++		nmw = (cib & 0x0007c000u) >> 14;
++		nsw = (cib & 0x00f80000u) >> 19;
++		nmp = (cib & 0x000001f0u) >> 4;
++		nsp = (cib & 0x00003e00u) >> 9;
++		if ((nsp == 0u && nsw == 0u) || (mfg == 0x43bu && cid == 0xfffu)) {
++			continue;
++		}
++		if (nmw + nsw == 0u) {
++			if (cid == 0x367u) {                             /* OOB router */
++				(void)n463w_asd(&ptr, 0u, 0u, &addrl, &sizel, &sizeh);
++			}
++			if (cid != 0x50bu && cid != 0x827u && cid != 0x840u && cid != 0x841u && cid != 0x84bu &&
++			    cid != 0x85cu && cid != 0x420u && cid != 0x855u) {
++				continue;
++			}
++		}
++		for (uint32_t i = 0; i < nmp; i++) {
++			if ((n463w_erom_ent(&ptr, 1u, 1u) & 0xeu) != 0x2u) {     /* ER_MP */
++				return false;
++			}
++		}
++		asd = n463w_asd(&ptr, 0u, 0x00u, &addrl, &sizel, &sizeh);
++		if (asd == 0u) {
++			for (uint32_t j = 0; j < 16u; j++) {              /* bridge descriptors */
++				if (n463w_asd(&ptr, 0u, 0x40u, &addrl, &sizel, &sizeh) == 0u) {
++					break;
++				}
++			}
++		} else {
++			if (addrl == 0u || sizel == 0u) {
++				return false;
++			}
++			base = addrl;
++		}
++		for (uint32_t j = 1; j < 16u; j++) {
++			if (n463w_asd(&ptr, 0u, 0x00u, &addrl, &sizel, &sizeh) == 0u) {
++				break;
++			}
++		}
++		for (uint32_t i = 1; i < nsp; i++) {
++			uint32_t j;
++
++			for (j = 0; j < 16u; j++) {
++				if (n463w_asd(&ptr, i, 0x00u, &addrl, &sizel, &sizeh) == 0u) {
++					break;
++				}
++			}
++			if (j == 0u) {
++				return false;
++			}
++		}
++		for (uint32_t i = 0; i < nmw; i++) {                     /* master wrappers */
++			if (n463w_asd(&ptr, i, 0xc0u, &addrl, &sizel, &sizeh) == 0u || sizeh != 0u || sizel != 0x1000u) {
++				return false;
++			}
++			if (i < 3u) {
++				w[i] = addrl;
++			}
++		}
++		for (uint32_t i = 0; i < nsw; i++) {                     /* slave wrappers */
++			uint32_t fwp = nsp <= 1u ? 0u : 1u;
++
++			if (n463w_asd(&ptr, fwp + i, 0x80u, &addrl, &sizel, &sizeh) == 0u || sizeh != 0u || sizel != 0x1000u) {
++				return false;
++			}
++			if (nmw == 0u && i < 3u) {
++				w[i] = addrl;
++			}
++		}
++		if (cid == N463W_CR4_ID && n463w_cr4wrap == 0u) {
++			n463w_cr4base = base;
++			n463w_cr4wrap = w[0];
++			n463w_cr4wrap2 = w[1];
++			n463w_cr4wrap3 = w[2];
++		} else if (cid == N463W_PCIE2_ID && n463w_pcie == 0u) {
++			n463w_pcie = base;
++		}
++	}
++	return n463w_cr4base != 0u && n463w_cr4wrap != 0u;
++}
++
++/* E9: OTP shadow CIS (reads only), module tag by K dhd_parse_board_information_bcm / dhd_get_cid_info /
++ * dhd_find_naming_info_by_cid; n463w_tag stays "" when anything does not parse */
++static void
++n463w_module(void)
++{
++	uint32_t raw[N463W_CIS_WORDS];
++	const uint8_t *b = (const uint8_t *)raw;
++	const uint32_t max = N463W_CIS_WORDS * 4u;
++	uint8_t vid[8];
++	uint32_t at = 0, total = N463W_CIS_WORDS * 4u, vid_len = 0, board = 0;
++	const char *cid = NULL, *ptr;
++
++	n463w_src = n463w_bp_rd(N463W_ENUM + 0x190u);                  /* sromcontrol */
++	n463w_otpl = n463w_bp_rd(N463W_ENUM + 0x1cu);                  /* otplayout */
++	for (uint32_t i = 0; i < N463W_CIS_WORDS; i++) {
++		raw[i] = n463w_bp_rd(N463W_CIS_PAGE + N463W_CIS_OFF + 4u * i);
++	}
++	n463w_cis = crc32(0, raw, sizeof(raw));
++	n463w_have_o = 1;
++	if (b[0] != 0x80u) {                                            /* CIS_TUPLE_TAG_START */
++		return;
++	}
++	while (at + 3u <= max && total >= (uint32_t)b[at + 1u] + 2u && (vid_len == 0u || board == 0u)) {
++		uint32_t len = b[at + 1u], tag = b[at + 2u];
++
++		if (tag == 0x81u && len >= 1u && len - 1u <= sizeof(vid) && at + 2u + len <= max) {     /* vendor id */
++			memcpy(vid, &b[at + 3u], len - 1u);
++			vid_len = len - 1u;
++		} else if (tag == 0x1bu && at + 4u <= max) {                                            /* board type */
++			board = b[at + 3u];
++		}
++		at += len + 2u;
++		total -= len + 2u;
++	}
++	if (vid_len == 0u || board == 0u) {
++		return;
++	}
++	for (uint32_t i = 0; i < sizeof(n463w_vid_info) / sizeof(n463w_vid_info[0]); i++) {
++		if ((uint32_t)n463w_vid_info[i].vid_length - 1u == vid_len && vid_len <= 2u &&
++		    memcmp(n463w_vid_info[i].vid, vid, vid_len) == 0) {
++			cid = n463w_vid_info[i].cid_info;
++			break;
++		}
++	}
++	if (cid == NULL) {
++		return;
++	}
++	ptr = cid;                                                      /* skip two "_" fields (MODULE_NAME_INDEX_MAX 3) */
++	for (uint32_t i = 1; i < 3u && ptr != NULL; i++) {
++		while (*ptr != 0 && *ptr != '_') {
++			ptr++;
++		}
++		ptr = *ptr == '_' ? ptr + 1 : NULL;
++	}
++	if (ptr == NULL) {
++		return;
++	}
++	for (uint32_t i = 1; i < sizeof(n463w_naming) / sizeof(n463w_naming[0]); i++) {
++		if (strncmp(n463w_naming[i].cid_ext, ptr, strlen(n463w_naming[i].cid_ext)) == 0) {
++			(void)strlcpy(n463w_tag, n463w_naming[i].nvram_ext + 1, sizeof(n463w_tag));
++			break;
++		}
++	}
++}
++
++/* K bcmutils.c process_nvram_vars, verbatim logic */
++static unsigned int
++n463w_process_nvram_vars(char *varbuf, unsigned int len)
++{
++	char *dp;
++	bool findNewline;
++	int column;
++	unsigned int buf_len, n;
++	unsigned int pad = 0;
++
++	dp = varbuf;
++
++	findNewline = false;
++	column = 0;
++
++	for (n = 0; n < len; n++) {
++		if (varbuf[n] == '\r') {
++			continue;
++		}
++		if (findNewline && varbuf[n] != '\n') {
++			continue;
++		}
++		findNewline = false;
++		if (varbuf[n] == '#') {
++			findNewline = true;
++			continue;
++		}
++		if (varbuf[n] == '\n') {
++			if (column == 0) {
++				continue;
++			}
++			*dp++ = 0;
++			column = 0;
++			continue;
++		}
++		*dp++ = varbuf[n];
++		column++;
++	}
++	buf_len = (unsigned int)(dp - varbuf);
++	if (buf_len % 4) {
++		pad = 4 - buf_len % 4;
++		if (pad && (buf_len + pad <= len)) {
++			buf_len += pad;
++		}
++	}
++
++	while (dp < varbuf + n) {
++		*dp++ = 0;
++	}
++
++	return buf_len;
++}
++
++/* load and process the NVRAM file into n463w_nv; returns the bytes to download (K: len + 1, rounded up to 4), 0 = fail */
++static uint32_t
++n463w_load_nv(void)
++{
++	char path[96];
++	uint64_t size = 0, again = 0;
++	uint32_t got = 0, len;
++	char *buf = (char *)n463w_nv;
++	const char *use = N463W_NV_DEF;
++
++	(void)strlcpy(n463w_nvsel, "default", sizeof(n463w_nvsel));
++	if (n463w_tag[0] != 0) {
++		(void)snprintf(path, sizeof(path), N463W_NV_FMT, n463w_tag);
++		if (n10_wififw_read(path, 0, NULL, 0, &got, &size) == 0 && size >= 4u && size <= N463W_NV_MAX) {
++			use = path;
++			(void)strlcpy(n463w_nvsel, n463w_tag, sizeof(n463w_nvsel));
++		}
++	}
++	if (n10_wififw_read(use, 0, NULL, 0, &got, &size) != 0 || size < 4u || size > N463W_NV_MAX) {
++		return 0;
++	}
++	memset(n463w_nv, 0, sizeof(n463w_nv));
++	if (n10_wififw_read(use, 0, buf, (uint32_t)size, &got, &again) != 0 || got != (uint32_t)size) {
++		return 0;
++	}
++	n463w_nvsize = got;
++	buf[got - 1u] = 0;                                              /* K dhdpcie_download_nvram */
++	len = n463w_process_nvram_vars(buf, got);
++	if (len == 0u || len >= N463W_NV_MAX) {
++		return 0;
++	}
++	len = (len + 3u) & ~3u;
++	buf[len] = 0;
++	n463w_pv = len + 1u;
++	return (len + 1u + 3u) & ~3u;                                   /* K dhdpcie_bus_write_vars ROUNDUP */
++}
++
++/* C4 (write) / C7 (compare): the firmware file against the TCM at rambase; false = file read failed */
++static bool
++n463w_fw_pass(bool compare)
++{
++	uint64_t size = 0;
++	uint32_t got = 0, off;
++
++	for (off = 0; off < n463w_fwsize; off += got) {
++		uint32_t want = n463w_fwsize - off > N463W_CHUNK ? N463W_CHUNK : n463w_fwsize - off;
++
++		memset(n463w_chunk, 0, sizeof(n463w_chunk));
++		if (n10_wififw_read(N463W_FW_PATH, off, n463w_chunk, want, &got, &size) != 0 || got != want) {
++			return false;
++		}
++		for (uint32_t i = 0; i < (got + 3u) / 4u; i++) {
++			uint32_t a = N463W_RAMBASE + off + 4u * i;
++
++			if (!compare) {
++				n463w_tcm_wr(a, n463w_chunk[i]);
++				n463w_wr_bytes += 4u;
++			} else if (n463w_tcm_rd(a) != n463w_chunk[i]) {
++				if (n463w_bad == 0u) {
++					n463w_badoff = a - N463W_RAMBASE;
++				}
++				n463w_bad += 1u;
++			}
++		}
++	}
++	return true;
++}
++
++/* E1..D4 with their own teardown at out; entered only with the link up and a Broadcom endpoint id */
++static void
++n463w_run(void)
++{
++	uint32_t v = 0, why = 0, rc20, b0lo, b2lo, shaddr, nvbytes, big, small, at_big, at_small, varaddr, rndaddr;
++	bool cr4_found = false;
++
++	if (n463w_have_f == 0u) {
++		n463w_why = 10;
++		return;
++	}
++	n463w_step = 11;                                                /* E1: ATU index 0, outbound MEM */
++	rc20 = n462w_rd(DBI(0x20));
++	n462w_wr(DBI(0x900), 0x0);
++	n462w_wr(DBI(0x90C), N463W_MEM_BASE);
++	n462w_wr(DBI(0x910), 0x0);
++	n462w_wr(DBI(0x914), N463W_MEM_END - 1u);
++	n462w_wr(DBI(0x918), N463W_MEM_BASE);
++	n462w_wr(DBI(0x91C), 0x0);
++	n462w_wr(DBI(0x904), 0x0);
++	n462w_wr(DBI(0x908), 0x80000000u);
++	n463w_step = 12;                                                /* E2: root port memory window */
++	n462w_wr(DBI(0x20), 0x14F01400u);
++	n463w_step = 13;                                                /* E3: size BAR0 and the TCM BAR (both 64 bit) */
++	n463w_cfgw(N463W_CFG_CMD, 0u);
++	n463w_cfgw(0x10u, 0xffffffffu);
++	n463w_cfgw(0x14u, 0xffffffffu);
++	n463w_cfgw(0x18u, 0xffffffffu);
++	n463w_cfgw(0x1Cu, 0xffffffffu);
++	b0lo = n462w_rd(CFG(0x10));
++	b2lo = n462w_rd(CFG(0x18));
++	n463w_cfgw(0x10u, 0u);
++	n463w_cfgw(0x14u, 0u);
++	n463w_cfgw(0x18u, 0u);
++	n463w_cfgw(0x1Cu, 0u);
++	n463w_bsz0 = ~(b0lo & ~0xfu) + 1u;
++	n463w_bsz2 = ~(b2lo & ~0xfu) + 1u;
++	n463w_step = 14;                                                /* E4: larger BAR first, naturally aligned */
++	if (b0lo == 0xffffffffu || b2lo == 0xffffffffu || n463w_bsz0 < 0x2000u || n463w_bsz2 < 0x1000u ||
++	    n463w_bsz0 > 0x800000u || n463w_bsz2 > 0x800000u || (n463w_bsz0 & (n463w_bsz0 - 1u)) != 0u ||
++	    (n463w_bsz2 & (n463w_bsz2 - 1u)) != 0u) {
++		why = 11;
++		goto out;
++	}
++	big = n463w_bsz0 > n463w_bsz2 ? n463w_bsz0 : n463w_bsz2;
++	small = n463w_bsz0 > n463w_bsz2 ? n463w_bsz2 : n463w_bsz0;
++	at_big = N463W_MEM_BASE;                                        /* 16 MiB aligned */
++	at_small = (at_big + big + small - 1u) & ~(small - 1u);
++	if (at_small + small > N463W_MEM_END) {
++		why = 11;
++		goto out;
++	}
++	n463w_at0 = n463w_bsz0 > n463w_bsz2 ? at_big : at_small;
++	n463w_at2 = n463w_bsz0 > n463w_bsz2 ? at_small : at_big;
++	n463w_cfgw(0x10u, n463w_at0);
++	n463w_cfgw(0x14u, 0u);
++	n463w_cfgw(0x18u, n463w_at2);
++	n463w_cfgw(0x1Cu, 0u);
++	n463w_step = 15;                                                /* E5: MEM only, bus master stays off */
++	n463w_cfgw(N463W_CFG_CMD, 0x2u);
++	n463w_cmd = n462w_rd(CFG(N463W_CFG_CMD)) & 0xffffu;
++	n463w_have_b = 1;
++	if ((n463w_cmd & 0x6u) != 0x2u) {
++		why = 11;
++		goto out;
++	}
++	n463w_step = 16;                                                /* E6 */
++	n463w_va0 = ml_io_map((vm_offset_t)n463w_at0, (vm_size_t)n463w_bsz0);
++	n463w_va2 = ml_io_map((vm_offset_t)n463w_at2, (vm_size_t)n463w_bsz2);
++	if (n463w_va0 == 0 || n463w_va2 == 0) {
++		why = 11;
++		goto out;
++	}
++	n463w_step = 17;                                                /* E7: chipcommon */
++	n463w_cc = n463w_bp_rd(N463W_ENUM);
++	n463w_cap = n463w_bp_rd(N463W_ENUM + 0x4u);
++	n463w_erom = n463w_bp_rd(N463W_ENUM + 0xfcu);
++	n463w_have_i = 1;
++	if (n463w_cc == 0xffffffffu) {
++		why = 14;
++		goto out;
++	}
++	if ((n463w_cc & 0xffffu) != 0x4375u) {
++		why = 15;
++		goto out;
++	}
++	n463w_step = 18;                                                /* E8: enumeration ROM */
++	if ((n463w_erom & 3u) != 0u || n463w_erom == 0xffffffffu || !n463w_scan(n463w_erom)) {
++		why = 16;
++		goto out;
++	}
++	cr4_found = true;
++	n463w_step = 19;                                                /* E9: module / NVRAM selection */
++	n463w_module();
++	nvbytes = n463w_load_nv();
++	if (nvbytes == 0u) {
++		why = 10;
++		goto out;
++	}
++	n463w_step = 21;                                                /* C1: CR4 halt, out of reset (K download_state) */
++	n463w_cfgw(N463W_CFG_TCMW, 0u);
++	n463w_tcmwin = 0;
++	n463w_cr4_reset(N463W_CPUHALT, N463W_CPUHALT);
++	n463w_step = 22;                                                /* C2 */
++	n463w_ramsize = n463w_tcm_size();
++	if (n463w_ramsize == 0u || n463w_ramsize > N463W_RAM_MAX || (n463w_ramsize & 3u) != 0u ||
++	    ((n463w_fwsize + 3u) & ~3u) + nvbytes + 8u + N463W_RNG_BYTES + 4u > n463w_ramsize) {
++		why = 16;
++		goto out;
++	}
++	shaddr = N463W_RAMBASE + n463w_ramsize - 4u;
++	n463w_step = 23;                                                /* C3: K dhdpcie_init_shared_addr */
++	n463w_tcm_wr(shaddr, 0u);
++	n463w_step = 24;                                                /* C4: firmware */
++	if (!n463w_fw_pass(false)) {
++		why = 10;
++		goto out;
++	}
++	n463w_step = 25;                                                /* C5: K dhdpcie_bus_write_vars */
++	varaddr = shaddr - nvbytes;
++	for (uint32_t i = 0; i < nvbytes / 4u; i++) {
++		n463w_tcm_wr(varaddr + 4u * i, n463w_nv[i]);
++		n463w_wr_bytes += 4u;
++	}
++	v = nvbytes / 4u;
++	n463w_tok = (~v << 16) | (v & 0xffffu);
++	n463w_tcm_wr(shaddr, n463w_tok);
++	n463w_step = 26;                                                /* C6: K dhdpcie_wrt_rnd */
++	rndaddr = varaddr - 8u;
++	n463w_tcm_wr(rndaddr, N463W_RNG_SIG);
++	n463w_tcm_wr(rndaddr + 4u, N463W_RNG_BYTES);
++	{
++		uint32_t rnd[N463W_RNG_BYTES / 4u];
++
++		read_random(rnd, (unsigned int)sizeof(rnd));
++		for (uint32_t i = 0; i < N463W_RNG_BYTES / 4u; i++) {
++			n463w_tcm_wr(rndaddr - N463W_RNG_BYTES + 4u * i, rnd[i]);
++		}
++		memset(rnd, 0, sizeof(rnd));
++	}
++	n463w_step = 27;                                                /* C7: readback compare, firmware + vars */
++	if (!n463w_fw_pass(true)) {
++		why = 10;
++		goto out;
++	}
++	for (uint32_t i = 0; i < nvbytes / 4u; i++) {
++		if (n463w_tcm_rd(varaddr + 4u * i) != n463w_nv[i]) {
++			if (n463w_bad == 0u) {
++				n463w_badoff = varaddr + 4u * i - N463W_RAMBASE;
++			}
++			n463w_bad += 1u;
++		}
++	}
++	if (n463w_bad != 0u) {
++		why = 12;
++		goto out;
++	}
++	n463w_step = 28;                                                /* C8: reset vector at 0, release the ARM */
++	if (n463w_tcm_rd(0u) == 0xffffffffu) {                          /* K: secured vector */
++		why = 12;
++		goto out;
++	}
++	n463w_tcm_wr(0u, n463w_ri);
++	if (n463w_tcm_rd(0u) != n463w_ri) {
++		why = 12;
++		goto out;
++	}
++	n463w_cr4_reset(0u, 0u);
++	n463w_step = 31;                                                /* D1: shared area pointer, max 5 s */
++	for (uint32_t ms = 0; ms < 5000u; ms++) {
++		v = n463w_tcm_rd(shaddr);
++		n463w_shms = ms;
++		if (v != 0u && v != n463w_tok) {
++			break;
++		}
++		n462w_ms(1);
++	}
++	n463w_sh = v;
++	n463w_have_s = 1;
++	if (v == 0xffffffffu) {
++		why = 14;
++		goto out;
++	}
++	if (v == 0u || v == n463w_tok || (v & 3u) != 0u || !n463w_in_ram(v, 24u)) {
++		why = 13;
++		goto out;
++	}
++	n463w_step = 32;                                                /* D2: pciedev_shared header, reads only */
++	n463w_fl = n463w_tcm_rd(v);
++	n463w_trap = n463w_tcm_rd(v + 4u);
++	n463w_con = n463w_tcm_rd(v + 20u);
++	if (n463w_fl == 0xffffffffu) {
++		why = 14;
++		goto out;
++	}
++	n463w_step = 33;                                                /* D3: console text (hnd_cons_t log at +8) */
++	n462w_ms(100);
++	if ((n463w_con & 3u) == 0u && n463w_in_ram(n463w_con, 20u)) {
++		uint32_t cbuf = n463w_tcm_rd(n463w_con + 8u), csize = n463w_tcm_rd(n463w_con + 12u), n = 0;
++
++		if (csize > 160u) {
++			csize = 160u;
++		}
++		if ((cbuf & 3u) == 0u && n463w_in_ram(cbuf, 160u)) {
++			for (uint32_t i = 0; i < csize; i++) {
++				uint32_t c = (n463w_tcm_rd(cbuf + (i & ~3u)) >> (8u * (i & 3u))) & 0xffu;
++
++				if (c == 0u) {
++					break;
++				}
++				n463w_text[n++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
++			}
++			n463w_text[n] = 0;
++			n463w_have_v = 1;
++		}
++	}
++	n463w_step = 34;                                                /* D4 = the ARM halt at out */
++out:
++	/* S17 teardown on every exit after E1: ARM halt, EP COMMAND 0, BARs / windows 0, ATU index 0 off, bridge window back */
++	if (cr4_found) {
++		n463w_cr4_reset(N463W_CPUHALT, N463W_CPUHALT);
++	}
++	n463w_cfgw(N463W_CFG_CMD, 0u);
++	n463w_cfgw(N463W_CFG_TCMW, 0u);
++	n463w_cfgw(N463W_CFG_WIN2, 0u);
++	n463w_cfgw(N463W_CFG_WIN, 0u);
++	n463w_cfgw(0x10u, 0u);
++	n463w_cfgw(0x14u, 0u);
++	n463w_cfgw(0x18u, 0u);
++	n463w_cfgw(0x1Cu, 0u);
++	n463w_tcmd = n462w_rd(CFG(N463W_CFG_CMD)) & 0xffffu;
++	n462w_wr(DBI(0x900), 0x0);
++	n462w_wr(DBI(0x908), 0x0);
++	n463w_tatu = n462w_rd(DBI(0x908));
++	n462w_wr(DBI(0x20), rc20);
++	n463w_have_te = 1;
++	n463w_why = why;
++}
++
++/* window end: N463W* lines, each < 190 bytes; stage1 = the N462WS why */
++static void
++n463w_final(uint32_t stage1)
++{
++	char ub[200];
++	int n;
++	uint32_t why = n463w_why;
++
++	if (n463w_step < 11u) {                 /* W4a not entered: no files = 10, else the stage 1 code */
++		why = n463w_have_f == 0u ? 10u : stage1;
++	}
++	if (n463w_have_f != 0u) {
++		n = snprintf(ub, 190, "N463WF fw=%u crc=%08x nv=%u nvsel=%s pv=%u", n463w_fwsize, n463w_fwcrc, n463w_nvsize,
++		    n463w_nvsel[0] != 0 ? n463w_nvsel : "-", n463w_pv);
++		n462w_line(ub, n);
++	}
++	if (n463w_have_b != 0u) {
++		n = snprintf(ub, 190, "N463WB b0=%x/%x b2=%x/%x cmd=%x", n463w_at0, n463w_bsz0, n463w_at2, n463w_bsz2, n463w_cmd);
++		n462w_line(ub, n);
++	}
++	if (n463w_have_i != 0u) {
++		n = snprintf(ub, 190, "N463WI cc=%08x cap=%08x erom=%08x cr4=%x/%x pcie=%x rb=%x rs=%x", n463w_cc, n463w_cap,
++		    n463w_erom, n463w_cr4base, n463w_cr4wrap, n463w_pcie, N463W_RAMBASE, n463w_ramsize);
++		n462w_line(ub, n);
++	}
++	if (n463w_have_o != 0u) {
++		n = snprintf(ub, 190, "N463WO src=%x otpl=%x cis=%08x tag=%s", n463w_src, n463w_otpl, n463w_cis,
++		    n463w_tag[0] != 0 ? n463w_tag : "-");
++		n462w_line(ub, n);
++	}
++	n = snprintf(ub, 190, "N463WL st=%u why=%u wr=%u bad=%u off=%x ri=%08x tok=%08x", n463w_step, why, n463w_wr_bytes,
++	    n463w_bad, n463w_badoff, n463w_ri, n463w_tok);
++	n462w_line(ub, n);
++	if (n463w_have_s != 0u) {
++		n = snprintf(ub, 190, "N463WS sh=%08x ms=%u fl=%08x ver=%u con=%08x trap=%08x", n463w_sh, n463w_shms, n463w_fl,
++		    n463w_fl & 0xffu, n463w_con, n463w_trap);
++		n462w_line(ub, n);
++	}
++	if (n463w_have_v != 0u) {
++		n = snprintf(ub, 190, "N463WV %.160s", n463w_text);
++		n462w_line(ub, n);
++	}
++	if (n463w_have_te != 0u && n462w_have_te != 0u) {
++		n = snprintf(ub, 190, "N463WE g0d=%x f2d=%x pmu=%x phy=%x,%x cmd=%x atu0=%x", n462w_te[0], n462w_te[1], n462w_te[2],
++		    n462w_te[3], n462w_te[4], n463w_tcmd, n463w_tatu);
++		n462w_line(ub, n);
++	}
++}
++#endif /* N463W_W4A */
++
+ /* whole W3 sequence; every exit after the first write passes the teardown at out */
+ static void
+ n462w_run(void)
+@@ -419,6 +1365,11 @@ n462w_run(void)
+ 		why = 6;
+ 	}
+ 	n462w_why = why;
++#if N463W_W4A
++	if (why == 0) {
++		n463w_run();                            /* v463 (0129) W4a, own teardown */
++	}
++#endif
+ out:
+ 	/* teardown, reverse order (T1..T7); prog: 0 nothing written, 1 pins / PMU, 2 PCIe registers, 3 link was up before */
+ 	if (prog != 0) {
+@@ -479,6 +1430,9 @@ n462w_thread(void *arg, wait_result_t w)
+ 	n462w_t = (uint32_t)(now_ns / 1000000000ull);
+ 	n462w_started = 1;
+ 	n462w_step = 1;
++#if N463W_W4A
++	n463w_f0();                                     /* v463 (0129): files before the link is brought up */
++#endif
+ 	n462w_run();
+ 	n462w_done = 1;
+ 	thread_terminate_self();
+@@ -497,15 +1451,28 @@ n10_wifi_start(void)
+ 	}
+ }
+ 
+-static void
+-n462w_line(const char *s, int n)
++/* v463: W5a lines (N463FO / N463FI). Before the quiet phase they are ordinary trace lines; later ones are kept (32). */
++#define N463F_NOTES     32u
++#define N463F_NOTE_LEN  128u
++static char n463f_note[N463F_NOTES][N463F_NOTE_LEN];
++static uint32_t n463f_note_len[N463F_NOTES], n463f_notes;
++
++void
++n10_wifi_note(const char *s, int n)
+ {
+-	if (n > 0 && n < 190) {
+-		char ub[200];
++	uint32_t i;
+ 
+-		memcpy(ub, s, (size_t)n);
+-		ub[n++] = '\n';
+-		n10_dsslog_final(ub, n);
++	if (n <= 0 || n >= (int)N463F_NOTE_LEN) {
++		return;
++	}
++	if (__atomic_load_n(&n10_dss_quiet, __ATOMIC_RELAXED) == 0) {
++		n10_dsslog_trace("%.*s", n, s);
++		return;
++	}
++	i = __atomic_fetch_add(&n463f_notes, 1u, __ATOMIC_RELAXED);
++	if (i < N463F_NOTES) {
++		memcpy(n463f_note[i], s, (size_t)n);
++		__atomic_store_n(&n463f_note_len[i], (uint32_t)n, __ATOMIC_RELEASE);
+ 	}
+ }
+ 
+@@ -517,6 +1484,13 @@ n10_wifi_final(void)
+ 	int n;
+ 	uint32_t why = n462w_started == 0 ? 1u : (n462w_done == 0 ? 8u : n462w_why);
+ 
++	for (unsigned int i = 0; i < N463F_NOTES; i++) {
++		uint32_t len = __atomic_load_n(&n463f_note_len[i], __ATOMIC_ACQUIRE);
++
++		if (len != 0) {
++			n462w_line(n463f_note[i], (int)len);
++		}
++	}
+ 	if (n462w_have_pre != 0) {
+ 		n = snprintf(ub, 190, "N462WR g=%x,%x,%x,%x,%x,%x,%x,%x q=%x,%x,%x,%x,%x,%x co=%x", n462w_g[0], n462w_g[1], n462w_g[2],
+ 		    n462w_g[3], n462w_g[4], n462w_g[5], n462w_g[6], n462w_g[7], n462w_q[0], n462w_q[1], n462w_q[2], n462w_q[3],
+@@ -549,5 +1523,8 @@ n10_wifi_final(void)
+ 		    n462w_te[4]);
+ 		n462w_line(ub, n);
+ 	}
++#if N463W_W4A
++	n463w_final(why);
++#endif
+ }
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
