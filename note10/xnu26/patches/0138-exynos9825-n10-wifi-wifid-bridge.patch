@@ -1,0 +1,425 @@
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index a8c366b..51bd2e8 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -6,6 +6,11 @@
+  * Apple80211 request numbers and structure layouts are guesses from public headers: a request is answered only when its
+  * length equals the size of the structure below; everything else returns EOPNOTSUPP.
+  * Lines: N464FN (once), N464FA (one per distinct direction and request type, 48 at most; no payload).
++ * v470 (0138, ios16_wifid_0138, N470F_BRIDGE): the iOS 16 set command is _IOW('i', 200) = 0x802869C8; more answers
++ * (exact lengths, from a zeroed buffer), POWER state kept (drives nothing), SCAN_REQ accepted, SCAN_DONE / POWER_CHANGED
++ * kernel events; SCAN_RESULT is refused (only its length / version are recorded), joins are always refused and nothing
++ * reaches the chip. Lines: N470FA (one per distinct caller, direction, type, length, 64; ver = the first word of the
++ * user buffer, no other payload), N470FE (one per event code), N470FS (window end, per request type counts).
+  */
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 
+@@ -25,16 +30,31 @@
+ #include <net/kpi_interface.h>
+ #include <net/kpi_protocol.h>
+ #include <net/if_ether.h>
++#include <sys/kern_event.h>
++#include <sys/kern_event_private.h>
++#include <sys/proc.h>
+ #include <kern/clock.h>
+ #include <string.h>
+ 
++#ifndef N470F_BRIDGE
++#define N470F_BRIDGE    1               /* v470 (0138): wifid request bridge and events; 0 = v469 */
++#endif
++
+ extern uint64_t n10_wdt_start_abs;                              /* n10_wdt.c */
+ extern void n10_wifi_note(const char *s, int n);                /* n10_wifi.c */
+ extern void n10_dsslog_final(const char *s, int n);             /* n10_dsslog.c */
+ extern int n464f_iface_publish(const uint8_t *mac);             /* NoteFramebuffer.cpp: 1 registered, 0 not */
+ void n10_wlan_if_start(void);
++#if N470F_BRIDGE
++void n470f_scan_done(uint32_t uniq);                            /* called by n10_wifi_mb.c */
++void n470f_final(void);                                         /* called by n10_wifi_final */
++#endif
+ 
++#if N470F_BRIDGE
++#define N464F_SIOCSA80211       0x802869C8ul                    /* v470: _IOW('i', 200, req), IO80211.framework */
++#else
+ #define N464F_SIOCSA80211       0xC02869C8ul
++#endif
+ #define N464F_SIOCGA80211       0xC02869C9ul
+ #define N464F_MAX_LEN           4096u
+ 
+@@ -86,6 +106,155 @@ union n464f_answer {
+ static const uint8_t n464f_mac[ETHER_ADDR_LEN] = { 0x02, 0x4e, 0x31, 0x30, 0x00, 0x01 };
+ static ifnet_t n464f_ifp;
+ static uint32_t n464f_once;
++
++#if N470F_BRIDGE
++#define N470F_T_SCAN_REQ        10u
++#define N470F_T_CAPABILITIES    12u
++#define N470F_CAPS_MIN          8u
++#define N470F_CAPS_MAX          128u
++#define N470F_EV_POWER          1u              /* APPLE80211_M_POWER_CHANGED */
++#define N470F_EV_SCAN_DONE      10u             /* APPLE80211_M_SCAN_DONE */
++#define N470F_EV_MAX            16u             /* posts per boot */
++#define N470F_SEEN_MAX          64u
++#define N470F_TYPES             40u
++_Static_assert(sizeof(struct n464f_u32pair) == 8 && sizeof(struct n464f_power) == 24 &&
++    sizeof(struct n464f_country) == 8 && sizeof(struct n464f_version) == 264 && sizeof(union n464f_answer) == 264,
++    "answer sizes");
++
++static uint32_t n470f_power;                    /* last accepted POWER set, state[0] (drives nothing) */
++static uint32_t n470f_ev_posts, n470f_ev_seen;
++static uint32_t n470f_cache_ready, n470f_scan_pending;
++static uint64_t n470f_seen[N470F_SEEN_MAX];
++static struct {
++	uint64_t key;                           /* request type + 1; 0 = free */
++	uint32_t g, s, ok;
++} n470f_types[N470F_TYPES];
++
++/* thread context only: kernel event {Apple, IEEE80211, subclass 1, code}, data = the interface name */
++static void
++n470f_event(uint32_t code)
++{
++	char ifname[IFNAMSIZ] = "en0";
++	struct kev_msg msg;
++	char line[64];
++	uint32_t at, bit;
++	int ret, n;
++
++	at = __atomic_fetch_add(&n470f_ev_posts, 1u, __ATOMIC_RELAXED);
++	if (at >= N470F_EV_MAX) {
++		return;
++	}
++	memset(&msg, 0, sizeof(msg));
++	msg.vendor_code = KEV_VENDOR_APPLE;
++	msg.kev_class = KEV_IEEE80211_CLASS;
++	msg.kev_subclass = 1;
++	msg.event_code = code;
++	msg.dv[0].data_length = (u_int32_t)sizeof(ifname);
++	msg.dv[0].data_ptr = ifname;
++	ret = kev_post_msg(&msg);
++	bit = 1u << (code & 31u);
++	if ((__atomic_fetch_or(&n470f_ev_seen, bit, __ATOMIC_RELAXED) & bit) == 0u) {
++		n = snprintf(line, sizeof(line), "N470FE ev=%u ret=%d n=%u", code, ret, at + 1u);
++		n10_wifi_note(line, n);
++	}
++}
++
++/* SCAN_REQ and the end of the one scan: whoever comes second posts SCAN_DONE, once per pending request */
++static void
++n470f_scan_req(void)
++{
++	__atomic_store_n(&n470f_scan_pending, 1u, __ATOMIC_SEQ_CST);
++	if (__atomic_load_n(&n470f_cache_ready, __ATOMIC_SEQ_CST) != 0u &&
++	    __atomic_exchange_n(&n470f_scan_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
++		n470f_event(N470F_EV_SCAN_DONE);
++	}
++}
++
++/* n10_wifi_mb.c (W3 thread) after a successful scan: only the count crosses, no entry data */
++void
++n470f_scan_done(uint32_t uniq)
++{
++	(void)uniq;
++	__atomic_store_n(&n470f_cache_ready, 1u, __ATOMIC_SEQ_CST);
++	if (__atomic_exchange_n(&n470f_scan_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
++		n470f_event(N470F_EV_SCAN_DONE);
++	}
++}
++
++static void
++n470f_count(uint32_t set, uint32_t type, int ret)
++{
++	uint64_t key = (uint64_t)type + 1u;
++
++	for (uint32_t i = 0; i < N470F_TYPES; i++) {
++		uint64_t cur = 0;
++
++		if (__atomic_compare_exchange_n(&n470f_types[i].key, &cur, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ||
++		    cur == key) {
++			(void)__atomic_fetch_add(set != 0u ? &n470f_types[i].s : &n470f_types[i].g, 1u, __ATOMIC_RELAXED);
++			if (ret == 0) {
++				(void)__atomic_fetch_add(&n470f_types[i].ok, 1u, __ATOMIC_RELAXED);
++			}
++			return;
++		}
++	}
++}
++
++/* one line per distinct (caller, direction, type, length) */
++static void
++n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
++{
++	char comm[MAXCOMLEN + 1] = { 0 };
++	uint64_t key = 14695981039346656037ull;                 /* FNV-1a */
++	char line[112];
++	int n;
++
++	proc_selfname(comm, (int)sizeof(comm));
++	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
++		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
++	}
++	key = (key ^ set) * 1099511628211ull;
++	key = (key ^ r->type) * 1099511628211ull;
++	key = (key ^ r->len) * 1099511628211ull;
++	key |= 1u;                                              /* 0 = free slot */
++	for (uint32_t i = 0; i < N470F_SEEN_MAX; i++) {
++		uint64_t cur = 0;
++
++		if (__atomic_compare_exchange_n(&n470f_seen[i], &cur, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			n = snprintf(line, sizeof(line), "N470FA c=%.8s d=%c t=%u len=%u ver=%u ret=%d", comm,
++			    set != 0u ? 's' : 'g', r->type, r->len, ver, ret);
++			n10_wifi_note(line, n);
++			return;
++		}
++		if (cur == key) {
++			return;
++		}
++	}
++}
++
++/* window end (n10_wifi_final): atomic loads only */
++void
++n470f_final(void)
++{
++	char line[96];
++	int n;
++
++	for (uint32_t i = 0; i < N470F_TYPES; i++) {
++		uint64_t key = __atomic_load_n(&n470f_types[i].key, __ATOMIC_RELAXED);
++
++		if (key == 0u) {
++			continue;
++		}
++		n = snprintf(line, sizeof(line) - 1, "N470FS t=%u g=%u s=%u ok=%u", (uint32_t)(key - 1u),
++		    __atomic_load_n(&n470f_types[i].g, __ATOMIC_RELAXED), __atomic_load_n(&n470f_types[i].s, __ATOMIC_RELAXED),
++		    __atomic_load_n(&n470f_types[i].ok, __ATOMIC_RELAXED));
++		if (n > 0 && n < (int)sizeof(line) - 1) {
++			line[n++] = '\n';
++			n10_dsslog_final(line, n);
++		}
++	}
++}
++#else /* !N470F_BRIDGE */
+ static uint32_t n464f_power_set[4];             /* last accepted POWER set (drives nothing) */
+ 
+ #define N464F_SEEN_MAX  48u
+@@ -114,6 +283,7 @@ n464f_note(unsigned long cmd, const struct n464f_req *r, int ret)
+ 		}
+ 	}
+ }
++#endif /* N470F_BRIDGE */
+ 
+ /* our answer for a get request; returns its size, 0 = not answered */
+ static uint32_t
+@@ -131,6 +301,11 @@ n464f_get(uint32_t type, union n464f_answer *a)
+ 	case N464F_T_STATE:
+ 		a->pair.version = N464F_VERSION;
+ 		a->pair.value = 1;
++#if N470F_BRIDGE
++		if (type == N464F_T_STATE) {
++			a->pair.value = 0;                      /* v470: INIT */
++		}
++#endif
+ 		return (uint32_t)sizeof(a->pair);
+ 	case N464F_T_COUNTRY_CODE:
+ 		a->country.version = N464F_VERSION;
+@@ -158,19 +333,56 @@ n464f_apple80211(unsigned long cmd, const struct n464f_req *r)
+ 		return EOPNOTSUPP;
+ 	}
+ 	if (cmd == N464F_SIOCGA80211) {
++#if N470F_BRIDGE
++		if (r->type == N470F_T_CAPABILITIES) {          /* version 1, no capability bit; the caller's length */
++			uint8_t caps[N470F_CAPS_MAX];
++			uint32_t version = N464F_VERSION;
++
++			if (r->len < N470F_CAPS_MIN || r->len > N470F_CAPS_MAX) {
++				return EOPNOTSUPP;
++			}
++			memset(caps, 0, sizeof(caps));
++			memcpy(caps, &version, sizeof(version));
++			return copyout(caps, (user_addr_t)r->data, r->len);
++		}
++#endif
+ 		size = n464f_get(r->type, &a);
+ 		if (size == 0 || r->len != size) {
+ 			return EOPNOTSUPP;
+ 		}
++#if N470F_BRIDGE
++		if (r->type == N464F_T_POWER) {
++			a.power.power_state[0] = __atomic_load_n(&n470f_power, __ATOMIC_RELAXED);
++		}
++#endif
+ 		return copyout(&a, (user_addr_t)r->data, size);
+ 	}
++#if N470F_BRIDGE
++	if (r->type == N470F_T_SCAN_REQ) {
++		if (r->len < 4u || r->len > N464F_MAX_LEN) {
++			return EOPNOTSUPP;
++		}
++		n470f_scan_req();                               /* the scan parameters are not read */
++		return 0;
++	}
++#endif
+ 	if (r->type != N464F_T_POWER || r->len != (uint32_t)sizeof(a.power)) {
+ 		return EOPNOTSUPP;
+ 	}
+ 	error = copyin((user_addr_t)r->data, &a.power, sizeof(a.power));
++#if N470F_BRIDGE
++	if (error == 0) {
++		if (a.power.power_state[0] > 1u) {
++			return EINVAL;
++		}
++		__atomic_store_n(&n470f_power, a.power.power_state[0], __ATOMIC_RELAXED);
++		n470f_event(N470F_EV_POWER);
++	}
++#else
+ 	if (error == 0) {
+ 		memcpy(n464f_power_set, a.power.power_state, sizeof(n464f_power_set));
+ 	}
++#endif
+ 	return error;
+ }
+ 
+@@ -196,8 +408,20 @@ n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ 		int ret;
+ 
+ 		memcpy(&r, data, sizeof(r));
++#if N470F_BRIDGE
++		uint32_t set = cmd == N464F_SIOCSA80211 ? 1u : 0u, ver = 0;
++
++		if (r.len >= 4u && r.len <= N464F_MAX_LEN && r.data != 0 &&
++		    copyin((user_addr_t)r.data, &ver, sizeof(ver)) != 0) {    /* before a get overwrites it */
++			ver = 0;
++		}
++		ret = n464f_apple80211(cmd, &r);
++		n470f_count(set, r.type, ret);
++		n470f_note(set, &r, ver, ret);
++#else
+ 		ret = n464f_apple80211(cmd, &r);
+ 		n464f_note(cmd, &r, ret);
++#endif
+ 		return ret;
+ 	}
+ 	return EOPNOTSUPP;
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index c5483f5..0934571 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2985,6 +2985,32 @@ n463f_nub_publish(IORegistryEntry *armio)
+ }
+ #endif
+ 
++#ifndef N470F_CTL
++#define N470F_CTL       1               /* v470 (0138): the IO80211Controller above en0; 0 = v469 */
++#endif
++#if N470F_CTL
++/*
++ * v470 (0138, ios16_wifid_0138): the class chain IOServiceMatching("IO80211Controller") finds. No method, no hardware,
++ * no user client class (an open fails). One instance, named wlanctl, under the wlan nub; en0 attaches to it.
++ */
++extern "C" void n10_wifi_note(const char *s, int n);
++
++class IONetworkController : public IOService {
++	OSDeclareDefaultStructors(IONetworkController);
++};
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController {
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController {
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
++#endif
++
+ /*
+  * v464 (0132, W5b-1): one plain IOService named en0 under the wlan nub with the properties iOS matches an 802.11
+  * interface by; registered. No driver, no user client class (an open fails), no hardware. mac: 6 bytes, the placeholder
+@@ -2999,6 +3025,22 @@ n464f_iface_publish(const uint8_t *mac)
+ #if N463F_NUB
+ 	IOService *parent = n464f_wlan;
+ 	IOService *svc = OSTypeAlloc(IOService);
++#if N470F_CTL
++	IOService *ctl = OSTypeAlloc(IO80211Controller);
++	int cok = 0;
++
++	if (ctl != NULL && parent != NULL && ctl->init() && ctl->attach(parent)) {
++		ctl->setName("wlanctl");
++		ctl->setProperty("IOMACAddress", const_cast<uint8_t *>(mac), 6);
++		if (ctl->start(parent)) {
++			ctl->registerService();
++			parent = ctl;                           /* else en0 stays under the wlan nub (v469) */
++			cok = 1;
++		} else {
++			ctl->detach(parent);
++		}
++	}
++#endif
+ 
+ 	if (svc != NULL && parent != NULL && svc->init() && svc->attach(parent)) {
+ 		svc->setName("en0");
+@@ -3016,6 +3058,15 @@ n464f_iface_publish(const uint8_t *mac)
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(svc);
++#if N470F_CTL
++	OSSafeReleaseNULL(ctl);                                 /* the registry keeps an attached controller */
++	{
++		char line[64];
++		int n = snprintf(line, sizeof(line), "N470FC ctl=%d svc=%d", cok, ok);
++
++		n10_wifi_note(line, n);
++	}
++#endif
+ #else
+ 	(void)mac;
+ #endif
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index 30fcf8e..569d02e 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -64,5 +64,12 @@ extern uint32_t n465w_pool_tries, n465w_pool_fills;     /* v465 (0133): candidat
+ #endif
+ #if N464F_IF
+ void n10_wlan_if_start(void);           /* bsd/net/n10_wlan_if.c: thread context, once */
++#ifndef N470F_BRIDGE
++#define N470F_BRIDGE    1               /* v470 (0138): wifid request bridge and events; 0 = v469 */
++#endif
++#if N470F_BRIDGE
++void n470f_scan_done(uint32_t uniq);    /* bsd/net/n10_wlan_if.c: thread context, after a successful scan; count only */
++void n470f_final(void);                 /* window end: N470FS */
++#endif
+ #endif
+ #endif /* N10_DVFS_H */
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index c7f733f..34332fd 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1690,6 +1690,9 @@ n10_wifi_final(void)
+ 			n462w_line(n463f_note[i], (int)len);
+ 		}
+ 	}
++#if N464F_IF && N470F_BRIDGE
++	n470f_final();                          /* v470 (0138): N470FS */
++#endif
+ 	n465w_results();
+ }
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index 41aa863..0b57854 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -1443,6 +1443,11 @@ out:
+ 	}
+ 	n464w_why = why;
+ 	n464w_finished = 1;
++#if N464F_IF && N470F_BRIDGE
++	if (why == 0u) {                        /* v470 (0138): S3 done, after the teardown above; only the count */
++		n470f_scan_done(n464w_uniq > N464W_BSS_MAX ? N464W_BSS_MAX : n464w_uniq);
++	}
++#endif
+ 	return enabled;
+ }
+ 

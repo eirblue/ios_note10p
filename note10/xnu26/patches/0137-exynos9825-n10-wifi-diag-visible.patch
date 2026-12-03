@@ -1,0 +1,334 @@
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+index d7d985d..0f9ad48 100644
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -3320,8 +3320,16 @@ null_proto_input(ifnet_t ifp, protocol_family_t protocol, mbuf_t packet,
+  * name, apple80211 request type (SIOCSA80211 / SIOCGA80211: group i, 200 / 201; else -1), error. No payload.
+  */
+ extern void n10_wifi_note(const char *__unsafe_indexable s, int n);
++#ifndef N470F_DIAG
++#define N470F_DIAG      1               /* v470 (0137): wifid progress made visible; 0 = v469 */
++#endif
++#if N470F_DIAG
++#define N463F_IOC_MAX   32u             /* v470 (0137): one line per distinct (command, interface name) */
++static uint64_t n463f_ioc_seen[N463F_IOC_MAX];
++#else
+ #define N463F_IOC_MAX   24u
+ static u_long n463f_ioc_seen[N463F_IOC_MAX];
++#endif
+ 
+ static __attribute__((noinline)) void
+ n463f_ioctl_note(u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data, const char *__null_terminated ifname, int error)
+@@ -3335,13 +3343,27 @@ n463f_ioctl_note(u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) data, const ch
+ 	if (memcmp(comm, "wifid", 6) != 0) {
+ 		return;
+ 	}
++#if N470F_DIAG
++	uint64_t key = (14695981039346656037ull ^ (uint64_t)cmd) * 1099511628211ull;      /* FNV-1a */
++
++	for (const char *__null_terminated c = ifname; *c != '\0'; c++) {
++		key = (key ^ (uint8_t)*c) * 1099511628211ull;
++	}
++	key |= 1u;                                              /* 0 = free slot */
++#else
++	u_long key = cmd;
++#endif
+ 	for (uint32_t i = 0; i < N463F_IOC_MAX; i++) {
++#if N470F_DIAG
++		uint64_t cur = 0;
++#else
+ 		u_long cur = 0;
++#endif
+ 
+-		if (__atomic_compare_exchange_n(&n463f_ioc_seen[i], &cur, cmd, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+-			break;                                  /* new command */
++		if (__atomic_compare_exchange_n(&n463f_ioc_seen[i], &cur, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			break;                                  /* new line */
+ 		}
+-		if (cur == cmd || i + 1 == N463F_IOC_MAX) {
++		if (cur == key || i + 1 == N463F_IOC_MAX) {
+ 			return;                                 /* seen, or the table is full */
+ 		}
+ 	}
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 0b8c8b9..1bfa807 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2849,6 +2849,106 @@ n10_iokit_hash(uint32_t h, const char *s)
+ 	return (h ^ 0xffu) * 16777619u;
+ }
+ 
++#ifndef N470F_DIAG
++#define N470F_DIAG      1               /* v470 (0137): wifid progress made visible; 0 = v469 */
++#endif
++#if N470F_DIAG
++/*
++ * Note10 (v470, 0137): how far wifid gets. Passive (no lookup, return value or object changed), caller "wifid" only.
++ * "N470IK o=" g get_matching_service, s get_matching_services, n publish / match notification: provider class, first
++ * IOPropertyMatch key (value only for the four interface / class keys), found, name of the first match; one line per
++ * distinct (op, class, key, value, found), 32 at most. "N470IP": one line per distinct (entry, property key) read of
++ * the entries en0 / wlan / wlanctl, 48 at most, no value.
++ */
++extern "C" void n10_wifi_note(const char *s, int n);
++#define N470F_IK_MAX    32u
++#define N470F_IP_MAX    48u
++static uint32_t n470f_ik_seen[N470F_IK_MAX], n470f_ip_seen[N470F_IP_MAX];
++
++static bool
++n470f_wifid(void)
++{
++	char comm[MAXCOMLEN + 1] = { 0 };
++
++	proc_selfname(comm, sizeof(comm));
++	return strcmp(comm, "wifid") == 0;
++}
++
++/* true: h was not in the table and is now; false: seen before, or the table is full */
++static bool
++n470f_new(uint32_t *seen, uint32_t max, uint32_t h)
++{
++	h |= 1u;                                                /* 0 = free slot */
++	for (uint32_t i = 0; i < max; i++) {
++		uint32_t cur = 0;
++
++		if (__atomic_compare_exchange_n(&seen[i], &cur, h, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			return true;
++		}
++		if (cur == h) {
++			return false;
++		}
++	}
++	return false;
++}
++
++static void
++n470f_ik(char op, OSDictionary *dict, IOService *found)
++{
++	const char *cls = n10_iokit_str(dict->getObject(kIOProviderClassKey));
++	const char *pk = "-";
++	const char *pv = "-";
++	const char *nm = found != NULL ? found->getName() : NULL;
++	OSDictionary *pm = OSDynamicCast(OSDictionary, dict->getObject(kIOPropertyMatchKey));
++	OSCollectionIterator *it = pm != NULL ? OSCollectionIterator::withCollection(pm) : NULL;
++	char opstr[2] = { op, '\0' };
++	char line[128];
++	uint32_t h = 2166136261u;
++	int n;
++
++	if (it != NULL) {
++		const OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject());
++		if (key != NULL) {
++			pk = key->getCStringNoCopy();
++			if (strcmp(pk, "IOInterfaceName") == 0 || strcmp(pk, "IO80211InterfaceRole") == 0 ||
++			    strcmp(pk, "IOUserClass") == 0 || strcmp(pk, "IOClass") == 0) {
++				pv = n10_iokit_str(pm->getObject(key));
++			}
++		}
++	}
++	h = n10_iokit_hash(h, opstr);
++	h = n10_iokit_hash(h, cls);
++	h = n10_iokit_hash(h, pk);
++	h = n10_iokit_hash(h, pv);
++	h = n10_iokit_hash(h, found != NULL ? "1" : "0");
++	if (n470f_new(n470f_ik_seen, N470F_IK_MAX, h)) {
++		n = snprintf(line, sizeof(line), "N470IK o=%c cls=%.24s p=%.20s=%.12s f=%d nm=%.12s", op, cls, pk, pv,
++		    found != NULL ? 1 : 0, nm != NULL ? nm : "-");
++		n10_wifi_note(line, n);
++	}
++	OSSafeReleaseNULL(it);                                  /* after the last use of pk */
++}
++
++static void
++n470f_ip(IORegistryEntry *entry, const char *key, bool found, kern_return_t kr)
++{
++	const char *e = entry->getName();
++	char line[128];
++	uint32_t h = 2166136261u;
++	int n;
++
++	if (e == NULL || (strcmp(e, "en0") != 0 && strcmp(e, "wlan") != 0 && strcmp(e, "wlanctl") != 0) || !n470f_wifid()) {
++		return;
++	}
++	h = n10_iokit_hash(h, e);
++	h = n10_iokit_hash(h, key);
++	if (n470f_new(n470f_ip_seen, N470F_IP_MAX, h)) {
++		n = snprintf(line, sizeof(line), "N470IP e=%.12s k=%.32s f=%d r=%d", e, key, found ? 1 : 0, (int)kr);
++		n10_wifi_note(line, n);
++	}
++}
++#endif
++
+ /* bsd/dev/arm/systemcalls.c (v430): arm the sleep skip of fsck / mount / backboardd for this lookup. */
+ extern "C" void n10_fs_arm(const char *cls);
+ 
+@@ -2860,16 +2960,29 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ 	if (op == 'g') {
+ 		n10_fs_arm(cls);                        /* v430: before the line cap and the dedupe */
+ 	}
+-	if (__atomic_load_n(&n10_iokit_lines, __ATOMIC_RELAXED) >= N10_IOKIT_MAX) {
++	bool spent = __atomic_load_n(&n10_iokit_lines, __ATOMIC_RELAXED) >= N10_IOKIT_MAX;
++	bool wifid = false;
++#if N470F_DIAG
++	wifid = !known_missing && n470f_wifid();                /* v470: its lines go on after the N389I cap */
++#endif
++	if (spent && !wifid) {
+ 		return;
+ 	}
+ 	if (!known_missing) {
+ 		IOService *found = IOService::copyMatchingService(dict);
++#if N470F_DIAG
++		if (wifid) {
++			n470f_ik(op == 'g' ? 's' : 'n', dict, found);
++		}
++#endif
+ 		if (found != NULL) {
+ 			found->release();
+ 			return;
+ 		}
+ 	}
++	if (spent) {
++		return;
++	}
+ 	char name[MAXCOMLEN + 1];
+ 	proc_selfname(name, sizeof(name));
+ 	const char *nm = n10_iokit_str(dict->getObject(kIONameMatchKey));
+@@ -3160,6 +3273,11 @@ internal_io_service_get_matching_service(
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#if N470F_DIAG
++		if (n470f_wifid()) {
++			n470f_ik('g', dict, OSDynamicCast(IOService, *service)); /* v470: no second lookup */
++		}
++#endif
+ 		if (*service == NULL) {
+ 			n10_iokit_miss('g', dict, true);
+ 		} else {
+@@ -4085,6 +4203,9 @@ is_io_registry_entry_get_property_bytes(
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 	n10_iok8_note('y', entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNoResources);       /* v408 */
++#if N470F_DIAG
++	n470f_ip(entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNoResources);
++#endif
+ #endif
+ 	if (!obj) {
+ 		return kIOReturnNoResources;
+@@ -4156,6 +4277,9 @@ is_io_registry_entry_get_property(
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 	n10_iok8_note('p', entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNotFound); /* v408 */
++#if N470F_DIAG
++	n470f_ip(entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNotFound);
++#endif
+ #endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+@@ -4436,6 +4560,9 @@ is_io_registry_entry_get_property_bin_buf(
+ 	sym->release();
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 	n10_iok8_note('b', n10_qentry, property_name, options, obj != NULL ? kIOReturnSuccess : err);      /* v408 */
++#if N470F_DIAG
++	n470f_ip(n10_qentry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : err);
++#endif
+ #endif
+ 	if (!obj) {
+ 		return err;
+@@ -4763,11 +4890,14 @@ is_io_service_set_authorization_id(
+ 
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ /* v463 (0130, W5a A2): IOServiceOpen of the service named wlan, one line per distinct (comm, type, ret), 8 at most.
+- * v464 (0132): also en0 (N464FO), its own 8. */
++ * v464 (0132): also en0 (N464FO), its own 8. v470 (0137): also wlanctl (N464FO n=wlanctl), its own 8. */
+ extern "C" void n10_wifi_note(const char *s, int n);
+ #define N463F_OPEN_MAX  8u
+ static uint32_t n463f_open_seen[N463F_OPEN_MAX];
+ static uint32_t n464f_open_seen[N463F_OPEN_MAX];       /* v464 (0132): the same for the service named en0 */
++#if N470F_DIAG
++static uint32_t n470f_open_seen[N463F_OPEN_MAX];       /* v470 (0137): the same for the service named wlanctl */
++#endif
+ 
+ static void
+ n463f_open(IOService *service, uint32_t type, IOReturn res)
+@@ -4776,11 +4906,20 @@ n463f_open(IOService *service, uint32_t type, IOReturn res)
+ 	char comm[MAXCOMLEN + 1];
+ 	char line[112];
+ 
+-	if (nm == NULL || (strncmp(nm, "wlan", 5) != 0 && strncmp(nm, "en0", 4) != 0)) {
++	bool ctl = false;
++#if N470F_DIAG
++	ctl = nm != NULL && strncmp(nm, "wlanctl", 8) == 0;
++#endif
++	if (nm == NULL || (!ctl && strncmp(nm, "wlan", 5) != 0 && strncmp(nm, "en0", 4) != 0)) {
+ 		return;
+ 	}
+ 	bool en0 = nm[0] == 'e';
+ 	uint32_t *seen = en0 ? n464f_open_seen : n463f_open_seen;
++#if N470F_DIAG
++	if (ctl) {
++		seen = n470f_open_seen;
++	}
++#endif
+ 	proc_selfname(comm, sizeof(comm));
+ 	uint32_t h = 2166136261u;
+ 	h = n10_iokit_hash(h, comm);
+@@ -4792,6 +4931,7 @@ n463f_open(IOService *service, uint32_t type, IOReturn res)
+ 
+ 		if (__atomic_compare_exchange_n(&seen[i], &cur, h, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+ 			int n = en0 ? snprintf(line, sizeof(line), "N464FO %s n=en0 t=%u ret=0x%x", comm, type, res) :
++			    ctl ? snprintf(line, sizeof(line), "N464FO %s n=wlanctl t=%u ret=0x%x", comm, type, res) :
+ 			    snprintf(line, sizeof(line), "N463FO %s n=wlan t=%u ret=0x%x", comm, type, res);
+ 			n10_wifi_note(line, n);
+ 			return;
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 1b9550d..c7f733f 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1581,8 +1581,17 @@ n10_wifi_start(void)
+ 	}
+ }
+ 
+-/* v463: W5a lines (N463FO / N463FI). Before the quiet phase they are ordinary trace lines; later ones are kept (96). */
++/* v463: W5a lines (N463FO / N463FI). Before the quiet phase they are ordinary trace lines; later ones are kept (96).
++ * v470 (0137): the per boot trace cap is spent before en0 appears, so every line is kept (128) and none is traced;
++ * the window end prints "N470WN n=<lines> kept=<lines kept>" before them (n - kept = overflow). */
++#ifndef N470F_DIAG
++#define N470F_DIAG      1               /* v470 (0137): wifid progress made visible; 0 = v469 */
++#endif
++#if N470F_DIAG
++#define N463F_NOTES     128u
++#else
+ #define N463F_NOTES     96u             /* v464 (0132): N464FA (48), N464FN, N464FO added */
++#endif
+ #define N463F_NOTE_LEN  128u
+ static char n463f_note[N463F_NOTES][N463F_NOTE_LEN];
+ static uint32_t n463f_note_len[N463F_NOTES], n463f_notes;
+@@ -1595,10 +1604,12 @@ n10_wifi_note(const char *s, int n)
+ 	if (n <= 0 || n >= (int)N463F_NOTE_LEN) {
+ 		return;
+ 	}
++#if !N470F_DIAG
+ 	if (__atomic_load_n(&n10_dss_quiet, __ATOMIC_RELAXED) == 0) {
+ 		n10_dsslog_trace("%.*s", n, s);
+ 		return;
+ 	}
++#endif
+ 	i = __atomic_fetch_add(&n463f_notes, 1u, __ATOMIC_RELAXED);
+ 	if (i < N463F_NOTES) {
+ 		memcpy(n463f_note[i], s, (size_t)n);
+@@ -1663,6 +1674,15 @@ n465w_results(void)
+ void
+ n10_wifi_final(void)
+ {
++#if N470F_DIAG
++	{
++		char ub[200];
++		uint32_t lines = __atomic_load_n(&n463f_notes, __ATOMIC_RELAXED);
++		int n = snprintf(ub, 190, "N470WN n=%u kept=%u", lines, lines < N463F_NOTES ? lines : N463F_NOTES);
++
++		n462w_line(ub, n);
++	}
++#endif
+ 	for (unsigned int i = 0; i < N463F_NOTES; i++) {
+ 		uint32_t len = __atomic_load_n(&n463f_note_len[i], __ATOMIC_ACQUIRE);
+ 
