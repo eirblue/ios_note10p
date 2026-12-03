@@ -1,0 +1,228 @@
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index 5b70bb9..41aa863 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -3,11 +3,12 @@
+  * Entered from n463w_run() (n10_wifi.c, same CPU7 thread) after the v463 firmware boot succeeded (N463WL why=0): one
+  * contiguous 256 KiB pool in XNU RAM (above 4 GiB: 64 bit chip addresses; allocated at t=60 s by n464w_pool_alloc(),
+  * never freed), PCIe0 sysmmu required in bypass (read only), the five common rings, the ioctl
+- * path, CLM download, country KR/48, WLC_UP, one escan, WLC_DOWN, then bus master off and the ARM halted before the v463
++ * path, CLM download, country KR (CLM rev 0, K blob path; v468 0136 ios16_wificc_0136), WLC_UP, one escan, WLC_DOWN,
++ * then bus master off and the ARM halted before the v463
+  * and v462 teardowns. No interrupts: the D2H write index is polled every 1 ms.
+  * Every address the chip sees comes from n464w_dma(). Completions are matched by a range checked packet id; the host never
+  * dereferences a chip supplied address. Never sent: OTP / SROM / flash iovars, association, flow ring create, rx data
+- * buffers, any country other than KR/48.
++ * buffers, any country other than KR (the XZ world-wide safe fallback is compiled out, N468W_XZ 0: XZ is never sent).
+  * Structures and constants are ports of K bcmdhd_101_16 (include/bcmpcie.h, include/bcmmsgbuf.h, include/bcmevent.h,
+  * include/bcmeth.h, include/wlioctl.h, include/wlioctl_defs.h, include/hnd_armtrap.h, include/hnd_cons.h, dhd_msgbuf.c,
+  * dhd_common.c, wl_cfgscan.c; Copyright (C) Broadcom, GPL-2).
+@@ -315,6 +316,9 @@ _Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80
+ #define N464W_USR_SUBTYPE_EVENT 1u
+ #define N464W_BSS_VERSION       109u
+ #define N464W_SCAN_SYNC         0x1234u
++#define N468W_XZ                0       /* XZ world-wide safe fallback: disabled, XZ is never sent */
++#define N468W_SCAN_MS           20000u
++#define N468W_SCAN_PASSIVE      0x01u   /* wlioctl_defs.h WL_SCANFLAGS_PASSIVE */
+ 
+ /* ---- DMA pool (DESIGN 3): the only host memory the chip is given ------------------------------------------------- */
+ 
+@@ -392,6 +396,10 @@ static volatile uint32_t n467w_fl, n467w_rxo, n467w_tf, n467w_vd, n467w_rm, n467
+     n467w_lcmd, n467w_bver, n467w_bad, n467w_est = 255, n467w_esync;
+ static volatile int32_t n467w_clmst = -1;
+ static char n467w_cab[4];
++/* v468 (0136) country: current / SET status / get-back rev per candidate (KR/0, KR/-1, XZ), accepted mode, record */
++static volatile int32_t n468w_curv = -2, n468w_ast[3] = { 255, 255, 255 }, n468w_grev[3] = { -2, -2, -2 };
++static volatile uint32_t n468w_tried, n468w_passive;
++static char n468w_cur[4], n468w_mode = '-';
+ 
+ /* ---- helpers ------------------------------------------------------------------------------------------------------ */
+ 
+@@ -989,12 +997,48 @@ n464w_clm_load(void)
+ 	return 0;
+ }
+ 
++/* GET country: 0 or transport why; cc / rev = "" / -2 when the fw refused or the reply is short */
++static uint32_t
++n468w_cget(char cc[4], int32_t *rev)
++{
++	n464w_country_t c;
++	uint32_t why = n464w_get_var("country", 32u);
++
++	cc[0] = 0;
++	*rev = -2;
++	if (why != 0u || n464w_ist != 0 || n464w_rlen < sizeof(c)) {
++		return why;
++	}
++	memcpy(&c, n464w_rsp, sizeof(c));
++	for (uint32_t i = 0; i < 3u; i++) {
++		char a = c.ccode[i], b = c.country_abbrev[i];
++
++		cc[i] = (a >= 0x20 && a < 0x7f) ? a : 0;
++		n467w_cab[i] = (b >= 0x20 && b < 0x7f) ? b : 0;
++	}
++	cc[3] = 0;
++	*rev = c.rev;
++	return 0;
++}
++
++/* SET country {cc, rev, cc}; fw status in n464w_ist. 0 or transport why */
++static uint32_t
++n468w_cset(const char *cc, int32_t rev)
++{
++	n464w_country_t c;
++
++	memset(&c, 0, sizeof(c));
++	memcpy(c.country_abbrev, cc, 3);
++	c.rev = rev;
++	memcpy(c.ccode, cc, 3);
++	return n464w_set_var("country", &c, (uint32_t)sizeof(c));
++}
++
+ /* I2..I6, S1..S3. 0 or why */
+ static uint32_t
+ n464w_sequence(void)
+ {
+ 	const uint8_t *rsp = (const uint8_t *)n464w_rsp;
+-	n464w_country_t c;
+ 	uint8_t mask[N464W_EVMASK_LEN];
+ 	uint32_t why, v2;
+ 	uint64_t t0;
+@@ -1033,39 +1077,60 @@ n464w_sequence(void)
+ 	if (why != 0u) {
+ 		return why;
+ 	}
+-	n464w_step = 14;                                                /* I4, S27: KR/48 (K dhd_custom_sec.c) */
+-	memset(&c, 0, sizeof(c));
+-	memcpy(c.country_abbrev, "KR", 3);
+-	c.rev = 48;
+-	memcpy(c.ccode, "KR", 3);
+-	why = n464w_set_var("country", &c, (uint32_t)sizeof(c));
+-	if (why != 0u) {
+-		return why;
+-	}
+-	if (n464w_ist != 0) {
+-		return 28;
+-	}
+-	why = n464w_get_var("country", 32u);
+-	if (why != 0u) {
+-		return why;
+-	}
+-	if (n464w_ist != 0 || n464w_rlen < sizeof(c)) {
+-		return 28;
+-	}
+-	memcpy(&c, rsp, sizeof(c));
+-	for (uint32_t i = 0; i < 3u; i++) {
+-		char a = c.ccode[i];
+-
+-		n464w_cc[i] = (a >= 0x20 && a < 0x7f) ? a : 0;
+-	}
+-	n464w_ccrev = c.rev;
+-	for (uint32_t i = 0; i < 3u; i++) {                             /* record only: K never reads it back */
+-		char a = c.country_abbrev[i];
++	n464w_step = 14;                                                /* I4: country (DESIGN v468 3) */
++	{
++		static const int32_t krrev[2] = { 0, -1 };              /* K blob path rev 0; -1 = CLM default for KR */
++		char cc[4] = { 0 };
++		int32_t rev;
+ 
+-		n467w_cab[i] = (a >= 0x20 && a < 0x7f) ? a : 0;
+-	}
+-	if (c.rev != 48 || memcmp(c.ccode, "KR", 3) != 0) {
+-		return 28;
++		n468w_tried = 1;
++		why = n468w_cget(n468w_cur, &rev);
++		if (why != 0u) {
++			return why;
++		}
++		n468w_curv = rev;
++		rev = -2;
++		for (uint32_t i = 0; i < 2u && n468w_mode == '-'; i++) {
++			why = n468w_cset("KR", krrev[i]);
++			if (why != 0u) {
++				return why;
++			}
++			n468w_ast[i] = n464w_ist;
++			why = n468w_cget(cc, &rev);
++			if (why != 0u) {
++				return why;
++			}
++			n468w_grev[i] = rev;
++			if (n468w_ast[i] == 0 && memcmp(cc, "KR", 3) == 0 && rev >= 0) {
++				n468w_mode = 'K';
++			}
++		}
++		if (n468w_mode == '-' && memcmp(cc, "KR", 3) == 0 && rev >= 0) {
++			n468w_mode = 'N';                               /* fw kept the NVRAM KR locale */
++		}
++#if N468W_XZ
++		if (n468w_mode == '-') {
++			why = n468w_cset("XZ", 0);
++			if (why != 0u) {
++				return why;
++			}
++			n468w_ast[2] = n464w_ist;
++			why = n468w_cget(cc, &rev);
++			if (why != 0u) {
++				return why;
++			}
++			n468w_grev[2] = rev;
++			if (n468w_ast[2] == 0 && memcmp(cc, "XZ", 3) == 0) {
++				n468w_mode = 'X';
++				n468w_passive = 1;                      /* world-wide safe: receive only scan */
++			}
++		}
++#endif
++		memcpy(n464w_cc, cc, 4);
++		n464w_ccrev = rev;
++		if (n468w_mode == '-') {
++			return 28;
++		}
+ 	}
+ 	n464w_step = 15;                                                /* I5 */
+ 	why = n464w_word_ioctl(N464W_WLC_UP);
+@@ -1112,6 +1177,7 @@ n464w_sequence(void)
+ 		p.params_length = 76;                                   /* sizeof(wl_scan_params_v2_t) */
+ 		memset(p.bssid, 0xff, sizeof(p.bssid));
+ 		p.bss_type = 2;                                         /* DOT11_BSSTYPE_ANY */
++		p.scan_type = n468w_passive != 0u ? N468W_SCAN_PASSIVE : 0u;
+ 		p.nprobes = -1;
+ 		p.active_time = -1;
+ 		p.passive_time = -1;
+@@ -1126,6 +1192,7 @@ n464w_sequence(void)
+ 		p.sync_id = N464W_SCAN_SYNC;
+ 		memset(p.bssid, 0xff, sizeof(p.bssid));
+ 		p.bss_type = 2;
++		p.scan_type = (uint8_t)(n468w_passive != 0u ? N468W_SCAN_PASSIVE : 0u);
+ 		p.nprobes = -1;
+ 		p.active_time = -1;
+ 		p.passive_time = -1;
+@@ -1138,13 +1205,13 @@ n464w_sequence(void)
+ 	if (n464w_ist != 0) {
+ 		return 25;
+ 	}
+-	n464w_step = 23;                                                /* S2: until SUCCESS, 10 s */
++	n464w_step = 23;                                                /* S2: until SUCCESS, N468W_SCAN_MS */
+ 	for (;;) {
+ 		n464w_ms_scan = (uint32_t)(n464w_now_ms() - t0);
+ 		if (n464w_escan_st != 255u && n464w_escan_st != N464W_STATUS_PARTIAL) {
+ 			break;
+ 		}
+-		if (n464w_ms_scan >= 10000u) {
++		if (n464w_ms_scan >= N468W_SCAN_MS) {
+ 			return 30;
+ 		}
+ 		why = n464w_poll();
+@@ -1411,6 +1478,12 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+ 		    n464w_ist, n464w_ackst, n464w_rlen, n467w_clmst, n467w_cab[0] != 0 ? n467w_cab : "-", n467w_est, n467w_esync,
+ 		    n467w_bver, n467w_bad);
+ 		n464w_line(ub, n);
++		if (n468w_tried != 0u) {
++			n = snprintf(ub, 190, "N468WK cur=%.3s/%d a0=%d/%d a1=%d/%d ax=%d/%d mode=%c pas=%u",
++			    n468w_cur[0] != 0 ? n468w_cur : "-", n468w_curv, n468w_ast[0], n468w_grev[0], n468w_ast[1], n468w_grev[1],
++			    n468w_ast[2], n468w_grev[2], n468w_mode, n468w_passive);
++			n464w_line(ub, n);
++		}
+ 	}
+ 	if (n464w_have_i != 0u) {
+ 		n = snprintf(ub, 190, "N464WI v=%u fw=%.48s mac=%02x:%02x:%02x:xx:xx:xx clm=%d cc=%.3s/%d up=%d", n464w_wlcver,

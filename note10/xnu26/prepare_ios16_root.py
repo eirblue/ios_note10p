@@ -369,6 +369,9 @@ OVERLAY = (
     ('0135-exynos9825-n10-wifi-msgbuf-negotiate.patch',
      'e4827881f6d726e8712afee55e3ff1b23b71bec89a2beb32ea53c7a952315772',
      ('osfmk/arm64/note10/n10_wifi_mb.c',)),
+    ('0136-exynos9825-n10-wifi-country-clm.patch',
+     '8f0b313d5d9c61cd1b94eda661342443b97fd8ebc06100daac7a462d56c65e1c',
+     ('osfmk/arm64/note10/n10_wifi_mb.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
