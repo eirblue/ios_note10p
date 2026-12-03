@@ -1,0 +1,230 @@
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index 96a9743..a8c366b 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -30,6 +30,7 @@
+ 
+ extern uint64_t n10_wdt_start_abs;                              /* n10_wdt.c */
+ extern void n10_wifi_note(const char *s, int n);                /* n10_wifi.c */
++extern void n10_dsslog_final(const char *s, int n);             /* n10_dsslog.c */
+ extern int n464f_iface_publish(const uint8_t *mac);             /* NoteFramebuffer.cpp: 1 registered, 0 not */
+ void n10_wlan_if_start(void);
+ 
+@@ -216,7 +217,7 @@ n10_wlan_if_start(void)
+ {
+ 	struct ifnet_init_eparams init;
+ 	struct sockaddr_dl sdl;
+-	uint64_t ns = 0;
++	uint64_t ns = 0, ns0 = 0, t0 = mach_absolute_time();
+ 	errno_t error;
+ 	int svc = 0, n;
+ 	char line[112];
+@@ -258,6 +259,14 @@ n10_wlan_if_start(void)
+ 	if (error == 0) {
+ 		svc = n464f_iface_publish(n464f_mac);
+ 	}
++	absolutetime_to_nanoseconds(t0 - n10_wdt_start_abs, &ns0);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	n = snprintf(line, sizeof(line), "N465FN t0=%u dt=%u if=%d svc=%d", (uint32_t)(ns0 / 1000000ull),
++	    (uint32_t)(ns / 1000000ull), error == 0 ? 1 : -(int)error, svc);
++	if (n > 0 && n < (int)sizeof(line) - 1) {       /* v465 (0133): at once, past the trace cap and the quiet phase */
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+ 	n = snprintf(line, sizeof(line), "N464FN if=%d svc=%d t=%u", error == 0 ? 1 : -(int)error, svc,
+ 	    (uint32_t)(ns / 1000000000ull));
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 11a4701..c5483f5 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2886,6 +2886,10 @@ n10_wifi_dma_block(uint64_t size, IOOptionBits cache, uint64_t *phys)
+ 	return md;
+ }
+ 
++extern "C" {
++uint32_t n465w_pool_tries, n465w_pool_fills;     /* v465 (0133): N465WP */
++}
++
+ extern "C" int
+ n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, uint64_t *pa)
+ {
+@@ -2895,6 +2899,7 @@ n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, ui
+ 	int ret = -1;
+ 
+ 	for (unsigned int attempt = 0; attempt < N10_WIFI_DMA_TRIES; attempt++) {
++		n465w_pool_tries = attempt + 1u;
+ 		md = n10_wifi_dma_block(size, kIOMapWriteCombineCache, &phys);
+ 		if (md == NULL) {
+ 			break;
+@@ -2937,6 +2942,7 @@ n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, ui
+ 			reach = fphys + chunk;
+ 		}
+ 	}
++	n465w_pool_fills = fills;
+ 	for (unsigned int i = 0; i < nheld; i++) {
+ 		held[i]->release();
+ 	}
+diff --git a/osfmk/arm64/note10/n10_dvfs.h b/osfmk/arm64/note10/n10_dvfs.h
+index 5226b5b..30fcf8e 100644
+--- a/osfmk/arm64/note10/n10_dvfs.h
++++ b/osfmk/arm64/note10/n10_dvfs.h
+@@ -56,6 +56,7 @@ void n464w_pool_alloc(void);
+ /* iokit/Kernel/NoteFramebuffer.cpp: one contiguous write combined buffer in XNU RAM at an address pa_skip() answers 0
+  * for (else: bytes to get past), never freed; 0, or -1 with *pa = a refused address (or unchanged) */
+ int n10_wifi_dma_pool(uint32_t size, uint64_t (*pa_skip)(uint64_t), uint8_t **va, uint64_t *pa);
++extern uint32_t n465w_pool_tries, n465w_pool_fills;     /* v465 (0133): candidates / filler blocks of that call */
+ #endif /* N464W_W4B */
+ 
+ #ifndef N464F_IF
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 9b04ed0..1b9550d 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1532,6 +1532,8 @@ out:
+ 	}
+ }
+ 
++static void n465w_results(void);               /* v465 (0133) */
++
+ static void
+ n462w_thread(void *arg, wait_result_t w)
+ {
+@@ -1540,9 +1542,7 @@ n462w_thread(void *arg, wait_result_t w)
+ 	(void)arg;
+ 	(void)w;
+ #if N464W_W4B
+-	nanoseconds_to_absolutetime(60ull * 1000000000ull, &abs);	   /* v464 (0131): DMA pool early, before RAM fragments */
+-	clock_delay_until(n10_wdt_start_abs + abs);
+-	n464w_pool_alloc();
++	n464w_pool_alloc();     /* v465 (0133): DMA pool at thread start (early boot, RAM free); v464 at t=60 s stalled */
+ #endif
+ #if N464F_IF
+ 	nanoseconds_to_absolutetime(60ull * 1000000000ull, &abs);       /* v464 (0132, W5b-1): software only */
+@@ -1564,6 +1564,7 @@ n462w_thread(void *arg, wait_result_t w)
+ #endif
+ 	n462w_run();
+ 	n462w_done = 1;
++	n465w_results();        /* v465 (0133): result lines now, so a stop before the window end keeps them */
+ 	thread_terminate_self();
+ }
+ 
+@@ -1605,20 +1606,21 @@ n10_wifi_note(const char *s, int n)
+ 	}
+ }
+ 
+-/* window end (CPU0, from n10_smp_final): bounded lines, each < 190 bytes */
+-void
+-n10_wifi_final(void)
++/*
++ * The N462W* / N463W* / N464W* result lines, printed once: by the W3 thread when its run ends, else at the window end
++ * (partial, why 1 or 8). Each line < 190 bytes. v465 (0133).
++ */
++static uint32_t n465w_printed;
++
++static void
++n465w_results(void)
+ {
+ 	char ub[200];
+ 	int n;
+ 	uint32_t why = n462w_started == 0 ? 1u : (n462w_done == 0 ? 8u : n462w_why);
+ 
+-	for (unsigned int i = 0; i < N463F_NOTES; i++) {
+-		uint32_t len = __atomic_load_n(&n463f_note_len[i], __ATOMIC_ACQUIRE);
+-
+-		if (len != 0) {
+-			n462w_line(n463f_note[i], (int)len);
+-		}
++	if (__atomic_exchange_n(&n465w_printed, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
+ 	}
+ 	if (n462w_have_pre != 0) {
+ 		n = snprintf(ub, 190, "N462WR g=%x,%x,%x,%x,%x,%x,%x,%x q=%x,%x,%x,%x,%x,%x co=%x", n462w_g[0], n462w_g[1], n462w_g[2],
+@@ -1656,4 +1658,18 @@ n10_wifi_final(void)
+ 	n463w_final(why);
+ #endif
+ }
++
++/* window end (CPU0, from n10_smp_final): the kept W5a notes, then the results unless the thread printed them */
++void
++n10_wifi_final(void)
++{
++	for (unsigned int i = 0; i < N463F_NOTES; i++) {
++		uint32_t len = __atomic_load_n(&n463f_note_len[i], __ATOMIC_ACQUIRE);
++
++		if (len != 0) {
++			n462w_line(n463f_note[i], (int)len);
++		}
++	}
++	n465w_results();
++}
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index 209b652..b3c2d18 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -21,12 +21,14 @@
+ #include <mach/vm_types.h>
+ #include <machine/machine_routines.h>
+ #include <kern/clock.h>
++#include <kern/cpu_number.h>
+ #include <string.h>
+ #include "n10_dvfs.h"
+ 
+ #if N464W_W4B
+ 
+ extern void n10_dsslog_final(const char *s, int n);
++extern uint64_t n10_wdt_start_abs;              /* n10_wdt.c */
+ extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+ 
+ /* ---- K structures (verbatim field order and widths) --------------------------------------------------------------- */
+@@ -478,29 +480,38 @@ n464w_pool_pa_ok(uint64_t pa)
+ }
+ 
+ /*
+- * t=60 s, thread context, once. PCIe0 IO coherency is on (Linux leaves SYSREG 0x13C10700 bits 9:8 = 3; N462WP sr[2];
+- * not written), so chip accesses may snoop the CPU caches. The pool is Normal non-cacheable for the CPU; lines left from
++ * Start of the W3 thread (early boot, v465; v464: t=60 s), thread context, once; one N465WP line at once. PCIe0 IO
++ * coherency is on (Linux leaves SYSREG 0x13C10700 bits 9:8 = 3; N462WP sr[2]; not written), so chip accesses may snoop
++ * the CPU caches. The pool is Normal non-cacheable for the CPU; lines left from
+  * its cacheable past are cleaned and invalidated here, so a snoop finds nothing and both sides see DRAM.
+  */
+ void
+ n464w_pool_alloc(void)
+ {
+ 	uint8_t *va = NULL;
+-	uint64_t pa = 0;
++	uint64_t pa = 0, t0 = mach_absolute_time(), ns0 = 0, ns = 0;
++	char ub[128];
++	int n;
+ 
+ 	if (n464w_va != NULL) {
+ 		return;
+ 	}
+ 	if (n10_wifi_dma_pool(N464W_POOL_SIZE, n464w_pool_skip, &va, &pa) != 0 || va == NULL || !n464w_pool_pa_ok(pa)) {
+ 		n464w_pa_refused = pa;				  /* log only (N464WM pool=<pa>/0), never given to the chip */
+-		return;
+-	}
+-	for (uint32_t off = 0; off < N464W_POOL_SIZE; off += 64u) {
+-		__asm__ volatile ("dc civac, %0" :: "r" ((uintptr_t)(va + off)) : "memory");
+-	}
+-	__builtin_arm_dsb(0xf);
+-	n464w_va = va;
+-	n464w_pa = pa;
++	} else {
++		for (uint32_t off = 0; off < N464W_POOL_SIZE; off += 64u) {
++			__asm__ volatile ("dc civac, %0" :: "r" ((uintptr_t)(va + off)) : "memory");
++		}
++		__builtin_arm_dsb(0xf);
++		n464w_va = va;
++		n464w_pa = pa;
++	}
++	absolutetime_to_nanoseconds(t0 - n10_wdt_start_abs, &ns0);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	n = snprintf(ub, sizeof(ub), "N465WP t0=%u dt=%u cpu=%d tries=%u fills=%u ok=%u pa=%x", (uint32_t)(ns0 / 1000000ull),
++	    (uint32_t)(ns / 1000000ull), cpu_number(), n465w_pool_tries, n465w_pool_fills, n464w_va != NULL ? 1u : 0u,
++	    (uint32_t)(pa >> 32));
++	n464w_line(ub, n);
+ }
+ 
+ /* pool access: 32 bit loads / stores only, offsets are host values */

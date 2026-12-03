@@ -359,6 +359,10 @@ OVERLAY = (
      'c75da1792d1ee689298b9ba03f70ab0f954ac084a942f79a776b715bf5ab07ca',
      ('bsd/conf/files', 'bsd/net/n10_wlan_if.c', 'iokit/Kernel/IOUserClient.cpp', 'iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/arm64/note10/n10_dvfs.h', 'osfmk/arm64/note10/n10_wifi.c')),
+    ('0133-exynos9825-n10-wifi-early-pool.patch',
+     '290ef318f7749b5b78d4db810592cbbb0fc9181b70f3d37dc851c50a20e3d91b',
+     ('bsd/net/n10_wlan_if.c', 'iokit/Kernel/NoteFramebuffer.cpp', 'osfmk/arm64/note10/n10_dvfs.h',
+      'osfmk/arm64/note10/n10_wifi.c', 'osfmk/arm64/note10/n10_wifi_mb.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
