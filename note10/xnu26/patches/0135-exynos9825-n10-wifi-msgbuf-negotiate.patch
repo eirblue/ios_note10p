@@ -1,0 +1,130 @@
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index da2cc34..5b70bb9 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -387,6 +387,11 @@ static volatile uint32_t n464w_te_bme, n464w_te_rc, n464w_te_halt;
+ static char n464w_fwver[49], n464w_cc[4], n464w_text[164];
+ static int32_t n464w_ccrev = -1;
+ static uint8_t n464w_mac[3];
++/* v467 (0135) diagnostics, record only: shared area / ring info words, last ioctl, CLM status, country, escan */
++static volatile uint32_t n467w_fl, n467w_rxo, n467w_tf, n467w_vd, n467w_rm, n467w_hw, n467w_hr, n467w_dw, n467w_dr,
++    n467w_lcmd, n467w_bver, n467w_bad, n467w_est = 255, n467w_esync;
++static volatile int32_t n467w_clmst = -1;
++static char n467w_cab[4];
+ 
+ /* ---- helpers ------------------------------------------------------------------------------------------------------ */
+ 
+@@ -659,6 +664,8 @@ n464w_escan_result(const uint8_t *d, uint32_t n, uint32_t status)
+ 		return;
+ 	}
+ 	memcpy(&r, d, sizeof(r));
++	n467w_est = status;
++	n467w_esync = r.sync_id;
+ 	if (r.sync_id != N464W_SCAN_SYNC) {
+ 		return;
+ 	}
+@@ -673,9 +680,13 @@ n464w_escan_result(const uint8_t *d, uint32_t n, uint32_t status)
+ 			return;
+ 		}
+ 		memcpy(&bi, d + off, sizeof(bi));
+-		if (bi.version != N464W_BSS_VERSION || bi.length < sizeof(bi) || bi.length > n - off) {
++		if (bi.length < sizeof(bi) || bi.length > n - off) {
++			n467w_bad++;
+ 			return;
+ 		}
++		if (bi.version != N464W_BSS_VERSION) {     /* K: no version check; counted only */
++			n467w_bver++;
++		}
+ 		n464w_bss_add(&bi);
+ 		off += bi.length;
+ 	}
+@@ -841,6 +852,7 @@ n464w_ioctl(uint32_t cmd, uint32_t len)
+ 	uint32_t why;
+ 	uint64_t t0;
+ 
++	n467w_lcmd = cmd;
+ 	if (len > N464W_IOCTL_MAX_RQST || !n464w_dma(N464W_OFF_REQ, N464W_REQ_LEN, &addr)) {
+ 		return 21;
+ 	}
+@@ -968,15 +980,13 @@ n464w_clm_load(void)
+ 		}
+ 		flag = (uint16_t)(flag & ~N464W_DL_BEGIN);
+ 	}
++	n464w_clm = 0;                                  /* K dhd_common.c: success = no chunk error */
+ 	why = n464w_get_var("clmload_status", 32u);
+ 	if (why != 0u) {
+ 		return why;
+ 	}
+-	if (n464w_ist != 0 || n464w_rlen < 4u) {
+-		return 27;
+-	}
+-	n464w_clm = (int32_t)n464w_rsp[0];
+-	return n464w_clm == 0 ? 0u : 27u;
++	n467w_clmst = (n464w_ist == 0 && n464w_rlen >= 4u) ? (int32_t)n464w_rsp[0] : -1000 + n464w_ist;     /* record only */
++	return 0;
+ }
+ 
+ /* I2..I6, S1..S3. 0 or why */
+@@ -1049,7 +1059,12 @@ n464w_sequence(void)
+ 		n464w_cc[i] = (a >= 0x20 && a < 0x7f) ? a : 0;
+ 	}
+ 	n464w_ccrev = c.rev;
+-	if (c.rev != 48 || memcmp(c.ccode, "KR", 3) != 0 || memcmp(c.country_abbrev, "KR", 3) != 0) {
++	for (uint32_t i = 0; i < 3u; i++) {                             /* record only: K never reads it back */
++		char a = c.country_abbrev[i];
++
++		n467w_cab[i] = (a >= 0x20 && a < 0x7f) ? a : 0;
++	}
++	if (c.rev != 48 || memcmp(c.ccode, "KR", 3) != 0) {
+ 		return 28;
+ 	}
+ 	n464w_step = 15;                                                /* I5 */
+@@ -1220,6 +1235,8 @@ n464w_run(uint32_t sh, uint32_t core, uint32_t corerev, uint32_t con)
+ 	rip = n464w_tcm_rd32(sh + (uint32_t)offsetof(n464w_shared_t, rings_info_ptr));
+ 	rxoff = n464w_tcm_rd32(sh + (uint32_t)offsetof(n464w_shared_t, dma_rxoffset));
+ 	n464w_fl2 = fl2;
++	n467w_fl = fl;
++	n467w_rxo = rxoff;
+ 	n464w_ri = rip;
+ 	n464w_have_r = 1;
+ 	if (fl == 0xffffffffu) {
+@@ -1232,7 +1249,7 @@ n464w_run(uint32_t sh, uint32_t core, uint32_t corerev, uint32_t con)
+ 	}
+ 	if ((fl & N464W_SH_VER_MASK) != N464W_IPC_VER || (fl & N464W_SH_XORCSUM) == 0u ||
+ 	    (fl & (N464W_SH_DMA_INDEX | N464W_SH_2BYTE | N464W_SH_IDMA | N464W_SH_IFRM | N464W_SH_DAR)) != 0u ||
+-	    (fl2 & (N464W_SH2_HSCB | N464W_SH2_EDL)) != 0u || (rxoff & 3u) != 0u || rxoff > 256u) {
++	    (fl2 & N464W_SH2_HSCB) != 0u || rxoff >= 1024u) {   /* EDL: used only if the host advertises it (never) */
+ 		why = 22;
+ 		goto out;
+ 	}
+@@ -1250,6 +1267,13 @@ n464w_run(uint32_t sh, uint32_t core, uint32_t corerev, uint32_t con)
+ 		}
+ 		memcpy(&ri, w, sizeof(ri));
+ 	}
++	n467w_tf = ri.max_tx_flowrings;
++	n467w_vd = ri.max_vdevs;
++	n467w_rm = ri.ringmem_ptr;
++	n467w_hw = ri.h2d_w_idx_ptr;
++	n467w_hr = ri.h2d_r_idx_ptr;
++	n467w_dw = ri.d2h_w_idx_ptr;
++	n467w_dr = ri.d2h_r_idx_ptr;
+ 	n464w_sq = ri.max_submission_queues;
+ 	n464w_cq = ri.max_completion_rings;
+ 	if (ri.max_submission_queues < 2u || ri.max_completion_rings < 3u ||
+@@ -1377,6 +1401,16 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+ 		n = snprintf(ub, 190, "N464WR fl2=%08x ri=%08x sq=%u cq=%u hc=%08x evb=%u rbme=%x ebme=%x", n464w_fl2, n464w_ri,
+ 		    n464w_sq, n464w_cq, n464w_hc, n464w_evb, n464w_rbme, n464w_ebme);
+ 		n464w_line(ub, n);
++		n = snprintf(ub, 190, "N467WD fl=%08x fl2=%08x rxo=%x tf=%u sq=%u cq=%u vd=%u rm=%08x hw=%08x hr=%08x dw=%08x dr=%08x",
++		    n467w_fl, n464w_fl2, n467w_rxo, n467w_tf, n464w_sq, n464w_cq, n467w_vd, n467w_rm, n467w_hw, n467w_hr, n467w_dw,
++		    n467w_dr);
++		n464w_line(ub, n);
++	}
++	if (n464w_entered != 0u) {
++		n = snprintf(ub, 190, "N467WC cmd=%u ist=%d ack=%d rlen=%u clmst=%d cab=%.3s est=%u es=%x bver=%u bad=%u", n467w_lcmd,
++		    n464w_ist, n464w_ackst, n464w_rlen, n467w_clmst, n467w_cab[0] != 0 ? n467w_cab : "-", n467w_est, n467w_esync,
++		    n467w_bver, n467w_bad);
++		n464w_line(ub, n);
+ 	}
+ 	if (n464w_have_i != 0u) {
+ 		n = snprintf(ub, 190, "N464WI v=%u fw=%.48s mac=%02x:%02x:%02x:xx:xx:xx clm=%d cc=%.3s/%d up=%d", n464w_wlcver,

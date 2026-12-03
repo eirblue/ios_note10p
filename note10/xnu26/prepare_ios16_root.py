@@ -366,6 +366,9 @@ OVERLAY = (
     ('0134-exynos9825-n10-wifi-pool-pa64.patch',
      '2cc3faed0e60d7f67e047259a800b632af0213b0f5eef980f2a49c061826c99a',
      ('osfmk/arm/pmap/pmap.c', 'osfmk/arm64/note10/n10_wifi_mb.c', 'osfmk/arm64/sptm/pmap/pmap.c')),
+    ('0135-exynos9825-n10-wifi-msgbuf-negotiate.patch',
+     'e4827881f6d726e8712afee55e3ff1b23b71bec89a2beb32ea53c7a952315772',
+     ('osfmk/arm64/note10/n10_wifi_mb.c',)),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
