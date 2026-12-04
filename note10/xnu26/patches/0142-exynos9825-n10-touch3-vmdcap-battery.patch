@@ -1,0 +1,1029 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 1a1c20d..4ed556e 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -2676,9 +2676,12 @@ n471s_snap(uint32_t t, char why)
+ 	__atomic_store_n(&n471s_k, k + 1u, __ATOMIC_RELEASE);
+ }
+ 
++extern void n474_fp_print(uint32_t t);                  /* bsd/kern/kern_memorystatus.c, v474 (0142) N474FP */
++
+ static void
+ n471s_thread(void *arg, wait_result_t wr)
+ {
++	uint32_t n474_fp = 0;
+ #if N472S_REPLAY
+ 	uint32_t q = 0, s = 0, r = 0, taken[3] = { 0, 0, 0 };
+ #else
+@@ -2700,6 +2703,10 @@ n471s_thread(void *arg, wait_result_t wr)
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+ 		ms = (uint32_t)(ns / NSEC_PER_MSEC);
+ 		t = ms / 1000u;
++		if (n474_fp == 0 && t >= 330u) {
++			n474_fp = 1;
++			n474_fp_print(t);
++		}
+ #if !N472S_REPLAY
+ 		n10_disp_hbq(&hash, &chg, &press, &ev, ts);
+ 		if (chg != hc) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 271a4fb..e50047d 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -484,6 +484,12 @@ extern void n10_churn_exec(proc_t p);           /* v424: bsd/dev/arm/systemcalls
+ #if N471F_DIAG
+ extern void n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code);     /* kern_exit.c N471P */
+ #endif
++#ifndef N474F_VMDCAP
++#define N474F_VMDCAP    1               /* v474 (0142, ios16_wifi5e_0142): memory limit for vmd only; 0 = none */
++#endif
++#if N474F_VMDCAP
++extern void n474_vm_exec(proc_t p, const char *path);   /* kern_memorystatus.c N474VM */
++#endif
+ #endif
+ 
+ /*
+@@ -5451,6 +5457,13 @@ bad:
+ 
+ 		memorystatus_set_proc_entitlement_flags(p);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825) && N474F_VMDCAP
++		/* v474 (0142): after the spawn attributes set their limits and before the thread reaches user space */
++		if (imgp->ip_strings != NULL) {
++			n474_vm_exec(p, imgp->ip_strings + strlen(EXECUTABLE_KEY));
++		}
++#endif
++
+ #if XNU_TARGET_OS_OSX
+ #define SINGLE_JIT_ENTITLEMENT "com.apple.security.cs.single-jit"
+ 		if (IOTaskHasEntitlement(new_task, SINGLE_JIT_ENTITLEMENT)) {
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index c00520e..e77c177 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -484,6 +484,16 @@ n472ps_noise(const char *comm)
+ }
+ #endif
+ 
++/* v474 (0142, ios16_wifi5e_0142): the last SpringBoard / Setup exit on the N421H clock, for replay step 3 */
++static uint32_t n474_exit_ms;
++uint32_t n474_relaunch_ms(void);
++
++uint32_t
++n474_relaunch_ms(void)
++{
++	return __atomic_load_n(&n474_exit_ms, __ATOMIC_RELAXED);
++}
++
+ void
+ n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code)
+ {
+@@ -491,6 +501,9 @@ n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code)
+ 	uint32_t k, i;
+ 
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &at);
++	if (ev == 'x' && (strcmp(p->p_comm, "SpringBoard") == 0 || strcmp(p->p_comm, "Setup") == 0)) {
++		__atomic_store_n(&n474_exit_ms, (uint32_t)(at / 1000000ull), __ATOMIC_RELAXED);
++	}
+ 	if (at / 1000000ull < N471P_FROM_MS) {
+ 		return;
+ 	}
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index d4d8d72..3ce830f 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2381,12 +2381,112 @@ static struct {
+ } n10_jk[N10_JK];
+ static uint32_t n10_jk_n;
+ 
++/*
++ * v474 (0142, ios16_wifi5e_0142). N474VM: launchd finds no jetsam properties for this board, so no daemon has a limit;
++ * the voicemail daemon alone grew to most of RAM. At its spawn (process name exactly "vmd" and its full path) it gets
++ * a fatal limit of 16 MB active / 7 MB inactive (7 = the D221 jetsam properties value). No other process is touched.
++ * N474VM per spawn (4 at most) and "N474VM end execs= kills=" (kills = its per-process limit kills). N474FP: once at
++ * 330 s, the 8 largest physical footprints (pid:name:KB).
++ */
++#define N474_VMD_PATH           "/System/Library/PrivateFrameworks/VisualVoicemail.framework/vmd"
++#define N474_VMD_ACTIVE_MB      16
++#define N474_VMD_INACTIVE_MB    7
++#define N474_VMD_LINES          4u
++#define N474_TOP                8u
++void n474_vm_exec(proc_t p, const char *path);
++void n474_fp_print(uint32_t t);
++static uint32_t n474_vm_execs, n474_vm_kills;
++
++void
++n474_vm_exec(proc_t p, const char *path)
++{
++	uint64_t ns = 0;
++	uint32_t k;
++	char ub[64];
++	int rc, n;
++
++	if (strcmp(p->p_name, "vmd") != 0 || strcmp(path, N474_VMD_PATH) != 0) {
++		return;
++	}
++	rc = memorystatus_set_memlimits(p, N474_VMD_ACTIVE_MB, N474_VMD_INACTIVE_MB,
++	    MEMLIMIT_ACTIVE_FATAL | MEMLIMIT_INACTIVE_FATAL);
++	k = __atomic_fetch_add(&n474_vm_execs, 1u, __ATOMIC_RELAXED);
++	if (k < N474_VMD_LINES) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++		n = snprintf(ub, sizeof(ub) - 2, "N474VM pid=%d rc=%d t=%u\n", proc_getpid(p), rc,
++		    (uint32_t)(ns / NSEC_PER_SEC));
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++
++struct n474_top {
++	uint32_t n;
++	struct {
++		int pid;
++		uint32_t kb;
++		char comm[10];
++	} e[N474_TOP];
++};
++
++static int
++n474_top_visit(proc_t p, void *arg)
++{
++	struct n474_top *top = arg;
++	uint32_t kb = (uint32_t)(get_task_phys_footprint(proc_task(p)) >> 10), i = top->n;
++
++	while (i != 0 && top->e[i - 1u].kb < kb) {
++		if (i < N474_TOP) {
++			top->e[i] = top->e[i - 1u];
++		}
++		i--;
++	}
++	if (i < N474_TOP) {
++		top->e[i].pid = proc_getpid(p);
++		top->e[i].kb = kb;
++		strlcpy(top->e[i].comm, p->p_comm, sizeof(top->e[i].comm));
++		if (top->n < N474_TOP) {
++			top->n++;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++/* thread context (bsd/dev/arm/systemcalls.c n471s_thread), once */
++void
++n474_fp_print(uint32_t t)
++{
++	struct n474_top top;
++	char ub[200];
++	int n;
++
++	memset(&top, 0, sizeof(top));
++	proc_iterate(PROC_ALLPROCLIST, n474_top_visit, &top, NULL, NULL);
++	n = snprintf(ub, sizeof(ub) - 2, "N474FP t=%u", t);
++	for (uint32_t i = 0; i < top.n && n > 0 && n < (int)sizeof(ub) - 26; i++) {
++		for (uint32_t c = 0; c < sizeof(top.e[i].comm) && top.e[i].comm[c] != 0; c++) {
++			if (top.e[i].comm[c] < 0x21 || top.e[i].comm[c] > 0x7e || top.e[i].comm[c] == ':') {
++				top.e[i].comm[c] = '_';
++			}
++		}
++		n += snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %d:%s:%u", top.e[i].pid, top.e[i].comm, top.e[i].kb);
++	}
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++}
++
+ static void
+ n10_jetsam_note(proc_t p, uint32_t cause, uint64_t footprint)
+ {
+ 	uint32_t k = __atomic_fetch_add(&n10_jk_n, 1u, __ATOMIC_RELAXED);
+ 	uint64_t ns = 0;
+ 
++	if (cause == kMemorystatusKilledPerProcessLimit && strcmp(p->p_name, "vmd") == 0) {
++		__atomic_fetch_add(&n474_vm_kills, 1u, __ATOMIC_RELAXED);
++	}
+ 	if (k >= N10_JK) {
+ 		return;
+ 	}
+@@ -2416,6 +2516,11 @@ n10_jetsam_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N474VM end execs=%u kills=%u\n", __atomic_load_n(&n474_vm_execs, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n474_vm_kills, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ 	for (uint32_t k = 0; k < seen && k < N10_JK; k++) {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N453J t=%u p=%d %.16s c=%u pr=%d av=%u cm=%u it=%u ct=%u fp=%uK\n",
+ 		    n10_jk[k].t, n10_jk[k].pid, n10_jk[k].comm, n10_jk[k].cause, n10_jk[k].pri, n10_jk[k].av, n10_jk[k].cm,
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index 41b7927..a4595b6 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -233,6 +233,11 @@ n470f_count(uint32_t set, uint32_t type, int ret)
+ extern uint32_t n471f_scan_count(void);                         /* n10_wifi_mb.c */
+ extern int n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len);
+ static uint32_t n471f_cursor, n471f_served, n471f_ends;
++#ifndef N474F_SCANMULTI
++#define N474F_SCANMULTI         1       /* v474 (0142, ios16_wifi5e_0142): SCAN_REQ_MULTIPLE from the cache; 0 = refused */
++#endif
++#define N474_T_SCAN_REQ_MULTI   86u             /* v470 IO80211 table */
++static uint32_t n474_req, n474_r86;
+ 
+ /* one cached entry per call; after the last one EIO and the cursor starts over. Entry bytes only cross by copyout. */
+ static int
+@@ -313,8 +318,24 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+ #if N471F_SCANREQ
+ 		n471f_scan_kick();
+ #endif
++		(void)__atomic_fetch_add(&n474_req, 1u, __ATOMIC_RELAXED);
++		return 0;
++	}
++#if N474F_SCANMULTI
++	/* v474 (0142): answered like SCAN_REQ from the cache; only the version word is read, no radio scan is started */
++	if (r->type == N474_T_SCAN_REQ_MULTI && r->len >= 4u && r->data != 0) {
++		uint32_t version = 0;
++		int error = copyin((user_addr_t)r->data, &version, sizeof(version));
++
++		if (error != 0) {
++			return error;
++		}
++		__atomic_store_n(&n471f_cursor, 0u, __ATOMIC_RELAXED);
++		n470f_scan_req();
++		(void)__atomic_fetch_add(&n474_r86, 1u, __ATOMIC_RELAXED);
+ 		return 0;
+ 	}
++#endif
+ 	return -1;
+ }
+ #endif /* N471F_ANSWERS */
+@@ -720,4 +741,20 @@ n471f_wlan_early(void)
+ }
+ #endif
+ 
++/* v474 (0142): counts for N474WL (NoteFramebuffer.cpp): SCAN_REQ, SCAN_REQ_MULTIPLE, results served, end marks */
++void n474wl_counts(uint32_t *o);
++
++void
++n474wl_counts(uint32_t *o)
++{
++#if N470F_BRIDGE && N471F_ANSWERS
++	o[0] = __atomic_load_n(&n474_req, __ATOMIC_RELAXED);
++	o[1] = __atomic_load_n(&n474_r86, __ATOMIC_RELAXED);
++	o[2] = __atomic_load_n(&n471f_served, __ATOMIC_RELAXED);
++	o[3] = __atomic_load_n(&n471f_ends, __ATOMIC_RELAXED);
++#else
++	o[0] = o[1] = o[2] = o[3] = 0;
++#endif
++}
++
+ #endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 580d794..6704f76 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -329,6 +329,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSArray.h>
+@@ -1820,7 +1821,16 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ #ifndef N472F_AUTOTOUCH
+ #define N472F_AUTOTOUCH         1       /* v472 (0141, ios16_wifi5c_0141): replay v2; 0 = the v471 replay */
+ #endif
++#ifndef N474F_TOUCH3
++#define N474F_TOUCH3            1       /* v474 (0142, ios16_wifi5e_0142): S0 later, a gated fourth step; 0 = v473 */
++#endif
+ #if N471F_AUTOTOUCH && N472F_AUTOTOUCH
++/*
++ * v474 (0142, ios16_wifi5e_0142), N474F_TOUCH3: the Hello drag waits for display on + 40 s (4 tries, 15 s apart). Step 3
++ * (S3): armed only after S2 and a SpringBoard or Setup exit within 5 s of the S2 press; one tap at (2013,3856) when
++ * the frame hash is e7f4e535 and unchanged for 1500 ms, within 120 s of S2; one more try 8 s later if no frame changed.
++ * After S3 nothing is emitted. Any other post-relaunch hash: no tap. N474WL at the window end (counts and hashes only).
++ */
+ /*
+  * v472 (0141, ios16_wifi5c_0141) N472AT: scripted replay, three steps, in the finger path of real touches (slot state,
+  * n10_ts_emit, the HID queue), slot 0. S0: drag from the bottom home bar to the top on Hello: gate = display on for
+@@ -1832,14 +1842,26 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * most; q = queue entries ok / full / no client from press to release), "N472AT t= off=real", N472AT end.
+  */
+ #define N472AT_SLOT             0u
++#if N474F_TOUCH3
++#define N472AT_STEPS            4u
++#define N474AT_F_AFTER          0xe7f4e535u     /* v474: the page after the S2 relaunch */
++#define N474AT_RELAUNCH_MS      5000u
++#define N474AT_WINDOW_MS        120000u         /* S3 only this long after the S2 press */
++#else
+ #define N472AT_STEPS            3u
++#endif
+ #define N472AT_F_HELLO          0x756a268du
+ #define N472AT_F_LIST           0xa02b5f83u
+ #define N472AT_F_COUNTRY        0xd9b29423u
+ #define N472AT_F_LOCK           0x4fa73055u     /* with the next one: no drag on these frames */
+ #define N472AT_F_SPIN           0x5d05bc0fu
++#if N474F_TOUCH3
++#define N472AT_ON_MS            40000u
++#define N472AT_DRAG_TRIES       4u
++#else
+ #define N472AT_ON_MS            5000u
+ #define N472AT_DRAG_TRIES       6u
++#endif
+ #define N472AT_TAP_TRIES        2u
+ #define N472AT_DRAG_AGAIN_MS    15000u
+ #define N472AT_TAP_AGAIN_MS     8000u
+@@ -1849,19 +1871,28 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ #define N472AT_TAP_TICKS        3u              /* press, two ticks without a change, release on the third (~48 ms) */
+ #define N472AT_POST_MS          1500u
+ #define N472AT_LINES            10u
+-#define N472AT_RELS             (N472AT_DRAG_TRIES + 2u * N472AT_TAP_TRIES)
++#define N472AT_RELS             (N472AT_DRAG_TRIES + (N472AT_STEPS - 1u) * N472AT_TAP_TRIES)
+ static const struct {
+ 	uint16_t x0, y0, x1, y1;
+ } n472at_p[N472AT_STEPS] = {
+ 	{ 2048, 4060, 2048, 500 },                      /* Hello: home bar to the top */
+ 	{ 2048, 3480, 2048, 3480 },                     /* language list: Korean row */
+ 	{ 3193, 1201, 3193, 1201 },                     /* next screen: Korea row */
++#if N474F_TOUCH3
++	{ 2013, 3856, 2013, 3856 },                     /* v474: bottom link of the page after the relaunch */
++#endif
+ };
+ static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
+ static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
+ static uint32_t n472at_hello, n472at_list, n472at_hc, n472at_pre_h, n472at_pre_hc, n472at_q0[3], n472at_q[3];
+ static uint64_t n472at_hc_at, n472at_on_at, n472at_t0, n472at_t1;
+ static uint32_t n472at_rel_ms[N472AT_RELS], n472at_rel_step[N472AT_RELS], n472at_rel_n;
++#if N474F_TOUCH3
++extern "C" uint32_t n474_relaunch_ms(void);             /* bsd/kern/kern_exit.c: last SpringBoard / Setup exit */
++extern "C" void n474wl_counts(uint32_t *o);             /* bsd/net/n10_wlan_if.c: req, r86, served, end marks */
++static uint32_t n474at_s2_ms, n474at_armed, n474at_s3_ms, n474at_s3_hc, n474at_s3_chg_ms, n474at_h5, n474at_h20,
++    n474at_c0[4];
++#endif
+ 
+ static uint32_t
+ n472at_ms(uint64_t abs)
+@@ -1948,6 +1979,15 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+ 	n472at_ticks = 0;
+ 	n472at_log = 1;
+ 	n472at_t0 = mach_absolute_time();
++#if N474F_TOUCH3
++	if (step == 2u) {
++		n474at_s2_ms = n472at_ms(n472at_t0 - n10_wdt_start_abs);
++	} else if (step == 3u && n474at_s3_ms == 0) {
++		n474at_s3_hc = hchg;
++		n474wl_counts(n474at_c0);
++		__atomic_store_n(&n474at_s3_ms, n472at_ms(n472at_t0 - n10_wdt_start_abs), __ATOMIC_RELEASE);
++	}
++#endif
+ 	sl->x = n472at_p[step].x0;
+ 	sl->y = n472at_p[step].y0;
+ 	sl->down = 1;
+@@ -1995,6 +2035,29 @@ n471at_tick(void)
+ 	int n;
+ 	bool off, client;
+ 
++#if N474F_TOUCH3
++	if (n474at_s3_ms != 0) {                        /* read only: the frame after S3 (N474WL, battery start) */
++		uint32_t ms = n472at_ms(now - n10_wdt_start_abs);
++
++		n10_disp_hbq(&hash, &hchg, &press, &ev, ts);
++		if (n474at_s3_chg_ms == 0 && hchg != n474at_s3_hc) {
++			__atomic_store_n(&n474at_s3_chg_ms, ms, __ATOMIC_RELAXED);
++		}
++		if (n474at_h5 == 0 && ms >= n474at_s3_ms + 5000u) {
++			n474at_h5 = hash;
++		}
++		if (n474at_h20 == 0 && ms >= n474at_s3_ms + 20000u) {
++			n474at_h20 = hash;
++		}
++	}
++	if (n474at_armed == 0 && n474at_s2_ms != 0) {
++		uint32_t x = n474_relaunch_ms();
++
++		if (x >= n474at_s2_ms && x - n474at_s2_ms <= N474AT_RELAUNCH_MS) {
++			n474at_armed = 1;
++		}
++	}
++#endif
+ 	if (n471at_real != 0) {
+ 		return;
+ 	}
+@@ -2052,6 +2115,17 @@ n471at_tick(void)
+ 		}
+ 	}
+ 	stable = n472at_ms(now - n472at_hc_at);
++#if N474F_TOUCH3
++	if (n474at_armed != 0 && hash == N474AT_F_AFTER && stable >= N472AT_LIST_STABLE_MS &&
++	    n472at_ms(now - n10_wdt_start_abs) <= n474at_s2_ms + N474AT_WINDOW_MS && (n472at_tries[3] == 0 ||
++	    (n472at_tries[3] < N472AT_TAP_TRIES && hchg == n472at_pre_hc && n472at_ms(now - n472at_t1) >= N472AT_TAP_AGAIN_MS))) {
++		n472at_start(3u, hash, hchg);
++		return;
++	}
++	if (n472at_tries[3] != 0) {
++		return;                                 /* nothing else after the fourth step */
++	}
++#endif
+ 	if (hash == N472AT_F_COUNTRY) {
+ 		if (n472at_tries[1] != 0 && stable >= N472AT_COUNTRY_STABLE_MS && (n472at_tries[2] == 0 ||
+ 		    (n472at_tries[2] < N472AT_TAP_TRIES && n472at_step == 2u && hchg == n472at_pre_hc &&
+@@ -2061,7 +2135,7 @@ n471at_tick(void)
+ 		return;
+ 	}
+ 	if (n472at_tries[2] != 0) {
+-		return;                                 /* nothing after the third step */
++		return;                                 /* no earlier step after the third one */
+ 	}
+ 	if (hash == N472AT_F_LIST) {
+ 		if (stable >= N472AT_LIST_STABLE_MS && (n472at_tries[1] == 0 ||
+@@ -2088,6 +2162,21 @@ n471at_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++#if N474F_TOUCH3
++	{
++		char wl[128];
++		uint32_t c[4];
++
++		n474wl_counts(c);
++		n = snprintf(wl, sizeof(wl) - 2, "N474WL s3=%u req=%u r86=%u res=%u end=%u h5=%08x h20=%08x\n",
++		    n474at_s3_ms / 1000u, n474at_s3_ms != 0 ? c[0] - n474at_c0[0] : 0u, c[1],
++		    n474at_s3_ms != 0 ? c[2] - n474at_c0[2] : 0u, n474at_s3_ms != 0 ? c[3] - n474at_c0[3] : 0u, n474at_h5,
++		    n474at_h20);
++		if (n > 0 && n < (int)sizeof(wl) - 2) {
++			n10_dsslog_final(wl, n);
++		}
++	}
++#endif
+ }
+ #elif N471F_AUTOTOUCH
+ /*
+@@ -2763,6 +2852,556 @@ n10_bt_publish(IOService *resources)
+ 	    (unsigned long long)(ok ? n10_bt_svc->getRegistryEntryID() : 0));
+ }
+ 
++/*
++ * v474 (0142, ios16_wifi5e_0142) battery. MAX77705 (fuel gauge 0x36, charger 0x69) on /hsi2c@15D60000 (USI3 of CMGP),
++ * left configured by the loader Linux. N474F_BATT (B1, approved 2026-12-04: read transactions only): from 345 s
++ * (after grid A), 5 s after the first frame change that followed replay step 3, or at 400 s without one, then every
++ * 60 s up to 590 s, nine register reads; the values are published as an IOPMPowerSource under IOResources. Only
++ * live values: nothing is published unless every read of a pass succeeds, and a later failure removes the service.
++ *
++ * Precheck (B0, read only), before the first access: CMU_CMGP gate and Q-channel words of SYSREG_CMGP and USI_CMGP3
++ * (cal-if exynos9820; a block whose gate is forced off is not touched), SYSREG USI mode words, then the HSI2C words.
++ * B1 runs only if USI3 is in I2C mode, USI_CON is 0, CONF has AUTO_MODE (not HS), FS timing is set, the master is
++ * idle and the FIFOs are empty. N474F_BATTPROBE without B1: the precheck alone at 585 s. No CMU / SYSREG write.
++ *
++ * Transfer: Linux i2c-exynos5 polled exynos5_i2c_xfer_msg, as the proven touch bus: a one byte write of the register
++ * address without STOP, repeated start, read with STOP (SMBus read, as the Linux max77705 driver). The write length
++ * is 1, so no data byte can reach a chip register, and only the fixed registers of n474b_r are read (CHG_INT 0xB0 and
++ * the other clear-on-read interrupt registers are not among them). Every wait is bounded. The first NACK, abort or
++ * timeout resets the controller (Linux exynos5_i2c_reset + init with the saved words) and ends all I2C for the boot;
++ * nothing is retried. After each pass the controller words are put back. Written: HSI2C CTL, FIFO_CTL, INT_ENABLE,
++ * INT_STATUS, TX_DATA, AUTO_CONF, TIMEOUT, ADDR; after a failure also TRAILIG_CTL, TIMING_FS1..3 and CONF.
++ * Lines: N474B0 (2), N474B per pass (6), N474B pub= once.
++ */
++#ifndef N474F_BATT
++#define N474F_BATT              1       /* v474: live gauge values (I2C reads); 0 = no I2C access */
++#endif
++#ifndef N474F_BATTPROBE
++#define N474F_BATTPROBE         1       /* v474: with N474F_BATT 0, the read-only controller probe at 585 s */
++#endif
++#if N474F_BATT || N474F_BATTPROBE
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define N474B_CMU_PA            0x15c00000u     /* CMU_CMGP */
++#define N474B_SR_PA             0x15c20000u     /* SYSREG_CMGP: USI mode words at +0x2010 / 0x2020 / 0x2030 */
++#define N474B_I2C_PA            0x15d60000u     /* hsi2c@15D60000 */
++#define N474B_CMU_SIZE          0x4000u
++#define N474B_SR_SIZE           0x4000u
++#define N474B_I2C_SIZE          0x1000u
++#define N474B_G_SYSREG          0x206cu         /* CLK_CON_GAT ... SYSREG_CMGP PCLK */
++#define N474B_G_USI3_IP         0x2088u         /* ... USI_CMGP3 IPCLK */
++#define N474B_G_USI3_P          0x208cu         /* ... USI_CMGP3 PCLK */
++#define N474B_Q_SYSREG          0x303cu         /* QCH_CON_SYSREG_CMGP_QCH */
++#define N474B_Q_USI3            0x304cu         /* QCH_CON_USI_CMGP3_QCH */
++#define N474B_USI_I2C           4u              /* usi_v2 I2C_SW_CONF */
++#define N474B_CTL_MASTER        (1u << 3)
++#define N474B_CONF_HS           (1u << 29)
++#define N474B_FIFO_IDLE         ((1u << 24) | (1u << 8))
++#define N474B_MSG_NS            5000000ull      /* per message */
++#define N474B_IDLE_NS           2000000ull      /* master idle before / after a transaction */
++#define N474B_FG                0x36u
++#define N474B_CHG               0x69u
++#define N474B_RSENSE            5               /* device tree fuelgauge,fg_resistor */
++#define N474B_NREG              8u
++#define N474B_FIRST_MS          345000u         /* after grid A (341 s) */
++#define N474B_NO_S3_MS          400000u
++#define N474B_AFTER_S3_MS       5000u
++#define N474B_PERIOD_MS         60000u
++#define N474B_LAST_MS           590000u
++#define N474B_PROBE_MS          585000u
++#define N474B_LINES             6u
++
++static vm_offset_t n474b_cmu, n474b_sr, n474b_i2c;
++
++static uint32_t
++n474b_ms(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++static inline uint32_t
++n474b_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++/* CMU gate word + Q-channel word: manual (bit 20) needs CG_VAL (bit 21); auto gating (bit 28) needs QCH enable / req */
++static bool
++n474b_gate_ok(uint32_t gate, uint32_t qch)
++{
++	if ((gate & (1u << 20)) != 0) {
++		return (gate & (1u << 21)) != 0;
++	}
++	if ((gate & (1u << 28)) != 0) {
++		return (qch & 3u) != 0;
++	}
++	return true;
++}
++
++static bool
++n474b_clocks(uint32_t *w)
++{
++	w[0] = n474b_rd(n474b_cmu, N474B_G_SYSREG);
++	w[1] = n474b_rd(n474b_cmu, N474B_Q_SYSREG);
++	w[2] = n474b_rd(n474b_cmu, N474B_G_USI3_P);
++	w[3] = n474b_rd(n474b_cmu, N474B_G_USI3_IP);
++	w[4] = n474b_rd(n474b_cmu, N474B_Q_USI3);
++	return n474b_gate_ok(w[0], w[1]) && n474b_gate_ok(w[2], w[4]) && n474b_gate_ok(w[3], w[4]);
++}
++
++/* B0: read only; a block is read only when its clock words allow it. true = the controller is usable as it is. */
++static bool
++n474b_probe(void)
++{
++	uint32_t w[5] = { 0 }, u[3] = { 0xffffffffu, 0xffffffffu, 0xffffffffu };
++	uint32_t ctl = 0, conf = 0, fs[3] = { 0 }, trans = 0, fifo = 0, usi = 0xffffffffu, ac = 0;
++	bool clk = false, rd = false, ok = false;
++	char ub[200];
++	int n;
++
++	n474b_cmu = ml_io_map(N474B_CMU_PA, N474B_CMU_SIZE);
++	n474b_sr = ml_io_map(N474B_SR_PA, N474B_SR_SIZE);
++	n474b_i2c = ml_io_map(N474B_I2C_PA, N474B_I2C_SIZE);
++	if (n474b_cmu != 0 && n474b_sr != 0 && n474b_i2c != 0) {
++		clk = n474b_clocks(w);
++		if (n474b_gate_ok(w[0], w[1])) {
++			for (uint32_t i = 0; i < 3; i++) {
++				u[i] = n474b_rd(n474b_sr, 0x2010u + 0x10u * i);
++			}
++		}
++		if (n474b_gate_ok(w[2], w[4]) && n474b_gate_ok(w[3], w[4])) {
++			rd = true;
++			ctl = n474b_rd(n474b_i2c, N10_I2C_CTL);
++			conf = n474b_rd(n474b_i2c, N10_I2C_CONF);
++			for (uint32_t i = 0; i < 3; i++) {
++				fs[i] = n474b_rd(n474b_i2c, N10_I2C_FS1 + 4u * i);
++			}
++			trans = n474b_rd(n474b_i2c, N10_I2C_TRANS);
++			fifo = n474b_rd(n474b_i2c, N10_I2C_FIFO_ST);
++			usi = n474b_rd(n474b_i2c, N10_I2C_USI_CON);
++			ac = n474b_rd(n474b_i2c, N10_I2C_AUTO);
++		}
++	}
++	ok = clk && rd && (u[2] & 7u) == N474B_USI_I2C && usi == 0 && (conf & N10_I2C_AUTO_MODE) != 0 &&
++	    (conf & N474B_CONF_HS) == 0 && fs[0] != 0 && fs[1] != 0 && fs[2] != 0 && (ctl & N474B_CTL_MASTER) != 0 &&
++	    (ctl & N10_I2C_SW_RST) == 0 && (trans & N10_I2C_MASTER_BUSY) == 0 && fifo == N474B_FIFO_IDLE &&
++	    (ac & N10_I2C_RUN) == 0;
++	n = snprintf(ub, sizeof(ub) - 2, "N474B0 clk=%x/%x/%x/%x/%x on=%u usi=%x ac=%x ok=%u\n", w[0], w[1], w[2], w[3],
++	    w[4], clk ? 1u : 0u, usi, ac, ok ? 1u : 0u);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N474B0 ctl=%x conf=%x fs1=%x fs2=%x fs3=%x ts=%x fifo=%x u0=%x u1=%x u2=%x\n", ctl,
++	    conf, fs[0], fs[1], fs[2], trans, fifo, u[0], u[1], u[2]);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	return ok;
++}
++#endif /* N474F_BATT || N474F_BATTPROBE */
++
++#if N474F_BATT
++/* the only registers ever read: {slave, register, bytes} */
++static const struct {
++	uint8_t addr, reg, len;
++} n474b_r[N474B_NREG] = {
++	{ N474B_FG, 0x06, 2 },          /* RepSOC, 1/256 % */
++	{ N474B_FG, 0x09, 2 },          /* VCell, 78.125 uV */
++	{ N474B_FG, 0x0a, 2 },          /* Current, signed, 1.5625 uV / Rsense */
++	{ N474B_FG, 0x08, 2 },          /* Temperature, signed, 1/256 C */
++	{ N474B_FG, 0x05, 2 },          /* RepCap */
++	{ N474B_FG, 0x10, 2 },          /* FullCap */
++	{ N474B_CHG, 0xb2, 1 },         /* CHG_INT_OK (live status) */
++	{ N474B_CHG, 0xb4, 1 },         /* CHG_DETAILS_01 (charger state) */
++};
++struct n474b_saved {
++	uint32_t ctl, fifo, inten, timeout, ac, addr, conf, trail, fs[3];
++};
++struct n474b_val {
++	uint32_t soc, mv, rc, fc, ext, chg, full;
++	int32_t ma, tc;
++};
++
++class N474Battery : public IOPMPowerSource
++{
++	OSDeclareDefaultStructors(N474Battery);
++
++public:
++	void n474Update(const struct n474b_val *v);
++
++private:
++	void n474Number(const char *key, int64_t value);
++};
++
++OSDefineMetaClassAndStructors(N474Battery, IOPMPowerSource)
++
++void
++N474Battery::n474Number(const char *key, int64_t value)
++{
++	const OSSymbol *k = OSSymbol::withCString(key);
++	OSNumber *num = OSNumber::withNumber((unsigned long long)value, 64);
++
++	if (k != NULL && num != NULL) {
++		setPSProperty(k, num);
++	}
++	OSSafeReleaseNULL(k);
++	OSSafeReleaseNULL(num);
++}
++
++void
++N474Battery::n474Update(const struct n474b_val *v)
++{
++	const OSSymbol *full = OSSymbol::withCString("FullyCharged");
++	const OSSymbol *raw = OSSymbol::withCString("AppleRawExternalConnected");
++
++	setBatteryInstalled(true);
++	setMaxCapacity(100);
++	setCurrentCapacity(v->soc);
++	setVoltage(v->mv);
++	setAmperage(v->ma);
++	setExternalConnected(v->ext != 0);
++	setIsCharging(v->chg != 0);
++	setAtCriticalLevel(false);
++	n474Number("InstantAmperage", v->ma);
++	n474Number("Temperature", v->tc);               /* 0.01 C */
++	n474Number("AppleRawCurrentCapacity", v->rc);   /* mAh */
++	n474Number("AppleRawMaxCapacity", v->fc);
++	if (full != NULL && raw != NULL) {
++		setPSProperty(full, v->full != 0 ? kOSBooleanTrue : kOSBooleanFalse);
++		setPSProperty(raw, v->ext != 0 ? kOSBooleanTrue : kOSBooleanFalse);
++	}
++	OSSafeReleaseNULL(full);
++	OSSafeReleaseNULL(raw);
++	updateStatus();
++}
++
++static void
++n474b_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(n474b_i2c + off) = v;
++}
++
++static bool
++n474b_idle(void)
++{
++	uint64_t lim = 0, end;
++
++	nanoseconds_to_absolutetime(N474B_IDLE_NS, &lim);
++	end = mach_absolute_time() + lim;
++	while ((n474b_rd(n474b_i2c, N10_I2C_TRANS) & N10_I2C_MASTER_BUSY) != 0) {
++		if (mach_absolute_time() > end) {
++			return false;
++		}
++		IODelay(2);
++	}
++	return true;
++}
++
++static void
++n474b_save(struct n474b_saved *s)
++{
++	s->ctl = n474b_rd(n474b_i2c, N10_I2C_CTL) & ~(N10_I2C_SW_RST | N10_I2C_TXCHON | N10_I2C_RXCHON);
++	s->fifo = n474b_rd(n474b_i2c, N10_I2C_FIFO_CTL);
++	s->inten = n474b_rd(n474b_i2c, N10_I2C_INT_EN);
++	s->timeout = n474b_rd(n474b_i2c, N10_I2C_TIMEOUT);
++	s->ac = n474b_rd(n474b_i2c, N10_I2C_AUTO) & ~N10_I2C_RUN;
++	s->addr = n474b_rd(n474b_i2c, N10_I2C_ADDR);
++	s->conf = n474b_rd(n474b_i2c, N10_I2C_CONF);
++	s->trail = n474b_rd(n474b_i2c, N10_I2C_TRAIL);
++	for (uint32_t i = 0; i < 3; i++) {
++		s->fs[i] = n474b_rd(n474b_i2c, N10_I2C_FS1 + 4u * i);
++	}
++}
++
++static void
++n474b_restore(const struct n474b_saved *s)
++{
++	n474b_wr(N10_I2C_INT_EN, s->inten);
++	n474b_wr(N10_I2C_INT_ST, n474b_rd(n474b_i2c, N10_I2C_INT_ST));
++	n474b_wr(N10_I2C_FIFO_CTL, s->fifo);
++	n474b_wr(N10_I2C_TIMEOUT, s->timeout);
++	n474b_wr(N10_I2C_ADDR, s->addr);
++	n474b_wr(N10_I2C_CTL, s->ctl);
++	n474b_wr(N10_I2C_AUTO, s->ac);
++}
++
++/* after a failure: Linux exynos5_i2c_reset + clock setup + init with the saved words, then the saved state */
++static void
++n474b_reset(const struct n474b_saved *s)
++{
++	n474b_wr(N10_I2C_CTL, n474b_rd(n474b_i2c, N10_I2C_CTL) | N10_I2C_SW_RST);
++	n474b_wr(N10_I2C_CTL, n474b_rd(n474b_i2c, N10_I2C_CTL) & ~N10_I2C_SW_RST);
++	for (uint32_t i = 0; i < 3; i++) {
++		n474b_wr(N10_I2C_FS1 + 4u * i, s->fs[i]);
++	}
++	n474b_wr(N10_I2C_CTL, s->ctl);
++	n474b_wr(N10_I2C_TRAIL, s->trail);
++	n474b_wr(N10_I2C_ADDR, s->addr);
++	n474b_wr(N10_I2C_CONF, s->conf);
++	n474b_restore(s);
++}
++
++/*
++ * One polled message (touch bus n10_ts_xfer sequence), STOP only after a read. 0 or: 1 TX / 2 RX data deadline,
++ * 3 NACK (INT_STATUS NODEV or TRANSFER_DONE with bytes missing), 4 TRANSFER_DONE deadline.
++ */
++static uint32_t
++n474b_msg(const struct n474b_saved *s, uint8_t addr7, bool rx, uint8_t *buf, uint32_t len)
++{
++	uint64_t lim = 0, end;
++	uint32_t got = 0, v;
++	uint32_t ctl = s->ctl, ac = s->ac & ~(N10_I2C_READ | N10_I2C_STOP | 0xffffu);
++
++	nanoseconds_to_absolutetime(N474B_MSG_NS, &lim);
++	end = mach_absolute_time() + lim;
++	n474b_wr(N10_I2C_INT_ST, n474b_rd(n474b_i2c, N10_I2C_INT_ST));
++	n474b_wr(N10_I2C_TIMEOUT, s->timeout & ~N10_I2C_TIMEOUT_EN);
++	n474b_wr(N10_I2C_FIFO_CTL, 0x3u | (len << 4) | (len << 16));
++	if (rx) {
++		ctl |= N10_I2C_RXCHON;
++		ac |= N10_I2C_READ | N10_I2C_STOP;
++	} else {
++		ctl |= N10_I2C_TXCHON;
++	}
++	n474b_wr(N10_I2C_ADDR, (s->addr & ~((0x3ffu << 10) | 0x3ffu | (0xffu << 24))) | (0x7u << 24) |
++	    ((uint32_t)addr7 << 10));
++	n474b_wr(N10_I2C_CTL, ctl);
++	n474b_wr(N10_I2C_INT_EN, N10_I2C_INT_DONE);
++	n474b_wr(N10_I2C_AUTO, ac | len);
++	n474b_wr(N10_I2C_AUTO, ac | len | N10_I2C_RUN);
++	for (;;) {
++		if (got < len) {
++			if (rx) {
++				if ((n474b_rd(n474b_i2c, N10_I2C_FIFO_ST) & N10_I2C_RX_EMPTY) == 0) {
++					buf[got++] = (uint8_t)n474b_rd(n474b_i2c, N10_I2C_RX);
++					continue;
++				}
++			} else if ((n474b_rd(n474b_i2c, N10_I2C_FIFO_ST) & 0x7fu) < 16u) {
++				n474b_wr(N10_I2C_TX, buf[got++]);
++				continue;
++			}
++		}
++		v = n474b_rd(n474b_i2c, N10_I2C_INT_ST);
++		if ((v & N10_I2C_INT_NODEV) != 0) {
++			return 3;
++		}
++		if ((v & N10_I2C_INT_DONE) != 0) {
++			if (got == len && (rx || (n474b_rd(n474b_i2c, N10_I2C_FIFO_ST) & N10_I2C_TX_EMPTY) != 0)) {
++				n474b_wr(N10_I2C_INT_ST, v);
++				return 0;
++			}
++			if (rx && (n474b_rd(n474b_i2c, N10_I2C_FIFO_ST) & N10_I2C_RX_EMPTY) != 0) {
++				return 3;
++			}
++		}
++		if (mach_absolute_time() > end) {
++			return got < len ? (rx ? 2u : 1u) : 4u;
++		}
++		IODelay(2);
++	}
++}
++
++/*
++ * One pass over n474b_r. 0, or stage << 16 | slave << 8 | register of the first failure (5 master busy before,
++ * 6 master busy after, 7 clocks no longer allow the access, 8 implausible value; 1..4 from n474b_msg).
++ */
++static uint32_t
++n474b_pass(struct n474b_val *out)
++{
++	struct n474b_saved s;
++	uint32_t w[5], raw[N474B_NREG] = { 0 }, err = 0;
++
++	if (!n474b_clocks(w)) {
++		return 7u << 16;                        /* nothing of the controller is touched */
++	}
++	if (!n474b_idle()) {
++		return 5u << 16;
++	}
++	n474b_save(&s);
++	for (uint32_t i = 0; i < N474B_NREG && err == 0; i++) {
++		uint8_t reg = n474b_r[i].reg, d[2] = { 0, 0 };
++		uint32_t stage = n474b_idle() ? 0u : 5u;
++
++		if (stage == 0) {
++			stage = n474b_msg(&s, n474b_r[i].addr, false, &reg, 1);
++		}
++		if (stage == 0) {
++			stage = n474b_msg(&s, n474b_r[i].addr, true, d, n474b_r[i].len);
++		}
++		if (stage == 0 && !n474b_idle()) {
++			stage = 6;
++		}
++		if (stage != 0) {
++			err = (stage << 16) | ((uint32_t)n474b_r[i].addr << 8) | n474b_r[i].reg;
++		} else {
++			raw[i] = (uint32_t)d[0] | ((uint32_t)d[1] << 8);
++		}
++	}
++	if (err != 0) {
++		n474b_reset(&s);
++		return err;
++	}
++	n474b_restore(&s);
++	/* Linux max77705_fuelgauge.c conversions */
++	uint32_t soc = (raw[0] >> 8) * 100u + (raw[0] & 0xffu) * 100u / 256u;       /* 0.01 % */
++	out->soc = soc >= 10000u ? 100u : soc / 100u;
++	out->mv = (uint32_t)((uint64_t)raw[1] * 78125u / 1000000u);
++	out->ma = (int32_t)((int64_t)(int16_t)raw[2] * (15625 * N474B_RSENSE) / 100000);
++	out->tc = (int32_t)(int16_t)raw[3] * 100 / 256;
++	out->rc = raw[4] * N474B_RSENSE / 2u;
++	out->fc = raw[5] * N474B_RSENSE / 2u;
++	out->ext = (raw[6] & 0x60u) != 0 ? 1u : 0u;                                 /* CHGIN_OK | WCIN_OK */
++	out->chg = out->ext != 0 && (raw[7] & 0x0fu) <= 2u ? 1u : 0u;               /* CHG_DTLS: charging */
++	out->full = out->soc >= 100u && ((raw[7] & 0x0fu) == 3u || (raw[7] & 0x0fu) == 4u) ? 1u : 0u;
++	if (soc > 12000u || out->mv < 2500u || out->mv > 4600u || out->tc < -3000 || out->tc > 8000 || out->fc == 0) {
++		return (8u << 16) | (soc > 12000u ? 0x3606u : out->fc == 0 ? 0x3610u : out->mv < 2500u || out->mv > 4600u ?
++		    0x3609u : 0x3608u);
++	}
++	return 0;
++}
++#endif /* N474F_BATT */
++
++#if N474F_BATT || N474F_BATTPROBE
++static thread_call_t n474b_tmr;
++static IOService *n474b_parent;
++static uint32_t n474b_done;
++#if N474F_BATT
++static N474Battery *n474b_svc;
++static uint32_t n474b_probed, n474b_next_ms, n474b_lines;
++
++/* one pass, its line, publication on the first good pass; false = no further I2C access in this boot */
++static bool
++n474b_refresh(void)
++{
++	struct n474b_val v;
++	uint32_t t = n474b_ms() / 1000u, err;
++	bool pub = false;
++	char ub[160];
++	int n;
++
++	bzero(&v, sizeof(v));
++	err = n474b_pass(&v);
++	if (err == 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N474B t=%u soc=%u mv=%u ma=%d tc=%d ext=%u chg=%u rc=%u fc=%u err=0\n", t, v.soc,
++		    v.mv, v.ma, v.tc, v.ext, v.chg, v.rc, v.fc);
++	} else {
++		n = snprintf(ub, sizeof(ub) - 2, "N474B t=%u err=%u.%02x.%02x\n", t, err >> 16, (err >> 8) & 0xffu, err & 0xffu);
++	}
++	if (n474b_lines < N474B_LINES && n > 0 && n < (int)sizeof(ub) - 2) {
++		n474b_lines++;
++		n10_dsslog_final(ub, n);
++	}
++	if (err != 0) {
++		if (n474b_svc != NULL) {
++			n474b_svc->terminate();         /* no stale values presented as live */
++			n474b_svc = NULL;
++		} else {
++			n = snprintf(ub, sizeof(ub) - 2, "N474B pub=0 t=%u\n", t);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++		}
++		return false;
++	}
++	if (n474b_svc != NULL) {
++		n474b_svc->n474Update(&v);
++		return true;
++	}
++	N474Battery *svc = OSTypeAlloc(N474Battery);
++	if (svc != NULL && svc->init() && svc->attach(n474b_parent)) {
++		pub = svc->start(n474b_parent);
++		if (pub) {
++			svc->n474Update(&v);
++			svc->registerService();
++			n474b_svc = svc;                /* the allocation reference is kept */
++		} else {
++			svc->detach(n474b_parent);
++		}
++	}
++	if (!pub) {
++		OSSafeReleaseNULL(svc);
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N474B pub=%u t=%u\n", pub ? 1u : 0u, t);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++	return pub;
++}
++#endif /* N474F_BATT */
++
++/* thread call, once a second until done */
++static void
++n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
++{
++	uint32_t ms = n474b_ms();
++	uint64_t d = 0;
++
++	(void)p0;
++	(void)p1;
++#if N474F_BATT
++	if (!n474b_probed) {
++		bool due = ms >= N474B_NO_S3_MS;
++
++#if N471F_AUTOTOUCH && N472F_AUTOTOUCH && N474F_TOUCH3
++		uint32_t chg = __atomic_load_n(&n474at_s3_chg_ms, __ATOMIC_RELAXED);
++
++		due = due || (chg != 0 && ms >= chg + N474B_AFTER_S3_MS);
++#endif
++		if (ms >= N474B_FIRST_MS && due) {
++			n474b_probed = 1;
++			if (!n474b_probe()) {
++				char ub[48];
++				int n = snprintf(ub, sizeof(ub) - 2, "N474B pub=0 t=%u\n", ms / 1000u);
++
++				if (n > 0 && n < (int)sizeof(ub) - 2) {
++					n10_dsslog_final(ub, n);
++				}
++				n474b_done = 1;
++			}
++			n474b_next_ms = ms;
++		}
++	}
++	if (n474b_probed && !n474b_done && ms >= n474b_next_ms) {
++		n474b_next_ms += N474B_PERIOD_MS;
++		if (!n474b_refresh()) {
++			n474b_done = 1;
++		}
++	}
++	if (ms >= N474B_LAST_MS) {
++		n474b_done = 1;
++	}
++#else
++	if (ms >= N474B_PROBE_MS) {
++		(void)n474b_probe();
++		n474b_done = 1;
++	}
++#endif
++	if (!n474b_done) {
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &d);
++		thread_call_enter_delayed(n474b_tmr, mach_absolute_time() + d);
++	}
++}
++
++static void
++n474b_start(IOService *resources)
++{
++	uint64_t d = 0;
++
++	if (resources == NULL || n474b_tmr != NULL) {
++		return;
++	}
++	n474b_parent = resources;
++	n474b_tmr = thread_call_allocate_with_priority(n474b_tick, NULL, THREAD_CALL_PRIORITY_KERNEL);
++	if (n474b_tmr != NULL) {
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &d);
++		thread_call_enter_delayed(n474b_tmr, mach_absolute_time() + d);
++	}
++}
++#endif /* N474F_BATT || N474F_BATTPROBE */
++
+ static void
+ n10_ts_publish(IOService *resources)
+ {
+@@ -5227,6 +5866,9 @@ n10_iomfb_publish(void)
+ 	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
+ 	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
+ 	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
++#if N474F_BATT || N474F_BATTPROBE
++	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
++#endif
+ 
+ 	/*
+ 	 * v396 IOSurface root: plain IOService named IOCoreSurfaceRoot (the name

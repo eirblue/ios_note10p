@@ -406,6 +406,14 @@ OVERLAY = (
       'bsd/kern/kern_exit.c',
       'iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
+    ('0142-exynos9825-n10-touch3-vmdcap-battery.patch',
+     '6e6ca76429bedcf86a54f32dbeed827c52713cc26df10fd719c7e2c171184e36',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/kern/kern_exec.c',
+      'bsd/kern/kern_exit.c',
+      'bsd/kern/kern_memorystatus.c',
+      'bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
