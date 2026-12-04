@@ -1,0 +1,113 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index e50047d..8c5292c 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -488,7 +488,9 @@ extern void n471p_note(proc_t p, char ev, int sig, uint32_t ns, uint64_t code);
+ #define N474F_VMDCAP    1               /* v474 (0142, ios16_wifi5e_0142): memory limit for vmd only; 0 = none */
+ #endif
+ #if N474F_VMDCAP
+-extern void n474_vm_exec(proc_t p, const char *path);   /* kern_memorystatus.c N474VM */
++/* v475 (0143, ios16_wifi5f_0143): vmd is matched where the image path exists and capped at the end of posix_spawn. */
++extern void n475_vm_mark(proc_t p, const char *path);   /* kern_memorystatus.c N475VM */
++extern void n474_vm_exec(proc_t p, int setexec);
+ #endif
+ #endif
+ 
+@@ -2843,6 +2845,12 @@ cleanup_rosetta_fp:
+ 	n10_dsslog_trace("N376E pid=%d ppid=%d %.96s", proc_getpid(p), p->p_ppid,
+ 	    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
+ 	n10_churn_exec(p);                      /* v424 N424C */
++#if N474F_VMDCAP
++	/* v475 (0143): every successful image (spawn, SETEXEC, execve); ip_strings is freed before posix_spawn ends */
++	if (imgp->ip_strings != NULL) {
++		n475_vm_mark(p, imgp->ip_strings + strlen(EXECUTABLE_KEY));
++	}
++#endif
+ #if N471F_DIAG
+ 	n471p_note(p, 'e', 0, 0, 0);            /* v471 (0139) N471P */
+ #endif
+@@ -5459,9 +5467,7 @@ bad:
+ 
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825) && N474F_VMDCAP
+ 		/* v474 (0142): after the spawn attributes set their limits and before the thread reaches user space */
+-		if (imgp->ip_strings != NULL) {
+-			n474_vm_exec(p, imgp->ip_strings + strlen(EXECUTABLE_KEY));
+-		}
++		n474_vm_exec(p, !spawn_no_exec);
+ #endif
+ 
+ #if XNU_TARGET_OS_OSX
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 3ce830f..d7ed6a8 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2385,35 +2385,52 @@ static uint32_t n10_jk_n;
+  * v474 (0142, ios16_wifi5e_0142). N474VM: launchd finds no jetsam properties for this board, so no daemon has a limit;
+  * the voicemail daemon alone grew to most of RAM. At its spawn (process name exactly "vmd" and its full path) it gets
+  * a fatal limit of 16 MB active / 7 MB inactive (7 = the D221 jetsam properties value). No other process is touched.
+- * N474VM per spawn (4 at most) and "N474VM end execs= kills=" (kills = its per-process limit kills). N474FP: once at
+- * 330 s, the 8 largest physical footprints (pid:name:KB).
++ * N474FP: once at 330 s, the 8 largest physical footprints (pid:name:KB).
++ *
++ * v475 (0143, ios16_wifi5f_0143). The image path is gone when posix_spawn ends (exec_activate_image frees it), so the
++ * match is in two steps: n475_vm_mark (exec_mach_imgact, path present) keeps the pid; n474_vm_exec (end of posix_spawn,
++ * after the spawn attributes) sets the limit for that pid. N475VM per limit set (4 at most; x = 1 SETEXEC, 0 spawn) and
++ * "N475VM end marks= execs= kills=" (kills = vmd per-process limit kills).
+  */
+ #define N474_VMD_PATH           "/System/Library/PrivateFrameworks/VisualVoicemail.framework/vmd"
+ #define N474_VMD_ACTIVE_MB      16
+ #define N474_VMD_INACTIVE_MB    7
+ #define N474_VMD_LINES          4u
+ #define N474_TOP                8u
+-void n474_vm_exec(proc_t p, const char *path);
++void n475_vm_mark(proc_t p, const char *path);
++void n474_vm_exec(proc_t p, int setexec);
+ void n474_fp_print(uint32_t t);
+-static uint32_t n474_vm_execs, n474_vm_kills;
++static uint32_t n475_vm_marks, n474_vm_execs, n474_vm_kills;
++static int n475_vm_pid;         /* 0 = no mark (pid 0 never reaches posix_spawn) */
+ 
+ void
+-n474_vm_exec(proc_t p, const char *path)
++n475_vm_mark(proc_t p, const char *path)
++{
++	if (strcmp(p->p_name, "vmd") != 0 || strcmp(path, N474_VMD_PATH) != 0) {
++		return;
++	}
++	__atomic_store_n(&n475_vm_pid, proc_getpid(p), __ATOMIC_RELAXED);
++	__atomic_fetch_add(&n475_vm_marks, 1u, __ATOMIC_RELAXED);
++}
++
++void
++n474_vm_exec(proc_t p, int setexec)
+ {
+ 	uint64_t ns = 0;
+ 	uint32_t k;
+ 	char ub[64];
+ 	int rc, n;
+ 
+-	if (strcmp(p->p_name, "vmd") != 0 || strcmp(path, N474_VMD_PATH) != 0) {
++	if (proc_getpid(p) != __atomic_load_n(&n475_vm_pid, __ATOMIC_RELAXED) || strcmp(p->p_name, "vmd") != 0) {
+ 		return;
+ 	}
++	__atomic_store_n(&n475_vm_pid, 0, __ATOMIC_RELAXED);
+ 	rc = memorystatus_set_memlimits(p, N474_VMD_ACTIVE_MB, N474_VMD_INACTIVE_MB,
+ 	    MEMLIMIT_ACTIVE_FATAL | MEMLIMIT_INACTIVE_FATAL);
+ 	k = __atomic_fetch_add(&n474_vm_execs, 1u, __ATOMIC_RELAXED);
+ 	if (k < N474_VMD_LINES) {
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+-		n = snprintf(ub, sizeof(ub) - 2, "N474VM pid=%d rc=%d t=%u\n", proc_getpid(p), rc,
++		n = snprintf(ub, sizeof(ub) - 2, "N475VM pid=%d x=%d rc=%d t=%u\n", proc_getpid(p), setexec, rc,
+ 		    (uint32_t)(ns / NSEC_PER_SEC));
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+@@ -2516,7 +2533,8 @@ n10_jetsam_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	n = snprintf(ub, sizeof(ub) - 2, "N474VM end execs=%u kills=%u\n", __atomic_load_n(&n474_vm_execs, __ATOMIC_RELAXED),
++	n = snprintf(ub, sizeof(ub) - 2, "N475VM end marks=%u execs=%u kills=%u\n",
++	    __atomic_load_n(&n475_vm_marks, __ATOMIC_RELAXED), __atomic_load_n(&n474_vm_execs, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&n474_vm_kills, __ATOMIC_RELAXED));
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);

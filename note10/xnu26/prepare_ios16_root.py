@@ -414,6 +414,10 @@ OVERLAY = (
       'bsd/kern/kern_memorystatus.c',
       'bsd/net/n10_wlan_if.c',
       'iokit/Kernel/NoteFramebuffer.cpp')),
+    ('0143-exynos9825-n10-vmdcap-mark.patch',
+     '5a20471e1fb2231f16146b5596f28b3dc34570f0d1c4a4a050384ba50b3cce43',
+     ('bsd/kern/kern_exec.c',
+      'bsd/kern/kern_memorystatus.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
