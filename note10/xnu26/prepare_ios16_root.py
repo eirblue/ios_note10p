@@ -418,6 +418,14 @@ OVERLAY = (
      '5a20471e1fb2231f16146b5596f28b3dc34570f0d1c4a4a050384ba50b3cce43',
      ('bsd/kern/kern_exec.c',
       'bsd/kern/kern_memorystatus.c')),
+    ('0144-exynos9825-n10-wi-wifiipc-battearly.patch',
+     '39179d2faefd07604880954774c0364c28ef8e8df23114ebf7dabddb6d556f08',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/kern/sys_work_interval.c',
+      'bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/ipc/ipc_kmsg.c',
+      'osfmk/kern/work_interval.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

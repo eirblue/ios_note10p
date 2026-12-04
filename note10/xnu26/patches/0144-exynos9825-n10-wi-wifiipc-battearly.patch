@@ -1,0 +1,545 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 4ed556e..048ee0a 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -504,6 +504,8 @@ extern void n10_buddy_lookup_final(void);       /* v435: bsd/vfs/vfs_lookup.c N4
+ extern void n10_abort_final(void);              /* v435: bsd/kern/kern_exit.c N435A */
+ extern void n10_skill_final(void);              /* v439: bsd/kern/kern_sig.c N439W */
+ extern void n10_xr_final(void);                 /* v457 R1: bsd/kern/kern_exit.c N457X / D / F / A / Z */
++extern void n477_wi_final(void);                /* v477 (0144): bsd/kern/sys_work_interval.c N477WI */
++extern void n477_wm_final(void);                /* v477 (0144): osfmk/ipc/ipc_kmsg.c N477WM */
+ extern void n10_tr_final(void);                 /* v457 R2: iokit/Kernel/NoteFramebuffer.cpp N457T */
+ extern void n10_lm_final(void);                 /* v457 R4: iokit/Kernel/IOUserClient.cpp N457W */
+ void n10_cpu_sample(void);
+@@ -2822,6 +2824,8 @@ n10_sb_final(void)
+ 	n10_abort_final();                              /* v435 N435A (bsd/kern/kern_exit.c) */
+ 	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
+ 	n10_xr_final();                                 /* v457 N457X (bsd/kern/kern_exit.c) */
++	n477_wi_final();                                /* v477 (0144) N477WI */
++	n477_wm_final();                                /* v477 (0144) N477WM */
+ 	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_tr_final();                                 /* v457 N457T (iokit/Kernel/NoteFramebuffer.cpp) */
+ 	n10_lm_final();                                 /* v457 N457W (iokit/Kernel/IOUserClient.cpp) */
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index b544bf3..1a35ce8 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -38,6 +38,105 @@
+ 
+ #include <libkern/libkern.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <IOKit/IOBSD.h>
++/*
++ * Note10 (EXYNOS9825) v477 (0144, ios16_wifi5h_0144). This build registers no MAC policy, so priv_check_cred grants
++ * PRIV_WORK_INTERVAL to uid 0 only and UIKit aborts ("Failed to create work interval"). N477F_WI: when the privilege
++ * check fails, CREATE2 is still allowed (a) for an UNRESTRICTED request of type DEFAULT, COREAUDIO or CA_CLIENT (the
++ * header contract of WORK_INTERVAL_FLAG_UNRESTRICTED) or (b) with the work-interval entitlement. N477WI (window end):
++ * the first 6 CREATE2 calls (pe = privilege check errno, r = final errno) and the totals; plain stores, no lock.
++ */
++#ifndef N477F_WI
++#define N477F_WI        1               /* 0 = privilege check as before (N477WI stays) */
++#endif
++#define N477_WI_RECS    6u
++
++extern uint64_t n10_wdt_start_abs;                              /* n10_wdt.c */
++extern void n10_dsslog_final(const char *s, int n);             /* n10_dsslog.c */
++extern uint32_t n477_task_apptype(void);                        /* osfmk/kern/work_interval.c */
++extern uint32_t n477_wi_ignored(void);                          /* osfmk/kern/work_interval.c */
++void n477_wi_final(void);
++
++static struct {
++	uint32_t ms, flags, uid, app, set;
++	int pid, pe, r;
++	char comm[MAXCOMLEN + 1];
++} n477_wi_rec[N477_WI_RECS];
++static uint32_t n477_wi_calls, n477_wi_ok, n477_wi_pfail, n477_wi_err;
++
++#if N477F_WI
++static bool
++n477_wi_allowed(uint32_t flags)
++{
++	uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
++
++	if ((flags & WORK_INTERVAL_FLAG_UNRESTRICTED) != 0 && (type == WORK_INTERVAL_TYPE_DEFAULT ||
++	    type == WORK_INTERVAL_TYPE_COREAUDIO || type == WORK_INTERVAL_TYPE_CA_CLIENT)) {
++		return true;
++	}
++	return IOCurrentTaskHasEntitlement("com.apple.private.kernel.work-interval");
++}
++#endif /* N477F_WI */
++
++static void
++n477_wi_note(uint32_t flags, int pe, int r)
++{
++	uint32_t k = __atomic_fetch_add(&n477_wi_calls, 1u, __ATOMIC_RELAXED);
++	uint64_t ns = 0;
++
++	__atomic_fetch_add(r == 0 ? &n477_wi_ok : &n477_wi_err, 1u, __ATOMIC_RELAXED);
++	if (pe != 0) {
++		__atomic_fetch_add(&n477_wi_pfail, 1u, __ATOMIC_RELAXED);
++	}
++	if (k >= N477_WI_RECS) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n477_wi_rec[k].ms = (uint32_t)(ns / 1000000ull);
++	n477_wi_rec[k].flags = flags;
++	n477_wi_rec[k].uid = (uint32_t)kauth_cred_getuid(kauth_cred_get());
++	n477_wi_rec[k].app = n477_task_apptype();
++	n477_wi_rec[k].pid = proc_selfpid();
++	n477_wi_rec[k].pe = pe;
++	n477_wi_rec[k].r = r;
++	proc_selfname(n477_wi_rec[k].comm, (int)sizeof(n477_wi_rec[k].comm));
++	__atomic_store_n(&n477_wi_rec[k].set, 1u, __ATOMIC_RELEASE);
++}
++
++/* window end (n10_sb_final) */
++void
++n477_wi_final(void)
++{
++	char ub[160];
++	int n;
++
++	for (uint32_t k = 0; k < N477_WI_RECS; k++) {
++		if (__atomic_load_n(&n477_wi_rec[k].set, __ATOMIC_ACQUIRE) == 0u) {
++			continue;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N477WI t=%u.%03u p=%d c=%.12s f=%x u=%u a=%u pe=%d r=%d\n",
++		    n477_wi_rec[k].ms / 1000u, n477_wi_rec[k].ms % 1000u, n477_wi_rec[k].pid, n477_wi_rec[k].comm,
++		    n477_wi_rec[k].flags, n477_wi_rec[k].uid, n477_wi_rec[k].app, n477_wi_rec[k].pe, n477_wi_rec[k].r);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N477WI end n=%u ok=%u ep=%u ig=%u err=%u\n",
++	    __atomic_load_n(&n477_wi_calls, __ATOMIC_RELAXED), __atomic_load_n(&n477_wi_ok, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n477_wi_pfail, __ATOMIC_RELAXED), n477_wi_ignored(),
++	    __atomic_load_n(&n477_wi_err, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++#define N477_WI_NOTE(r) n477_wi_note(n477_flags, n477_pe, (r))
++#else
++#define N477_WI_NOTE(r) do { } while (0)
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -52,6 +151,10 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 	struct work_interval_workload_id_params workload_id_params;
+ 	struct kern_work_interval_workload_id_args workload_id_args;
+ 	mach_port_name_t port_name;
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	uint32_t n477_flags = 0;
++	int n477_pe = 0;
++#endif
+ 
+ 	switch (operation) {
+ 	case WORK_INTERVAL_OPERATION_CREATE:
+@@ -68,7 +171,18 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
++		error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0);
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++		n477_flags = create_params.wicp_create_flags;
++		n477_pe = error;
++#if N477F_WI
++		if (error != 0 && n477_wi_allowed(n477_flags)) {
++			error = 0;                      /* v477 (0144) F1 */
++		}
++#endif
++#endif
++		if (error != 0) {
++			N477_WI_NOTE(error);
+ 			return error;
+ 		}
+ 
+@@ -82,16 +196,19 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		/* thread already has a work interval */
+ 		if (kret == KERN_FAILURE) {
++			N477_WI_NOTE(EALREADY);
+ 			return EALREADY;
+ 		}
+ 
+ 		/* port copyout failed */
+ 		if (kret == KERN_RESOURCE_SHORTAGE) {
++			N477_WI_NOTE(ENOMEM);
+ 			return ENOMEM;
+ 		}
+ 
+ 		/* some other failure */
+ 		if (kret != KERN_SUCCESS) {
++			N477_WI_NOTE(EINVAL);
+ 			return EINVAL;
+ 		}
+ 
+@@ -103,8 +220,10 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		if ((error = copyout(&create_params, uap->arg, sizeof(create_params)))) {
+ 			kern_work_interval_destroy(current_thread(), create_args.wica_id);
++			N477_WI_NOTE(error);
+ 			return error;
+ 		}
++		N477_WI_NOTE(0);
+ 		break;
+ 	case WORK_INTERVAL_OPERATION_GET_FLAGS:
+ 		if (uap->arg == USER_ADDR_NULL || uap->len < sizeof(create_params)) {
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index a4595b6..e51fefb 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -232,6 +232,8 @@ n470f_count(uint32_t set, uint32_t type, int ret)
+ #define N471F_RESULT_LEN        1164u           /* IO80211.framework _Apple80211Scan: SCAN_RESULT get length */
+ extern uint32_t n471f_scan_count(void);                         /* n10_wifi_mb.c */
+ extern int n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len);
++extern void n477_wm_wifid(int pid);                             /* v477 (0144): osfmk/ipc/ipc_kmsg.c N477WM */
++extern void n477_wm_served(void);
+ static uint32_t n471f_cursor, n471f_served, n471f_ends;
+ #ifndef N474F_SCANMULTI
+ #define N474F_SCANMULTI         1       /* v474 (0142, ios16_wifi5e_0142): SCAN_REQ_MULTIPLE from the cache; 0 = refused */
+@@ -253,6 +255,7 @@ n471f_result(user_addr_t to)
+ 			error = copyout(buf, to, N471F_RESULT_LEN);
+ 			if (error == 0) {
+ 				(void)__atomic_fetch_add(&n471f_served, 1u, __ATOMIC_RELAXED);
++				n477_wm_served();               /* v477 (0144) */
+ 			}
+ 			return error;
+ 		}
+@@ -350,6 +353,9 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+ 	int n;
+ 
+ 	proc_selfname(comm, (int)sizeof(comm));
++	if (strcmp(comm, "wifid") == 0) {
++		n477_wm_wifid(proc_selfpid());          /* v477 (0144): follows a relaunched wifid */
++	}
+ 	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
+ 		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
+ 	}
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 6704f76..8013806 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -1883,6 +1883,10 @@ static const struct {
+ #endif
+ };
+ static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
++#ifndef N477F_BATTEARLY
++#define N477F_BATTEARLY         1       /* v477 (0144, ios16_wifi5h_0144): battery once the replay is over; 0 = v474 */
++#endif
++static uint32_t n477at_real_ms;                 /* v477: time of the first hardware contact (0 = none) */
+ static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
+ static uint32_t n472at_hello, n472at_list, n472at_hc, n472at_pre_h, n472at_pre_hc, n472at_q0[3], n472at_q[3];
+ static uint64_t n472at_hc_at, n472at_on_at, n472at_t0, n472at_t1;
+@@ -1954,6 +1958,11 @@ n471at_stop(void)
+ 	int n;
+ 
+ 	n471at_real = 1;
++	{
++		uint32_t ms = n472at_ms(mach_absolute_time() - n10_wdt_start_abs);
++
++		__atomic_store_n(&n477at_real_ms, ms != 0 ? ms : 1u, __ATOMIC_RELAXED);
++	}
+ 	if (n472at_active != 0) {
+ 		n472at_release();
+ 	}
+@@ -2855,6 +2864,7 @@ n10_bt_publish(IOService *resources)
+ /*
+  * v474 (0142, ios16_wifi5e_0142) battery. MAX77705 (fuel gauge 0x36, charger 0x69) on /hsi2c@15D60000 (USI3 of CMGP),
+  * left configured by the loader Linux. N474F_BATT (B1, approved 2026-12-04: read transactions only): from 345 s
++ * (v477 N477F_BATTEARLY: as soon as the touch replay is over, else the 400 s fallback)
+  * (after grid A), 5 s after the first frame change that followed replay step 3, or at 400 s without one, then every
+  * 60 s up to 590 s, nine register reads; the values are published as an IOPMPowerSource under IOResources. Only
+  * live values: nothing is published unless every read of a pass succeeds, and a later failure removes the service.
+@@ -2909,7 +2919,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define N474B_PERIOD_MS         60000u
+ #define N474B_LAST_MS           590000u
+ #define N474B_PROBE_MS          585000u
+-#define N474B_LINES             6u
++#define N474B_LINES             10u     /* v477 (0144): about 8 passes with the earlier start */
+ 
+ static vm_offset_t n474b_cmu, n474b_sr, n474b_i2c;
+ 
+@@ -3349,8 +3359,20 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 		uint32_t chg = __atomic_load_n(&n474at_s3_chg_ms, __ATOMIC_RELAXED);
+ 
+ 		due = due || (chg != 0 && ms >= chg + N474B_AFTER_S3_MS);
++#if N477F_BATTEARLY
++		/* v477: also 5 s after the first real contact, or when the S3 window closed without a try */
++		uint32_t real = __atomic_load_n(&n477at_real_ms, __ATOMIC_RELAXED);
++		uint32_t s2 = n474at_s2_ms;
++
++		due = due || (real != 0 && ms >= real + N474B_AFTER_S3_MS) ||
++		    (s2 != 0 && ms >= s2 + N474AT_WINDOW_MS && __atomic_load_n(&n474at_s3_ms, __ATOMIC_RELAXED) == 0);
++#endif
+ #endif
++#if N477F_BATTEARLY && N471F_AUTOTOUCH && N472F_AUTOTOUCH && N474F_TOUCH3
++		if (due) {                              /* v477: no 345 s floor, the replay is over */
++#else
+ 		if (ms >= N474B_FIRST_MS && due) {
++#endif
+ 			n474b_probed = 1;
+ 			if (!n474b_probe()) {
+ 				char ub[48];
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..7d88394 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -80,6 +80,7 @@
+ #include <mach/vm_statistics.h>
+ 
+ #include <kern/kern_types.h>
++#include <kern/locks.h>
+ #include <kern/assert.h>
+ #include <kern/debug.h>
+ #include <kern/ipc_kobject.h>
+@@ -5106,6 +5107,185 @@ ipc_kmsg_copyin_from_kernel(
+ 	return MACH_MSG_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * Note10 (EXYNOS9825) v477 (0144, ios16_wifi5h_0144) N477WM: does wifid hand the scan records on? Messages queued to a
++ * user port with wifid on exactly one side are counted per (peer pid, direction): count, count after the first
++ * SCAN_RESULT served, sum and maximum of msgh_size, sum of the OOL descriptor sizes (first 8 descriptors). No message
++ * content is read; nothing is allocated or copied in. The spin lock is a leaf under the port lock. 64 rows, first come;
++ * the last 4 are reserved for peers named Setup or SpringBoard (Setup starts late). At most 8 rows are printed: Setup,
++ * then SpringBoard, then the rest by n2 and byte sum. full = messages that found no row.
++ */
++#ifndef N477F_WM
++#define N477F_WM        1               /* 0 = no counting */
++#endif
++#define N477_WM_SLOTS   64u
++#define N477_WM_RSVD    4u
++#define N477_WM_PRINT   8u
++#define N477_WM_DSCS    8u
++
++extern uint64_t n10_wdt_start_abs;                              /* n10_wdt.c */
++extern void n10_dsslog_final(const char *s, int n);             /* n10_dsslog.c */
++extern const char *proc_name_address(void *p);                  /* bsd/kern/kern_proc.c */
++void n477_wm_wifid(int pid);
++void n477_wm_served(void);
++void n477_wm_final(void);
++
++static struct {
++	uint32_t n, n2, mx, f, l;
++	int pid;
++	uint64_t b, ool;
++	char out, comm[13];
++	uint8_t rank;                           /* 2 = Setup, 1 = SpringBoard */
++} n477_wm[N477_WM_SLOTS];
++static int n477_wifid_pid;
++static uint32_t n477_wm_result, n477_wm_tot, n477_wm_full;
++static LCK_GRP_DECLARE(n477_wm_grp, "n477wm");
++static LCK_SPIN_DECLARE(n477_wm_lock, &n477_wm_grp);
++
++/* the 0138 bridge (bsd/net/n10_wlan_if.c): caller "wifid"; first SCAN_RESULT served */
++void
++n477_wm_wifid(int pid)
++{
++	__atomic_store_n(&n477_wifid_pid, pid, __ATOMIC_RELAXED);
++}
++
++void
++n477_wm_served(void)
++{
++	__atomic_store_n(&n477_wm_result, 1u, __ATOMIC_RELAXED);
++}
++
++#if N477F_WM
++/* port locked, active, in a user space or in transit */
++static void
++n477_wm_send(ipc_kmsg_t kmsg, ipc_port_t port)
++{
++	int w = __atomic_load_n(&n477_wifid_pid, __ATOMIC_RELAXED), spid, rpid, pid;
++	ipc_space_t space;
++	task_t stask, rtask, peer;
++	mach_msg_header_t *hdr;
++	uint64_t ool = 0, ns = 0;
++	uint32_t size, ms, i, k;
++	const char *name;
++	uint8_t rank;
++	void *bsd;
++	char out;
++
++	if (w == 0) {
++		return;
++	}
++	stask = current_task();
++	space = ip_get_receiver(port);
++	rtask = space != IPC_SPACE_NULL ? space->is_task : TASK_NULL;
++	spid = task_pid(stask);
++	rpid = rtask != TASK_NULL ? task_pid(rtask) : -1;
++	if ((spid == w) == (rpid == w)) {
++		return;                                 /* neither side, or wifid to itself */
++	}
++	out = spid == w ? 'o' : 'i';
++	peer = spid == w ? rtask : stask;
++	pid = spid == w ? rpid : spid;
++	hdr = ikm_header(kmsg);
++	size = hdr->msgh_size;
++	if (hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
++		mach_msg_kbase_t *kbase = mach_msg_header_to_kbase(hdr);
++
++		for (i = 0; i < kbase->msgb_dsc_count && i < N477_WM_DSCS; i++) {
++			mach_msg_kdescriptor_t *kdesc = &kbase->msgb_dsc_array[i];
++			mach_msg_descriptor_type_t type = mach_msg_kdescriptor_type(kdesc);
++
++			if (type == MACH_MSG_OOL_DESCRIPTOR || type == MACH_MSG_OOL_VOLATILE_DESCRIPTOR) {
++				ool += kdesc->kdesc_memory.size;
++			}
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	ms = (uint32_t)(ns / 1000000ull);
++	bsd = peer != TASK_NULL ? get_bsdtask_info(peer) : NULL;
++	name = bsd != NULL ? proc_name_address(bsd) : "-";
++	rank = strncmp(name, "Setup", 6) == 0 ? 2 : strncmp(name, "SpringBoard", 12) == 0 ? 1 : 0;
++
++	lck_spin_lock(&n477_wm_lock);
++	n477_wm_tot++;
++	for (i = 0; i < N477_WM_SLOTS; i++) {
++		if (n477_wm[i].n != 0 && n477_wm[i].pid == pid && n477_wm[i].out == out) {
++			break;
++		}
++	}
++	if (i == N477_WM_SLOTS) {               /* new row; ranked peers take the reserved end first */
++		for (k = 0; k < N477_WM_SLOTS - (rank != 0 ? 0u : N477_WM_RSVD); k++) {
++			uint32_t at = rank != 0 ? N477_WM_SLOTS - 1u - k : k;
++
++			if (n477_wm[at].n == 0) {
++				n477_wm[at].pid = pid;
++				n477_wm[at].out = out;
++				n477_wm[at].f = ms;
++				n477_wm[at].rank = rank;
++				strlcpy(n477_wm[at].comm, name, sizeof(n477_wm[at].comm));
++				i = at;
++				break;
++			}
++		}
++	}
++	if (i == N477_WM_SLOTS) {
++		n477_wm_full++;
++	} else {
++		n477_wm[i].n++;
++		if (__atomic_load_n(&n477_wm_result, __ATOMIC_RELAXED) != 0u) {
++			n477_wm[i].n2++;
++		}
++		n477_wm[i].b += size;
++		n477_wm[i].ool += ool;
++		if (size > n477_wm[i].mx) {
++			n477_wm[i].mx = size;
++		}
++		n477_wm[i].l = ms;
++	}
++	lck_spin_unlock(&n477_wm_lock);
++}
++#endif /* N477F_WM */
++
++/* window end (n10_sb_final): plain loads */
++void
++n477_wm_final(void)
++{
++	char ub[176];
++	uint64_t shown = 0;                     /* one bit per row (N477_WM_SLOTS <= 64) */
++	int n;
++
++	for (uint32_t row = 0; row < N477_WM_PRINT; row++) {
++		uint32_t i = N477_WM_SLOTS;
++
++		for (uint32_t k = 0; k < N477_WM_SLOTS; k++) {
++			if (n477_wm[k].n == 0 || (shown & (1ull << k)) != 0) {
++				continue;
++			}
++			if (i == N477_WM_SLOTS || n477_wm[k].rank > n477_wm[i].rank || (n477_wm[k].rank == n477_wm[i].rank &&
++			    (n477_wm[k].n2 > n477_wm[i].n2 || (n477_wm[k].n2 == n477_wm[i].n2 &&
++			    n477_wm[k].b + n477_wm[k].ool > n477_wm[i].b + n477_wm[i].ool)))) {
++				i = k;
++			}
++		}
++		if (i == N477_WM_SLOTS) {
++			break;
++		}
++		shown |= 1ull << i;
++		n = snprintf(ub, sizeof(ub) - 2, "N477WM d=%c p=%d c=%.12s n=%u n2=%u b=%llu ool=%llu mx=%u f=%u l=%u\n",
++		    n477_wm[i].out, n477_wm[i].pid, n477_wm[i].comm, n477_wm[i].n, n477_wm[i].n2,
++		    (unsigned long long)n477_wm[i].b, (unsigned long long)n477_wm[i].ool, n477_wm[i].mx, n477_wm[i].f,
++		    n477_wm[i].l);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N477WM end tot=%u full=%u\n", n477_wm_tot, n477_wm_full);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ /*
+  *	Routine:	ipc_kmsg_send
+  *	Purpose:
+@@ -5264,6 +5444,11 @@ retry:
+ 		 * call mqueue_send() on its message queue.
+ 		 */
+ 		ipc_special_reply_port_msg_sent(port);
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825) && N477F_WM
++		if (!kernel_reply) {
++			n477_wm_send(kmsg, port);       /* v477 (0144) N477WM */
++		}
++#endif
+ 
+ 		error = ipc_mqueue_send_locked(&port->ip_messages, kmsg,
+ 		    options, send_timeout);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 3829f5f..81e9e70 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1088,6 +1088,28 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/* v477 (0144, ios16_wifi5h_0144): see bsd/kern/sys_work_interval.c */
++#ifndef N477F_WI
++#define N477F_WI        1               /* 0 = hard failure for a non-app CA_CLIENT as before */
++#endif
++uint32_t n477_task_apptype(void);
++uint32_t n477_wi_ignored(void);
++static uint32_t n477_wi_ign;
++
++uint32_t
++n477_task_apptype(void)
++{
++	return (uint32_t)current_task()->requested_policy.trp_apptype;
++}
++
++uint32_t
++n477_wi_ignored(void)
++{
++	return __atomic_load_n(&n477_wi_ign, __ATOMIC_RELAXED);
++}
++#endif
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
+@@ -1125,7 +1147,10 @@ kern_work_interval_create(thread_t thread,
+ 			return KERN_FAILURE;
+ 		}
+ 		if (!task_is_app(creating_task)) {
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || (defined(ARM64_BOARD_CONFIG_EXYNOS9825) && N477F_WI)
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++			__atomic_fetch_add(&n477_wi_ign, 1u, __ATOMIC_RELAXED);
++#endif
+ 			/*
+ 			 * Soft-fail the case of a non-app pretending to be an
+ 			 * app, by allowing it to press the buttons, but they're
