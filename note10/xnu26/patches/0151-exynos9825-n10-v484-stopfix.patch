@@ -1,0 +1,105 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 6cababb..28c2b3d 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2208,11 +2208,26 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * 07a3665a (2750,1460)); then, once the password page shows a keyboard (N481KB kt != 0): grid K1, S6 shift, grid K2, S7 shift,
+  * S8 delete, S9 six probes (123 centre, 123 hold, top edge, emoji, grey left, grey right) with a tap back after a probe that
+  * changed the band, grid K3. Never a letter, space, return or Join; no credential; ASSOCIATE is refused in n10_wlan_if.c
+- * (N481AG) while no hardware contact has happened. Stops: any hardware contact, an unexpected hash after S1 / S3 / S4, a
++ * (N481AG) while no hardware contact has happened. Stops: any hardware contact, a settled unexpected frame (v484), a
+  * failed retry, HID queue full / no client, no keyboard top found, 600 s. One line per gesture N481S (1500 ms after the
+  * release), N481S stop= once, N481S end at the window end. Coordinates are raw 0..4095.
+  */
+ #define N481_STOP_MS            600000u
++/*
++ * v484 (0151, ios16_wifi5o_0151) stop fix: v483 stopped at S1 (N481S stop=8 h=03c93fc0, 1.56 s after the language tap): the one frame
++ * 1.5 s after the release was still a transition frame. No step stops on the hash of one frame any more (the S1 stop 8 is gone, as
++ * the S3 one was in v482). The only unexpected-state stop is a settled frame: the frame stable for N484_SETTLE_MS, not a known page
++ * of the step (S1: language list / country page; S2: country page, spinner 5d05bc0f, 44a421bf, the page after the relaunch) and the
++ * step window expired (S1 N484_S1_LOST_MS after the release, S2 N484_S2_LOST_MS = the S3 window), stop 4. The probe checks wait for a
++ * settled frame too: the plane decision for a tap back needs N484_SETTLE_MS of stable frame (or N484_WIN_MS since the release), the
++ * stop 8 after a tap back needs a settled frame that is not the page before the probe and N484_WIN_MS since the release. The stop
++ * line N481S stop= is unchanged; N484S stop= adds the ms since the last release d, the ms the frame was stable s and the hash.
++ */
++#define N484_SETTLE_MS          3000u
++#define N484_S1_LOST_MS         20000u
++#define N484_S2_LOST_MS         120000u
++#define N484_WIN_MS             20000u
++#define N484_F_S2OK             0x44a421bfu     /* S2 success page (v481 design: 44a421bf or 5d05bc0f) */
+ /*
+  * v483 (0150, ios16_wifi5n_0150) P1: the password page program counter pc is K1, S6 shift, S7 shift, S8 delete, K2, ten
+  * probes P0..P9 (pc 5..14) and K3 (pc 15). v482: the keyboard at first show was the 480 pt layout moved right by (480 - 414) / 2 pt
+@@ -2477,12 +2492,13 @@ n472at_move(void)
+ 	n10_ts_emit();
+ }
+ 
+-/* v481: stop the script for the boot (once): why 1 time, 2 S1, 3 S2, 4 S3, 5 S4, 6 no keyboard top, 7 HID queue, 8 unexpected hash */
++/* v481: stop the script for the boot (once): why 1 time, 2 S1, 3 S2, 4 unexpected settled frame (v484: S1 / S2 too), 5 S4, 6 no keyboard top, 7 HID queue, 8 probe page did not return */
+ static void
+ n481_stopit(uint32_t why, uint32_t hash)
+ {
+ 	char ub[64];
+-	uint32_t ms = n472at_ms(mach_absolute_time() - n10_wdt_start_abs);
++	uint64_t now = mach_absolute_time();
++	uint32_t ms = n472at_ms(now - n10_wdt_start_abs);
+ 	int n;
+ 
+ 	if (__atomic_exchange_n(&n481_halt, why, __ATOMIC_RELAXED) != 0) {
+@@ -2492,6 +2508,11 @@ n481_stopit(uint32_t why, uint32_t hash)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n = snprintf(ub, sizeof(ub) - 2, "N484S stop=%u d=%u s=%u h=%08x\n", why, n472at_ms(now - n472at_t1),
++	    n472at_hc_at != 0 ? n472at_ms(now - n472at_hc_at) : 0u, hash);         /* v484 (0151): ms since the last release, ms the frame was stable */
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ }
+ 
+ /* v483: the K2 numbers (panel px) are usable: a key row of at least 130 px at the bottom, two keys wide left of the space key */
+@@ -2563,10 +2584,8 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 	}
+ 	if (n472at_q[1] != 0 || n472at_q[2] != 0) {
+ 		n481_stopit(7u, hash);
+-	} else if (p == 1u && hash != N472AT_F_LIST && hash != N472AT_F_COUNTRY) {
+-		n481_stopit(8u, hash);
+ 	}
+-	(void)hchg;                                     /* v482 (0149): no unexpected hash stop after S3 (the one frame 1.5 s after the release can be an animation frame) */
++	(void)hchg;                                     /* v482 (0149) S3, v484 (0151) S1: no unexpected hash stop on the one frame 1.5 s after the release (it can be an animation frame) */
+ }
+ 
+ /* v481: the next step of S1 .. S9 (poll thread; no gesture active, its line written, display on, HID client open, no finger) */
+@@ -2621,7 +2640,9 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 
+ 			if (n481_back != 0u) {
+ 				if (hash != n483_h0) {
+-					n481_stopit(8u, hash);          /* the tap back did not return to the page before the probe */
++					if (stable >= N484_SETTLE_MS && since >= N484_WIN_MS) {
++						n481_stopit(8u, hash);  /* v484: the tap back did not return to the page before the probe (settled frame, window over) */
++					}
+ 					return;
+ 				}
+ 			} else {
+@@ -2642,6 +2663,9 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 				if (since < N481_GAP_MS) {
+ 					return;
+ 				}
++				if (plane && stable < N484_SETTLE_MS && since < N484_WIN_MS) {
++					return;                         /* v484: decide the tap back on a settled frame (not on an animation frame) */
++				}
+ 				if (plane && hash != n472at_pre_h) {
+ 					n481_back = 1u;                 /* the plane changed: the same point again switches back */
+ 					n483_nb++;
+@@ -2693,6 +2717,11 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 		n472at_start(3u, hash, hchg);
+ 		return;
+ 	}
++	if (n472at_tries[1] != 0 && stable >= N484_SETTLE_MS && !man && hash != N472AT_F_LIST && hash != N472AT_F_COUNTRY &&
++	    hash != N472AT_F_SPIN && hash != N484_F_S2OK && since >= (n472at_tries[2] != 0 ? N484_S2_LOST_MS : N484_S1_LOST_MS)) {
++		n481_stopit(4u, hash);                  /* v484 (0151): the only unexpected-state stop: settled frame, no known page of the step, window over */
++		return;
++	}
+ 	if (hash == N472AT_F_COUNTRY) {
+ 		if (n472at_tries[1] != 0 && stable >= N472AT_COUNTRY_STABLE_MS && (n472at_tries[2] == 0 ||
+ 		    (n472at_tries[2] < N472AT_TAP_TRIES && n472at_step == 2u && hchg == n472at_pre_hc &&
