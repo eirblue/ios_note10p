@@ -1,0 +1,429 @@
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 1a35ce8..d3c74e7 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -67,12 +67,23 @@ static struct {
+ } n477_wi_rec[N477_WI_RECS];
+ static uint32_t n477_wi_calls, n477_wi_ok, n477_wi_pfail, n477_wi_err;
+ 
++#ifndef N478F_WI_APP
++#define N478F_WI_APP    1               /* v478 (0145, ios16_wifi5i_0145): CA_CLIENT for app tasks; 0 = v477 */
++#endif
++extern bool task_is_app(task_t task);                           /* osfmk/kern/task_policy.c */
++
+ #if N477F_WI
+ static bool
+ n477_wi_allowed(uint32_t flags)
+ {
+ 	uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
+ 
++#if N478F_WI_APP
++	if (type == WORK_INTERVAL_TYPE_CA_CLIENT && task_is_app(current_task())) {
++		return true;                            /* UIKit / AppKit creates it; the kernel only accepts it from apps */
++	}
++#endif
++
+ 	if ((flags & WORK_INTERVAL_FLAG_UNRESTRICTED) != 0 && (type == WORK_INTERVAL_TYPE_DEFAULT ||
+ 	    type == WORK_INTERVAL_TYPE_COREAUDIO || type == WORK_INTERVAL_TYPE_CA_CLIENT)) {
+ 		return true;
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index e51fefb..703ccf8 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -235,6 +235,81 @@ extern int n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len);
+ extern void n477_wm_wifid(int pid);                             /* v477 (0144): osfmk/ipc/ipc_kmsg.c N477WM */
+ extern void n477_wm_served(void);
+ static uint32_t n471f_cursor, n471f_served, n471f_ends;
++
++#ifndef N478F_CHAN
++#define N478F_CHAN              1       /* v478 (0145, ios16_wifi5i_0145): answer SUPPORTED_CHANNELS; 0 = v477 */
++#endif
++#define N478F_T_SUPPORTED_CHANNELS      27u
++#define N478F_CHANNELS_LEN      4824u   /* IO80211 _Apple80211CopyValue: count at +4, entries from +8, stride 12 */
++#define N478F_CH_MAX            128u    /* APPLE80211_MAX_CHANNELS */
++extern void n478f_scan_stats(uint32_t *ie, uint32_t *rt);        /* n10_wifi_mb.c */
++extern uint32_t n478f_scan_channels(uint32_t *ch, uint32_t *fl, uint32_t max);
++
++#if N478F_CHAN
++/*
++ * The KR list the kernel already reports as COUNTRY_CODE (2.4 GHz 1-13, 5 GHz 36-48 / 149-165 active, 52-64 / 100-144 DFS)
++ * plus the primary channel of every served record that is not in it. Static answer buffer (the kernel stack is too small);
++ * a second concurrent request gets EBUSY (wifid retries that errno). No radio action.
++ */
++static uint32_t n478f_chbuf[N478F_CHANNELS_LEN / 4u];
++static uint32_t n478f_chbusy;
++
++static bool
++n478f_ch_add(uint32_t ch, uint32_t flags)
++{
++	uint32_t n = n478f_chbuf[1];
++
++	for (uint32_t i = 0; i < n; i++) {
++		if (n478f_chbuf[2u + 3u * i + 1u] == ch) {
++			return true;
++		}
++	}
++	if (n >= N478F_CH_MAX) {
++		return false;
++	}
++	n478f_chbuf[2u + 3u * n] = 1;
++	n478f_chbuf[2u + 3u * n + 1u] = ch;
++	n478f_chbuf[2u + 3u * n + 2u] = flags;
++	n478f_chbuf[1] = n + 1u;
++	return true;
++}
++
++static int
++n478f_channels(user_addr_t to)
++{
++	uint32_t ech[32], efl[32], en;
++	int error;
++
++	if (__atomic_exchange_n(&n478f_chbusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		return EBUSY;
++	}
++	bzero(n478f_chbuf, sizeof(n478f_chbuf));
++	n478f_chbuf[0] = 1;
++	for (uint32_t c = 1; c <= 13u; c++) {
++		(void)n478f_ch_add(c, 0x8au);           /* 20 MHz | 2 GHz | ACTIVE */
++	}
++	for (uint32_t c = 36; c <= 48u; c += 4u) {
++		(void)n478f_ch_add(c, 0x92u);           /* 20 MHz | 5 GHz | ACTIVE */
++	}
++	for (uint32_t c = 149; c <= 161u; c += 4u) {
++		(void)n478f_ch_add(c, 0x92u);
++	}
++	(void)n478f_ch_add(165u, 0x92u);
++	for (uint32_t c = 52; c <= 64u; c += 4u) {
++		(void)n478f_ch_add(c, 0x112u);          /* 20 MHz | 5 GHz | DFS */
++	}
++	for (uint32_t c = 100; c <= 144u; c += 4u) {
++		(void)n478f_ch_add(c, 0x112u);
++	}
++	en = n478f_scan_channels(ech, efl, 32u);
++	for (uint32_t i = 0; i < en; i++) {
++		(void)n478f_ch_add(ech[i], efl[i]);
++	}
++	error = copyout(n478f_chbuf, to, N478F_CHANNELS_LEN);
++	__atomic_store_n(&n478f_chbusy, 0u, __ATOMIC_RELEASE);
++	return error;
++}
++#endif /* N478F_CHAN */
+ #ifndef N474F_SCANMULTI
+ #define N474F_SCANMULTI         1       /* v474 (0142, ios16_wifi5e_0142): SCAN_REQ_MULTIPLE from the cache; 0 = refused */
+ #endif
+@@ -307,6 +382,11 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+ 		if (r->type == N471F_T_SCAN_RESULT && r->len == N471F_RESULT_LEN) {
+ 			return n471f_result((user_addr_t)r->data);
+ 		}
++#if N478F_CHAN
++		if (r->type == N478F_T_SUPPORTED_CHANNELS && r->len == N478F_CHANNELS_LEN) {
++			return n478f_channels((user_addr_t)r->data);
++		}
++#endif
+ 		return -1;
+ 	}
+ 	if (r->type == N470F_T_SCAN_REQ && r->len == N471F_SCANREQ_LEN && r->data != 0) {
+@@ -438,9 +518,12 @@ n470f_final(void)
+ 		}
+ 	}
+ #if N471F_ANSWERS
+-	n = snprintf(line, sizeof(line) - 1, "N471SR n=%u served=%u len=%u end=%u", n471f_scan_count(),
++	uint32_t sr_ie, sr_rt;
++
++	n478f_scan_stats(&sr_ie, &sr_rt);
++	n = snprintf(line, sizeof(line) - 1, "N471SR n=%u served=%u len=%u end=%u ie=%u rt=%u", n471f_scan_count(),
+ 	    __atomic_load_n(&n471f_served, __ATOMIC_RELAXED), N471F_RESULT_LEN,
+-	    __atomic_load_n(&n471f_ends, __ATOMIC_RELAXED));
++	    __atomic_load_n(&n471f_ends, __ATOMIC_RELAXED), sr_ie, sr_rt);
+ 	if (n > 0 && n < (int)sizeof(line) - 1) {
+ 		line[n++] = '\n';
+ 		n10_dsslog_final(line, n);
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index aa5421b..895cfc6 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -354,6 +354,22 @@ _Static_assert(N464W_OFF_D2H_RX + 512u * 40u <= N464W_OFF_SCRATCH && N464W_OFF_D
+ #define N464W_D2H_CTRL_MAX      64u
+ #define N464W_BSS_MAX           32u
+ 
++#ifndef N478F_REC
++#define N478F_REC               1       /* v478 (0145, ios16_wifi5i_0145): IEs, rates, noise, snr, channel; 0 = v477 */
++#endif
++/* wl_bss_info_v109 / brcmf_bss_info_le: fields beyond the n464w_bss_info_t prefix */
++#define N478W_O_NOISE           80u     /* s8 phy_noise */
++#define N478W_O_CTLCH           88u     /* u8 ctl_ch */
++#define N478W_O_IEOFF           116u    /* u16 ie_offset */
++#define N478W_O_IELEN           120u    /* u32 ie_length */
++#define N478W_O_SNR             124u    /* s16 SNR */
++#define N478W_O_MIN             128u    /* ie_offset must reach past the fixed part */
++#define N478W_IE_MAX            1024u
++#define N478W_RATES             15u
++_Static_assert(offsetof(n464w_bss_info_t, beacon_period) == 14 && offsetof(n464w_bss_info_t, rateset) == 52 &&
++    N478W_O_NOISE == offsetof(n464w_bss_info_t, RSSI) + 2 && N478W_O_IELEN == N478W_O_IEOFF + 4 &&
++    N478W_O_SNR == N478W_O_IELEN + 4 && N478W_O_MIN == N478W_O_SNR + 4, "K bss v109 tail");
++
+ /* ---- state -------------------------------------------------------------------------------------------------------- */
+ 
+ static uint8_t *n464w_va;
+@@ -379,6 +395,14 @@ static struct {
+ 	char ssid[33];
+ 	uint16_t chanspec, cap;                 /* v471 (0140): for SCAN_RESULT */
+ 	uint8_t raw[32];                        /* the SSID bytes as received: copyout only */
++#if N478F_REC
++	uint8_t ie[N478W_IE_MAX];               /* v478: whole information elements as received: copyout only */
++	uint16_t ie_len, bcn;
++	int16_t snr;
++	int8_t noise;
++	uint8_t ctl_ch, nrates;
++	uint8_t rates[N478W_RATES];             /* Mbps */
++#endif
+ } n464w_bss[N464W_BSS_MAX];
+ 
+ /* results (written by the W3 thread, read by n464w_final) */
+@@ -632,8 +656,59 @@ n464w_post_buf(uint32_t i)
+ 
+ /* ---- events and scan results -------------------------------------------------------------------------------------- */
+ 
++#if N478F_REC
++/* the v109 tail fields of one BSS (raw = the blen bytes of the record, blen >= sizeof(*bi)); nothing is printed */
++static void
++n478w_store(uint32_t i, const n464w_bss_info_t *bi, const uint8_t *raw, uint32_t blen)
++{
++	uint32_t nr = 0, cnt = bi->rateset.count > 16u ? 16u : bi->rateset.count, cp = 0, ieoff = 0, ielen = 0;
++	uint16_t off16 = 0, snr16 = 0;
++
++	n464w_bss[i].bcn = bi->beacon_period;
++	n464w_bss[i].noise = 0;
++	n464w_bss[i].ctl_ch = 0;
++	n464w_bss[i].snr = 0;
++	n464w_bss[i].ie_len = 0;
++	for (uint32_t k = 0; k < cnt; k++) {
++		uint8_t r = (uint8_t)((bi->rateset.rates[k] & 0x7fu) / 2u);
++		bool dup = false;
++
++		for (uint32_t j = 0; j < nr; j++) {
++			dup = dup || n464w_bss[i].rates[j] == r;
++		}
++		if (r != 0u && !dup && nr < N478W_RATES) {
++			n464w_bss[i].rates[nr++] = r;
++		}
++	}
++	n464w_bss[i].nrates = (uint8_t)nr;
++	if (blen < N478W_O_MIN) {
++		return;
++	}
++	n464w_bss[i].noise = (int8_t)raw[N478W_O_NOISE];
++	n464w_bss[i].ctl_ch = raw[N478W_O_CTLCH];
++	memcpy(&snr16, raw + N478W_O_SNR, sizeof(snr16));
++	n464w_bss[i].snr = (int16_t)snr16;
++	memcpy(&off16, raw + N478W_O_IEOFF, sizeof(off16));
++	memcpy(&ielen, raw + N478W_O_IELEN, sizeof(ielen));
++	ieoff = off16;
++	if (ieoff < N478W_O_MIN || ieoff > blen || ielen > blen - ieoff) {
++		return;
++	}
++	while (cp + 2u <= ielen) {              /* whole elements only */
++		uint32_t el = 2u + raw[ieoff + cp + 1u];
++
++		if (cp + el > ielen || cp + el > N478W_IE_MAX) {
++			break;
++		}
++		cp += el;
++	}
++	memcpy(n464w_bss[i].ie, raw + ieoff, cp);
++	n464w_bss[i].ie_len = (uint16_t)cp;
++}
++#endif /* N478F_REC */
++
+ static void
+-n464w_bss_add(const n464w_bss_info_t *bi)
++n464w_bss_add(const n464w_bss_info_t *bi, const uint8_t *raw, uint32_t blen)
+ {
+ 	uint32_t i, len;
+ 
+@@ -665,6 +740,12 @@ n464w_bss_add(const n464w_bss_info_t *bi)
+ 	n464w_bss[i].cap = bi->capability;
+ 	memset(n464w_bss[i].raw, 0, sizeof(n464w_bss[i].raw));
+ 	memcpy(n464w_bss[i].raw, bi->SSID, len);
++#if N478F_REC
++	n478w_store(i, bi, raw, blen);
++#else
++	(void)raw;
++	(void)blen;
++#endif
+ }
+ 
+ #ifndef N471F_ANSWERS
+@@ -699,6 +780,8 @@ _Static_assert(sizeof(struct n471f_scan_result) == 1164 && offsetof(struct n471f
+ 
+ uint32_t n471f_scan_count(void);
+ int n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len);
++void n478f_scan_stats(uint32_t *ie, uint32_t *rt);
++uint32_t n478f_scan_channels(uint32_t *ch, uint32_t *fl, uint32_t max);
+ 
+ static bool
+ n471f_usable(uint32_t i)
+@@ -721,6 +804,56 @@ n471f_primary(uint16_t cs)
+ 	return span != 0u && c > span ? c - span + 4u * sb : c;
+ }
+ 
++/* the primary channel handed out for entry i: the chip's ctl_ch when it is a real channel, else the chanspec derived one */
++static uint32_t
++n478w_channel(uint32_t i)
++{
++#if N478F_REC
++	uint32_t c = n464w_bss[i].ctl_ch;
++
++	if ((c >= 1u && c <= 14u) || (c >= 32u && c <= 177u)) {
++		return c;
++	}
++#endif
++	return n471f_primary(n464w_bss[i].chanspec);
++}
++
++/* counts only: information element bytes and records with rates over the usable entries (N471SR ie= rt=) */
++void
++n478f_scan_stats(uint32_t *ie, uint32_t *rt)
++{
++	uint32_t uniq = n464w_uniq > N464W_BSS_MAX ? N464W_BSS_MAX : n464w_uniq;
++
++	*ie = 0;
++	*rt = 0;
++#if N478F_REC
++	for (uint32_t i = 0; i < uniq; i++) {
++		if (n471f_usable(i)) {
++			*ie += n464w_bss[i].ie_len;
++			*rt += n464w_bss[i].nrates != 0u ? 1u : 0u;
++		}
++	}
++#else
++	(void)uniq;
++#endif
++}
++
++/* primary channel and channel flags of the usable entries (for the SUPPORTED_CHANNELS answer); returns the count */
++uint32_t
++n478f_scan_channels(uint32_t *ch, uint32_t *fl, uint32_t max)
++{
++	uint32_t uniq = n464w_uniq > N464W_BSS_MAX ? N464W_BSS_MAX : n464w_uniq, n = 0;
++
++	for (uint32_t i = 0; i < uniq && n < max; i++) {
++		if (n471f_usable(i)) {
++			ch[n] = n478w_channel(i);
++			fl[n] = 0x2u | (n464w_bss[i].band5 == 1u ? 0x10u : 0x8u);
++			n++;
++		}
++	}
++	return n;
++}
++
+ uint32_t
+ n471f_scan_count(void)
+ {
+@@ -752,12 +885,28 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
+ 		memset(buf, 0, len);
+ 		r->version = 1;
+ 		r->ch.version = 1;
+-		r->ch.channel = n471f_primary(n464w_bss[i].chanspec);
++		r->ch.channel = n478w_channel(i);
+ 		r->ch.flags = 0x2u | (n464w_bss[i].band5 == 1u ? 0x10u : 0x8u);
+ 		r->noise = -90;
+ 		r->snr = (int16_t)(n464w_bss[i].rssi + 90);
+ 		r->rssi = n464w_bss[i].rssi;
+ 		r->beacon_int = 100;
++#if N478F_REC
++		if (n464w_bss[i].noise >= -110 && n464w_bss[i].noise <= -30) {
++			r->noise = n464w_bss[i].noise;
++		}
++		r->snr = (n464w_bss[i].snr >= 0 && n464w_bss[i].snr <= 100) ? n464w_bss[i].snr
++		    : (int16_t)(n464w_bss[i].rssi - r->noise);
++		if (n464w_bss[i].bcn >= 1u && n464w_bss[i].bcn <= 1000u) {
++			r->beacon_int = n464w_bss[i].bcn;
++		}
++		r->nrates = n464w_bss[i].nrates;
++		for (uint32_t k = 0; k < n464w_bss[i].nrates && k < 15u; k++) {
++			r->rates[k] = n464w_bss[i].rates[k];
++		}
++		r->ie_len = n464w_bss[i].ie_len;
++		memcpy(r->ie, n464w_bss[i].ie, n464w_bss[i].ie_len);
++#endif
+ 		r->cap = n464w_bss[i].cap;
+ 		memcpy(r->bssid, n464w_bss[i].bssid, 6);
+ 		r->ssid_len = (uint8_t)sl;
+@@ -802,7 +951,7 @@ n464w_escan_result(const uint8_t *d, uint32_t n, uint32_t status)
+ 		if (bi.version != N464W_BSS_VERSION) {     /* K: no version check; counted only */
+ 			n467w_bver++;
+ 		}
+-		n464w_bss_add(&bi);
++		n464w_bss_add(&bi, d + off, bi.length);
+ 		off += bi.length;
+ 	}
+ }
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 7d88394..2349d5b 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -5114,8 +5114,13 @@ ipc_kmsg_copyin_from_kernel(
+  * SCAN_RESULT served, sum and maximum of msgh_size, sum of the OOL descriptor sizes (first 8 descriptors). No message
+  * content is read; nothing is allocated or copied in. The spin lock is a leaf under the port lock. 64 rows, first come;
+  * the last 4 are reserved for peers named Setup or SpringBoard (Setup starts late). At most 8 rows are printed: Setup,
+- * then SpringBoard, then the rest by n2 and byte sum. full = messages that found no row.
++ * then SpringBoard, then the rest by n2 and byte sum. full = messages that found no row. v478 (0145,
++ * ios16_wifi5i_0145, N478F_WM_NAME): the rows of Setup and SpringBoard are keyed by (name, direction) so a relaunched
++ * process keeps its row (p = the last pid, np = pid changes + 1).
+  */
++#ifndef N478F_WM_NAME
++#define N478F_WM_NAME   1               /* 0 = rows keyed by pid as in v477 */
++#endif
+ #ifndef N477F_WM
+ #define N477F_WM        1               /* 0 = no counting */
+ #endif
+@@ -5132,7 +5137,7 @@ void n477_wm_served(void);
+ void n477_wm_final(void);
+ 
+ static struct {
+-	uint32_t n, n2, mx, f, l;
++	uint32_t n, n2, mx, f, l, np;
+ 	int pid;
+ 	uint64_t b, ool;
+ 	char out, comm[13];
+@@ -5209,7 +5214,16 @@ n477_wm_send(ipc_kmsg_t kmsg, ipc_port_t port)
+ 	lck_spin_lock(&n477_wm_lock);
+ 	n477_wm_tot++;
+ 	for (i = 0; i < N477_WM_SLOTS; i++) {
+-		if (n477_wm[i].n != 0 && n477_wm[i].pid == pid && n477_wm[i].out == out) {
++		if (n477_wm[i].n != 0 && n477_wm[i].out == out &&
++#if N478F_WM_NAME
++		    (rank != 0 ? n477_wm[i].rank == rank : (n477_wm[i].rank == 0 && n477_wm[i].pid == pid))) {
++			if (n477_wm[i].pid != pid) {
++				n477_wm[i].pid = pid;
++				n477_wm[i].np++;
++			}
++#else
++		    n477_wm[i].pid == pid) {
++#endif
+ 			break;
+ 		}
+ 	}
+@@ -5222,6 +5236,7 @@ n477_wm_send(ipc_kmsg_t kmsg, ipc_port_t port)
+ 				n477_wm[at].out = out;
+ 				n477_wm[at].f = ms;
+ 				n477_wm[at].rank = rank;
++				n477_wm[at].np = 1;
+ 				strlcpy(n477_wm[at].comm, name, sizeof(n477_wm[at].comm));
+ 				i = at;
+ 				break;
+@@ -5271,10 +5286,10 @@ n477_wm_final(void)
+ 			break;
+ 		}
+ 		shown |= 1ull << i;
+-		n = snprintf(ub, sizeof(ub) - 2, "N477WM d=%c p=%d c=%.12s n=%u n2=%u b=%llu ool=%llu mx=%u f=%u l=%u\n",
++		n = snprintf(ub, sizeof(ub) - 2, "N477WM d=%c p=%d c=%.12s n=%u n2=%u b=%llu ool=%llu mx=%u f=%u l=%u np=%u\n",
+ 		    n477_wm[i].out, n477_wm[i].pid, n477_wm[i].comm, n477_wm[i].n, n477_wm[i].n2,
+ 		    (unsigned long long)n477_wm[i].b, (unsigned long long)n477_wm[i].ool, n477_wm[i].mx, n477_wm[i].f,
+-		    n477_wm[i].l);
++		    n477_wm[i].l, n477_wm[i].np);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}

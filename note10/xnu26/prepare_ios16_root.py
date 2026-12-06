@@ -426,6 +426,12 @@ OVERLAY = (
       'iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/ipc/ipc_kmsg.c',
       'osfmk/kern/work_interval.c')),
+    ('0145-exynos9825-n10-wifi-records-chan-wiapp.patch',
+     '571b41271b2593bceeae084a6ea188a1feb6ac27712d84d29ff56a53ef99ea86',
+     ('bsd/kern/sys_work_interval.c',
+      'bsd/net/n10_wlan_if.c',
+      'osfmk/arm64/note10/n10_wifi_mb.c',
+      'osfmk/ipc/ipc_kmsg.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
