@@ -433,7 +433,7 @@ OVERLAY = (
       'osfmk/arm64/note10/n10_wifi_mb.c',
       'osfmk/ipc/ipc_kmsg.c')),
     ('0146-exynos9825-n10-kbd-pace60-wifijoin.patch',
-     '91416b3cb5dc6c182098664bd34ff7a936f7c179a2edaf67beb18f47e3277493',
+     'f03fe49af7c18887eb559b73a247bf5ff7b4c5a441ac508ca8f2d10a405e930a',
      ('bsd/dev/arm/systemcalls.c',
       'bsd/kern/kern_exit.c',
       'iokit/Kernel/NoteFramebuffer.cpp',
