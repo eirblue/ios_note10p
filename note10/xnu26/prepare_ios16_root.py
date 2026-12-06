@@ -432,6 +432,13 @@ OVERLAY = (
       'bsd/net/n10_wlan_if.c',
       'osfmk/arm64/note10/n10_wifi_mb.c',
       'osfmk/ipc/ipc_kmsg.c')),
+    ('0146-exynos9825-n10-kbd-pace60-wifijoin.patch',
+     '4756f738ca584562eea3feeec6f4c3e1a20d74ce814160b5a412bd0dc34d3f37',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/kern/kern_exit.c',
+      'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/arm64/note10/n10_dsslog.c',
+      'osfmk/arm64/note10/n10_wdt.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
