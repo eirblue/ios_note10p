@@ -1,0 +1,511 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 6b8d71e..aa9d71a 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -2884,7 +2884,6 @@ n10_sb_final(void)
+ 	char ub[64];
+ 	int n;
+ 
+-	n10_smp_final();                                /* v412 N412F */
+ 	const uint32_t smp = n10_smp_joined();          /* v449 */
+ 	if (smp != 0) {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N449K walks off smp=%u\n", smp);
+@@ -2917,6 +2916,7 @@ n10_sb_final(void)
+ #if N471F_DIAG
+ 	n471_final();                                   /* v471 (0139) N471PH / N471P / N471Q / N471W */
+ #endif
++	n10_smp_final();                                /* v480: moved here (v412 N412F / N453U / N454F / N455F, Wi-Fi N462W..N479W): keyboard and display lines go first */
+ 	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
+ }
+ 
+diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
+index 2da3dbf..6a63389 100644
+--- a/bsd/net/n10_wlan_if.c
++++ b/bsd/net/n10_wlan_if.c
+@@ -224,6 +224,7 @@ static struct {
+ 	uint8_t d[N479F_QLEN];
+ } n479f_q[N479F_Q];
+ static uint32_t n479f_qh, n479f_qt, n479f_qdrop, n479f_rxdrop, n479f_linked;
++static uint32_t n479f_v4_flag;                  /* v480: 1 = en0 has a routable IPv4 address; written by n479f_v4_poll (wifi thread only), read by n470f_final */
+ 
+ /* any thread: one frame (ethernet header included) from the IP stack; the queue owns a copy */
+ static errno_t
+@@ -337,6 +338,7 @@ n479f_link(uint32_t up, const uint8_t *mac)
+ 		__atomic_store_n(&n479f_linked, 1u, __ATOMIC_RELEASE);
+ 		(void)dlil_post_msg(n464f_ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_ON, NULL, 0, FALSE);
+ 	} else if (__atomic_exchange_n(&n479f_linked, 0u, __ATOMIC_ACQ_REL) != 0u) {
++		__atomic_store_n(&n479f_v4_flag, 0u, __ATOMIC_RELAXED);
+ 		(void)ifnet_set_flags(n464f_ifp, 0, IFF_RUNNING);
+ 		(void)dlil_post_msg(n464f_ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_OFF, NULL, 0, FALSE);
+ 		while (n479f_tx_pull(scratch, sizeof(scratch)) != 0u) {
+@@ -378,6 +380,14 @@ n479f_v4(void)
+ 	ifnet_address_list_free_counted_by(addrs, cnt);
+ 	return v4;
+ }
++
++/* v480: the wifi thread (n479w_service, about once a second): the only caller of n479f_v4 (it allocates and takes the ifnet head lock) */
++void n479f_v4_poll(void);
++void
++n479f_v4_poll(void)
++{
++	__atomic_store_n(&n479f_v4_flag, n479f_v4(), __ATOMIC_RELAXED);
++}
+ #endif /* N479F_JOIN */
+ 
+ /* SCAN_REQ and the end of the one scan: whoever comes second posts SCAN_DONE, once per pending request */
+@@ -828,7 +838,7 @@ n471f_time(uint32_t set, uint32_t type)
+ }
+ #endif /* N471F_DIAG */
+ 
+-/* window end (n10_wifi_final): atomic loads only */
++/* window end (n10_wifi_final): atomic loads only (v480: v4 is the flag stored by n479f_v4_poll, no ifnet call here) */
+ void
+ n470f_final(void)
+ {
+@@ -867,7 +877,7 @@ n470f_final(void)
+ 
+ 		n479w_dhcp(dh);
+ 		n = snprintf(line, sizeof(line) - 1, "N479WH dis=%u off=%u req=%u ack=%u nak=%u v4=%u", dh[0], dh[1], dh[2], dh[3],
+-		    dh[4], n479f_v4());
++		    dh[4], __atomic_load_n(&n479f_v4_flag, __ATOMIC_RELAXED));
+ 		if (n > 0 && n < (int)sizeof(line) - 1) {
+ 			line[n++] = '\n';
+ 			n10_dsslog_final(line, n);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 0ee24ee..11fb775 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2804,6 +2804,54 @@ n10_lm_end(int i)
+ 	__atomic_store_n(&n10_lm[i].ready, 1u, __ATOMIC_RELEASE);
+ }
+ 
++/*
++ * Note10 (v480, 0147, ios16_wifi5k_0147, N480P): which processes read the registry property artwork-device-subtype (any process; hook = the property read
++ * calls of n10_iok8_note, ops p / y / b; io_registry_entry_get_properties, the whole dictionary, is not covered). At most
++ * N480P_SLOTS processes (pid, class code, reads), printed at the window end by n10_lm_final: `N480P p=<pid> v=<class * 1000 +
++ * reads>` and a last `N480P p=0 v=<all reads>`. Class: 1 SpringBoard, 2 backboardd, 3 MobileGestalt*, 4 Setup, 5 kbd, 9 other.
++ * Numbers only, no property or process name is printed. Plain / atomic loads at the window end.
++ */
++#define N480P_SLOTS     7u
++static struct {
++	uint32_t pid, cls, n;
++} n480p[N480P_SLOTS];
++static uint32_t n480p_used, n480p_total;
++
++static uint32_t
++n480p_cls(const char *name)
++{
++	return strcmp(name, "SpringBoard") == 0 ? 1u : strcmp(name, "backboardd") == 0 ? 2u :
++	       strncmp(name, "MobileGest", 10) == 0 ? 3u : strcmp(name, "Setup") == 0 ? 4u : strcmp(name, "kbd") == 0 ? 5u : 9u;
++}
++
++static void
++n480p_note(const char *arg)
++{
++	char name[MAXCOMLEN + 1];
++	uint32_t pid, used, i;
++
++	if (arg == NULL || strcmp(arg, "artwork-device-subtype") != 0) {
++		return;
++	}
++	(void)__atomic_fetch_add(&n480p_total, 1u, __ATOMIC_RELAXED);
++	pid = (uint32_t)proc_selfpid();
++	used = __atomic_load_n(&n480p_used, __ATOMIC_RELAXED);
++	for (i = 0; i < used && i < N480P_SLOTS; i++) {
++		if (__atomic_load_n(&n480p[i].pid, __ATOMIC_ACQUIRE) == pid) {
++			(void)__atomic_fetch_add(&n480p[i].n, 1u, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++	i = __atomic_fetch_add(&n480p_used, 1u, __ATOMIC_RELAXED);
++	if (i >= N480P_SLOTS) {
++		return;
++	}
++	proc_selfname(name, sizeof(name));
++	n480p[i].cls = n480p_cls(name);
++	n480p[i].n = 1u;
++	__atomic_store_n(&n480p[i].pid, pid, __ATOMIC_RELEASE);
++}
++
+ /* Window end (n10_sb_final, timer interrupt): acquire loads only. */
+ extern "C" void
+ n10_lm_final(void)
+@@ -2825,6 +2873,21 @@ n10_lm_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	for (uint32_t i = 0; i < N480P_SLOTS; i++) {                    /* v480 N480P */
++		uint32_t pid = __atomic_load_n(&n480p[i].pid, __ATOMIC_ACQUIRE), reads = __atomic_load_n(&n480p[i].n, __ATOMIC_RELAXED);
++
++		if (pid == 0) {
++			continue;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N480P p=%u v=%u\n", pid, n480p[i].cls * 1000u + (reads < 999u ? reads : 999u));
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N480P p=0 v=%u\n", __atomic_load_n(&n480p_total, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
+ }
+ 
+ static const char *
+@@ -3142,6 +3205,9 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
+ 	const char *nm = re != NULL ? re->getName() : NULL;
+ 	uint32_t h = 2166136261u;
+ 
++	if (op == 'p' || op == 'y' || op == 'b') {
++		n480p_note(arg);                        /* v480 N480P: any process, before the SpringBoard / backboardd filter */
++	}
+ 	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
+ 	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
+ 		return;
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 0c03288..5f065e8 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -411,6 +411,9 @@ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
+ #ifndef N479F_KBD123
+ #define N479F_KBD123            1       /* v479: N479KX corner tap watch; 0 = none */
+ #endif
++#ifndef N480F_DIAG
++#define N480F_DIAG              1       /* v480 (0147, ios16_wifi5k_0147): corner tap classes d u 2 0 -, N480K / N480R / N480X snapshots, N480D, N480P */
++#endif
+ #if N479F_SUBTYPE
+ #define N479_SUBTYPE_BYTES      "\x80\x0a\x00\x00"      /* 2688 */
+ #else
+@@ -1850,6 +1853,8 @@ n10_pb_sample(void)
+ #define N479_PEND               8u
+ #define N479_BC                 64u
+ #define N479_WIN_MS             1500u
++#define N479_AFTER_MS           500u            /* v480: after the lift */
++#define N479_HOLD_MS            5000u           /* v480: longest wait for a lift */
+ #define N479KX_MAX              12u
+ #define N479KX_WIN_MS           2000u
+ #define N479KX_FN               4u
+@@ -1895,9 +1900,9 @@ struct n479_kx_rec {
+ };
+ static struct n479_ct_rec n479_ct[N479_CT_MAX];
+ static struct {
+-	uint32_t ms, fr;
++	uint32_t ms, fr, rel;                           /* rel: lift ms + 1 (0 = still down); v480 */
+ 	int32_t ci;
+-	uint8_t live;
++	uint8_t live, slot;
+ } n479_pend[N479_PEND];
+ static uint32_t n479_nc, n479_cc, n479_bn, n479_ch, n479_kc;
+ static uint32_t n479_bc_ms[N479_BC], n479_bc_n;         /* band hash changes (display thread writes, count last) */
+@@ -1922,20 +1927,27 @@ n479_ms(uint64_t abs)
+ 	return (uint32_t)(ns / NSEC_PER_MSEC);
+ }
+ 
++/* v480: a band change between lo and hi ms (inclusive) */
+ static bool
+-n479_changed(uint32_t t0, uint32_t span)
++n479_chg(uint32_t lo, uint32_t hi)
+ {
+ 	uint32_t n = __atomic_load_n(&n479_bc_n, __ATOMIC_ACQUIRE);
+ 
+ 	for (uint32_t i = 0; i < N479_BC && i < n; i++) {
+ 		uint32_t t = n479_bc_ms[(n - 1u - i) % N479_BC];
+-		if (t >= t0 && t <= t0 + span) {
++		if (t >= lo && t <= hi) {
+ 			return true;
+ 		}
+ 	}
+ 	return false;
+ }
+ 
++static bool
++n479_changed(uint32_t t0, uint32_t span)
++{
++	return n479_chg(t0, t0 + span);
++}
++
+ /* touch thread, every tick and at the window end (fin): judge the taps and the watch whose time is up */
+ static void
+ n479_eval(bool fin)
+@@ -1943,15 +1955,39 @@ n479_eval(bool fin)
+ 	uint32_t ms = n479_ms(mach_absolute_time()), fr = n479_frames();
+ 
+ 	for (uint32_t i = 0; i < N479_PEND; i++) {
+-		if (n479_pend[i].live == 0 || (!fin && ms < n479_pend[i].ms + N479_WIN_MS)) {
++		uint32_t t0 = n479_pend[i].ms, due = t0 + N479_WIN_MS, up = n479_pend[i].rel != 0 ? n479_pend[i].rel - 1u : 0;
++		bool corner = n479_pend[i].ci >= 0;
++		char c;
++
++		if (n479_pend[i].live == 0) {
+ 			continue;
+ 		}
+-		char c = fr == n479_pend[i].fr ? '-' : (n479_changed(n479_pend[i].ms, N479_WIN_MS) ? '1' : '0');
+-		if (n479_pend[i].ci >= 0) {
++		if (corner && up == 0 && ms >= t0 + N479_HOLD_MS) {
++			up = t0 + N479_HOLD_MS;         /* v480: a lift that never came is judged as a lift after 5 s */
++		}
++		if (corner && up != 0 && up + N479_AFTER_MS > due) {
++			due = up + N479_AFTER_MS;
++		}
++		if (!fin && (ms < due || (corner && up == 0))) {
++			continue;
++		}
++		if (up == 0) {
++			up = ms > t0 ? ms : t0;         /* window end: still down, judged with the end as the lift */
++		}
++		if (fr == n479_pend[i].fr) {
++			c = '-';
++		} else if (!corner) {
++			c = n479_changed(t0, N479_WIN_MS) ? '1' : '0';
++		} else if (n479_chg(t0, up > t0 ? up - 1u : t0)) {      /* v480: d changed while down, 2 and changed back within 0.5 s of the lift */
++			c = n479_chg(up, up + N479_AFTER_MS) ? '2' : 'd';
++		} else {
++			c = n479_chg(up, due) ? 'u' : '0';              /* u changed only after the lift */
++		}
++		if (corner) {
+ 			n479_ct[n479_pend[i].ci].c = c;
+ 		}
+-		if (c == '1') {
+-			if (n479_pend[i].ci >= 0) {
++		if (c != '-' && c != '0') {
++			if (corner) {
+ 				n479_ch++;
+ 			} else {
+ 				n479_kc++;
+@@ -1980,7 +2016,16 @@ n479_tap(char act, uint32_t slot, uint32_t x, uint32_t y)
+ 	uint32_t py = n479_px(y, n10_ts_max_y, N10_FB_HEIGHT), px = n479_px(x, n10_ts_max_x, N10_FB_WIDTH);
+ 	bool corner;
+ 
+-	(void)slot;
++	if (act == 'R') {                               /* v480: the lift time of the taps of this slot (time only) */
++		uint32_t rms = n479_ms(mach_absolute_time());
++
++		for (uint32_t i = 0; i < N479_PEND; i++) {
++			if (n479_pend[i].live != 0 && n479_pend[i].slot == (uint8_t)slot && n479_pend[i].rel == 0) {
++				n479_pend[i].rel = rms + 1u;
++			}
++		}
++		return;
++	}
+ 	if (act != 'P' || py < N479_BAND_Y) {
+ 		return;
+ 	}
+@@ -2012,6 +2057,8 @@ n479_tap(char act, uint32_t slot, uint32_t x, uint32_t y)
+ 	n479_pend[pi].ms = ms;
+ 	n479_pend[pi].fr = n479_frames();
+ 	n479_pend[pi].ci = ci;
++	n479_pend[pi].slot = (uint8_t)slot;
++	n479_pend[pi].rel = 0;
+ 	n479_pend[pi].live = 1;
+ #if N479F_KBD123
+ 	if (corner && n479_kx_cur == 0 && n479_kxn < N479KX_MAX) {
+@@ -6205,6 +6252,31 @@ n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events,
+ 	ts[4] = n10_ts_frames;
+ }
+ 
++/*
++ * v480 N480D (next to N421H, timer interrupt, every 30 s): t seconds, SwapEnds, presented by SwapEnd, coalesced, copy / TE wait
++ * maxima in microseconds so far, presented frames per second since the previous line. Plain loads only, no lock.
++ */
++extern "C" int n480_dline(char *b, int cap, uint32_t t);
++extern "C" int
++n480_dline(char *b, int cap, uint32_t t)
++{
++#if N479F_PACE
++	static uint32_t last_t, last_n;                 /* the timer interrupt only */
++	uint32_t n = n479d_pr + n479d_tm, dt = t > last_t ? t - last_t : 1u, fps = (n - last_n) / dt;
++
++	last_t = t;
++	last_n = n;
++	return snprintf(b, (size_t)cap, "N480D t=%u se=%u pr=%u co=%u cpm=%u tem=%u fps=%u\n", t,
++	    __atomic_load_n(&n479d_se, __ATOMIC_RELAXED), n479d_pr, __atomic_load_n(&n479d_co, __ATOMIC_RELAXED), n479d_cpmax,
++	    n479d_temax, fps);
++#else
++	(void)b;
++	(void)cap;
++	(void)t;
++	return 0;
++#endif
++}
++
+ /* v457: the last press / release for the exit ring (two plain loads). */
+ extern "C" void
+ n10_tr_last(uint32_t *ms, uint32_t *xy)
+@@ -6214,22 +6286,38 @@ n10_tr_last(uint32_t *ms, uint32_t *xy)
+ }
+ 
+ #if N479F_KBD
+-/* v479: window-end N479K (counts, then the corner taps 5 per line) and N479KX lines; no position at all */
++/*
++ * v479: N479K (counts, then the corner taps 5 per line) and N479KX lines; no position at all. v480: snap = 0 at the window end
++ * (N479K / N479KX as before, taps judged first); snap = 300 / 600 from the display thread (plain loads, taps still open stay '-'):
++ * the same bodies as N480K s= / N480R s= (tap rows) / N480X s= (KX); result classes: d changed while down, u only after the
++ * lift, 2 changed down and back within 0.5 s of the lift, 0 no change, - no frame.
++ */
+ static void
+-n479_final(void)
++n479_dump(uint32_t snap)
+ {
+ 	char ub[200];
+-	uint32_t i = 0;
++	uint32_t i = 0, nc = n479_nc < N479_CT_MAX ? n479_nc : N479_CT_MAX;
+ 	int len;
+ 
+-	n479_eval(true);
+-	len = snprintf(ub, sizeof(ub) - 2, "N479K n=%u c=%u ch=%u kc=%u mv=%u\n", n479_bn, n479_cc, n479_ch, n479_kc, n479_mv);
++	if (snap == 0) {
++		n479_eval(true);
++		nc = n479_nc < N479_CT_MAX ? n479_nc : N479_CT_MAX;
++	}
++	if (snap == 0) {
++		len = snprintf(ub, sizeof(ub) - 2, "N479K n=%u c=%u ch=%u kc=%u mv=%u\n", n479_bn, n479_cc, n479_ch, n479_kc, n479_mv);
++	} else {
++		len = snprintf(ub, sizeof(ub) - 2, "N480K s=%u n=%u c=%u ch=%u kc=%u mv=%u\n", snap, n479_bn, n479_cc, n479_ch, n479_kc,
++		    n479_mv);
++	}
+ 	if (len > 0 && len < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, len);
+ 	}
+-	while (i < n479_nc) {
+-		len = snprintf(ub, sizeof(ub) - 2, "N479K");
+-		for (uint32_t j = 0; j < 5u && i < n479_nc; j++, i++) {
++	while (i < nc) {
++		len = snprintf(ub, sizeof(ub) - 2, "%s", snap == 0 ? "N479K" : "N480R");
++		if (snap != 0) {
++			len += snprintf(ub + len, sizeof(ub) - 2 - (size_t)len, " s=%u", snap);
++		}
++		for (uint32_t j = 0; j < 5u && i < nc; j++, i++) {
+ 			int m = snprintf(ub + len, sizeof(ub) - 2 - (size_t)len, " %u.%03u:%c", n479_ct[i].ms / 1000u,
+ 			    n479_ct[i].ms % 1000u, n479_ct[i].c);
+ 			if (m <= 0 || len + m >= (int)sizeof(ub) - 2) {
+@@ -6254,14 +6342,38 @@ n479_final(void)
+ 			}
+ 			fl += (uint32_t)m;
+ 		}
+-		len = snprintf(ub, sizeof(ub) - 2, "N479KX i=%u t=%u.%03u fx=%u ab=%u en=%u pe=%u eo=%u mf=%u b=%c f=%s\n", k,
+-		    r->ms / 1000u, r->ms % 1000u, r->fx, r->ab, r->en, r->pe, r->eo, r->mf, r->b, fl != 0 ? f : "-");
++		if (snap == 0) {
++			len = snprintf(ub, sizeof(ub) - 2, "N479KX i=%u t=%u.%03u fx=%u ab=%u en=%u pe=%u eo=%u mf=%u b=%c f=%s\n", k,
++			    r->ms / 1000u, r->ms % 1000u, r->fx, r->ab, r->en, r->pe, r->eo, r->mf, r->b, fl != 0 ? f : "-");
++		} else {
++			len = snprintf(ub, sizeof(ub) - 2, "N480X s=%u i=%u t=%u.%03u fx=%u ab=%u en=%u pe=%u eo=%u mf=%u b=%c f=%s\n", snap, k,
++			    r->ms / 1000u, r->ms % 1000u, r->fx, r->ab, r->en, r->pe, r->eo, r->mf, r->b, fl != 0 ? f : "-");
++		}
+ 		if (len > 0 && len < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, len);
+ 		}
+ 	}
+ #endif
+ }
++
++static void
++n479_final(void)
++{
++	n479_dump(0);
++}
++
++static uint32_t n480_snap_done;
++/* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
++static void
++n480_snap(void)
++{
++	uint32_t ms = n479_ms(mach_absolute_time()), d = __atomic_load_n(&n480_snap_done, __ATOMIC_RELAXED);
++
++	if (d < 2u && ms >= (d == 0 ? 300000u : 600000u)) {
++		__atomic_store_n(&n480_snap_done, d + 1u, __ATOMIC_RELAXED);
++		n479_dump(d == 0 ? 300u : 600u);
++	}
++}
+ #endif /* N479F_KBD */
+ 
+ /* v457 R2: window-end N457T lines (n10_sb_final, timer interrupt): a header, then 5 events per line. */
+@@ -6562,6 +6674,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 
+ 	(void)p0;
+ 	(void)p1;
++#if N479F_KBD
++	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
++#endif
+ 	if (__atomic_exchange_n(&n10_disp_se_once, 1u, __ATOMIC_RELAXED) == 0) {
+ 		n10_disp_probe("tmr");
+ 		n10_disp_arm();
+diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
+index dda43bc..7d74612 100644
+--- a/osfmk/arm64/note10/n10_dvfs.c
++++ b/osfmk/arm64/note10/n10_dvfs.c
+@@ -1616,6 +1616,8 @@ n10_dvfs_residency(void)
+ 	}
+ }
+ 
++#define N480F_RING_ROWS        0       /* v480: 0 = only the N458C n= line (dss room for N480K / N480R / N480X); 1 = v479 rows */
++
+ /* v458: the decision ring, 8 entries per line: <s>.<tenth s>:<cl><from>><to>:<boosted util permille>:<tier> */
+ static void
+ n10_ring_final(void)
+@@ -1627,7 +1629,7 @@ n10_ring_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	for (uint32_t i = 0; i < cnt; i += 8u) {
++	for (uint32_t i = 0; N480F_RING_ROWS != 0 && i < cnt; i += 8u) {        /* v480: rows dropped (about 3.4 KB at the window end) */
+ 		n = snprintf(ub, sizeof(ub) - 2, "N458C");
+ 		for (uint32_t j = i; j < i + 8u && j < cnt; j++) {
+ 			int m = snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %u.%u:%u%u>%u:%u:%u", n10_ring[j].ms / 1000u,
+diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
+index 86065f8..5ad11c1 100644
+--- a/osfmk/arm64/note10/n10_wdt.c
++++ b/osfmk/arm64/note10/n10_wdt.c
+@@ -125,6 +125,7 @@ extern void n10_dsslog_stop(const char *s, int n);   /* v421 */
+ extern void n10_dsslog_final(const char *s, int n);
+ extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events,
+     uint32_t *ts);                                                      /* v432; v433: + ts[5] */
++extern int n480_dline(char *b, int cap, uint32_t t);                    /* v480: iokit/Kernel/NoteFramebuffer.cpp N480D */
+ extern void n10_sb_final(void);                 /* v407: bsd/dev/arm/systemcalls.c N407W */
+ extern void n10_cpu_sample(void);               /* v411: bsd/dev/arm/systemcalls.c N411C (pid of the interrupted thread) */
+ extern void n10_smp_tick(bool quiet);           /* v412: osfmk/arm64/note10/n10_smp.c N412Q / N412T */
+@@ -396,6 +397,10 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 		if (hn > 0) {
+ 			n10_dsslog_stop(hb, hn < (int)sizeof(hb) ? hn : (int)sizeof(hb) - 1);
+ 		}
++		hn = n480_dline(hb, (int)sizeof(hb), (uint32_t)(hns / NSEC_PER_SEC));      /* v480 N480D: display timing every 30 s */
++		if (hn > 0 && hn < (int)sizeof(hb)) {
++			n10_dsslog_stop(hb, hn);
++		}
+ 	}
+ 	if (!n10_wdt_final && now + n10_wdt_final_abs >= n10_wdt_deadline_abs) {
+ 		n10_wdt_final = true;
+diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
+index 66f1a38..1a81801 100644
+--- a/osfmk/arm64/note10/n10_wifi_mb.c
++++ b/osfmk/arm64/note10/n10_wifi_mb.c
+@@ -589,12 +589,14 @@ extern uint32_t n479f_tx_pull(uint8_t *buf, uint32_t max);              /* next
+ extern uint32_t n479f_txdrop(void);
+ extern void n479f_link(uint32_t up, const uint8_t *mac);                /* IFF_RUNNING + link event */
+ extern void n479f_event(uint32_t code, uint32_t status);                /* APPLE80211 kernel event */
++extern void n479f_v4_poll(void);                                        /* v480: refresh the en0 IPv4 flag (wifi thread) */
+ #else
+ __attribute__((unused)) static void n479f_rx(const uint8_t *f, uint32_t len) { (void)f; (void)len; }
+ __attribute__((unused)) static uint32_t n479f_tx_pull(uint8_t *buf, uint32_t max) { (void)buf; (void)max; return 0; }
+ __attribute__((unused)) static uint32_t n479f_txdrop(void) { return 0; }
+ __attribute__((unused)) static void n479f_link(uint32_t up, const uint8_t *mac) { (void)up; (void)mac; }
+ __attribute__((unused)) static void n479f_event(uint32_t code, uint32_t status) { (void)code; (void)status; }
++__attribute__((unused)) static void n479f_v4_poll(void) { }
+ #endif
+ #endif /* N479F_STAY */
+ 
+@@ -3242,10 +3244,14 @@ abort:
+ static uint32_t
+ n479w_service(void)
+ {
+-	uint32_t why = 0;
++	uint32_t why = 0, v4s = 0xffffffffu;
+ 
+ 	n464w_step = 27;
+ 	while (n479w_ms() < N479W_END_S * 1000u) {
++		if (n479w_phase >= 3u && n479w_ms() / 1000u != v4s) {          /* v480: IPv4 flag about once a second, thread context */
++			v4s = n479w_ms() / 1000u;
++			n479f_v4_poll();
++		}
+ 		if (n479w_jq.st == 2u) {
+ 			why = n479w_do_join();
+ 			if (why != 0u) {

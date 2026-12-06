@@ -441,6 +441,15 @@ OVERLAY = (
       'osfmk/arm64/note10/n10_wdt.c',
       'bsd/net/n10_wlan_if.c',
       'osfmk/arm64/note10/n10_wifi_mb.c')),
+    ('0147-exynos9825-n10-v480-diag-hangfix.patch',
+     '5b69d9eca22d748421de1abd767f68ebdcf3d490812837d19b8c13474ff9a514',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/IOUserClient.cpp',
+      'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/arm64/note10/n10_dvfs.c',
+      'osfmk/arm64/note10/n10_wdt.c',
+      'osfmk/arm64/note10/n10_wifi_mb.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
