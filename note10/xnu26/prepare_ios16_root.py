@@ -455,6 +455,9 @@ OVERLAY = (
      ('bsd/net/n10_wlan_if.c',
       'iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/arm64/note10/n10_wifi.c')),
+    ('0149-exynos9825-n10-v482-s3fix-bandcopy.patch',
+     'ef2210b68fe386d5dd43e7e9bdd9f705aafd1c2d9c221d6dd462440fe89b1437',
+     ('iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 

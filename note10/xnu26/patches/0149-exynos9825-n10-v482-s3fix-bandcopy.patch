@@ -1,0 +1,234 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 7350cda..6bb9670 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2224,6 +2224,11 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ #define N481_F_MAN1             0x3c3a7e74u     /* page after the relaunch, bottom control (3 hashes) */
+ #define N481_F_MAN2             0xeb1f40b4u
+ #define N481_F_MAN3             0xa04f87c1u
++#define N482_F_HELLO            0x92e737c5u     /* v482 (0149): the settled Hello frame (the drag of S0 works on it) */
++#define N482_HELLO_STABLE_MS    1000u
++#define N482_S0_ANY_MS          90000u          /* first S0 try on any frame this long after the display came on */
++#define N482_S0_AGAIN_MS        5000u           /* S0 retry on the settled frame */
++#define N482_S3_LOST_MS         20000u          /* S3: neither the Wi-Fi page nor the bottom control page this long after the release */
+ #define N472AT_SLOT             0u
+ #if N474F_TOUCH3
+ #define N472AT_STEPS            10u
+@@ -2502,11 +2507,8 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		n481_stopit(7u, hash);
+ 	} else if (p == 1u && hash != N472AT_F_LIST && hash != N472AT_F_COUNTRY) {
+ 		n481_stopit(8u, hash);
+-	} else if (p == 3u && hash != N481_F_MAN1 && hash != N481_F_MAN2 && hash != N481_F_MAN3 && hash != N481_F_ROW1 &&
+-	    hash != N481_F_LIST2) {
+-		n481_stopit(8u, hash);
+ 	}
+-	(void)hchg;
++	(void)hchg;                                     /* v482 (0149): no unexpected hash stop after S3 (the one frame 1.5 s after the release can be an animation frame) */
+ }
+ 
+ /* v481: the next step of S1 .. S9 (poll thread; no gesture active, its line written, display on, HID client open, no finger) */
+@@ -2585,6 +2587,8 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 			n472at_start(3u, hash, hchg);
+ 		} else if (man && n472at_tries[3] >= N472AT_TAP_TRIES && since >= N472AT_TAP_AGAIN_MS) {
+ 			n481_stopit(4u, hash);
++		} else if (!lst && !man && since >= N482_S3_LOST_MS) {
++			n481_stopit(4u, hash);          /* v482 (0149): lost 20 s after the S3 release (S4 needs lst, so a self switch of the pages is no stop) */
+ 		}
+ 		return;
+ 	}
+@@ -2618,9 +2622,15 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 		return;
+ 	}
+ 	if (n472at_list == 0 && n472at_hello != 0 && hash != N472AT_F_LOCK && hash != N472AT_F_SPIN &&
+-	    n472at_tries[0] < N472AT_DRAG_TRIES && n472at_ms(now - n472at_on_at) >= N472AT_ON_MS &&
+-	    (n472at_tries[0] == 0 || since >= N472AT_DRAG_AGAIN_MS)) {
+-		n472at_start(0u, hash, hchg);
++	    n472at_tries[0] < N472AT_DRAG_TRIES && n472at_ms(now - n472at_on_at) >= N472AT_ON_MS) {
++		/* v482 (0149): the drag waits for the settled Hello frame (v481: try 1 on the passing frame 61ca59d3 did nothing and
++		 * cost 15 s); first try on any frame only 90 s after the display came on, a retry after 5 s on the settled frame else 15 s */
++		bool settled = hash == N482_F_HELLO && stable >= N482_HELLO_STABLE_MS;
++
++		if (n472at_tries[0] == 0 ? (settled || n472at_ms(now - n472at_on_at) >= N482_S0_ANY_MS) :
++		    ((settled && since >= N482_S0_AGAIN_MS) || since >= N472AT_DRAG_AGAIN_MS)) {
++			n472at_start(0u, hash, hchg);
++		}
+ 	}
+ }
+ 
+@@ -5671,6 +5681,82 @@ n10_disp_put(uint64_t o, uint64_t end, vm_offset_t va, const uint32_t *src, uint
+ 	}
+ }
+ 
++/* v482 (0149) D4: per frame read (compare + snapshot) / write (convert + store) ticks and changed bands, set by the frame body (single in flight) */
++static uint64_t n482_rd_t, n482_wr_t, n482d_rdsum, n482d_wrsum, n482d_bdsum;
++static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
++#if N481F_ASYNC
++/*
++ * v482 (0149, ios16_wifi5m_0149) D4: copy only the changed 64 row bands. The present thread keeps a snapshot of the source
++ * frame it last converted (n482_sh, packed rows of N10_FB_WIDTH pixels, allocated by the display timer thread call in thread
++ * context; NULL = full copy as v481). A band is compared row by row with the live source; a changed band is first copied
++ * into the snapshot and then converted FROM the snapshot, so the scanned rows always equal the conversion of the snapshot
++ * (a source changing during the copy cannot leave them stale: the next frame sees the difference). Full copy (every band)
++ * for the first frame, after any geometry / run / mode change (n482_key) and after any frame that did not go through here
++ * (console, black row, map=otf: n482_valid cleared). Frame body only (single in flight); not reachable from the timer
++ * interrupt: no lock, no allocation, no log call.
++ */
++#define N482_BAND               64u
++#define N482_NB                 ((N10_FB_HEIGHT + N482_BAND - 1u) / N482_BAND)
++static uint32_t *n482_sh;
++static uint64_t n482_key;
++static uint32_t n482_valid;
++
++static void
++n482_put_range(uint64_t lo, uint64_t hi, const uint32_t *src, uint32_t bpr)
++{
++	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
++		uint64_t a = n10_disp_run[i].off, b = a + n10_disp_run[i].len;
++
++		b = b < n10_disp_len ? b : n10_disp_len;
++		a = a > lo ? a : lo;
++		b = b < hi ? b : hi;
++		if (a < b) {
++			n10_disp_put(a, b, n10_disp_run[i].va + (vm_offset_t)(a - n10_disp_run[i].off), src, bpr);
++		}
++	}
++}
++
++static void
++n482_copy(const uint32_t *src, uint32_t bpr)
++{
++	uint32_t *sh = n482_sh;
++	const uint32_t rw = N10_FB_WIDTH * 4u;
++	uint64_t key = 0xcbf29ce484222325ull;
++	bool full;
++
++	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
++		key = (key ^ n10_disp_run[i].off ^ ((uint64_t)n10_disp_run[i].len << 32)) * 0x100000001b3ull;
++		key = (key ^ (uint64_t)n10_disp_run[i].va) * 0x100000001b3ull;
++	}
++	key = (key ^ n10_disp_stride ^ ((uint64_t)n10_disp_swap_rb << 32) ^ n10_disp_len) * 0x100000001b3ull;
++	full = n482_valid == 0 || key != n482_key;
++	n482_valid = 0;                                 /* valid again only after a complete pass */
++	for (uint32_t b = 0; b < N482_NB; b++) {
++		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
++		uint64_t t0 = mach_absolute_time(), t1;
++		bool chg = full;
++
++		for (uint32_t r = y; !chg && r < ye; r++) {
++			chg = memcmp(src + (uint64_t)r * (bpr / 4u), sh + (uint64_t)r * N10_FB_WIDTH, rw) != 0;
++		}
++		if (chg) {                              /* changed (or full): snapshot, then convert from the snapshot */
++			for (uint32_t r = y; r < ye; r++) {
++				memcpy(sh + (uint64_t)r * N10_FB_WIDTH, src + (uint64_t)r * (bpr / 4u), rw);
++			}
++		}
++		t1 = mach_absolute_time();
++		n482_rd_t += t1 - t0;
++		if (chg) {
++			n482_put_range((uint64_t)y * n10_disp_stride, (uint64_t)ye * n10_disp_stride, sh, rw);
++			n482_wr_t += mach_absolute_time() - t1;
++			n482_bands++;
++		}
++	}
++	n482_key = key;
++	n482_valid = 1;
++}
++#endif /* N481F_ASYNC */
++
+ /* v400 map=otf: walk and check every page again, map each contiguous chunk, copy, unmap; 0 or the bad code. */
+ static uint32_t
+ n10_disp_copy_otf(const uint32_t *src, uint32_t bpr)
+@@ -6129,6 +6215,20 @@ n479d_note(uint64_t prev, uint64_t now, uint64_t cp, uint64_t te, uint32_t tmr)
+ 	cpu = (uint32_t)(ns / 1000u);
+ 	absolutetime_to_nanoseconds(te, &ns);
+ 	teu = (uint32_t)(ns / 1000u);
++	{
++		uint32_t rdu, wru;
++
++		absolutetime_to_nanoseconds(n482_rd_t, &ns);
++		rdu = (uint32_t)(ns / 1000u);
++		absolutetime_to_nanoseconds(n482_wr_t, &ns);
++		wru = (uint32_t)(ns / 1000u);
++		n482d_rdsum += rdu;
++		n482d_wrsum += wru;
++		n482d_bdsum += n482_bands;
++		n482d_rdmax = rdu > n482d_rdmax ? rdu : n482d_rdmax;
++		n482d_wrmax = wru > n482d_wrmax ? wru : n482d_wrmax;
++		n482d_bdmax = n482_bands > n482d_bdmax ? n482_bands : n482d_bdmax;
++	}
+ 	n479d_n++;
+ 	n479d_cpsum += cpu;
+ 	n479d_tesum += teu;
+@@ -6443,6 +6543,8 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+ 	}
+ 	uint32_t held = 0, hash = 0, bad = 0;
+ 	uint64_t cp0 = 0, cp1 = 0, te0 = 0, te1 = 0;
++	n482_rd_t = n482_wr_t = 0;                      /* v482 (0149): this frame's read / write ticks and changed bands (0 for a held frame) */
++	n482_bands = 0;
+ 	if (n10_disp_ui != 0 && md != NULL && src != NULL && n10_con_black(src, bpr)) {
+ 		/*
+ 		 * v439 F31: after the first UI frame a black iOS frame is not copied: the panel keeps the last one.
+@@ -6474,9 +6576,20 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+ 		n479_band_note((const uint8_t *)src, bpr);      /* v479: band hash of rows 1700.. */
+ #endif
+ 		cp0 = mach_absolute_time();
++#if N481F_ASYNC
++		if (!n10_disp_otf && (how == 1u || how == 2u) && __atomic_load_n(&n482_sh, __ATOMIC_ACQUIRE) != NULL) {
++			n482_copy(src, bpr);                    /* v482 (0149) D4: changed 64 row bands only */
++		} else
++#endif
+ 		if (n10_disp_otf) {                             /* v400 map=otf */
++#if N481F_ASYNC
++			n482_valid = 0;
++#endif
+ 			bad = n10_disp_copy_otf(src, bpr);
+ 		} else {                                        /* v400 map=wc_runs */
++#if N481F_ASYNC
++			n482_valid = 0;                         /* v482: the scanned rows no longer follow the snapshot */
++#endif
+ 			for (uint32_t i = 0; i < n10_disp_nrun; i++) {
+ 				uint64_t end = (uint64_t)n10_disp_run[i].off + n10_disp_run[i].len;
+ 				n10_disp_put(n10_disp_run[i].off, end < n10_disp_len ? end : n10_disp_len, n10_disp_run[i].va, src, bpr);
+@@ -6752,9 +6865,9 @@ n480_dline(char *b, int cap, uint32_t t)
+ 
+ 	last_t = t;
+ 	last_n = n;
+-	return snprintf(b, (size_t)cap, "N480D t=%u se=%u pr=%u co=%u cpm=%u tem=%u fps=%u\n", t,
++	return snprintf(b, (size_t)cap, "N480D t=%u se=%u pr=%u co=%u cpm=%u tem=%u fps=%u rdm=%u wrm=%u\n", t,
+ 	    __atomic_load_n(&n479d_se, __ATOMIC_RELAXED), n479d_pr, __atomic_load_n(&n479d_co, __ATOMIC_RELAXED), n479d_cpmax,
+-	    n479d_temax, fps);
++	    n479d_temax, fps, n482d_rdmax, n482d_wrmax);
+ #else
+ 	(void)b;
+ 	(void)cap;
+@@ -6928,11 +7041,12 @@ n10_disp_final(void)
+ 		uint32_t f60 = n479d_f60 + (n479d_cnt >= 55u ? 1u : 0u);
+ 
+ 		n = snprintf(ub, sizeof(ub) - 2,
+-		    "N479D se=%u pr=%u co=%u tl=%u tm=%u h=%u/%u/%u/%u/%u/%u cp=%u/%u te=%u/%u cv=%u fps=%u f60=%u\n",
++		    "N479D se=%u pr=%u co=%u tl=%u tm=%u h=%u/%u/%u/%u/%u/%u cp=%u/%u te=%u/%u cv=%u fps=%u f60=%u rd=%u/%u wr=%u/%u bd=%u/%u\n",
+ 		    __atomic_load_n(&n479d_se, __ATOMIC_RELAXED), n479d_pr, __atomic_load_n(&n479d_co, __ATOMIC_RELAXED),
+ 		    __atomic_load_n(&n479d_tl, __ATOMIC_RELAXED), n479d_tm, n479d_h[0], n479d_h[1], n479d_h[2], n479d_h[3],
+ 		    n479d_h[4], n479d_h[5], (uint32_t)(n479d_cpsum / sn), n479d_cpmax, (uint32_t)(n479d_tesum / sn),
+-		    n479d_temax, n10_disp_swap_rb != 0 ? 1u : 0u, best, f60);
++		    n479d_temax, n10_disp_swap_rb != 0 ? 1u : 0u, best, f60, (uint32_t)(n482d_rdsum / sn), n482d_rdmax,
++		    (uint32_t)(n482d_wrsum / sn), n482d_wrmax, (uint32_t)(n482d_bdsum / sn), n482d_bdmax);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
+@@ -7192,6 +7306,15 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+ 	if (n10_con_fb == NULL) {                       /* v424: panel console buffer (kept) */
+ 		n10_con_fb = (uint32_t *)IOMallocData((vm_size_t)N10_FB_WIDTH * 4u * N10_FB_HEIGHT);
+ 	}
++#if N481F_ASYNC
++	if (__atomic_load_n(&n482_sh, __ATOMIC_RELAXED) == NULL) {      /* v482 (0149) D4: snapshot of the last converted frame (kept; NULL = full copies) */
++		uint32_t *sh = (uint32_t *)IOMallocData((vm_size_t)N10_FB_WIDTH * 4u * N10_FB_HEIGHT);
++
++		if (sh != NULL) {
++			__atomic_store_n(&n482_sh, sh, __ATOMIC_RELEASE);
++		}
++	}
++#endif
+ 	seen = __atomic_load_n(&n10_disp_se_seen, __ATOMIC_RELAXED);
+ 	if (seen == 0) {
+ 		n10_disp_frame(0, 1);
