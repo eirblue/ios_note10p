@@ -450,6 +450,11 @@ OVERLAY = (
       'osfmk/arm64/note10/n10_dvfs.c',
       'osfmk/arm64/note10/n10_wdt.c',
       'osfmk/arm64/note10/n10_wifi_mb.c')),
+    ('0148-exynos9825-n10-v481-autotouch-kbd.patch',
+     'dc3dd3bc5bf80df2403aa0976e88020d22997d23ee28dea7b23b1428b2384728',
+     ('bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/arm64/note10/n10_wifi.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
