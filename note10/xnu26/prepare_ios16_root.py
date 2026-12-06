@@ -465,6 +465,10 @@ OVERLAY = (
     ('0151-exynos9825-n10-v484-stopfix.patch',
      '4954ab9c45cd8378c754fcd19e3d14d55060932aef9a25be2c90298bce7fd3ce',
      ('iokit/Kernel/NoteFramebuffer.cpp',)),
+    ('0152-exynos9825-n10-v485-kbd-digits.patch',
+     '163e671189a7a5a1ce85856d5dfe7662f93c818eefda61a86ef0cea5282ca0c2',
+     ('iokit/Kernel/NoteFramebuffer.cpp',
+      'osfmk/ipc/ipc_kmsg.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
