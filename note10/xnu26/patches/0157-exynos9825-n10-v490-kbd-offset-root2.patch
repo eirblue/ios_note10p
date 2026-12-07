@@ -7,7 +7,7 @@ index c3df3f6..d3cf497 100644
  }
  
 +/*
-+ * Note10 (v489, 0156, ios16_wifi5s_0156, N489P): the first N489P_SLOTS distinct property names read by any process before the K1 scan (same hook as N480P,
++ * Note10 (v489, 0157, ios16_wifi5s_0157, N489P): the first N489P_SLOTS distinct property names read by any process before the K1 scan (same hook as N480P,
 + * ops p / y / b), as FNV-1a 32 bit hashes with read counts (the name itself is never printed). Recording stops when NoteFramebuffer.cpp calls
 + * n489p_freeze (K1 scan). Window end: `N489P n=<distinct names> <hash hex>:<reads>,...` (reads capped at 99). Numbers only, atomic counters.
 + */
@@ -183,7 +183,7 @@ index 499bbd6..8bdad84 100644
   * N486V at K1b and K2, column = c123 of that scan. Never a letter, space, return or Join.
   */
 +/*
-+ * v489 (0156, ios16_wifi5s_0156): first-show offset root cause probes, 123 plane K2 / K3 without the S8 delete (no key is typed into the password
++ * v489 (0157, ios16_wifi5s_0157): first-show offset root cause probes, 123 plane K2 / K3 without the S8 delete (no key is typed into the password
 + * field). C1 audit of the display sizes served to userland (1440 x 3040 px, scale 3, bpr 5760): DisplayWidth / DisplayHeight registry
 + * properties (IOMobileFramebuffer::start), selector 8 GetDisplaySize, /chosen display-scale 3 when absent / 0 (n10_chosen_publish; its
 + * N397D line logs the value found), /product artwork-scale-factor 3; IOSurface rows are the client's bpr raised to 64 bytes (5760 = 90 * 64,
