@@ -1,0 +1,840 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index c3df3f6..65c01e9 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2882,6 +2882,96 @@ n488p_note(const char *arg)
+ 	}
+ }
+ 
++/*
++ * Note10 (v489, 0158, ios16_wifi5s_0158, N489P): the first N489P_SLOTS distinct property names read by any process before the K1 scan (same hook as N480P,
++ * ops p / y / b), as FNV-1a 32 bit hashes with read counts (the name itself is never printed). Recording stops when NoteFramebuffer.cpp calls
++ * n489p_freeze (K1 scan). Window end: `N489P n=<distinct names> <hash hex>:<reads>,...` (reads capped at 99). Numbers only, atomic counters.
++ */
++#define N489P_SLOTS     24u
++static uint32_t n489p_h[N489P_SLOTS], n489p_c[N489P_SLOTS], n489p_n, n489p_stop;
++
++extern "C" void
++n489p_freeze(void)
++{
++	__atomic_store_n(&n489p_stop, 1u, __ATOMIC_RELAXED);
++}
++
++static void
++n489p_note(const char *arg)
++{
++	uint32_t h = 2166136261u, n, i;
++
++	if (arg == NULL || __atomic_load_n(&n489p_stop, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	for (const char *q = arg; *q != '\0'; q++) {
++		h = (h ^ (uint8_t)*q) * 16777619u;
++	}
++	n = __atomic_load_n(&n489p_n, __ATOMIC_RELAXED);
++	for (i = 0; i < n && i < N489P_SLOTS; i++) {
++		if (__atomic_load_n(&n489p_h[i], __ATOMIC_ACQUIRE) == h) {
++			(void)__atomic_fetch_add(&n489p_c[i], 1u, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++	if (n >= N489P_SLOTS) {
++		return;
++	}
++	i = __atomic_fetch_add(&n489p_n, 1u, __ATOMIC_RELAXED);
++	if (i < N489P_SLOTS) {
++		__atomic_store_n(&n489p_c[i], 1u, __ATOMIC_RELAXED);
++		__atomic_store_n(&n489p_h[i], h, __ATOMIC_RELEASE);
++	}
++}
++
++/*
++ * Note10 (v491, 0158, ios16_wifi5s_0158, N491C): reads of canvas-width (0), canvas-height (1) and compatible-device-fallback (2) before the K1 scan (same hook
++ * and freeze as N489P): reads per op (p / y / b), found (result success), and for names 0 / 1 the kind of the entry read: 0 IOMobileFramebuffer service,
++ * 1 /arm-io/disp0, 2 IOResources (pointers set by NoteFramebuffer.cpp, compared only), 3 other. Window end:
++ * `N491C cw=<p>/<y>/<b>:<found> ch=<..> cdf=<..> e=<svc>,<disp>,<res>,<oth>`. Numbers only, atomic counters.
++ */
++static const char *const n491c_name[3] = { "canvas-width", "canvas-height", "compatible-device-fallback" };
++static uint32_t n491c_r[3][3], n491c_f[3], n491c_e[4];
++static const OSObject *n491_ent[3];
++
++extern "C" void
++n491_ent_set(uint32_t i, const OSObject *e)
++{
++	if (i < 3u) {
++		__atomic_store_n(&n491_ent[i], e, __ATOMIC_RELEASE);
++	}
++}
++
++static void
++n491c_note(char op, OSObject *obj, const char *arg, kern_return_t kr)
++{
++	uint32_t oi = op == 'p' ? 0u : op == 'y' ? 1u : 2u;
++
++	if (arg == NULL || __atomic_load_n(&n489p_stop, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < 3u; i++) {
++		if (strcmp(arg, n491c_name[i]) != 0) {
++			continue;
++		}
++		(void)__atomic_fetch_add(&n491c_r[i][oi], 1u, __ATOMIC_RELAXED);
++		if (kr == kIOReturnSuccess) {
++			(void)__atomic_fetch_add(&n491c_f[i], 1u, __ATOMIC_RELAXED);
++		}
++		if (i < 2u) {
++			uint32_t k = 3u;
++
++			for (uint32_t j = 0; j < 3u; j++) {
++				if (obj != NULL && obj == __atomic_load_n(&n491_ent[j], __ATOMIC_ACQUIRE)) {
++					k = j;
++				}
++			}
++			(void)__atomic_fetch_add(&n491c_e[k], 1u, __ATOMIC_RELAXED);
++		}
++		return;
++	}
++}
++
+ /* Window end (n10_sb_final, timer interrupt): acquire loads only. */
+ extern "C" void
+ n10_lm_final(void)
+@@ -2932,6 +3022,44 @@ n10_lm_final(void)
+ 			n10_dsslog_final(ub, n);
+ 		}
+ 	}
++	{
++		char pb[320];
++		uint32_t cnt = __atomic_load_n(&n489p_n, __ATOMIC_RELAXED);
++
++		cnt = cnt < N489P_SLOTS ? cnt : N489P_SLOTS;
++		n = snprintf(pb, sizeof(pb) - 2, "N489P n=%u", cnt);                    /* v489 N489P */
++		for (uint32_t i = 0; i < cnt && n > 0 && n < (int)sizeof(pb) - 20; i++) {
++			uint32_t c = __atomic_load_n(&n489p_c[i], __ATOMIC_RELAXED);
++
++			n += snprintf(pb + n, sizeof(pb) - 2 - (size_t)n, "%c%08x:%u", i == 0 ? ' ' : ',', __atomic_load_n(&n489p_h[i], __ATOMIC_ACQUIRE),
++			    c < 99u ? c : 99u);
++		}
++		if (n > 0 && n < (int)sizeof(pb) - 2) {
++			pb[n++] = '\n';
++			n10_dsslog_final(pb, n);
++		}
++	}
++	{
++		uint32_t r[3][3], f[3], e[4];
++
++		for (uint32_t i = 0; i < 3u; i++) {                             /* v491 N491C */
++			for (uint32_t j = 0; j < 3u; j++) {
++				r[i][j] = __atomic_load_n(&n491c_r[i][j], __ATOMIC_RELAXED);
++				r[i][j] = r[i][j] < 9999u ? r[i][j] : 9999u;
++			}
++			f[i] = __atomic_load_n(&n491c_f[i], __ATOMIC_RELAXED);
++			f[i] = f[i] < 9999u ? f[i] : 9999u;
++		}
++		for (uint32_t i = 0; i < 4u; i++) {
++			e[i] = __atomic_load_n(&n491c_e[i], __ATOMIC_RELAXED);
++			e[i] = e[i] < 9999u ? e[i] : 9999u;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N491C cw=%u/%u/%u:%u ch=%u/%u/%u:%u cdf=%u/%u/%u:%u e=%u,%u,%u,%u\n", r[0][0], r[0][1], r[0][2], f[0],
++		    r[1][0], r[1][1], r[1][2], f[1], r[2][0], r[2][1], r[2][2], f[2], e[0], e[1], e[2], e[3]);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
+ }
+ 
+ static const char *
+@@ -3252,6 +3380,8 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
+ 	if (op == 'p' || op == 'y' || op == 'b') {
+ 		n480p_note(arg);                        /* v480 N480P: any process, before the SpringBoard / backboardd filter */
+ 		n488p_note(arg);                        /* v488 N488P */
++		n489p_note(arg);                        /* v489 N489P */
++		n491c_note(op, obj, arg, kr);           /* v491 N491C */
+ 	}
+ 	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
+ 	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 499bbd6..23bc1d0 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -456,6 +456,89 @@ enum { N10_FB_C_SURF, N10_FB_C_SB, N10_FB_C_SE, N10_FB_C_SW, N10_FB_C_DS, N10_FB
+ static uint32_t n10_fb_opens, n10_fb_notifies;
+ static uint32_t n10_fb_calls[N10_FB_C_N];
+ static char n10_fb_last[17];                    /* last caller (p_comm), single writer races are harmless */
++/*
++ * v489 N489M (printed once by the K1 scan, numbers only): `N489M sel=<selector:calls,...> w=<distinct widths> h=<distinct heights> bpr=<distinct row bytes>`.
++ * sel: framebuffer user client selectors < 64 called before K1. w / h: the values selector 8 (GetDisplaySize) answered and the w / h of the display-sized
++ * (w or h >= 1000) IOSurfaces created; bpr: row bytes of those surfaces. At most 4 distinct values each.
++ */
++#define N489M_SEL               64u
++static uint32_t n489m_sel[N489M_SEL], n489m_done, n489m_v[3][4], n489m_n[3];
++
++static void
++n489m_add(uint32_t kind, uint32_t v)
++{
++	uint32_t n = __atomic_load_n(&n489m_n[kind], __ATOMIC_RELAXED), i;
++
++	if (__atomic_load_n(&n489m_done, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	for (i = 0; i < n && i < 4u; i++) {
++		if (__atomic_load_n(&n489m_v[kind][i], __ATOMIC_RELAXED) == v) {
++			return;
++		}
++	}
++	if (n >= 4u) {
++		return;
++	}
++	i = __atomic_fetch_add(&n489m_n[kind], 1u, __ATOMIC_RELAXED);
++	if (i < 4u) {
++		__atomic_store_n(&n489m_v[kind][i], v, __ATOMIC_RELAXED);
++	}
++}
++
++extern "C" void n489p_freeze(void);                     /* IOUserClient.cpp: stop recording the property names (N489P) */
++extern "C" void n491_ent_set(uint32_t i, const OSObject *e);    /* IOUserClient.cpp (v491 N491C): entry i = 0 service, 1 disp0, 2 IOResources (compare only) */
++
++/*
++ * v491 (0158): canvas-width / canvas-height (pixels, 4 byte little endian OSData) = the 1440 x 3040 panel, registry only (no matching, no registerService),
++ * on the IOMobileFramebuffer service, the /arm-io/disp0 plane node and the service's provider (IOResources); N491C (IOUserClient.cpp) logs which entry is read.
++ */
++static void
++n491_canvas(IORegistryEntry *e)
++{
++	OSData *d = OSData::withBytes("\xa0\x05\x00\x00", 4);
++
++	if (d != NULL) {
++		e->setProperty("canvas-width", d);
++		d->release();
++	}
++	d = OSData::withBytes("\xe0\x0b\x00\x00", 4);
++	if (d != NULL) {
++		e->setProperty("canvas-height", d);
++		d->release();
++	}
++}
++
++static void
++n489m_emit(void)
++{
++	char ub[232];
++	int m;
++
++	if (__atomic_exchange_n(&n489m_done, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	m = snprintf(ub, sizeof(ub) - 2, "N489M sel=");
++	for (uint32_t s = 0; s < N489M_SEL && m > 0 && m < (int)sizeof(ub) - 80; s++) {
++		uint32_t c = __atomic_load_n(&n489m_sel[s], __ATOMIC_RELAXED);
++
++		if (c != 0) {
++			m += snprintf(ub + m, sizeof(ub) - 2 - (size_t)m, "%s%u:%u", m > 10 ? "," : "", s, c < 99999u ? c : 99999u);
++		}
++	}
++	for (uint32_t kd = 0; kd < 3u && m > 0 && m < (int)sizeof(ub) - 40; kd++) {
++		uint32_t cnt = __atomic_load_n(&n489m_n[kd], __ATOMIC_RELAXED);
++
++		m += snprintf(ub + m, sizeof(ub) - 2 - (size_t)m, " %s=", kd == 0 ? "w" : kd == 1 ? "h" : "bpr");
++		for (uint32_t i = 0; i < cnt && i < 4u && m > 0 && m < (int)sizeof(ub) - 20; i++) {
++			m += snprintf(ub + m, sizeof(ub) - 2 - (size_t)m, "%s%u", i != 0 ? "," : "", __atomic_load_n(&n489m_v[kd][i], __ATOMIC_RELAXED));
++		}
++	}
++	if (m > 0 && m < (int)sizeof(ub) - 2) {
++		ub[m++] = '\n';
++		n10_dsslog_final(ub, m);
++	}
++}
+ 
+ static void
+ n10_fb_count(uint32_t selector)
+@@ -472,6 +555,9 @@ n10_fb_count(uint32_t selector)
+ 	}
+ 	__atomic_fetch_add(&n10_fb_calls[k], 1u, __ATOMIC_RELAXED);
+ 	proc_selfname(n10_fb_last, sizeof(n10_fb_last));
++	if (selector < N489M_SEL && __atomic_load_n(&n489m_done, __ATOMIC_RELAXED) == 0) {
++		(void)__atomic_fetch_add(&n489m_sel[selector], 1u, __ATOMIC_RELAXED);      /* v489 N489M */
++	}
+ }
+ 
+ /*
+@@ -668,6 +754,8 @@ IOMobileFramebuffer::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayWidth", N10_FB_WIDTH, 32);
+ 	setProperty("DisplayHeight", N10_FB_HEIGHT, 32);
++	n491_canvas(this);                              /* v491 B2 */
++	n491_ent_set(0u, this);
+ 	registerService();
+ 	return true;
+ }
+@@ -983,6 +1071,11 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+ 				n10_surf_next_id = 1;
+ 			}
+ 			s->id = n10_surf_next_id;
++			if (s->w >= 1000u || s->h >= 1000u) {
++				n489m_add(0u, s->w);            /* v489 N489M: display-sized surfaces */
++				n489m_add(1u, s->h);
++				n489m_add(2u, s->bpr);
++			}
+ 			n10_surfs[k] = *s;
+ 			n10_surf_bytes += s->bytes;
+ 			n10_surf_live++;
+@@ -2284,10 +2377,40 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * top half, (c123, kb + 44) and (c123, kb + 164) dock; a point is skipped (N485L c = 9) unless c123 + 30 < lb, kb is 2600 .. 2900 and y <= 3030.
+  * N486V at K1b and K2, column = c123 of that scan. Never a letter, space, return or Join.
+  */
+-#define N487_NE                 4u
++/*
++ * v489 (0158, ios16_wifi5s_0158): first-show offset root cause probes, 123 plane K2 / K3 without the S8 delete (no key is typed into the password
++ * field). C1 audit of the display sizes served to userland (1440 x 3040 px, scale 3, bpr 5760): DisplayWidth / DisplayHeight registry
++ * properties (IOMobileFramebuffer::start), selector 8 GetDisplaySize, /chosen display-scale 3 when absent / 0 (n10_chosen_publish; its
++ * N397D line logs the value found), /product artwork-scale-factor 3; IOSurface rows are the client's bpr raised to 64 bytes (5760 = 90 * 64,
++ * unchanged). No served value differs: W1 static: consistent, no size change. N489M (K1 scan): selector histogram, distinct display-sized
++ * w / h / bpr served; N489P (IOUserClient.cpp, window end): first 24 distinct property name hashes read before K1; N481KB + p1 nk1 l2 r2 l3 r3.
++ * Password page pc: K1 0, K1b 1, E1a 2 (N485L i = 11), K2 3 (only after E1a switched the plane), TB 4 (tap back from the K2 numbers, N485L i = 21,
++ * one retry i = 22), K3 5, E1b .. E1d 6 .. 8 (N485L i = 12 .. 14; geometry K3, else K1b). An E1b .. E1d plane switch: scan k = 2 of the new plane,
++ * tap back (i = 31 + pi, retry 41 + pi). Tap back failed or the page did not return: stop 9. Only the bottom row mode key column and the dock band.
++ */
++/*
++ * v491 (0158, ios16_wifi5s_0158): first-show offset root cause (device-class inputs): the /product fallback device property is not served any more and
++ * canvas-width / canvas-height (1440 x 3040 px) are served on the IOMobileFramebuffer service, /arm-io/disp0 and IOResources (N491C, IOUserClient.cpp, logs which
++ * entry is read). Password page program (no key is typed into the password field; only the mode key and the shift key are tapped, the shift key only as a
++ * discriminator and always restored): pc K1 0, K1b 1, E1a 2 (mode key point from K1b, N485L i = 11), K2 3 (scan k = 2 always, plane class 1 = 123 plane, L = letters,
++ * U = other), E1b 4 (only when K2 is L; point from K2, i = 12), K2b 5 (scan k = 5), TB 6 (tap back from the 123 plane scan: mode key point, i = 21, one retry i = 22),
++ * K3 7 (scan k = 3, must be L), SH 8 (shift probe tap from the last L scan, i = 15), K6 9 (scan k = 6: the frame hash changed = row 3 hits), SR 10 (shift restore
++ * tap at the same point, i = 16). N491K line at the end: stop 0 = done (K3 is L), 9 tap back failed, 10 shift key hit but the mode key dead, 11 shift key dead too.
++ * Mode key point (px): x = (l1 + lb) / 2 - 6, y = kb - 63 (250 <= lb - l1 <= 450, x + 30 < lb, kb 2600 .. 2900, y <= 3030). Shift point: x = (l1 + l3) / 2 - 6,
++ * y = y3 = middle of the third key row from the top (120 <= l3 - l1 <= 320, x + 30 < l3, y3 != 0, 2400 <= y3 <= kb - 100).
++ */
+ #define N488_PC_K1B             1u
+ #define N488_K1B_WAIT_MS        5000u
+-#define N487_PC_S8              7u
++#define N491_PC_E1A             2u
++#define N491_PC_K2              3u
++#define N491_PC_E1B             4u
++#define N491_PC_K2B             5u
++#define N491_PC_TB              6u
++#define N491_PC_K3              7u
++#define N491_PC_SH              8u
++#define N491_PC_K6              9u
++#define N491_PC_SR              10u
++#define N489_TB_RETRY_MS        1000u
+ /*
+  * v483 (0150, ios16_wifi5n_0150) P1: the password page program counter pc is K1, S6 shift, S7 shift, S8 delete, K2, ten
+  * probes P0..P9 (pc 5..14) and K3 (pc 15). v482: the keyboard at first show was the 480 pt layout moved right by (480 - 414) / 2 pt
+@@ -2301,11 +2424,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * x >= lb - 30 (space row), letters, space, return, Join or the password field. S0 priming: one tap at the screen centre (step 5,
+  * the unused S5 slot) N483_PRIME_MS before the Hello drag (the first injected gesture of each boot was swallowed in v481 / v482).
+  */
+-#define N481_PROG               9u              /* program counter: K1 K1b E1 x4 K2 S8 K3 (v488; v487: K1 F2 S8 K2 E1 x4 K3) */
+-#define N483_PC_K2              6u
+-#define N483_PC_P0              2u              /* v488: E1 points (pc 2 .. 5) */
+-#define N483_NP                 N487_NE
+-#define N483_PC_K3              8u
++#define N481_PROG               11u             /* program counter: K1 K1b E1a K2 E1b K2b TB K3 SH K6 SR (v491; v489: K1 K1b E1a K2 TB K3 E1b E1c E1d) */
+ #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
+ #define N481_GAP_MS             2000u
+ #define N481_S1_AGAIN_MS        3000u
+@@ -2364,7 +2483,7 @@ static const struct {
+ 	{ 2048, 2048, 2048, 2048, 150 },                /* S5 (v483) S0 priming tap, screen centre; the grid K1 is a request, not a gesture */
+ 	{ 0, 0, 0, 0, 150 },                            /* S6 (v487: removed) */
+ 	{ 0, 0, 0, 0, 150 },                            /* S7 (v487: removed) */
+-	{ 3982, 3422, 3982, 3422, 150 },                /* S8 delete (panel 1400 px, 2540 px) */
++	{ 0, 0, 0, 0, 150 },                            /* S8 (v489: removed, no key is typed into the password field) */
+ 	{ 0, 0, 0, 0, 150 },                            /* S9 E1 points: point from n483_rx / n483_ry (run time, n483_probe, N481KB K1b) */
+ };
+ static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
+@@ -2373,11 +2492,14 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
+ #endif
+ static uint32_t n477at_real_ms;                 /* v477: time of the first hardware contact (0 = none) */
+ static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
+-static uint32_t n481_x, n481_y, n481_hold, n481_pi, n481_back, n481_fr0, n481_halt, n481_pc, n481_lastc, n481_sub;
++static uint32_t n481_x, n481_y, n481_hold, n481_back, n481_fr0, n481_halt, n481_pc, n481_lastc, n481_sub;
++static uint32_t n489_i;                                 /* v489: N485L i of the tap in progress */
++static uint32_t n491_k[8];                              /* v491 N491K: K2 / K2b / K3 plane class and the tap results, chars ('-' = not reached): 0 e1a, 1 k2, 2 e1b, 3 k2b, 4 tb, 5 k3, 6 sh */
++static uint32_t n491_kdone, n491_tbg;                   /* v491: N491K line written; scan slot of the 123 plane the tap back point comes from (1 = K2, 4 = K2b) */
+ static uint32_t n483_rx, n483_ry, n483_h0, n483_nx, n483_np, n483_nb;   /* v483: probe point (raw), hash before the probe, kx (v485: 0), ladder points done, tap backs */
+-static uint32_t n483_g[4][4];                           /* v483: N481KB numbers of K1 .. K3 (v485: K4): l1, lb, kb, kt (display thread writes, then n481kb_done) */
++static uint32_t n483_g[6][7];                           /* v483: N481KB numbers of K1 .. K3 (v485: K4, v491: K5 K6): l1, lb, kb, kt, l2, l3, y3 (display thread writes, then n481kb_done) */
+ static uint32_t n485_i0[3], n485_i1[3], n485_i1ok;      /* v485 N485R / v486 N486H: backboardd -> Setup / SpringBoard / other message counters at the press and 300 ms after the release */
+-static uint32_t n486_pstep, n486_nr[4];                 /* v486: step (v487: 9, the E1 points) of the probe in progress; key row runs of the last scan K1 .. K4 */
++static uint32_t n486_pstep, n486_nr[6];                 /* v486: step (v487: 9, the E1 points) of the probe in progress; key row runs of the last scan K1 .. K6 */
+ extern "C" void n485_ipc_read(uint32_t *o);             /* osfmk/ipc/ipc_kmsg.c: backboardd -> Setup / SpringBoard / other message counts */
+ static uint64_t n481_ph_at;
+ static uint32_t n481kb_req, n481kb_done, n481kb_kt;     /* v481: grid + N481KB request (script) / completions / keyboard top found by the last scan */
+@@ -2546,7 +2668,27 @@ n472at_move(void)
+ 	n10_ts_emit();
+ }
+ 
+-/* v481: stop the script for the boot (once): why 1 time, 2 S1, 3 S2, 4 unexpected settled frame (v484: S1 / S2 too), 5 S4, 6 no keyboard top, 7 HID queue, 8 probe page did not return */
++/* v491 N491K (once, at the stop or the program end): the plane class / tap result chars of the program ('-' = not reached), numbers and letters only */
++static void
++n491k_emit(uint32_t why)
++{
++	char ub[128];
++	int n;
++
++	if (__atomic_exchange_n(&n491_kdone, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	n = snprintf(ub, sizeof(ub) - 2, "N491K k1=%u e1a=%c k2=%c e1b=%c k2b=%c tb=%c k3=%c sh=%c stop=%u
++", __atomic_load_n(&n483_g[0][0], __ATOMIC_RELAXED),
++	    n491_k[0] != 0 ? (char)n491_k[0] : '-', n491_k[1] != 0 ? (char)n491_k[1] : '-', n491_k[2] != 0 ? (char)n491_k[2] : '-',
++	    n491_k[3] != 0 ? (char)n491_k[3] : '-', n491_k[4] != 0 ? (char)n491_k[4] : '-', n491_k[5] != 0 ? (char)n491_k[5] : '-',
++	    n491_k[6] != 0 ? (char)n491_k[6] : '-', why);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
++/* v481: stop the script for the boot (once): why 1 time, 2 S1, 3 S2, 4 unexpected settled frame (v484: S1 / S2 too), 5 S4, 6 no keyboard top (v491: unusable scan numbers / plane), 7 HID queue, 8 (v488, unused) probe page did not return, 9 (v489) tap back from the 123 plane failed / the page did not return, 10 (v491) the shift key hit but the mode key is dead, 11 (v491) the shift key is dead too */
+ static void
+ n481_stopit(uint32_t why, uint32_t hash)
+ {
+@@ -2567,6 +2709,7 @@ n481_stopit(uint32_t why, uint32_t hash)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++	n491k_emit(why);
+ }
+ 
+ /* v483: the numbers of scan K<gi + 1> (panel px) are usable: a key row of at least 130 px at the bottom, two keys wide left of the space key
+@@ -2580,21 +2723,30 @@ n483_geom_ok(uint32_t gi)
+ 	return kt != 0 && kb >= 1000u && kb <= 3036u && kb > kt + 400u && l1 < 400u && lb > l1 + 150u && lb < 700u;
+ }
+ 
+-/* v488: E1 point pi (panel px; raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry; false = not safe (skipped). From the K1b numbers
+- * (n483_g[3]): c123 = l1 + (lb - l1 - 18) / 4; pi 0 (c123, kb - 63) bottom row middle, 1 (c123, kb - 110) bottom row top half, 2 (c123, kb + 44) and
+- * 3 (c123, kb + 164) dock. Safe: K1b numbers usable, c123 + 30 < lb, kb 2600 .. 2900, y <= 3030. */
++/* v491: plane class of the scan in slot gi (k = gi + 1): '1' = 123 plane (four key rows, row 2 starts less than 36 px right of row 1: ten keys), 'L' = letters
++ * (four key rows, row 2 indented: nine keys), 'U' = anything else. */
++static char
++n491_plane(uint32_t gi)
++{
++	uint32_t l1 = __atomic_load_n(&n483_g[gi][0], __ATOMIC_RELAXED), l2 = __atomic_load_n(&n483_g[gi][4], __ATOMIC_RELAXED);
++
++	return n486_nr[gi] != 4u ? 'U' : l2 < l1 + 36u ? '1' : 'L';
++}
++
++/* v491: the mode key point (123 on the letters plane, ABC on the 123 plane; panel px, raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry from the
++ * numbers of scan slot gi: x = (l1 + lb) / 2 - 6, y = kb - 63. Safe: 250 <= lb - l1 <= 450, x + 30 < lb, kb 2600 .. 2900, y <= 3030. */
+ static bool
+-n483_probe(uint32_t pi)
++n491_mode(uint32_t gi)
+ {
+-	uint32_t l1 = __atomic_load_n(&n483_g[3][0], __ATOMIC_RELAXED), lb = __atomic_load_n(&n483_g[3][1], __ATOMIC_RELAXED),
+-	    kb = __atomic_load_n(&n483_g[3][2], __ATOMIC_RELAXED);
++	uint32_t l1 = __atomic_load_n(&n483_g[gi][0], __ATOMIC_RELAXED), lb = __atomic_load_n(&n483_g[gi][1], __ATOMIC_RELAXED),
++	    kb = __atomic_load_n(&n483_g[gi][2], __ATOMIC_RELAXED);
+ 	uint32_t px, py;
+ 
+-	if (pi >= N483_NP || !n483_geom_ok(3u) || kb < 2600u || kb > 2900u) {
++	if (lb < l1 + 250u || lb > l1 + 450u || kb < 2600u || kb > 2900u) {
+ 		return false;
+ 	}
+-	px = l1 + (lb - l1 - 18u) / 4u;
+-	py = pi == 0u ? kb - 63u : pi == 1u ? kb - 110u : pi == 2u ? kb + 44u : kb + 164u;
++	px = (l1 + lb) / 2u - 6u;
++	py = kb - 63u;
+ 	if (px + 30u >= lb || py > 3030u) {
+ 		return false;
+ 	}
+@@ -2603,6 +2755,52 @@ n483_probe(uint32_t pi)
+ 	return true;
+ }
+ 
++/* v491: the shift key point from the numbers of scan slot gi (a letters plane scan): x = (l1 + l3) / 2 - 6, y = y3 (middle of the third key row from the top).
++ * Safe: 120 <= l3 - l1 <= 320, x + 30 < l3, y3 != 0, 2400 <= y3 <= kb - 100. */
++static bool
++n491_shift(uint32_t gi)
++{
++	uint32_t l1 = __atomic_load_n(&n483_g[gi][0], __ATOMIC_RELAXED), kb = __atomic_load_n(&n483_g[gi][2], __ATOMIC_RELAXED),
++	    l3 = __atomic_load_n(&n483_g[gi][5], __ATOMIC_RELAXED), y3 = __atomic_load_n(&n483_g[gi][6], __ATOMIC_RELAXED);
++	uint32_t px;
++
++	if (l3 < l1 + 120u || l3 > l1 + 320u || y3 == 0 || y3 < 2400u || y3 + 100u > kb) {
++		return false;
++	}
++	px = (l1 + l3) / 2u - 6u;
++	if (px + 30u >= l3) {
++		return false;
++	}
++	n483_rx = (px * 4096u + 720u) / 1440u;
++	n483_ry = (y3 * 4096u + 1520u) / 3040u;
++	return true;
++}
++
++/* v491: a tap at the point n483_rx / n483_ry (E1a, E1b, shift, shift restore): N485L i; the frame hash before it is kept in n483_h0 */
++static void
++n491_tap(uint32_t i, uint32_t hash, uint32_t hchg)
++{
++	n486_pstep = 9u;
++	n481_back = 0;
++	n481_sub = 1u;
++	n489_i = i;
++	n483_h0 = hash;
++	n483_np++;
++	n472at_start(n486_pstep, hash, hchg);
++}
++
++/* v489: tap back from the 123 plane at the point n483_rx / n483_ry (n491_mode): N485L i, back 1 = first tap, 2 = the one retry */
++static void
++n489_tap_back(uint32_t i, uint32_t retry, uint32_t hash, uint32_t hchg)
++{
++	n486_pstep = 9u;
++	n481_back = retry != 0u ? 2u : 1u;
++	n481_sub = 1u;
++	n489_i = i;
++	n483_nb++;
++	n472at_start(n486_pstep, hash, hchg);
++}
++
+ /* v481: the gesture is 1500 ms past its release: its N481S line, then the checks of the step that follow it */
+ static void
+ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2632,7 +2830,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 	}
+ 	n481_lastc = (uint32_t)c;
+ 	if (p == 9u) {                                  /* v487: E1 points (i = 11 .. 14); + 10 = its tap back; the points are in the design table */
+-		n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", 11u + n481_pi + (n481_back != 0 ? 10u : 0u),
++		n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", n489_i,
+ 		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
+ 	} else {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
+@@ -2644,7 +2842,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		n10_dsslog_final(ub, n);
+ 	}
+ 	if (p == 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
+-		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", 11u + n481_pi + (n481_back != 0 ? 10u : 0u),
++		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", n489_i,
+ 		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n472at_lines++;
+@@ -2674,17 +2872,18 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 		}
+ 		return;
+ 	}
+-	if (n472at_tries[4] != 0) {                     /* the password page: grids K1 .. K3 and the key steps */
++	if (n472at_tries[4] != 0) {                     /* the password page: grids K1 .. K3, K2b, K6 and the mode / shift key steps (v491) */
+ 		if (pc >= N481_PROG) {
+ 			return;
+ 		}
+-		if (pc == 0u || pc == N488_PC_K1B || pc == N483_PC_K2 || pc == N483_PC_K3) {
+-			uint32_t k = pc == 0u ? 1u : pc == N488_PC_K1B ? 4u : pc == N483_PC_K2 ? 2u : 3u;
++		if (pc == 0u || pc == N488_PC_K1B || pc == N491_PC_K2 || pc == N491_PC_K2B || pc == N491_PC_K3 || pc == N491_PC_K6) {
++			uint32_t k = pc == 0u ? 1u : pc == N488_PC_K1B ? 4u : pc == N491_PC_K2 ? 2u : pc == N491_PC_K2B ? 5u : pc == N491_PC_K3 ? 3u : 6u;
+ 
+ 			if (n481_sub == 0u) {
+-				if ((k == 3u ? (stable >= N484_SETTLE_MS || since >= N484_WIN_MS) : stable >= N472AT_LIST_STABLE_MS) &&
++				if ((k == 3u ? (stable >= N484_SETTLE_MS || since >= N484_WIN_MS) :
++				    k == 1u || k == 4u ? stable >= N472AT_LIST_STABLE_MS : (stable >= N472AT_LIST_STABLE_MS || since >= N484_WIN_MS)) &&
+ 				    since >= N472AT_LIST_STABLE_MS && !lst &&
+-				    (k != 4u || n472at_ms(now - n481_ph_at) >= N488_K1B_WAIT_MS)) {     /* K3 follows the probes: settled frame; v488 K1b: 5 s after K1, no tap */
++				    (k != 4u || n472at_ms(now - n481_ph_at) >= N488_K1B_WAIT_MS)) {     /* K3 follows the tap back: settled frame; v488 K1b: 5 s after K1, no tap; v491 K2 / K2b / K6: always scanned (settled or window over) */
+ 					n481_sub = 1u;
+ 					n481_ph_at = now;
+ 					n481kb_request(k);
+@@ -2692,78 +2891,109 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 					n481_stopit(5u, hash);
+ 				}
+ 			} else if (__atomic_load_n(&n481kb_done, __ATOMIC_ACQUIRE) == k) {
+-				if (n481kb_kt == 0 && k == 2u) {
+-					n481_stopit(6u, hash);
+-				} else if (n481kb_kt == 0 && k == 1u && hash != N481_F_PWD) {
+-					n481_stopit(6u, hash);
+-				} else if (k == 4u && !n483_geom_ok(3u)) {
+-					n481_stopit(6u, hash);          /* v483: the K1b numbers give no safe probe points */
+-				}
+-				n481_pc = pc + 1u;
++				char c = n491_plane(k - 1u);
++
+ 				n481_sub = 0;
+ 				if (k == 1u) {
++					if (n481kb_kt == 0 && hash != N481_F_PWD) {
++						n481_stopit(6u, hash);
++						return;
++					}
++					n481_pc = pc + 1u;
+ 					n481_ph_at = now;               /* v488: K1b waits N488_K1B_WAIT_MS from here */
++				} else if (k == 4u) {
++					if (!n483_geom_ok(3u)) {
++						n481_stopit(6u, hash);  /* v483: the K1b numbers give no safe probe points */
++						return;
++					}
++					n481_pc = pc + 1u;
++				} else if (k == 2u || k == 5u) {        /* v491: K2 (after E1a) / K2b (after E1b) plane class */
++					n491_k[k == 2u ? 1u : 3u] = (uint32_t)c;
++					if (c == '1') {
++						n491_tbg = k - 1u;
++						n481_pc = N491_PC_TB;
++					} else if (c == 'L' && k == 2u) {
++						n481_pc = N491_PC_E1B;
++					} else if (c == 'L') {
++						n481_pc = N491_PC_SH;
++					} else {
++						n481_stopit(6u, hash);
++						return;
++					}
++				} else if (k == 3u) {                   /* v491: K3 after the tap back: the letters plane must be back */
++					n491_k[5] = (uint32_t)c;
++					if (c != 'L') {
++						n481_stopit(9u, hash);
++						return;
++					}
++					n481_pc = N481_PROG;
++					n491k_emit(0u);                 /* the program is done: stop 0 */
++				} else if (hash != n483_h0) {           /* k == 6: the shift tap changed the frame (uppercase caps): row 3 is hit, restore it */
++					n481_pc = N491_PC_SR;
++				} else {
++					n481_stopit(11u, hash);         /* the shift key is dead too */
++					return;
+ 				}
+ 			} else if (n472at_ms(now - n481_ph_at) >= N481_KB_WAIT_MS) {
+ 				n481_stopit(6u, hash);
+ 			}
+ 			return;
+ 		}
+-		if (pc >= N483_PC_P0 && n481_sub != 0u) {       /* v483: a probe or its tap back is finished and logged */
+-			bool plane = n481_lastc == 'd' || n481_lastc == '2' || n481_lastc == 'u';
++		if (n481_sub == 0u) {                           /* a tap step: E1a, E1b, TB (tap back), SH (shift probe), SR (shift restore) */
++			uint32_t i = pc == N491_PC_E1A ? 11u : pc == N491_PC_E1B ? 12u : pc == N491_PC_TB ? 21u : pc == N491_PC_SH ? 15u : 16u;
++			bool ok;
+ 
+-			if (n481_back != 0u) {
+-				if (hash != n483_h0) {
+-					if (stable >= N484_SETTLE_MS && since >= N484_WIN_MS) {
+-						n481_stopit(8u, hash);  /* v484: the tap back did not return to the page before the probe (settled frame, window over) */
+-					}
+-					return;
+-				}
+-			} else {
+-				if (since < N481_GAP_MS) {
+-					return;
+-				}
+-				if (plane && stable < N484_SETTLE_MS && since < N484_WIN_MS) {
+-					return;                         /* v484: decide the tap back on a settled frame (not on an animation frame) */
++			if (since < N481_GAP_MS) {
++				return;
++			}
++			ok = pc == N491_PC_SR ? true : pc == N491_PC_E1A ? n491_mode(3u) : pc == N491_PC_E1B ? n491_mode(1u) :
++			    pc == N491_PC_TB ? n491_mode(n491_tbg) : n491_shift(4u);       /* SR: the point of the shift tap is still in n483_rx / n483_ry */
++			if (!ok) {
++				char ub[64];
++				int n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", i, '9', -1, hash);   /* v488: skipped point (same format as the probe line, c = 9) */
++
++				if (n472at_lines < N472AT_LINES && n > 0 && n < (int)sizeof(ub) - 2) {
++					n472at_lines++;
++					n10_dsslog_final(ub, n);
+ 				}
+-				if (plane && hash != n472at_pre_h) {
+-					n481_back = 1u;                 /* the plane changed: the same point again switches back */
+-					n483_nb++;
+-					n472at_start(n486_pstep, hash, hchg);
+-					return;
++				if (pc == N491_PC_TB) {
++					n481_stopit(9u, hash);
++				} else if (pc == N491_PC_SH) {
++					n481_stopit(6u, hash);
++				} else {
++					n481_pc = pc == N491_PC_E1A ? N491_PC_K2 : N491_PC_K2B;        /* the point would not be safe: skipped, scan anyway */
+ 				}
++				return;
++			}
++			if (pc == N491_PC_TB) {
++				n489_tap_back(i, 0u, hash, hchg);
++			} else {
++				n491_tap(i, hash, hchg);
+ 			}
+-			n481_pc = pc + 1u;
+-			n481_sub = 0;
+-			n481_back = 0;
+-			return;
+-		}
+-		if (since < N481_GAP_MS) {
+-			return;
+-		}
+-		if (pc == N487_PC_S8) {                         /* S8 delete (v487: S6 / S7 removed) */
+-			n481_pc = pc + 1u;
+-			n472at_start(8u, hash, hchg);
+ 			return;
+ 		}
+-		n481_pi = pc - N483_PC_P0;                      /* S9 E1 point (v487) */
+-		if (!n483_probe(n481_pi)) {
+-			char ub[64];
+-			int n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", 11u + n481_pi, '9', -1, hash);   /* v488: skipped point (same format as the probe line, c = 9) */
+-
+-			if (n472at_lines < N472AT_LINES && n > 0 && n < (int)sizeof(ub) - 2) {
+-				n472at_lines++;
+-				n10_dsslog_final(ub, n);
++		if (pc == N491_PC_TB) {                         /* the tap back is finished and logged: c = 0 / - changed nothing: one retry after N489_TB_RETRY_MS, then stop 9 */
++			n491_k[4] = n481_lastc;
++			if (n481_lastc == '0' || n481_lastc == '-') {
++				if (n481_back == 1u) {
++					if (since >= N489_TB_RETRY_MS) {
++						n489_tap_back(22u, 1u, hash, hchg);
++					}
++				} else {
++					n481_stopit(9u, hash);
++				}
++				return;
+ 			}
+-			n481_pc = pc + 1u;                      /* the point would not be safe: skipped */
++			n481_pc = N491_PC_K3;
++		} else if (pc == N491_PC_SR) {                  /* the shift restore is finished and logged: the shift key hit, the mode key is dead */
++			n481_stopit(10u, hash);
+ 			return;
++		} else {                                        /* E1a / E1b / SH finished and logged */
++			n491_k[pc == N491_PC_E1A ? 0u : pc == N491_PC_E1B ? 2u : 6u] = n481_lastc;
++			n481_pc = pc == N491_PC_E1A ? N491_PC_K2 : pc == N491_PC_E1B ? N491_PC_K2B : N491_PC_K6;
+ 		}
+-		n486_pstep = 9u;
++		n481_sub = 0;
+ 		n481_back = 0;
+-		n481_sub = 1u;
+-		n483_h0 = hash;
+-		n483_np++;
+-		n472at_start(n486_pstep, hash, hchg);
+ 		return;
+ 	}
+ 	if (n472at_tries[3] != 0) {                     /* S3 done: S4 on the network page, or the S3 retry */
+@@ -4462,6 +4692,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		if (out_scalars >= 2) {
+ 			args->scalarOutput[0] = N10_FB_WIDTH;
+ 			args->scalarOutput[1] = N10_FB_HEIGHT;
++			n489m_add(0u, (uint32_t)args->scalarOutput[0]);        /* v489 N489M: the values actually served */
++			n489m_add(1u, (uint32_t)args->scalarOutput[1]);
+ 		} else {
+ 			ret = kIOReturnBadArgument;
+ 		}
+@@ -4551,7 +4783,6 @@ static const char n10_dt_blob[] =
+ 	"\x05" "builtin-mics" "\0" "\x04\x00\x00\x00"
+ 	"\x05" "has-boot-chime" "\0" "\x00\x00\x00\x00"
+ 	"\x05" "supports-burnin-mitigation" "\0" "\x01\x00\x00\x00"
+-	"\x0b" "compatible-device-fallback" "\0" "\x69\x50\x68\x6f\x6e\x65\x39\x2c\x32\x00"
+ 	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
+ 	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
+ 	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
+@@ -6637,12 +6868,42 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
+ 	return n;
+ }
+ 
++/*
++ * v489 N481KB p1 / nk1: key caps in the top key run seen at 12 px below its top edge (above the glyphs): white samples (luma >= 250, every 4th pixel) form a cap,
++ * two or more non-white samples end it; nk1 = caps, p1 = mean start-to-start pitch in px ((last start - first start) / (nk1 - 1), 0 for nk1 < 2).
++ * Translation of the layout keeps p1, a scaled layout changes it.
++ */
++static uint32_t
++n489_pitch(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *nk)
++{
++	const uint32_t *row = (const uint32_t *)(src + (uint64_t)y * bpr);
++	uint32_t n = 0, first = 0, last = 0, gap = 2u;
++
++	for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
++		uint32_t v = row[x];
++
++		if ((((v >> 16) & 0xffu) + 2u * ((v >> 8) & 0xffu) + (v & 0xffu)) / 4u >= 250u) {
++			if (gap >= 2u) {
++				first = n == 0 ? x : first;
++				last = x;
++				n++;
++			}
++			gap = 0;
++		} else if (gap < 2u) {
++			gap++;
++		}
++	}
++	*nk = n;
++	return n >= 2u ? (last - first) / (n - 1u) : 0u;
++}
++
+ static void
+ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+ {
+ 	uint32_t rt[4], rb[4], nr = 0, cur_b = 0, cur_t = 0, l1 = 0, r1 = 0, lb = 0, rbx = 0, kt = 0, k = __atomic_load_n(&n481kb_req, __ATOMIC_ACQUIRE);
++	uint32_t p1 = 0, nk1 = 0, l2 = 0, r2 = 0, l3 = 0, r3 = 0, y3 = 0;
+ 	bool in = false;
+-	char ub[112];
++	char ub[176];
+ 	uint64_t ns = 0;
+ 	int n;
+ 
+@@ -6681,15 +6942,30 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+ 		ym = ((rt[0] + rb[0]) / 2u) & ~3u;
+ 		(void)n481kb_wrow(src, bpr, ym, &lb, &rbx);
+ 		kt = nr >= 3u ? rt[nr - 1u] : 0u;
++		p1 = n489_pitch(src, bpr, (rt[nr - 1u] + 12u) & ~3u, &nk1);
++		if (nr >= 2u) {
++			(void)n481kb_wrow(src, bpr, ((rt[nr - 2u] + rb[nr - 2u]) / 2u) & ~3u, &l2, &r2);
++		}
++		if (nr >= 3u) {
++			(void)n481kb_wrow(src, bpr, ((rt[nr - 3u] + rb[nr - 3u]) / 2u) & ~3u, &l3, &r3);
++		}
++		if (nr >= 4u) {
++			y3 = ((rt[nr - 3u] + rb[nr - 3u]) / 2u) & ~3u;          /* v491: middle of key row 3 from the top (the shift probe y) */
++		}
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+-	n = snprintf(ub, sizeof(ub) - 2, "N481KB k=%u t=%u kt=%u kb=%u gap=%u nr=%u l1=%u r1=%u lb=%u rb=%u h=%08x\n", k,
+-	    (uint32_t)(ns / NSEC_PER_SEC), kt, nr != 0 ? rb[0] : 0u, nr != 0 ? N10_FB_HEIGHT - rb[0] : 0u, nr, l1, r1, lb, rbx, hash);       /* v488: k = 4 (K1b) is logged too */
++	n = snprintf(ub, sizeof(ub) - 2, "N481KB k=%u t=%u kt=%u kb=%u gap=%u nr=%u l1=%u r1=%u lb=%u rb=%u p1=%u nk1=%u l2=%u r2=%u l3=%u r3=%u h=%08x\n", k,
++	    (uint32_t)(ns / NSEC_PER_SEC), kt, nr != 0 ? rb[0] : 0u, nr != 0 ? N10_FB_HEIGHT - rb[0] : 0u, nr, l1, r1, lb, rbx,
++	    p1, nk1, l2, r2, l3, r3, hash);       /* v488: k = 4 (K1b) is logged too; v489: p1 nk1 l2 r2 l3 r3 */
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	if (k == 2u || k == 4u) {                       /* v488 N486V (K1b and K2): luma classes of the column c123 = l1 + (lb - l1 - 18) / 4 of this scan, rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
+-		uint32_t cols[1] = { nr != 0 && lb > l1 + 150u && lb < 800u ? l1 + (lb - l1 - 18u) / 4u : 101u };
++	if (k == 1u) {
++		n489m_emit();                           /* v489 N489M (once, the counters up to the K1 scan) */
++		n489p_freeze();                         /* v489 N489P: the property names read before K1 are final */
++	}
++	if (k == 2u || k == 4u) {                       /* v488 N486V (K1b and K2): luma classes of the column c123 of this scan (v491: the mode key point x = (l1 + lb) / 2 - 6), rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
++		uint32_t cols[1] = { nr != 0 && lb > l1 + 150u && lb < 800u ? (l1 + lb) / 2u - 6u : 101u };
+ 
+ 		for (uint32_t c = 0; c < 1u; c++) {
+ 			char vb[184];
+@@ -6716,12 +6992,15 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+ 			}
+ 		}
+ 	}
+-	n486_nr[k >= 1u && k <= 4u ? k - 1u : 0u] = nr;
+-	if (k >= 1u) {
++	n486_nr[k >= 1u && k <= 6u ? k - 1u : 0u] = nr;
++	if (k >= 1u && k <= 6u) {
+ 		__atomic_store_n(&n483_g[k - 1u][0], l1, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n483_g[k - 1u][1], lb, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n483_g[k - 1u][2], nr != 0 ? rb[0] : 0u, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n483_g[k - 1u][3], kt, __ATOMIC_RELAXED);
++		__atomic_store_n(&n483_g[k - 1u][4], l2, __ATOMIC_RELAXED);     /* v491: plane class and shift point numbers */
++		__atomic_store_n(&n483_g[k - 1u][5], l3, __ATOMIC_RELAXED);
++		__atomic_store_n(&n483_g[k - 1u][6], y3, __ATOMIC_RELAXED);
+ 	}
+ 	__atomic_store_n(&n481kb_kt, kt, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&n481kb_req, 0u, __ATOMIC_RELEASE);
+@@ -6732,6 +7011,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+ static void
+ n481kb_request(uint32_t k)
+ {
++	__atomic_store_n(&n481kb_done, 0u, __ATOMIC_RELEASE);   /* v489: a repeated k = 2 scan must not see the earlier completion */
+ 	__atomic_store_n(&n481kb_req, k, __ATOMIC_RELEASE);
+ #if N481F_ASYNC
+ 	{
+@@ -7598,11 +7878,19 @@ n10_iomfb_publish(void)
+ 	if (armio != NULL) {
+ 		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
+ 		disp = node != NULL;
++		if (node != NULL) {
++			n491_canvas(node);              /* v491 B1 */
++			n491_ent_set(1u, node);
++		}
+ 		OSSafeReleaseNULL(node);
+ 		armio->release();
+ 	}
+ 
+ 	IOService *resources = IOService::getResourceService();
++	if (resources != NULL) {
++		n491_canvas(resources);                 /* v491 B3 */
++		n491_ent_set(2u, resources);
++	}
+ 	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
+ 	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
+ 		fb_ok = fb->start(resources);
