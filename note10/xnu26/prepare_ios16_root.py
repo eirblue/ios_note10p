@@ -481,6 +481,10 @@ OVERLAY = (
      '079d66708ba18ff9bd668b3cb476f72017e607584872f75a0ba4434089511b90',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
+    ('0156-exynos9825-n10-v489-kbd-offset-root.patch',
+     '7e5445631c93b68eb9ff36803b4478c7b72fba2801ba37b8035a1fcd0797dacf',
+     ('iokit/Kernel/IOUserClient.cpp',
+      'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
