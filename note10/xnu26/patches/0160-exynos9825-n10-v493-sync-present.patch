@@ -154,7 +154,7 @@ index c3df3f6..2a031b7 100644
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..f81f2df 100644
+index 499bbd6..02884e0 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -421,6 +421,9 @@ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
@@ -395,18 +395,18 @@ index 499bbd6..f81f2df 100644
  		n10_dsslog_final(ub, n);
  	}
 +	n493k_emit(why);
-+}
-+
+ }
+ 
+-/* v483: the numbers of scan K<gi + 1> (panel px) are usable: a key row of at least 130 px at the bottom, two keys wide left of the space key
+- * (v488: gi = 3, the K1b scan, k = 4) */
 +/* v493: the shift key point (x = 150 px, y = y3 px; raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry; y3 is the middle of key row 3 from the top (N481KB scan) */
 +static void
 +n493_point(uint32_t y3)
 +{
 +	n483_rx = (150u * 4096u + 720u) / 1440u;
 +	n483_ry = (y3 * 4096u + 1520u) / 3040u;
- }
- 
--/* v483: the numbers of scan K<gi + 1> (panel px) are usable: a key row of at least 130 px at the bottom, two keys wide left of the space key
-- * (v488: gi = 3, the K1b scan, k = 4) */
++}
++
 +/* v493 F2a: the point from the K1 numbers (scan slot 0). Guards: nr == 4, 100 <= l1 <= 124, 120 <= l3 - l1 <= 320, y3 != 0, 2400 <= y3 <= kb - 100, 2600 <= kb <= 2900. */
  static bool
 -n483_geom_ok(uint32_t gi)
@@ -489,12 +489,12 @@ index 499bbd6..f81f2df 100644
  		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
  		if (n > 0 && n < (int)sizeof(ub) - 2) {
  			n472at_lines++;
-@@ -2668,102 +2818,91 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2668,102 +2818,93 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  	if (__atomic_load_n(&n481_halt, __ATOMIC_RELAXED) != 0) {
  		return;
  	}
 -	if (ms >= N481_STOP_MS) {
-+	if (ms >= N481_STOP_MS && !((pc == N493_PC_K2 || pc == N493_PC_F2B || (pc == N493_PC_F2A && n481_sub != 0u)) && ms < N481_STOP_MS + 60000u)) {     /* v493: a tapped shift key is restored first (at most 60 s more) */
++	if (ms >= N481_STOP_MS && !((pc == N493_PC_K2 || pc == N493_PC_F2B || (pc == N493_PC_F2A && n481_sub != 0u)) && ms < N481_STOP_MS + 240000u)) {     /* v493: a tapped shift key is restored first (at most 240 s more, before the 900 s deadline) */
  		if (pc < N481_PROG) {
  			n481_stopit(1u, hash);
  		}
@@ -547,8 +547,10 @@ index 499bbd6..f81f2df 100644
 +					}
 +					n481_pc = N493_PC_F2A;
 +				} else if (k == 2u) {
-+					if (n493_c[0] == (uint32_t)'0' || n493_c[0] == (uint32_t)'-') {
-+						n481_stopit(13u, hash);         /* the F2a tap changed nothing: nothing to restore */
++					uint32_t k2l1 = __atomic_load_n(&n483_g[1][0], __ATOMIC_RELAXED);
++
++					if (n493_c[0] == (uint32_t)'0' || (n493_c[0] == (uint32_t)'-' && !(got && k2l1 >= 8u && k2l1 <= 24u))) {
++						n481_stopit(13u, hash);         /* the F2a tap changed nothing ('-' = unknown: restored only when K2 shows a centred layout) */
 +						return;
 +					}
 +					n481_pc = N493_PC_F2B;
@@ -645,16 +647,16 @@ index 499bbd6..f81f2df 100644
  		return;
  	}
  	if (n472at_tries[3] != 0) {                     /* S3 done: S4 on the network page, or the S3 retry */
-@@ -3200,7 +3339,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3200,7 +3341,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  	uint32_t x = ((uint32_t)p[1] << 4) | (p[3] >> 4), y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
  	struct n10_ts_slot *sl = &n10_ts_slots[tid - 1u];
  #if N471F_AUTOTOUCH
 -	if (n471at_real == 0) {
-+	if (n471at_real == 0 && n10_disp_ui != 0) {     /* v493 (0160): contacts before the first UI frame do not disable the replay (v492: one pre-UI contact at 21 s killed the script) */
++	if (n471at_real == 0 && n472at_ms(mach_absolute_time() - n10_wdt_start_abs) >= 60000u) {     /* v493 (0160): a contact disables the replay only from 60 s on the wdt clock (v492: a contact at 21 s, after the first frame at 19.5 s, killed the script; v490: none; real user contacts from ~77 s) */
  		n471at_stop();                          /* v471 (0140): releases a replayed finger first */
  	}
  #endif
-@@ -4462,6 +4601,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4462,6 +4603,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (out_scalars >= 2) {
  			args->scalarOutput[0] = N10_FB_WIDTH;
  			args->scalarOutput[1] = N10_FB_HEIGHT;
@@ -663,7 +665,7 @@ index 499bbd6..f81f2df 100644
  		} else {
  			ret = kIOReturnBadArgument;
  		}
-@@ -4551,7 +4692,6 @@ static const char n10_dt_blob[] =
+@@ -4551,7 +4694,6 @@ static const char n10_dt_blob[] =
  	"\x05" "builtin-mics" "\0" "\x04\x00\x00\x00"
  	"\x05" "has-boot-chime" "\0" "\x00\x00\x00\x00"
  	"\x05" "supports-burnin-mitigation" "\0" "\x01\x00\x00\x00"
@@ -671,7 +673,7 @@ index 499bbd6..f81f2df 100644
  	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
  	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
  	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
-@@ -6637,12 +6777,42 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
+@@ -6637,12 +6779,42 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
  	return n;
  }
  
@@ -715,7 +717,7 @@ index 499bbd6..f81f2df 100644
  	uint64_t ns = 0;
  	int n;
  
-@@ -6681,15 +6851,30 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6681,15 +6853,30 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  		ym = ((rt[0] + rb[0]) / 2u) & ~3u;
  		(void)n481kb_wrow(src, bpr, ym, &lb, &rbx);
  		kt = nr >= 3u ? rt[nr - 1u] : 0u;
@@ -750,7 +752,7 @@ index 499bbd6..f81f2df 100644
  
  		for (uint32_t c = 0; c < 1u; c++) {
  			char vb[184];
-@@ -6716,12 +6901,15 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6716,12 +6903,15 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  			}
  		}
  	}
@@ -768,7 +770,7 @@ index 499bbd6..f81f2df 100644
  	}
  	__atomic_store_n(&n481kb_kt, kt, __ATOMIC_RELAXED);
  	__atomic_store_n(&n481kb_req, 0u, __ATOMIC_RELEASE);
-@@ -6732,6 +6920,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6732,6 +6922,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  static void
  n481kb_request(uint32_t k)
  {
@@ -776,7 +778,7 @@ index 499bbd6..f81f2df 100644
  	__atomic_store_n(&n481kb_req, k, __ATOMIC_RELEASE);
  #if N481F_ASYNC
  	{
-@@ -6783,12 +6972,37 @@ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
+@@ -6783,12 +6974,37 @@ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
  	}
  }
  
@@ -815,7 +817,7 @@ index 499bbd6..f81f2df 100644
  
  	bzero(rec, sizeof(rec));
  	if (args->structureInputDescriptor != NULL) {
-@@ -6827,8 +7041,17 @@ n10_disp_swap(IOExternalMethodArguments *args)
+@@ -6827,8 +7043,17 @@ n10_disp_swap(IOExternalMethodArguments *args)
  	}
  #endif
  	__atomic_store_n(&n10_disp_se_seen, 1u, __ATOMIC_RELAXED);      /* v402: SwapEnd frames replace timer frames */
@@ -834,7 +836,7 @@ index 499bbd6..f81f2df 100644
  		/* v481 D1: no copy and no TE wait in the caller; the thread n481d presents the newest id (older ones are coalesced) */
  		if (__atomic_exchange_n(&n479d_pend, want, __ATOMIC_ACQ_REL) != 0) {
  			__atomic_fetch_add(&n479d_co, 1u, __ATOMIC_RELAXED);
-@@ -6837,7 +7060,19 @@ n10_disp_swap(IOExternalMethodArguments *args)
+@@ -6837,7 +7062,19 @@ n10_disp_swap(IOExternalMethodArguments *args)
  		return;
  	}
  #endif
@@ -855,7 +857,7 @@ index 499bbd6..f81f2df 100644
  }
  
  /* v424: no non-black pixel at every 8th pixel of every 8th row (alpha ignored). */
-@@ -6975,6 +7210,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+@@ -6975,6 +7212,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  		return;
  	}
  	if (held == 0) {                                /* v440 F31b: copy, hash and dumps only */
@@ -863,7 +865,7 @@ index 499bbd6..f81f2df 100644
  		hash = n10_disp_sample((const uint8_t *)src, bpr);
  #if N479F_KBD
  		n479_band_note((const uint8_t *)src, bpr);      /* v479: band hash of rows 1700.. */
-@@ -7010,6 +7246,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+@@ -7010,6 +7248,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  			if (md != NULL) {
  				md->release();
  			}
@@ -871,7 +873,7 @@ index 499bbd6..f81f2df 100644
  			return;
  		}
  		__builtin_arm_dsb(0xf);
-@@ -7039,6 +7276,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+@@ -7039,6 +7278,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  		if (md != NULL) {                               /* v432: retained until the source reads above are done */
  			md->release();
  		}
@@ -879,7 +881,7 @@ index 499bbd6..f81f2df 100644
  	}
  
  	/* one frame: same order as Linux decon_reg_update_req_and_unmask / decon_reg_wait_update_done_and_mask */
-@@ -7107,6 +7345,7 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+@@ -7107,6 +7347,7 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
  			if (t != 0 || id == 0) {
  				return;
  			}
@@ -887,7 +889,7 @@ index 499bbd6..f81f2df 100644
  			if (__atomic_exchange_n(&n479d_pend, id, __ATOMIC_ACQ_REL) != 0) {
  				__atomic_fetch_add(&n479d_co, 1u, __ATOMIC_RELAXED);
  			}
-@@ -7455,6 +7694,17 @@ n10_disp_final(void)
+@@ -7455,6 +7696,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -905,7 +907,7 @@ index 499bbd6..f81f2df 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +7848,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +7850,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;

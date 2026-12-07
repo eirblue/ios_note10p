@@ -482,7 +482,7 @@ OVERLAY = (
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
     ('0160-exynos9825-n10-v493-sync-present.patch',
-     '4a714d06b7cf2860b640370d6048be8ba86e9c5e01fb9bf77811769f2e15f4ae',
+     '9418c64075d08c27a7047fa6ec716ed2859d60d8f1623bea3b2e3a5d6160800b',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
 )
