@@ -481,9 +481,12 @@ OVERLAY = (
      '079d66708ba18ff9bd668b3cb476f72017e607584872f75a0ba4434089511b90',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
-    ('0163-exynos9825-n10-v496-setup-pages-native.patch',
-     '00c99ecac2292f571260086fe3022a1a76306a65d487526c54e6eac3f63225e4',
-     ('iokit/Kernel/IOUserClient.cpp',
+    ('0164-exynos9825-n10-v497-wifid-mac.patch',
+     'e8d7ed476b0e332c4256d6ebaa651bdc9e6e00ff1a8aa4bf34760a4c5255cb6b',
+     ('bsd/dev/arm/systemcalls.c',
+      'bsd/kern/kern_exit.c',
+      'bsd/net/n10_wlan_if.c',
+      'iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
