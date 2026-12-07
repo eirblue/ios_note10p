@@ -7,7 +7,7 @@ index c3df3f6..65c01e9 100644
  }
  
 +/*
-+ * Note10 (v489, 0158, ios16_wifi5s_0158, N489P): the first N489P_SLOTS distinct property names read by any process before the K1 scan (same hook as N480P,
++ * Note10 (v489, 0159, ios16_wifi5s_0159, N489P): the first N489P_SLOTS distinct property names read by any process before the K1 scan (same hook as N480P,
 + * ops p / y / b), as FNV-1a 32 bit hashes with read counts (the name itself is never printed). Recording stops when NoteFramebuffer.cpp calls
 + * n489p_freeze (K1 scan). Window end: `N489P n=<distinct names> <hash hex>:<reads>,...` (reads capped at 99). Numbers only, atomic counters.
 + */
@@ -49,7 +49,7 @@ index c3df3f6..65c01e9 100644
 +}
 +
 +/*
-+ * Note10 (v491, 0158, ios16_wifi5s_0158, N491C): reads of canvas-width (0), canvas-height (1) and compatible-device-fallback (2) before the K1 scan (same hook
++ * Note10 (v491, 0159, ios16_wifi5s_0159, N491C): reads of canvas-width (0), canvas-height (1) and compatible-device-fallback (2) before the K1 scan (same hook
 + * and freeze as N489P): reads per op (p / y / b), found (result success), and for names 0 / 1 the kind of the entry read: 0 IOMobileFramebuffer service,
 + * 1 /arm-io/disp0, 2 IOResources (pointers set by NoteFramebuffer.cpp, compared only), 3 other. Window end:
 + * `N491C cw=<p>/<y>/<b>:<found> ch=<..> cdf=<..> e=<svc>,<disp>,<res>,<oth>`. Numbers only, atomic counters.
@@ -195,7 +195,7 @@ index 499bbd6..7ded97c 100644
 +extern "C" void n491_ent_set(uint32_t i, const OSObject *e);    /* IOUserClient.cpp (v491 N491C): entry i = 0 service, 1 disp0, 2 IOResources (compare only) */
 +
 +/*
-+ * v491 (0158): canvas-width / canvas-height (pixels, 4 byte little endian OSData) = the 1440 x 3040 panel, registry only (no matching, no registerService),
++ * v491 (0159): canvas-width / canvas-height (pixels, 4 byte little endian OSData) = the 1440 x 3040 panel, registry only (no matching, no registerService),
 + * on the IOMobileFramebuffer service, the /arm-io/disp0 plane node and the service's provider (IOResources); N491C (IOUserClient.cpp) logs which entry is read.
 + */
 +static void
@@ -284,7 +284,7 @@ index 499bbd6..7ded97c 100644
   */
 -#define N487_NE                 4u
 +/*
-+ * v489 (0158, ios16_wifi5s_0158): first-show offset root cause probes, 123 plane K2 / K3 without the S8 delete (no key is typed into the password
++ * v489 (0159, ios16_wifi5s_0159): first-show offset root cause probes, 123 plane K2 / K3 without the S8 delete (no key is typed into the password
 + * field). C1 audit of the display sizes served to userland (1440 x 3040 px, scale 3, bpr 5760): DisplayWidth / DisplayHeight registry
 + * properties (IOMobileFramebuffer::start), selector 8 GetDisplaySize, /chosen display-scale 3 when absent / 0 (n10_chosen_publish; its
 + * N397D line logs the value found), /product artwork-scale-factor 3; IOSurface rows are the client's bpr raised to 64 bytes (5760 = 90 * 64,
@@ -295,7 +295,7 @@ index 499bbd6..7ded97c 100644
 + * tap back (i = 31 + pi, retry 41 + pi). Tap back failed or the page did not return: stop 9. Only the bottom row mode key column and the dock band.
 + */
 +/*
-+ * v491 (0158, ios16_wifi5s_0158): first-show offset root cause (device-class inputs): the /product fallback device property is not served any more and
++ * v491 (0159, ios16_wifi5s_0159): first-show offset root cause (device-class inputs): the /product fallback device property is not served any more and
 + * canvas-width / canvas-height (1440 x 3040 px) are served on the IOMobileFramebuffer service, /arm-io/disp0 and IOResources (N491C, IOUserClient.cpp, logs which
 + * entry is read). Password page program (no key is typed into the password field; only the mode key and the shift key are tapped, the shift key only as a
 + * discriminator and always restored): pc K1 0, K1b 1, E1a 2 (mode key point from K1b, N485L i = 11), K2 3 (scan k = 2 always, plane class 1 = 123 plane, L = letters,
