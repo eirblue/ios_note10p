@@ -1,0 +1,947 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index a05de70..3b33a93 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2246,16 +2246,32 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * 1.5 s), N485D (window end: present thread cpu, read ms of unchanged / changed frames, hash path ms). D6: per 64 row band a 64 bit
+  * hash of the live source (4 lanes) replaces the compare with the snapshot (half the read traffic).
+  */
+-#define N485_NL                 6u
+ #define N485_LX                 80u             /* ladder x, panel px */
+-#define N485_GX0                150u            /* slide start x, panel px (shift / #+= key centre) */
+-#define N485_GDY0               256u            /* slide start y = kb - this */
+-#define N485_SLIDE_MS           150u
+-#define N485_HOLD_MS            300u
+-#define N485_IPC_MS             300u            /* N485R: counters read this long after the release */
+-#define N485_F_LET1             0x8b82e8dau     /* letters plane (the password page hash) */
+-#define N485_F_LET2             0x2b4367bau     /* letters plane, shift toggled (v484 S6) */
+-#define N485_R1_N               16u
++#define N485_IPC_MS             300u            /* N485R / N486H: counters read this long after the release */
++/*
++ * v486 (0153, ios16_wifi5q_0153) keyboard fit at 1440x3040 (the resolution stays; F0: no MobileGestalt cache in the restage image, so
++ * F1 is left out). Removed from v485: G1 / G2 slides, R1 remap, K4, N485G / N485M lines, the bottom-left key hash. v485 result: the four
++ * ladder points that answered (y = kb - 196 .. 151) were all row-3 shift, L4 / L5 (kb - 136 / 121) dead: no bottom row point answers, the
++ * hit cut is between kb - 151 (2645) and kb - 136 (2660). Password page pc: K1, S6 shift, S7 shift, S8 delete, K2, fine ladder L6 / L7 /
++ * L8 (pc 5 .. 7: x N485_LX, y = kb - 148 / 144 / 140, hold 150 ms, 2 s apart, N485L i = 6 .. 8, +10 = tap back), D1 (pc 8, once per boot: one
++ * tap at the 123 key centre (x = l1 + (lb - l1 - 18) / 4, kb - 63), hold 150 ms, N485L i = 9; when the plane changed the same point is
++ * tapped once more and the page must return, else stop 8), K3 (pc 9). N486V (display thread, K1 / K2 frames): luma classes of the
++ * columns x = 8 and x = 720, rows 1500 .. 3039 every 4 px, transitions only (at most 24 y/4:level pairs per column; levels 0..3 =
++ * luma < 64 / 128 / 224 / above); no touch data. N486H (in the N485R site, L6 .. L8 and D1 only): backboardd -> Setup / SpringBoard /
++ * other message counts per tap. F2 (real use, script over or stopped): a settled changed frame (1500 ms) is scanned (k = 4, no
++ * N481KB line); nr = 4 and l1 >= 64 (the layout of the first show, 32 pt to the right) taps the shift key centre (150, kb - 256) twice
++ * (150 ms, N481_GAP_MS apart; net zero, no letter / return / space / digit), at most 3 per boot, at most 40 scans, nothing while a finger is
++ * down; N486C n= ok= (ok: the next scan has l1 < 64). F5 D8: the present thread (n10_wifi.c) re-binds before each frame when it is not on
++ * its cpu; D9: a second thread bound to cpu 7 (n10_wifi.c n486h) hashes the lower half of the 64 row bands (n486h_work), the present
++ * thread the upper half, 30 ms wait, a timeout turns the helper off for the boot; band hashes, recopy rule and snapshot as v485.
++ * N486D replaces N485D: cpu / mask, rdu, rdc, hs, bz (present busy permille since the first frame), sei / sem (SwapEnd interval us avg
++ * / min), h2 (frames hashed split) / hto (helper timeouts).
++ */
++#define N486_NL                 3u
++#define N486_F2_CNT             3u
++#define N486_F2_SCANS           40u
++#define N486_F2_STABLE_MS       1500u
++#define N486_F2_L1              64u
+ /*
+  * v483 (0150, ios16_wifi5n_0150) P1: the password page program counter pc is K1, S6 shift, S7 shift, S8 delete, K2, ten
+  * probes P0..P9 (pc 5..14) and K3 (pc 15). v482: the keyboard at first show was the 480 pt layout moved right by (480 - 414) / 2 pt
+@@ -2269,14 +2285,12 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * x >= lb - 30 (space row), letters, space, return, Join or the password field. S0 priming: one tap at the screen centre (step 5,
+  * the unused S5 slot) N483_PRIME_MS before the Hello drag (the first injected gesture of each boot was swallowed in v481 / v482).
+  */
+-#define N481_PROG               15u             /* program counter: K1 S6 S7 S8 K2 L0..L5 G1 K4 G2 K3 (v485; v483: ten probes) */
++#define N481_PROG               10u             /* program counter: K1 S6 S7 S8 K2 L6..L8 D1 K3 (v486; v485: L0..L5 G1 K4 G2 K3) */
+ #define N483_PC_K2              4u
+-#define N483_PC_P0              5u              /* v485: ladder L0 .. L5 (pc 5 .. 10) */
+-#define N483_NP                 N485_NL
+-#define N485_PC_G1              11u
+-#define N485_PC_K4              12u
+-#define N485_PC_G2              13u
+-#define N483_PC_K3              14u
++#define N483_PC_P0              5u              /* v486: ladder L6 .. L8 (pc 5 .. 7) */
++#define N483_NP                 N486_NL
++#define N486_PC_D1              8u
++#define N483_PC_K3              9u
+ #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
+ #define N481_GAP_MS             2000u
+ #define N481_S1_AGAIN_MS        3000u
+@@ -2296,7 +2310,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ #define N482_S3_LOST_MS         20000u          /* S3: neither the Wi-Fi page nor the bottom control page this long after the release */
+ #define N472AT_SLOT             0u
+ #if N474F_TOUCH3
+-#define N472AT_STEPS            11u             /* v485: + S10 the G1 / G2 slides */
++#define N472AT_STEPS            11u             /* v486: S10 = D1 (the 123 key tap); v485: the G1 / G2 slides */
+ #define N474AT_RELAUNCH_MS      5000u
+ #define N474AT_WINDOW_MS        120000u         /* S3 only this long after the S2 press */
+ #else
+@@ -2336,11 +2350,11 @@ static const struct {
+ 	{ 427, 3422, 427, 3422, 150 },                  /* S6 shift (v483: panel 150 px, 2540 px: on the key in the moved and the centred layout) */
+ 	{ 427, 3422, 427, 3422, 150 },                  /* S7 shift again */
+ 	{ 3982, 3422, 3982, 3422, 150 },                /* S8 delete (panel 1400 px, 2540 px) */
+-	{ 0, 0, 0, 0, 150 },                            /* S9 ladder points L0..L5: point from n483_rx / n483_ry (run time, N481KB K2) */
+-	{ 0, 0, 0, 0, 0 },                              /* S10 (v485) G1 / G2 slide: n485_gx0.. (run time, N481KB K2), see n472at_move */
++	{ 0, 0, 0, 0, 150 },                            /* S9 ladder points L6..L8: point from n483_rx / n483_ry (run time, N481KB K2) */
++	{ 0, 0, 0, 0, 150 },                            /* S10 (v486) D1: the 123 key centre from n483_rx / n483_ry (run time, N481KB K2) */
+ };
+-/* S9 ladder L0..L5 (v485): rows above kb (panel px); x N485_LX; shift key above 2620, gap 2620..2660, bottom key row from 2660 at kb 2796 */
+-static const uint8_t n485_ldy[N485_NL] = { 196, 181, 166, 151, 136, 121 };
++/* S9 fine ladder L6..L8 (v486): rows above kb (panel px); x N485_LX; v485: shift key above 2620, 2645 still shift, 2660 dead (kb 2796) */
++static const uint8_t n486_ldy[N486_NL] = { 148, 144, 140 };
+ static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
+ #ifndef N477F_BATTEARLY
+ #define N477F_BATTEARLY         1       /* v477 (0144, ios16_wifi5h_0144): battery once the replay is over; 0 = v474 */
+@@ -2350,12 +2364,8 @@ static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_t
+ static uint32_t n481_x, n481_y, n481_hold, n481_pi, n481_back, n481_fr0, n481_halt, n481_pc, n481_lastc, n481_sub;
+ static uint32_t n483_rx, n483_ry, n483_h0, n483_nx, n483_np, n483_nb;   /* v483: probe point (raw), hash before the probe, kx (v485: 0), ladder points done, tap backs */
+ static uint32_t n483_g[4][4];                           /* v483: N481KB numbers of K1 .. K3 (v485: K4): l1, lb, kb, kt (display thread writes, then n481kb_done) */
+-static uint32_t n485_gx0, n485_gy0, n485_gx1, n485_gy1; /* v485: slide start / end (raw) */
+-static uint32_t n485_gc, n485_gb, n485_g1ok, n485_r1, n485_bl[4];       /* v485: class / first change ms (-1 none) of the last gesture log, G1 success, R1 enabled, bottom-left key hash of K1 .. K4 */
+-static uint32_t n485_i0[3], n485_i1[3], n485_i1ok;      /* v485 N485R: backboardd -> Setup / SpringBoard / other message counters at the press and 300 ms after the release */
+-static uint8_t n485_pend[N10_TS_SLOTS];                 /* v485 R1: contact remapped, the move to the real point follows */
+-static uint32_t n485_prx[N10_TS_SLOTS], n485_pry[N10_TS_SLOTS], n485_ptk[N10_TS_SLOTS];
+-static uint32_t n485_mn, n485_mok, n485_me, n485_mms[N485_R1_N];        /* v485 N485M: remapped contacts, with a band change within 1.5 s, evaluated, their ms */
++static uint32_t n485_i0[3], n485_i1[3], n485_i1ok;      /* v485 N485R / v486 N486H: backboardd -> Setup / SpringBoard / other message counters at the press and 300 ms after the release */
++static uint32_t n486_pstep, n486_nr[4];                 /* v486: step (9 ladder, 10 D1) of the probe in progress; key row runs of the last scan K1 .. K4 */
+ extern "C" void n485_ipc_read(uint32_t *o);             /* osfmk/ipc/ipc_kmsg.c: backboardd -> Setup / SpringBoard / other message counts */
+ static uint64_t n481_ph_at;
+ static uint32_t n481kb_req, n481kb_done, n481kb_kt;     /* v481: grid + N481KB request (script) / completions / keyboard top found by the last scan */
+@@ -2472,14 +2482,10 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+ 	} else if (step == 4u && hash == N481_F_ROW1) {
+ 		n481_x = 2550;
+ 		n481_y = 1220;
+-	} else if (step == 9u) {
+-		n481_x = n483_rx;                               /* v485: ladder point from the N481KB numbers of K2 (n483_probe) */
++	} else if (step == 9u || step == 10u) {
++		n481_x = n483_rx;                               /* v486: ladder point / D1 point from the N481KB numbers of K2 (n483_probe / n486_d1) */
+ 		n481_y = n483_ry;
+ 		n481_hold = 150u;
+-	} else if (step == 10u) {
+-		n481_x = n485_gx0;                              /* v485: slide start (n485_gpts) */
+-		n481_y = n485_gy0;
+-		n481_hold = 0;
+ 	}
+ #if N474F_TOUCH3
+ 	if (step == 2u) {
+@@ -2509,25 +2515,6 @@ n472at_move(void)
+ 		return;
+ 	}
+ 	ms = n472at_ms(mach_absolute_time() - n472at_t0);
+-	if (i == 10u) {                                 /* v485 G1 / G2: one move per tick start -> end over N485_SLIDE_MS, hold, release at the end */
+-		if (ms >= N485_SLIDE_MS + N485_HOLD_MS) {
+-			n472at_release();
+-			return;
+-		}
+-		if (ms < N485_SLIDE_MS) {
+-			sl->x = (uint16_t)((int)n485_gx0 + ((int)n485_gx1 - (int)n485_gx0) * (int)ms / (int)N485_SLIDE_MS);
+-			sl->y = (uint16_t)((int)n485_gy0 + ((int)n485_gy1 - (int)n485_gy0) * (int)ms / (int)N485_SLIDE_MS);
+-		} else if (sl->x != (uint16_t)n485_gx1 || sl->y != (uint16_t)n485_gy1) {
+-			sl->x = (uint16_t)n485_gx1;
+-			sl->y = (uint16_t)n485_gy1;
+-		} else {
+-			return;                                 /* held at the end: no record */
+-		}
+-		sl->chg = 2;
+-		n10_tr_note('M', N472AT_SLOT, sl->x, sl->y);
+-		n10_ts_emit();
+-		return;
+-	}
+ 	if (i != 0) {                                   /* tap: no move records; v481: held n481_hold ms */
+ 		if (n481_hold != 0 ? ms >= n481_hold : ++n472at_ticks >= N472AT_TAP_TICKS) {
+ 			n472at_release();
+@@ -2580,7 +2567,7 @@ n483_geom_ok(void)
+ 	return kt != 0 && kb >= 1000u && kb <= 3036u && kb > kt + 400u && l1 < 400u && lb > l1 + 150u && lb < 700u;
+ }
+ 
+-/* v485: ladder point pi (panel px from K2: x N485_LX, y kb - n485_ldy[pi]; raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry;
++/* v486: ladder point pi (panel px from K2: x N485_LX, y kb - n486_ldy[pi]; raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry;
+  * false = not safe (skipped); the point is left of the space key (x < lb - 30) and above the dock */
+ static bool
+ n483_probe(uint32_t pi)
+@@ -2591,15 +2578,15 @@ n483_probe(uint32_t pi)
+ 	if (pi >= N483_NP || !n483_geom_ok() || N485_LX + 30u >= lb) {
+ 		return false;
+ 	}
+-	py = kb - n485_ldy[pi];
++	py = kb - n486_ldy[pi];
+ 	n483_rx = (N485_LX * 4096u + 720u) / 1440u;
+ 	n483_ry = (py * 4096u + 1520u) / 3040u;
+ 	return true;
+ }
+ 
+-/* v485: slide points (panel px from K2): start (N485_GX0, kb - N485_GDY0) on the shift key, end = 123 key centre (l1 + (lb - l1 - 18) / 4, kb - 63), raw */
++/* v486 D1: the 123 key centre (panel px from K2: x = l1 + (lb - l1 - 18) / 4, y = kb - 63) into n483_rx / n483_ry, raw; false = not safe */
+ static bool
+-n485_gpts(void)
++n486_d1(void)
+ {
+ 	uint32_t l1 = __atomic_load_n(&n483_g[1][0], __ATOMIC_RELAXED), lb = __atomic_load_n(&n483_g[1][1], __ATOMIC_RELAXED),
+ 	    kb = __atomic_load_n(&n483_g[1][2], __ATOMIC_RELAXED), x1;
+@@ -2608,13 +2595,11 @@ n485_gpts(void)
+ 		return false;
+ 	}
+ 	x1 = l1 + (lb - l1 - 18u) / 4u;
+-	if (x1 + 30u >= lb || N485_GX0 + 30u >= lb || kb < N485_GDY0 + 8u) {
++	if (x1 + 30u >= lb || kb < 80u) {
+ 		return false;
+ 	}
+-	n485_gx0 = (N485_GX0 * 4096u + 720u) / 1440u;
+-	n485_gy0 = ((kb - N485_GDY0) * 4096u + 1520u) / 3040u;
+-	n485_gx1 = (x1 * 4096u + 720u) / 1440u;
+-	n485_gy1 = ((kb - 63u) * 4096u + 1520u) / 3040u;
++	n483_rx = (x1 * 4096u + 720u) / 1440u;
++	n483_ry = ((kb - 63u) * 4096u + 1520u) / 3040u;
+ 	return true;
+ }
+ 
+@@ -2646,13 +2631,9 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		}
+ 	}
+ 	n481_lastc = (uint32_t)c;
+-	n485_gc = (uint32_t)c;
+-	n485_gb = first == 0xffffffffu ? 0xffffffffu : first - t0;
+-	if (p == 9u) {                                  /* v485: ladder point i (+ 10 = its tap back); y = rows above kb */
+-		n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u y=%u c=%c b=%d h=%08x\n", n481_pi + (n481_back != 0 ? 10u : 0u),
+-		    (uint32_t)n485_ldy[n481_pi], c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
+-	} else if (p == 10u) {
+-		n = 0;                                  /* v485: the slides are reported by N485G after their settled check */
++	if (p == 9u || p == 10u) {                      /* v486: ladder L6 .. L8 (i = 6 .. 8), D1 (i = 9); + 10 = its tap back; the offsets are in the design table */
++		n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", (p == 9u ? 6u + n481_pi : 9u) + (n481_back != 0 ? 10u : 0u),
++		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
+ 	} else {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
+ 		    t0 % 1000u, n472at_tries[p], n472at_pre_h, hash, c, first == 0xffffffffu ? -1 : (int)(first - t0), t1 - t0,
+@@ -2662,9 +2643,9 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		n472at_lines++;
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	if (p >= 6u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
+-		n = snprintf(ub, sizeof(ub) - 2, "N485R s=%u try=%u st=%u sb=%u ot=%u\n", p, n472at_tries[p], n485_i1[0] - n485_i0[0],
+-		    n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);      /* v485: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms */
++	if (p >= 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
++		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", (p == 9u ? 6u + n481_pi : 9u) + (n481_back != 0 ? 10u : 0u),
++		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, L6 .. L8 and D1 */
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n472at_lines++;
+ 			n10_dsslog_final(ub, n);
+@@ -2676,45 +2657,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 	(void)hchg;                                     /* v482 (0149) S3, v484 (0151) S1: no unexpected hash stop on the one frame 1.5 s after the release (it can be an animation frame) */
+ }
+ 
+-/* v485: N485G line of slide g (poll thread) */
+-static void
+-n485_gline(uint32_t g, uint32_t h0, uint32_t h1, uint32_t kb4, uint32_t ba, uint32_t bb)
+-{
+-	char ub[120];
+-	int n = snprintf(ub, sizeof(ub) - 2, "N485G g=%u c=%c b=%d h0=%08x h1=%08x kb4=%u bl=%08x/%08x\n", g, (char)n485_gc,
+-	    (int)n485_gb, h0, h1, kb4, ba, bb);
+-
+-	if (n > 0 && n < (int)sizeof(ub) - 2) {
+-		n10_dsslog_final(ub, n);
+-	}
+-}
+-
+-/* v485: after K4 (G1 done and settled): class d / u / 2, a settled hash other than before, the bottom-left key region changed since K2 */
+-static void
+-n485_g1_note(uint32_t hash)
+-{
+-	bool plane = n485_gc == 'd' || n485_gc == 'u' || n485_gc == '2';
+-	uint32_t ch = n485_bl[3] != n485_bl[1] ? 1u : 0u;
+-
+-	n485_g1ok = plane && hash != n472at_pre_h && ch != 0 ? 1u : 0u;
+-	n485_gline(1u, n472at_pre_h, hash, ch, n485_bl[1], n485_bl[3]);
+-}
+-
+-/* v485: after K3 (G2 done and settled): bottom-left key region back as in K2, or the settled hash in the letters family; else stop 8; R1 on */
+-static void
+-n485_g2_note(uint32_t hash)
+-{
+-	uint32_t back = n485_bl[2] == n485_bl[1] ? 1u : 0u;
+-
+-	n485_gline(2u, n472at_pre_h, hash, back, n485_bl[1], n485_bl[2]);
+-	if (back != 0 || hash == N485_F_LET1 || hash == N485_F_LET2) {
+-		__atomic_store_n(&n485_r1, 1u, __ATOMIC_RELEASE);
+-	} else {
+-		n481_stopit(8u, hash);
+-	}
+-}
+-
+-/* v481: the next step of S1 .. S9 (poll thread; no gesture active, its line written, display on, HID client open, no finger) */
++/* v481: the next step of S1 .. S10 (poll thread; no gesture active, its line written, display on, HID client open, no finger) */
+ static void
+ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ {
+@@ -2735,19 +2678,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 		if (pc >= N481_PROG) {
+ 			return;
+ 		}
+-		if (pc == 0u || pc == N483_PC_K2 || pc == N485_PC_K4 || pc == N483_PC_K3) {
+-			uint32_t k = pc == 0u ? 1u : pc == N483_PC_K2 ? 2u : pc == N483_PC_K3 ? 3u : 4u;
++		if (pc == 0u || pc == N483_PC_K2 || pc == N483_PC_K3) {
++			uint32_t k = pc == 0u ? 1u : pc == N483_PC_K2 ? 2u : 3u;
+ 
+ 			if (n481_sub == 0u) {
+ 				if ((k >= 3u ? (stable >= N484_SETTLE_MS || since >= N484_WIN_MS) : stable >= N472AT_LIST_STABLE_MS) &&
+-				    since >= N472AT_LIST_STABLE_MS && !lst) {     /* v485: K4 / K3 follow a slide: settled frame */
++				    since >= N472AT_LIST_STABLE_MS && !lst) {     /* K3 follows the probes: settled frame */
+ 					n481_sub = 1u;
+ 					n481_ph_at = now;
+ 					n481kb_request(k);
+ 				} else if (pc == 0u && lst && since >= N481_S4_WAIT_MS) {
+ 					n481_stopit(5u, hash);
+ 				}
+-			} else if (__atomic_load_n(&n481kb_done, __ATOMIC_ACQUIRE) == k) {   /* v485: == (K4 before K3) */
++			} else if (__atomic_load_n(&n481kb_done, __ATOMIC_ACQUIRE) == k) {
+ 				if (n481kb_kt == 0 && k == 2u) {
+ 					n481_stopit(6u, hash);
+ 				} else if (n481kb_kt == 0 && k == 1u && hash != N481_F_PWD) {
+@@ -2756,12 +2699,6 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 					n481_stopit(6u, hash);          /* v483: the K2 numbers give no safe probe points */
+ 				}
+ 				n481_pc = pc + 1u;
+-				if (k == 4u) {
+-					n485_g1_note(hash);
+-					n481_pc = n485_g1ok != 0 ? N485_PC_G2 : N483_PC_K3;     /* no G2 when G1 failed */
+-				} else if (k == 3u && n485_g1ok != 0) {
+-					n485_g2_note(hash);
+-				}
+ 				n481_sub = 0;
+ 			} else if (n472at_ms(now - n481_ph_at) >= N481_KB_WAIT_MS) {
+ 				n481_stopit(6u, hash);
+@@ -2788,7 +2725,7 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 				if (plane && hash != n472at_pre_h) {
+ 					n481_back = 1u;                 /* the plane changed: the same point again switches back */
+ 					n483_nb++;
+-					n472at_start(9u, hash, hchg);
++					n472at_start(n486_pstep, hash, hchg);
+ 					return;
+ 				}
+ 			}
+@@ -2805,25 +2742,25 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 			n472at_start(pc == 1u ? 6u : pc == 2u ? 7u : 8u, hash, hchg);
+ 			return;
+ 		}
+-		if (pc == N485_PC_G1 || pc == N485_PC_G2) {     /* v485: slide on the settled keyboard */
+-			if (!n485_gpts()) {
+-				n481_pc = N483_PC_K3;           /* no safe slide points: skipped (K3 still logged) */
++		if (pc == N486_PC_D1) {                         /* v486 D1: the 123 key tap, once per boot */
++			if (!n486_d1()) {
++				n481_pc = pc + 1u;              /* the point would not be safe: skipped */
+ 				return;
+ 			}
+-			n481_pc = pc + 1u;
+-			n472at_start(10u, hash, hchg);
+-			return;
+-		}
+-		n481_pi = pc - N483_PC_P0;                      /* S9 ladder point L0 .. L5 */
+-		if (!n483_probe(n481_pi)) {
+-			n481_pc = pc + 1u;                      /* the point would not be safe: skipped */
+-			return;
++			n486_pstep = 10u;
++		} else {
++			n481_pi = pc - N483_PC_P0;              /* S9 ladder point L6 .. L8 */
++			if (!n483_probe(n481_pi)) {
++				n481_pc = pc + 1u;              /* the point would not be safe: skipped */
++				return;
++			}
++			n486_pstep = 9u;
+ 		}
+ 		n481_back = 0;
+ 		n481_sub = 1u;
+ 		n483_h0 = hash;
+ 		n483_np++;
+-		n472at_start(9u, hash, hchg);
++		n472at_start(n486_pstep, hash, hchg);
+ 		return;
+ 	}
+ 	if (n472at_tries[3] != 0) {                     /* S3 done: S4 on the network page, or the S3 retry */
+@@ -2890,70 +2827,137 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 	}
+ }
+ 
+-/* v485 R1, touch thread (n10_ts_contact): a real press in the bottom-left function key box becomes a press at the G1 start point */
++/*
++ * v486 F2 (poll thread, real use or script over): the keyboard first show is the 480 pt layout 32 pt to the right (v485 K1: l1 = 112 against
++ * 20). One tick state machine: a changed frame stable for N486_F2_STABLE_MS is scanned (n481kb_request(4), no N481KB line, n483_g[3] /
++ * n486_nr[3]); nr = 4 and l1 >= N486_F2_L1 -> shift key centre (150, kb - 256) tapped twice (150 ms down, N481_GAP_MS apart so iOS does not read caps lock; net zero),
++ * 1500 ms later a second scan: N486C n= ok= (ok = l1 < N486_F2_L1). At most N486_F2_CNT recentres and N486_F2_SCANS scans per boot,
++ * only with no finger down and the HID client open. Never a letter, digit, space, return or Join.
++ */
++static uint32_t n486_f2_st, n486_f2_n, n486_f2_scans, n486_f2_hc, n486_f2_sc = 0xffffffffu;
++static uint64_t n486_f2_at, n486_f2_hat;
++
+ static void
+-n485_r1_press(uint32_t s, uint32_t x, uint32_t y)
++n486_f2_tap(bool down)
+ {
+-	struct n10_ts_slot *sl = &n10_ts_slots[s];
+-	uint32_t lb = __atomic_load_n(&n483_g[1][1], __ATOMIC_RELAXED), kb = __atomic_load_n(&n483_g[1][2], __ATOMIC_RELAXED);
+-	uint32_t px, py;
++	struct n10_ts_slot *sl = &n10_ts_slots[N472AT_SLOT];
+ 
+-	if (__atomic_load_n(&n485_r1, __ATOMIC_ACQUIRE) == 0 || lb < 40u) {
+-		return;
+-	}
+-	px = n479_px(x, n10_ts_max_x, N10_FB_WIDTH);
+-	py = n479_px(y, n10_ts_max_y, N10_FB_HEIGHT);
+-	if (px >= lb - 20u || py + 140u < kb || py > kb + 20u) {
+-		return;
+-	}
+-	n485_prx[s] = x;
+-	n485_pry[s] = y;
+-	n485_ptk[s] = n10_ts_ticks;
+-	n485_pend[s] = 1;
+-	sl->x = (uint16_t)n485_gx0;
+-	sl->y = (uint16_t)n485_gy0;
+-	if (n485_mn < N485_R1_N) {
+-		n485_mms[n485_mn] = n479_ms(mach_absolute_time());
++	if (down) {
++		uint32_t kb = __atomic_load_n(&n483_g[3][2], __ATOMIC_RELAXED);
++
++		sl->x = (uint16_t)((150u * 4096u + 720u) / 1440u);
++		sl->y = (uint16_t)(((kb - 256u) * 4096u + 1520u) / 3040u);
++		sl->down = 1;
++		sl->chg = 1;
++		n10_tr_note('P', N472AT_SLOT, sl->x, sl->y);
++	} else {
++		sl->down = 0;
++		sl->chg = 3;
++		n10_tr_note('R', N472AT_SLOT, sl->x, sl->y);
+ 	}
+-	n485_mn++;
++	n10_ts_emit();
+ }
+ 
+-/* v485 R1, touch thread: the next record of a remapped contact (not its press) or the next tick: the move to the real point goes out first */
+ static void
+-n485_r1_flush(uint32_t s)
++n486_f2_scan(uint64_t now)
+ {
+-	struct n10_ts_slot *sl = &n10_ts_slots[s];
+-
+-	n485_pend[s] = 0;
+-	if (!sl->down) {
+-		return;
+-	}
+-	if (sl->chg == 1u) {
+-		n10_ts_emit();                          /* the press at the start point first */
+-	}
+-	sl->x = (uint16_t)n485_prx[s];
+-	sl->y = (uint16_t)n485_pry[s];
+-	sl->chg = 2;
+-	n10_ts_emit();
++	__atomic_store_n(&n481kb_done, 0u, __ATOMIC_RELEASE);
++	n486_f2_at = now;
++	n481kb_request(4u);
+ }
+ 
+-/* v485 R1, touch thread, every tick: pending moves of remapped contacts from an earlier tick; N485M ok counts */
+ static void
+-n485_r1_tick(uint64_t now)
++n486_f2(uint64_t now)
+ {
+-	uint32_t ms = n479_ms(now);
++	uint32_t hash, hchg, press, ev, ts[5], ms = n472at_ms(now - n486_f2_at);
++	uint32_t l1 = __atomic_load_n(&n483_g[3][0], __ATOMIC_RELAXED), lb = __atomic_load_n(&n483_g[3][1], __ATOMIC_RELAXED),
++	    kb = __atomic_load_n(&n483_g[3][2], __ATOMIC_RELAXED);
++	bool client, idle = true;
++	char ub[48];
++	int n;
+ 
+-	for (uint32_t s = 0; s < N10_TS_SLOTS; s++) {
+-		if (n485_pend[s] != 0 && n485_ptk[s] != n10_ts_ticks) {
+-			n485_r1_flush(s);
++	if (n486_f2_st == 2u || n486_f2_st == 4u) {     /* finger down: released after 150 ms */
++		if (ms >= 150u) {
++			n486_f2_tap(false);
++			n486_f2_st++;
++			n486_f2_at = now;
++		}
++		return;
++	}
++	if (n486_f2_st == 3u) {
++		if (ms >= N481_GAP_MS) {
++			for (uint32_t s = 0; s < N10_TS_SLOTS; s++) {
++				if (n10_ts_slots[s].down) {     /* a finger arrived in the gap: no second tap */
++					n486_f2_st = 0;
++					return;
++				}
++			}
++			n486_f2_tap(true);
++			n486_f2_st = 4u;
++			n486_f2_at = now;
+ 		}
++		return;
++	}
++	if (n486_f2_st == 5u) {
++		if (ms >= N472AT_POST_MS) {
++			n486_f2_scan(now);
++			n486_f2_st = 6u;
++		}
++		return;
+ 	}
+-	while (n485_me < n485_mn && n485_me < N485_R1_N && ms >= n485_mms[n485_me] + N479_WIN_MS) {
+-		if (n479_chg(n485_mms[n485_me], n485_mms[n485_me] + N479_WIN_MS)) {
+-			n485_mok++;
++	if (n486_f2_st == 1u || n486_f2_st == 6u) {     /* scan answer (k = 4 stores n483_g[3] and n486_nr[3]) */
++		if (__atomic_load_n(&n481kb_done, __ATOMIC_ACQUIRE) != 4u) {
++			if (ms > 8000u) {
++				n486_f2_st = 0;
++			}
++			return;
++		}
++		if (n486_f2_st == 6u) {
++			n = snprintf(ub, sizeof(ub) - 2, "N486C n=%u ok=%u\n", n486_f2_n, l1 < N486_F2_L1 ? 1u : 0u);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n10_dsslog_final(ub, n);
++			}
++			n486_f2_st = 0;
++			return;
++		}
++		n486_f2_st = 0;
++		for (uint32_t s = 0; s < N10_TS_SLOTS; s++) {
++			idle = idle && !n10_ts_slots[s].down && n10_ts_slots[s].chg == 0;
++		}
++		if (idle && n486_nr[3] == 4u && l1 >= N486_F2_L1 && l1 < 400u && lb > l1 + 150u && lb < 800u && kb >= 400u && kb <= 3036u) {
++			n486_f2_n++;
++			n486_f2_tap(true);
++			n486_f2_st = 2u;
++			n486_f2_at = now;
+ 		}
+-		n485_me++;
++		return;
++	}
++	if (n486_f2_n >= N486_F2_CNT || n486_f2_scans >= N486_F2_SCANS || n472at_active != 0 ||
++	    __atomic_load_n(&n481kb_req, __ATOMIC_ACQUIRE) != 0) {
++		return;
++	}
++	n10_disp_hbq(&hash, &hchg, &press, &ev, ts);
++	if (hchg != n486_f2_hc || n486_f2_hat == 0) {
++		n486_f2_hc = hchg;
++		n486_f2_hat = now;
++	}
++	if (hchg == n486_f2_sc || n472at_ms(now - n486_f2_hat) < N486_F2_STABLE_MS ||
++	    (__atomic_load_n(&n10_disp_pwr_seen, __ATOMIC_ACQUIRE) != 0 && __atomic_load_n(&n10_disp_pwr, __ATOMIC_RELAXED) == 0)) {
++		return;
++	}
++	IOLockLock(n10_ts_lock);
++	client = n10_ts_opened != 0 && n10_ts_owner != NULL;
++	IOLockUnlock(n10_ts_lock);
++	for (uint32_t s = 0; s < N10_TS_SLOTS; s++) {
++		idle = idle && !n10_ts_slots[s].down && n10_ts_slots[s].chg == 0;
++	}
++	if (!client || !idle) {
++		return;
+ 	}
++	n486_f2_sc = hchg;
++	n486_f2_scans++;
++	n486_f2_scan(now);
++	n486_f2_st = 1u;
+ }
+ 
+ static void
+@@ -2986,8 +2990,8 @@ n471at_tick(void)
+ 		}
+ 	}
+ #endif
+-	n485_r1_tick(now);                              /* v485 R1 (also after the script stopped for a real contact) */
+ 	if (n471at_real != 0) {
++		n486_f2(now);                           /* v486 F2: real use */
+ 		return;
+ 	}
+ 	n10_disp_hbq(&hash, &hchg, &press, &ev, ts);
+@@ -3025,6 +3029,11 @@ n471at_tick(void)
+ 		n472at_log = 0;
+ 		n481_log(hash, hchg);
+ 	}
++	if (n486_f2_st != 0u || (n481_pc >= N481_PROG && __atomic_load_n(&n481_halt, __ATOMIC_RELAXED) != 7u) ||
++	    (__atomic_load_n(&n481_halt, __ATOMIC_RELAXED) != 0u && __atomic_load_n(&n481_halt, __ATOMIC_RELAXED) != 7u)) {
++		n486_f2(now);                           /* v486 F2: the script is over or stopped (not by a full HID queue) */
++		return;
++	}
+ 	if (off) {
+ 		return;                                 /* display off: no replay (no wake either) */
+ 	}
+@@ -3073,8 +3082,7 @@ n471at_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	n = snprintf(ub, sizeof(ub) - 2, "N485M en=%u n=%u ok=%u g1=%u s10=%u\n", n485_r1, n485_mn, n485_mok, n485_g1ok,
+-	    n472at_tries[10]);                          /* v485 (0152): plain loads only (window-end path) */
++	n = snprintf(ub, sizeof(ub) - 2, "N486C end n=%u scans=%u st=%u\n", n486_f2_n, n486_f2_scans, n486_f2_st);   /* v486 (0153): plain loads only (window-end path) */
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
+@@ -3327,11 +3335,6 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 	}
+ 	uint32_t x = ((uint32_t)p[1] << 4) | (p[3] >> 4), y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
+ 	struct n10_ts_slot *sl = &n10_ts_slots[tid - 1u];
+-#if N471F_AUTOTOUCH && N472F_AUTOTOUCH
+-	if (n485_pend[tid - 1u] != 0 && !(a == 1u || (a == 2u && !sl->down))) {
+-		n485_r1_flush(tid - 1u);                /* v485 R1: the move to the real point before this record */
+-	}
+-#endif
+ #if N471F_AUTOTOUCH
+ 	if (n471at_real == 0) {
+ 		n471at_stop();                          /* v471 (0140): releases a replayed finger first */
+@@ -3368,20 +3371,12 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+ 	}
+ 	n10_ts_events++;
+ 	n10_tr_note(act, tid - 1u, sl->x, sl->y);       /* v457 R2: R keeps the last accepted position */
+-#if N471F_AUTOTOUCH && N472F_AUTOTOUCH
+-	uint32_t x485 = x, y485 = y;                    /* v485 R1: the real raw position (x / y are zeroed below for a keyboard band touch) */
+-#endif
+ #if N479F_KBD
+ 	n479_tap(act, tid - 1u, sl->x, sl->y);
+ 	if (n479_red(x, y)) {
+ 		x = 0;                                  /* v479: the N404T line below keeps no keyboard band position */
+ 		y = 0;
+ 	}
+-#endif
+-#if N471F_AUTOTOUCH && N472F_AUTOTOUCH
+-	if (act == 'P') {
+-		n485_r1_press(tid - 1u, x485, y485);    /* v485 R1: after the touch ring / tap bookkeeping, before the emit at the end of the poll */
+-	}
+ #endif
+ 	if (n10_ts_tlines < N10_TS_T_LINES && (n10_ts_tlines < 64u || act != 'M')) {
+ 		n10_ts_tlines++;
+@@ -6107,15 +6102,60 @@ n485_bandhash(const uint32_t *src, uint32_t bpr, uint32_t y, uint32_t ye)
+ 	return l0 ^ (l0 >> 32);
+ }
+ 
++/*
++ * v486 D9: the lower half of the 64 row bands is hashed by a second thread (osfmk/arm64/note10/n10_wifi.c n486h, bound to cpu 7). The
++ * frame body publishes the job (source, stride, generation n486_hgen, release), kicks the thread and hashes the upper half itself;
++ * n486h_work (helper) writes n486_hh and sets n486_hdone = generation (release). The frame body waits at most 30 ms; a timeout
++ * cancels the job (generation + 1), turns the helper off for the boot (n486_hoff) and hashes the lower half itself. No lock, no allocation.
++ */
++static uint64_t n486_hh[N482_NB];
++static const uint32_t *n486_hsrc;
++static uint32_t n486_hbpr, n486_hgen, n486_hdone, n486_hoff, n486_h2, n486_hto;
++static uint64_t n486_busy, n486_t0;
++extern "C" uint32_t n486h_up;                           /* n10_wifi.c: the helper runs, bound to cpu 7 */
++extern "C" void n486h_kick(void);                       /* n10_wifi.c: thread_wakeup */
++
++extern "C" void n486h_work(void);
++extern "C" void
++n486h_work(void)
++{
++	uint32_t g = __atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE);
++	const uint32_t *src = n486_hsrc;
++	uint32_t bpr = n486_hbpr;
++
++	if (g == __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	for (uint32_t b = N482_NB / 2u; b < N482_NB; b++) {
++		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
++		uint64_t h = n485_bandhash(src, bpr, y, ye);
++
++		if (__atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != g) {
++			return;                                 /* cancelled or a newer job: the next call takes it */
++		}
++		n486_hh[b] = h;
++	}
++	__atomic_store_n(&n486_hdone, g, __ATOMIC_RELEASE);
++}
++
++extern "C" uint32_t n486h_pend(void);
++extern "C" uint32_t
++n486h_pend(void)
++{
++	return __atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) ? 1u : 0u;
++}
++
+ static void
+ n482_copy(const uint32_t *src, uint32_t bpr)
+ {
+ 	uint32_t *sh = n482_sh;
+ 	const uint32_t rw = N10_FB_WIDTH * 4u;
+ 	uint64_t key = 0xcbf29ce484222325ull;
+-	bool full;
+-	uint64_t hs = 0, ns = 0;
++	bool full, sp = false;
++	uint64_t hs = 0, ns = 0, c0 = mach_absolute_time(), t0, hb[N482_NB];
++	uint32_t g = 0, nh = N482_NB;
+ 
++	n486_t0 = n486_t0 != 0 ? n486_t0 : c0;
+ 	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
+ 		key = (key ^ n10_disp_run[i].off ^ ((uint64_t)n10_disp_run[i].len << 32)) * 0x100000001b3ull;
+ 		key = (key ^ (uint64_t)n10_disp_run[i].va) * 0x100000001b3ull;
+@@ -6123,29 +6163,67 @@ n482_copy(const uint32_t *src, uint32_t bpr)
+ 	key = (key ^ n10_disp_stride ^ ((uint64_t)n10_disp_swap_rb << 32) ^ n10_disp_len) * 0x100000001b3ull;
+ 	full = n482_valid == 0 || key != n482_key;
+ 	n482_valid = 0;                                 /* valid again only after a complete pass */
++	t0 = mach_absolute_time();
++	if (__atomic_load_n(&n486h_up, __ATOMIC_ACQUIRE) != 0 && n486_hoff == 0) {  /* v486 D9: lower half of the bands on cpu 7 */
++		n486_hsrc = src;
++		n486_hbpr = bpr;
++		g = n486_hgen + 1u;
++		__atomic_store_n(&n486_hgen, g, __ATOMIC_RELEASE);
++		n486h_kick();
++		sp = true;
++		nh = N482_NB / 2u;
++	}
++	for (uint32_t b = 0; b < nh; b++) {             /* v485 D6: the hash of the live band, not a compare with the snapshot */
++		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
++
++		hb[b] = n485_bandhash(src, bpr, y, ye);
++	}
++	if (sp) {
++		uint64_t lim = 0;
++
++		nanoseconds_to_absolutetime(30ull * NSEC_PER_MSEC, &lim);
++		lim += mach_absolute_time();
++		while (__atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) != g && mach_absolute_time() < lim) {
++			__builtin_arm_yield();
++		}
++		if (__atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) == g) {
++			for (uint32_t b = nh; b < N482_NB; b++) {
++				hb[b] = n486_hh[b];
++			}
++			n486_h2++;
++		} else {                                /* timeout: cancel, helper off for the boot, hash the lower half here */
++			__atomic_store_n(&n486_hgen, g + 1u, __ATOMIC_RELEASE);
++			__atomic_store_n(&n486_hdone, g + 1u, __ATOMIC_RELEASE);
++			n486_hoff = 1;
++			n486_hto++;
++			for (uint32_t b = nh; b < N482_NB; b++) {
++				uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
++
++				hb[b] = n485_bandhash(src, bpr, y, ye);
++			}
++		}
++	}
++	hs = mach_absolute_time() - t0;
++	n482_rd_t += hs;
+ 	for (uint32_t b = 0; b < N482_NB; b++) {
+ 		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
+-		uint64_t t0 = mach_absolute_time(), t1, th;
+-		uint64_t h = n485_bandhash(src, bpr, y, ye);    /* v485 D6: the hash of the live band, not a compare with the snapshot */
+-		bool chg;
++		uint64_t t1;
++		bool chg = full || hb[b] != n482_bh[b];
+ 
+-		th = mach_absolute_time();
+-		hs += th - t0;
+-		chg = full || h != n482_bh[b];
+ 		if (chg) {                              /* changed (or full): snapshot, then convert from the snapshot */
++			t1 = mach_absolute_time();
+ 			for (uint32_t r = y; r < ye; r++) {
+ 				memcpy(sh + (uint64_t)r * N10_FB_WIDTH, src + (uint64_t)r * (bpr / 4u), rw);
+ 			}
+-			n482_bh[b] = h;                 /* the hash read before the copy: a source change during the copy shows as a change next frame */
+-		}
+-		t1 = mach_absolute_time();
+-		n482_rd_t += t1 - t0;
+-		if (chg) {
++			n482_bh[b] = hb[b];             /* the hash read before the copy: a source change during the copy shows as a change next frame */
++			n482_rd_t += mach_absolute_time() - t1;
++			t1 = mach_absolute_time();
+ 			n482_put_range((uint64_t)y * n10_disp_stride, (uint64_t)ye * n10_disp_stride, sh, rw);
+ 			n482_wr_t += mach_absolute_time() - t1;
+ 			n482_bands++;
+ 		}
+ 	}
++	n486_busy += mach_absolute_time() - c0;
+ 	n482_key = key;
+ 	n482_valid = 1;
+ 	{                                               /* v485 N485D: cpu of the present thread, read us of unchanged / changed frames, hash us */
+@@ -6300,7 +6378,7 @@ static uint32_t n10_c_kh, n10_c_kt, n10_c_khave;
+ #if N481F_SCRIPT
+ /* v481 slots K1 .. K3: the scan of the frame that answers the script's request (n481kb_req); rows 105.. (panel y 2100..3039) printed */
+ #define N481_K_ROW0             105u
+-static struct n10_cgrid n10_c_k[4];                     /* v485: K4 (after the G1 slide) */
++static struct n10_cgrid n10_c_k[4];                     /* v486: K1 .. K3 printed, slot 4 = F2 scan (kept, not printed) */
+ static uint32_t n481_kh[4], n481_ks[4], n481_khave[4];
+ #endif
+ 
+@@ -6437,7 +6515,7 @@ n10_disp_contrast_final(void)
+ 		}
+ 	}
+ #if N481F_SCRIPT
+-	for (uint32_t q = 0; q < 4u; q++) {                     /* v481 slots K1 .. K3 (v485: K4): rows 105..151, the same 20 / 40 px cap rule */
++	for (uint32_t q = 0; q < 3u; q++) {                     /* v481 slots K1 .. K3 (v486: slot 4 = the F2 scan, not printed): rows 105..151, the same 20 / 40 px cap rule */
+ 		uint32_t f = 1, bytes = 0;
+ 
+ 		for (uint32_t r = N481_K_ROW0; n481_khave[q] != 0 && r < N10_C_ROWS; r++) {
+@@ -6598,6 +6676,8 @@ n479_frames(void)
+ #if N479F_PACE
+ /* v479 N479D: SwapEnds, presented frames, pending handling and timing (body single in flight; counters atomic) */
+ static uint32_t n479d_se, n479d_co, n479d_tl, n479d_pend, n479d_lastid;
++static uint64_t n486_se_prev, n486_se_sum;              /* v486 N486D: previous SwapEnd time, sum of the intervals (us) */
++static uint32_t n486_se_n, n486_se_min = 0xffffffffu;
+ static uint32_t n479d_pr, n479d_tm, n479d_h[6], n479d_n, n479d_cpmax, n479d_temax;
+ static uint64_t n479d_cpsum, n479d_tesum;
+ static uint32_t n479d_sec = 0xffffffffu, n479d_cnt, n479d_best, n479d_f60;
+@@ -6739,25 +6819,39 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+ 		kt = nr >= 3u ? rt[nr - 1u] : 0u;
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+-	n = snprintf(ub, sizeof(ub) - 2, "N481KB k=%u t=%u kt=%u kb=%u gap=%u nr=%u l1=%u r1=%u lb=%u rb=%u h=%08x\n", k,
+-	    (uint32_t)(ns / NSEC_PER_SEC), kt, nr != 0 ? rb[0] : 0u, nr != 0 ? N10_FB_HEIGHT - rb[0] : 0u, nr, l1, r1, lb, rbx, hash);
+-	if (n > 0 && n < (int)sizeof(ub) - 2) {
+-		n10_dsslog_final(ub, n);
++	if (k != 4u) {                                  /* v486: k = 4 is the F2 scan (no line) */
++		n = snprintf(ub, sizeof(ub) - 2, "N481KB k=%u t=%u kt=%u kb=%u gap=%u nr=%u l1=%u r1=%u lb=%u rb=%u h=%08x\n", k,
++		    (uint32_t)(ns / NSEC_PER_SEC), kt, nr != 0 ? rb[0] : 0u, nr != 0 ? N10_FB_HEIGHT - rb[0] : 0u, nr, l1, r1, lb, rbx, hash);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
+ 	}
+-	if (k >= 1u && k <= 4u) {                       /* v485: bottom-left key region hash (rows kb - 120 .. kb - 10, x 8 .. 340, every 2nd pixel) of this frame */
+-		uint32_t bh = 2166136261u;
++	if (k == 1u || k == 2u) {                       /* v486 N486V: luma classes of the columns x = 8 and x = 720, rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
++		static const uint16_t cols[2] = { 8u, 720u };
++
++		for (uint32_t c = 0; c < 2u; c++) {
++			char vb[184];
++			uint32_t pairs = 0, last = 9u;
++			int m = snprintf(vb, sizeof(vb) - 2, "N486V k=%u x=%u", k, (uint32_t)cols[c]);
+ 
+-		if (nr != 0 && rb[0] >= 130u) {
+-			for (uint32_t y = rb[0] - 120u; y < rb[0] - 8u; y += 2u) {
+-				const uint32_t *row = (const uint32_t *)(src + (uint64_t)y * bpr);
++			for (uint32_t y = 1500u; y < N10_FB_HEIGHT && pairs < 24u && m > 0 && m < (int)sizeof(vb) - 12; y += 4u) {
++				uint32_t v = ((const uint32_t *)(src + (uint64_t)y * bpr))[cols[c]];
++				uint32_t l = (((v >> 16) & 0xffu) + 2u * ((v >> 8) & 0xffu) + (v & 0xffu)) / 4u;
++				uint32_t q = l < 64u ? 0u : l < 128u ? 1u : l < 224u ? 2u : 3u;
+ 
+-				for (uint32_t x = 8u; x < 340u; x += 2u) {
+-					bh = (bh ^ row[x]) * 16777619u;
++				if (q != last) {
++					m += snprintf(vb + m, sizeof(vb) - 2 - (size_t)m, " %u:%u", y / 4u, q);
++					last = q;
++					pairs++;
+ 				}
+ 			}
++			if (m > 0 && m < (int)sizeof(vb) - 2) {
++				vb[m++] = '\n';
++				n10_dsslog_final(vb, m);
++			}
+ 		}
+-		__atomic_store_n(&n485_bl[k - 1u], bh, __ATOMIC_RELAXED);
+ 	}
++	n486_nr[k >= 1u && k <= 4u ? k - 1u : 0u] = nr;
+ 	if (k >= 1u) {
+ 		__atomic_store_n(&n483_g[k - 1u][0], l1, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&n483_g[k - 1u][1], lb, __ATOMIC_RELAXED);
+@@ -6851,6 +6945,21 @@ n10_disp_swap(IOExternalMethodArguments *args)
+ 	if (want != 0) {
+ 		__atomic_store_n(&n479d_lastid, want, __ATOMIC_RELAXED);
+ 	}
++	if (n10_disp_ui != 0) {                         /* v486 N486D: SwapEnd interval (us) once the UI runs */
++		uint64_t nw = mach_absolute_time(), pv = __atomic_exchange_n(&n486_se_prev, nw, __ATOMIC_RELAXED), ns = 0;
++
++		if (pv != 0) {
++			uint32_t us;
++
++			absolutetime_to_nanoseconds(nw - pv, &ns);
++			us = (uint32_t)(ns / 1000u);
++			__atomic_fetch_add(&n486_se_sum, (uint64_t)us, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&n486_se_n, 1u, __ATOMIC_RELAXED);
++			if (us < n486_se_min) {
++				n486_se_min = us;
++			}
++		}
++	}
+ #endif
+ 	__atomic_store_n(&n10_disp_se_seen, 1u, __ATOMIC_RELAXED);      /* v402: SwapEnd frames replace timer frames */
+ #if N481F_ASYNC
+@@ -7482,12 +7591,19 @@ n10_disp_final(void)
+ 		}
+ 	}
+ #if N481F_ASYNC
+-	{                                                       /* v485 N485D: plain loads and divisions only */
++	{                                                       /* v486 N486D (replaces N485D): plain loads and divisions only */
+ 		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
++		uint64_t bns = 0, wns = n486_t0 != 0 ? mach_absolute_time() - n486_t0 : 0, wn2 = 0;
++		uint32_t sn = __atomic_load_n(&n486_se_n, __ATOMIC_RELAXED);
+ 
+-		n = snprintf(ub, sizeof(ub) - 2, "N485D cpu=%u/%x rdu=%u rdc=%u hs=%u n=%u/%u\n", n485d_cpu, n485d_cpum,
++		absolutetime_to_nanoseconds(n486_busy, &bns);
++		absolutetime_to_nanoseconds(wns, &wn2);
++		n = snprintf(ub, sizeof(ub) - 2,
++		    "N486D cpu=%u/%x rdu=%u rdc=%u hs=%u n=%u/%u bz=%u sei=%u sem=%u h2=%u hto=%u\n", n485d_cpu, n485d_cpum,
+ 		    (uint32_t)(n485d_rusum / ru), (uint32_t)(n485d_rcsum / rc), (uint32_t)(n485d_hssum / (hn != 0 ? hn : 1u)), n485d_run,
+-		    n485d_rcn);
++		    n485d_rcn, wn2 != 0 ? (uint32_t)(bns * 1000u / wn2) : 0u,
++		    sn != 0 ? (uint32_t)(__atomic_load_n(&n486_se_sum, __ATOMIC_RELAXED) / sn) : 0u,
++		    sn != 0 ? n486_se_min : 0u, n486_h2, n486_hto);
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index 9b51a9a..a1ee469 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1676,6 +1676,10 @@ n481d_thread(void *arg, wait_result_t w)
+ 			bound = want;
+ 			(void)thread_block(THREAD_CONTINUE_NULL);
+ 		}
++		if (bound != 0 && current_processor() != processor_array[bound]) {      /* v486 D8: back on its cpu before the next frame */
++			(void)thread_bind(processor_array[bound]);
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
+ 		spins = 0;
+ 		while (n481d_work() != 0 && ++spins < 4u) {
+ 		}
+@@ -1687,6 +1691,49 @@ n481d_thread(void *arg, wait_result_t w)
+ 	}
+ }
+ 
++/*
++ * v486 (0153) D9: second hash thread for the lower half of the 64 row bands of a frame (n486h_work, NoteFramebuffer.cpp). Bound to XNU
++ * cpu 7 once it is up (the Wi-Fi thread of v462 runs there only for its one shot sequence); n486h_up = 1 after the bind. The frame
++ * body waits for it at most 30 ms and turns it off for the boot after a timeout. Thread context only.
++ */
++extern void n486h_work(void);           /* iokit/Kernel/NoteFramebuffer.cpp: hashes the lower half of the bands of the published job */
++extern uint32_t n486h_pend(void);       /* 1 = a job is waiting */
++uint32_t n486h_up;
++static uint32_t n486h_ev, n486h_once;
++
++void n486h_kick(void);
++
++void
++n486h_kick(void)
++{
++	thread_wakeup((event_t)&n486h_ev);
++}
++
++static void
++n486h_thread(void *arg, wait_result_t w)
++{
++	uint32_t bound = 0;
++
++	(void)arg;
++	(void)w;
++	for (;;) {
++		if (bound == 0 && (n10_smp_up_mask() & 0x80u) != 0 && processor_array[7] != NULL) {
++			(void)thread_bind(processor_array[7]);
++			bound = 1;
++			(void)thread_block(THREAD_CONTINUE_NULL);
++			__atomic_store_n(&n486h_up, 1u, __ATOMIC_RELEASE);
++		}
++		if (bound != 0) {
++			n486h_work();
++		}
++		(void)assert_wait_timeout((event_t)&n486h_ev, THREAD_UNINT, 50u, NSEC_PER_MSEC);
++		if (n486h_pend() != 0u) {
++			(void)clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
+ void
+ n481d_start(void)
+ {
+@@ -1698,6 +1745,10 @@ n481d_start(void)
+ 	if (kernel_thread_start(n481d_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
++	if (__atomic_exchange_n(&n486h_once, 1u, __ATOMIC_RELAXED) == 0 &&
++	    kernel_thread_start(n486h_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
+ }
+ #endif /* N481F_ASYNC */
+ 
