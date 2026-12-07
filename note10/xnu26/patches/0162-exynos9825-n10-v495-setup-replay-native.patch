@@ -154,7 +154,7 @@ index c3df3f6..2a031b7 100644
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..aa425d0 100644
+index 499bbd6..228c6e1 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -326,7 +326,7 @@ index 499bbd6..aa425d0 100644
  	bool corner;
  
  	if (act == 'R') {                               /* v480: the lift time of the taps of this slot (time only) */
-@@ -2284,10 +2374,42 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2284,10 +2374,56 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * top half, (c123, kb + 44) and (c123, kb + 164) dock; a point is skipped (N485L c = 9) unless c123 + 30 < lb, kb is 2600 .. 2900 and y <= 3030.
   * N486V at K1b and K2, column = c123 of that scan. Never a letter, space, return or Join.
   */
@@ -364,7 +364,21 @@ index 499bbd6..aa425d0 100644
 + * compiled for N494F_CANVAS 0). Password page program (no key is typed; only the 123 key is tapped, twice): pc K1 0 (scan k = 1 at first show; native test n494_native, else stop 15), T1 1 (the 123 key at
 + * x = (l1 + lb) / 2 - 6, y = kb - 63 canvas px, N485L i = 41; guards fail: stop 12), K2 2 (scan k = 2, 1.5 s after the release; c == '0' and K2 hash == K1 hash: stop 13, no T2), T2 3 (the same raw point,
 + * 2 s after the T1 release, i = 42 = the ABC key of the 123 plane), K3 4 (scan k = 3: K3 hash == K1 hash = stop 0, else stop 14). N494K line at the end.
++ * v495 (0162, ios16_wifi5s_0162, N495F_PAGES): Setup replay on the native canvas: hash gating of the Hello page / logo / spinner is back (92e737c5 and 4fa73055 are canvas-stable), later pages are
++ * identified by "light page (N495_LIGHT_MIN of 64 diagonal samples with luma >= N495_LUMA_LIGHT) whose hash differs from the one at the press, stable", S3 / S4 retry over 3 candidates
++ * (n495_c), a missed S4 is found by the K1 frame equal to the S4 press page. N495W (per press) / N495G (settled page hashes) lines and two extra grids (A = language list at the S1 press, B = the
++ * last pressed / stall page, printed after C and K1 .. K3). N495F_PAGES 0 = v494.
 + */
++#ifndef N495F_PAGES
++#define N495F_PAGES             1
++#endif
++#if N495F_PAGES && !N494F_CANVAS
++#error "N495F_PAGES needs N494F_CANVAS"
++#endif
++#define N495_LIGHT_MIN         32u             /* light page: at least this many of the 64 diagonal hash samples are light */
++#define N495_LUMA_LIGHT         160u
++#define N495_S34_TRIES          3u              /* S3 / S4 presses over the candidates n495_c */
++#define N495_GLINES             24u             /* N495G lines per boot */
 +#define N493_PC_K1              0u
 +#define N494_PC_T1              1u
 +#define N493_PC_K2              2u
@@ -373,7 +387,7 @@ index 499bbd6..aa425d0 100644
  /*
   * v483 (0150, ios16_wifi5n_0150) P1: the password page program counter pc is K1, S6 shift, S7 shift, S8 delete, K2, ten
   * probes P0..P9 (pc 5..14) and K3 (pc 15). v482: the keyboard at first show was the 480 pt layout moved right by (480 - 414) / 2 pt
-@@ -2301,11 +2423,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2301,11 +2437,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * x >= lb - 30 (space row), letters, space, return, Join or the password field. S0 priming: one tap at the screen centre (step 5,
   * the unused S5 slot) N483_PRIME_MS before the Hello drag (the first injected gesture of each boot was swallowed in v481 / v482).
   */
@@ -386,7 +400,7 @@ index 499bbd6..aa425d0 100644
  #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
  #define N481_GAP_MS             2000u
  #define N481_S1_AGAIN_MS        3000u
-@@ -2356,15 +2474,24 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2356,15 +2488,24 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
  static const struct {
  	uint16_t x0, y0, x1, y1, hold;                  /* hold ms (0: three ticks); step 0 drags */
  } n472at_p[N472AT_STEPS] = {
@@ -412,7 +426,7 @@ index 499bbd6..aa425d0 100644
  	{ 0, 0, 0, 0, 150 },                            /* S9 E1 points: point from n483_rx / n483_ry (run time, n483_probe, N481KB K1b) */
  };
  static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
-@@ -2373,14 +2500,18 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
+@@ -2373,18 +2514,36 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
  #endif
  static uint32_t n477at_real_ms;                 /* v477: time of the first hardware contact (0 = none) */
  static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
@@ -435,7 +449,25 @@ index 499bbd6..aa425d0 100644
  static void n481kb_request(uint32_t k);                 /* with the display code */
  static uint32_t n472at_hello, n472at_list, n472at_hc, n472at_pre_h, n472at_pre_hc, n472at_q0[3], n472at_q[3];
  static uint64_t n472at_hc_at, n472at_on_at, n472at_t0, n472at_t1;
-@@ -2488,9 +2619,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+ static uint32_t n472at_rel_ms[N472AT_RELS], n472at_rel_step[N472AT_RELS], n472at_rel_n;
++#if N495F_PAGES
++/* v495: S3 / S4 press points over the tries (raw 0 .. 4095, canvas = whole screen): S3 53 / 94 / 135 pt above the bottom, S4 361 / 402 / 320 pt (row 1, one title line lower, one line higher) */
++static const uint16_t n495_c[2][3][2] = {
++	{ { 2150, 3826 }, { 2048, 3619 }, { 2048, 3412 } },
++	{ { 2750, 1822 }, { 2750, 2029 }, { 2750, 1615 } },
++};
++static uint32_t n495_dl, n495_creq, n495_dl0, n495_st0, n495_glast, n495_gn;   /* n495_dl: light samples of the last hash change (display thread writes, poll reads); n495_creq: poll writes 1 = grid A / 2 = grid B, the display consumes; press snapshots; N495G state */
++
++static inline bool
++n495_light(void)
++{
++	return __atomic_load_n(&n495_dl, __ATOMIC_RELAXED) >= N495_LIGHT_MIN;
++}
++#endif
+ #if N474F_TOUCH3
+ extern "C" uint32_t n474_relaunch_ms(void);             /* bsd/kern/kern_exit.c: last SpringBoard / Setup exit */
+ extern "C" void n474wl_counts(uint32_t *o);             /* bsd/net/n10_wlan_if.c: req, r86, served, end marks */
+@@ -2488,9 +2647,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  	n481_x = n472at_p[step].x0;
  	n481_y = n472at_p[step].y0;
  	n481_hold = n472at_p[step].hold;
@@ -450,7 +482,31 @@ index 499bbd6..aa425d0 100644
  	} else if (step == 4u && hash == N481_F_ROW1) {
  		n481_x = 2550;
  		n481_y = 1220;
-@@ -2546,7 +2681,28 @@ n472at_move(void)
+@@ -2499,6 +2662,23 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+ 		n481_y = n483_ry;
+ 		n481_hold = 150u;
+ 	}
++#if N495F_PAGES
++	if (step == 3u || step == 4u) {                         /* v495: the candidate of this try */
++		uint32_t c = n472at_tries[step] - 1u;
++
++		if (c < 3u) {
++			n481_x = n495_c[step - 3u][c][0];
++			n481_y = n495_c[step - 3u][c][1];
++		}
++	}
++	n495_dl0 = __atomic_load_n(&n495_dl, __ATOMIC_RELAXED);
++	n495_st0 = n472at_ms(n472at_t0 - n472at_hc_at);         /* ms the page was stable at the press */
++	if (step == 1u && n472at_tries[1] == 1u) {
++		__atomic_store_n(&n495_creq, 1u, __ATOMIC_RELEASE);     /* grid A: the language list as tapped */
++	} else if (step >= 2u && step <= 4u) {
++		__atomic_store_n(&n495_creq, 2u, __ATOMIC_RELEASE);     /* grid B: the page of the last press */
++	}
++#endif
+ #if N474F_TOUCH3
+ 	if (step == 2u) {
+ 		n474at_s2_ms = n472at_ms(n472at_t0 - n10_wdt_start_abs);
+@@ -2546,7 +2726,28 @@ n472at_move(void)
  	n10_ts_emit();
  }
  
@@ -480,11 +536,14 @@ index 499bbd6..aa425d0 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,42 +2723,51 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,42 +2768,54 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
 +	n494k_emit(why);
++#if N495F_PAGES
++	__atomic_store_n(&n495_creq, 2u, __ATOMIC_RELEASE);     /* v495: grid B = the stall page */
++#endif
  }
  
 -/* v483: the numbers of scan K<gi + 1> (panel px) are usable: a key row of at least 130 px at the bottom, two keys wide left of the space key
@@ -551,7 +610,7 @@ index 499bbd6..aa425d0 100644
  /* v481: the gesture is 1500 ms past its release: its N481S line, then the checks of the step that follow it */
  static void
  n481_log(uint32_t hash, uint32_t hchg)
-@@ -2632,7 +2797,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2632,7 +2845,7 @@ n481_log(uint32_t hash, uint32_t hchg)
  	}
  	n481_lastc = (uint32_t)c;
  	if (p == 9u) {                                  /* v487: E1 points (i = 11 .. 14); + 10 = its tap back; the points are in the design table */
@@ -560,16 +619,27 @@ index 499bbd6..aa425d0 100644
  		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
  	} else {
  		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
-@@ -2644,7 +2809,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2643,8 +2856,18 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		n472at_lines++;
  		n10_dsslog_final(ub, n);
  	}
++#if N495F_PAGES
++	if (p != 9u && n472at_lines < N472AT_LINES) {
++		n = snprintf(ub, sizeof(ub) - 2, "N495W s=%u try=%u dl=%u>%u st=%u\n", p, n472at_tries[p], n495_dl0,
++		    __atomic_load_n(&n495_dl, __ATOMIC_RELAXED), n495_st0);   /* v495: light samples at the press > now, ms the page was stable at the press */
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n472at_lines++;
++			n10_dsslog_final(ub, n);
++		}
++	}
++#endif
  	if (p == 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
 -		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", 11u + n481_pi + (n481_back != 0 ? 10u : 0u),
 +		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", n489_i,
  		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
  		if (n > 0 && n < (int)sizeof(ub) - 2) {
  			n472at_lines++;
-@@ -2657,116 +2822,141 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2657,116 +2880,175 @@ n481_log(uint32_t hash, uint32_t hchg)
  	(void)hchg;                                     /* v482 (0149) S3, v484 (0151) S1: no unexpected hash stop on the one frame 1.5 s after the release (it can be an animation frame) */
  }
  
@@ -579,10 +649,19 @@ index 499bbd6..aa425d0 100644
 + * press (the S0 press) and is stable (N472AT_LIST_STABLE_MS), 3 s after the S0 release. Used by the S1 step and by the n472at_list flag (no S0 retry once the page moved on).
 + */
 +static bool
-+n494_listp(uint32_t hchg, uint32_t stable, uint32_t since)
++n494_listp(uint32_t hash, uint32_t hchg, uint32_t stable, uint32_t since)
 +{
++#if N495F_PAGES
++	/* v495: by value + light: the page differs from the one at the press, is not the Hello page, is light, stable */
++	(void)hchg;
++	return n472at_tries[0] != 0 && n472at_tries[2] == 0 &&
++	       (n472at_tries[1] != 0 || (hash != n472at_pre_h && hash != N482_F_HELLO && n495_light() &&
++	       stable >= N472AT_LIST_STABLE_MS && since >= 3000u));
++#else
++	(void)hash;
 +	return n472at_tries[0] != 0 && n472at_tries[2] == 0 &&
 +	       (n472at_tries[1] != 0 || (hchg != n472at_pre_hc && stable >= N472AT_LIST_STABLE_MS && since >= 3000u));
++#endif
 +}
 +#endif
 +
@@ -592,10 +671,18 @@ index 499bbd6..aa425d0 100644
  {
  	uint32_t ms = n472at_ms(now - n10_wdt_start_abs), since = n472at_ms(now - n472at_t1), pc = n481_pc;
 +#if N494F_CANVAS
++#if N495F_PAGES
++	bool chg = hash != n472at_pre_h;                /* v495 D3: the page differs from the one at the last press (value, not the change counter: the Hello animation moves the counter) */
++	bool lt = n495_light();
++	bool unch = hash == n472at_pre_h;
++#else
 +	bool chg = hchg != n472at_pre_hc;               /* v494 D5: the frame changed since the last press (page identity by change, not by hash) */
++	bool unch = hchg == n472at_pre_hc;
++#endif
 +#else
  	bool man = hash == N481_F_MAN1 || hash == N481_F_MAN2 || hash == N481_F_MAN3;
  	bool lst = hash == N481_F_ROW1 || hash == N481_F_LIST2;
++	bool unch = hchg == n472at_pre_hc;
 +#endif
  
  	if (__atomic_load_n(&n481_halt, __ATOMIC_RELAXED) != 0) {
@@ -654,6 +741,12 @@ index 499bbd6..aa425d0 100644
  				n481_sub = 0;
  				if (k == 1u) {
 -					n481_ph_at = now;               /* v488: K1b waits N488_K1B_WAIT_MS from here */
++#if N495F_PAGES
++					if (n481_kh[0] == n472at_pre_h && n472at_tries[4] < N495_S34_TRIES) {
++						n472at_start(4u, hash, hchg);   /* v495: the K1 frame is the page of the S4 press: S4 missed, next candidate (pc stays K1) */
++						return;
++					}
++#endif
 +					if (n481kb_kt == 0
 +#if !N494F_CANVAS
 +					    && hash != N481_F_PWD
@@ -699,10 +792,6 @@ index 499bbd6..aa425d0 100644
 -					if (stable >= N484_SETTLE_MS && since >= N484_WIN_MS) {
 -						n481_stopit(8u, hash);  /* v484: the tap back did not return to the page before the probe (settled frame, window over) */
 -					}
--					return;
--				}
--			} else {
--				if (since < N481_GAP_MS) {
 +		if (n481_sub == 0u) {                           /* a tap step: T1 (the 123 key), T2 (the same point once more) */
 +			if (since < N481_GAP_MS) {
 +				return;
@@ -712,6 +801,12 @@ index 499bbd6..aa425d0 100644
 +					n481_stopit(15u, hash);         /* K1 is not the native layout: the root fix is not effective, no tap */
  					return;
  				}
+-			} else {
+-				if (since < N481_GAP_MS) {
++				if (!n494_point()) {
++					n481_stopit(12u, hash);         /* the point guards failed: no tap */
+ 					return;
+ 				}
 -				if (plane && stable < N484_SETTLE_MS && since < N484_WIN_MS) {
 -					return;                         /* v484: decide the tap back on a settled frame (not on an animation frame) */
 -				}
@@ -719,14 +814,9 @@ index 499bbd6..aa425d0 100644
 -					n481_back = 1u;                 /* the plane changed: the same point again switches back */
 -					n483_nb++;
 -					n472at_start(n486_pstep, hash, hchg);
-+				if (!n494_point()) {
-+					n481_stopit(12u, hash);         /* the point guards failed: no tap */
- 					return;
- 				}
-+				n494_tap(41u, hash, hchg);
-+			} else {
-+				n494_tap(42u, hash, hchg);
- 			}
+-					return;
+-				}
+-			}
 -			n481_pc = pc + 1u;
 -			n481_sub = 0;
 -			n481_back = 0;
@@ -748,7 +838,10 @@ index 499bbd6..aa425d0 100644
 -			if (n472at_lines < N472AT_LINES && n > 0 && n < (int)sizeof(ub) - 2) {
 -				n472at_lines++;
 -				n10_dsslog_final(ub, n);
--			}
++				n494_tap(41u, hash, hchg);
++			} else {
++				n494_tap(42u, hash, hchg);
+ 			}
 -			n481_pc = pc + 1u;                      /* the point would not be safe: skipped */
  			return;
  		}
@@ -764,7 +857,18 @@ index 499bbd6..aa425d0 100644
  		return;
  	}
  	if (n472at_tries[3] != 0) {                     /* S3 done: S4 on the network page, or the S3 retry */
-+#if N494F_CANVAS
++#if N495F_PAGES
++		if (chg && lt && stable >= N481_S4_STABLE_MS && since >= N481_S4_WAIT_MS) {
++			n472at_start(4u, hash, hchg);           /* v495: a light page that differs from the S3 press page, settled */
++		} else if (!chg && stable >= N472AT_LIST_STABLE_MS && n472at_tries[3] < N495_S34_TRIES && n472at_step == 3u &&
++		    since >= N472AT_TAP_AGAIN_MS) {
++			n472at_start(3u, hash, hchg);
++		} else if (!chg && n472at_tries[3] >= N495_S34_TRIES && since >= N472AT_TAP_AGAIN_MS) {
++			n481_stopit(4u, hash);
++		} else if (since >= 60000u) {
++			n481_stopit(4u, hash);                  /* lost, 60 s after the S3 release without S4 */
++		}
++#elif N494F_CANVAS
 +		if (chg && stable >= N481_S4_STABLE_MS && since >= N481_S4_WAIT_MS) {
 +			n472at_start(4u, hash, hchg);           /* v494: the page changed after the S3 tap and is settled */
 +		} else if (!chg && stable >= N472AT_LIST_STABLE_MS && n472at_tries[3] < N472AT_TAP_TRIES && n472at_step == 3u &&
@@ -779,7 +883,7 @@ index 499bbd6..aa425d0 100644
  		if (lst && stable >= N481_S4_STABLE_MS) {
  			n472at_start(4u, hash, hchg);
  		} else if (man && stable >= N472AT_LIST_STABLE_MS && n472at_tries[3] < N472AT_TAP_TRIES && n472at_step == 3u &&
-@@ -2777,8 +2967,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2777,8 +3059,27 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  		} else if (!lst && !man && since >= N482_S3_LOST_MS) {
  			n481_stopit(4u, hash);          /* v482 (0149): lost 20 s after the S3 release (S4 needs lst, so a self switch of the pages is no stop) */
  		}
@@ -787,10 +891,18 @@ index 499bbd6..aa425d0 100644
  		return;
  	}
 +#if N494F_CANVAS
++#if N495F_PAGES
++	if (n474at_armed != 0 && lt && hash != N472AT_F_SPIN && hash != N472AT_F_LOCK && stable >= N481_S4_STABLE_MS &&
++	    ms <= n474at_s2_ms + N474AT_WINDOW_MS) {
++		n472at_start(3u, hash, hchg);           /* v495: the relaunch after the S2 tap and a light page settled for 3 s */
++		return;
++	}
++#else
 +	if (n474at_armed != 0 && stable >= N472AT_LIST_STABLE_MS && ms <= n474at_s2_ms + N474AT_WINDOW_MS) {
 +		n472at_start(3u, hash, hchg);           /* v494: the relaunch after the S2 tap (process exit) is the page identity */
 +		return;
 +	}
++#endif
 +	if (n472at_tries[2] != 0 && n474at_armed == 0 && since >= N484_S2_LOST_MS) {
 +		n481_stopit(4u, hash);                  /* v494: no relaunch N484_S2_LOST_MS after the S2 release */
 +		return;
@@ -799,46 +911,60 @@ index 499bbd6..aa425d0 100644
  	if (n474at_armed != 0 && man && stable >= N472AT_LIST_STABLE_MS && ms <= n474at_s2_ms + N474AT_WINDOW_MS) {
  		n472at_start(3u, hash, hchg);
  		return;
-@@ -2788,7 +2989,12 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2788,12 +3089,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  		n481_stopit(4u, hash);                  /* v484 (0151): the only unexpected-state stop: settled frame, no known page of the step, window over */
  		return;
  	}
 +#endif
-+#if N494F_CANVAS
++#if N495F_PAGES
++	if (n472at_tries[1] != 0 && (n472at_tries[2] != 0 || (n472at_step == 1u && chg && lt && since >= 2000u))) {     /* v495: S2 after the S1 page change to a light page */
++#elif N494F_CANVAS
 +	if (n472at_tries[1] != 0 && (n472at_tries[2] != 0 || (n472at_step == 1u && chg && since >= 2000u))) {     /* v494: S2 after the S1 page change */
 +#else
  	if (hash == N472AT_F_COUNTRY) {
 +#endif
  		if (n472at_tries[1] != 0 && stable >= N472AT_COUNTRY_STABLE_MS && (n472at_tries[2] == 0 ||
- 		    (n472at_tries[2] < N472AT_TAP_TRIES && n472at_step == 2u && hchg == n472at_pre_hc &&
+-		    (n472at_tries[2] < N472AT_TAP_TRIES && n472at_step == 2u && hchg == n472at_pre_hc &&
++		    (n472at_tries[2] < N472AT_TAP_TRIES && n472at_step == 2u && unch &&
  		    since >= N472AT_TAP_AGAIN_MS))) {
-@@ -2802,7 +3008,11 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 			n472at_start(2u, hash, hchg);
+-		} else if (n472at_tries[2] >= N472AT_TAP_TRIES && n472at_step == 2u && hchg == n472at_pre_hc &&
++		} else if (n472at_tries[2] >= N472AT_TAP_TRIES && n472at_step == 2u && unch &&
+ 		    since >= N472AT_TAP_AGAIN_MS) {
+ 			n481_stopit(3u, hash);
+ 		}
+@@ -2802,22 +3110,34 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  	if (n472at_tries[2] != 0) {
  		return;                                 /* no earlier step after the third one */
  	}
 +#if N494F_CANVAS
-+	if (n494_listp(hchg, stable, since)) {
++	if (n494_listp(hash, hchg, stable, since)) {
 +#else
  	if (hash == N472AT_F_LIST) {
 +#endif
  		if (stable >= N472AT_LIST_STABLE_MS && (n472at_tries[1] == 0 ||
- 		    (n472at_tries[1] < N472AT_TAP_TRIES && n472at_step == 1u && hchg == n472at_pre_hc &&
+-		    (n472at_tries[1] < N472AT_TAP_TRIES && n472at_step == 1u && hchg == n472at_pre_hc &&
++		    (n472at_tries[1] < N472AT_TAP_TRIES && n472at_step == 1u && unch &&
  		    since >= N481_S1_AGAIN_MS))) {
-@@ -2813,11 +3023,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 			n472at_start(1u, hash, hchg);
+-		} else if (n472at_tries[1] >= N472AT_TAP_TRIES && n472at_step == 1u && hchg == n472at_pre_hc &&
++		} else if (n472at_tries[1] >= N472AT_TAP_TRIES && n472at_step == 1u && unch &&
+ 		    since >= N481_S1_AGAIN_MS) {
+ 			n481_stopit(2u, hash);
  		}
  		return;
  	}
 -	if (n472at_list == 0 && n472at_hello != 0 && hash != N472AT_F_LOCK && hash != N472AT_F_SPIN &&
 +	if (n472at_list == 0 && n472at_hello != 0 &&
-+#if !N494F_CANVAS
++#if !N494F_CANVAS || N495F_PAGES
 +	    hash != N472AT_F_LOCK && hash != N472AT_F_SPIN &&
 +#endif
  	    n472at_tries[0] < N472AT_DRAG_TRIES && n472at_ms(now - n472at_on_at) >= N472AT_ON_MS) {
  		/* v482 (0149): the drag waits for the settled Hello frame (v481: try 1 on the passing frame 61ca59d3 did nothing and
 -		 * cost 15 s); first try on any frame only 90 s after the display came on, a retry after 5 s on the settled frame else 15 s */
 +		 * cost 15 s); first try on any frame only 90 s after the display came on, a retry after 5 s on the settled frame else 15 s.
-+		 * v494: settled = the frame stable N482_HELLO_STABLE_MS (no hash, no LOCK / SPIN exclusion) */
-+#if N494F_CANVAS
++		 * v494: settled = the frame stable N482_HELLO_STABLE_MS (no hash, no LOCK / SPIN exclusion); v495 (N495F_PAGES): the v493 form again (92e737c5 and the LOCK / SPIN frames are canvas-stable) */
++#if N494F_CANVAS && !N495F_PAGES
 +		bool settled = stable >= N482_HELLO_STABLE_MS;
 +#else
  		bool settled = hash == N482_F_HELLO && stable >= N482_HELLO_STABLE_MS;
@@ -846,11 +972,15 @@ index 499bbd6..aa425d0 100644
  
  		if (n472at_tries[0] == 0 ? (settled || n472at_ms(now - n472at_on_at) >= N482_S0_ANY_MS) :
  		    ((settled && since >= N482_S0_AGAIN_MS) || since >= N472AT_DRAG_AGAIN_MS)) {
-@@ -2876,13 +3094,23 @@ n471at_tick(void)
+@@ -2876,13 +3196,27 @@ n471at_tick(void)
  		if (n472at_on_at == 0) {
  			n472at_on_at = now;
  		}
-+#if N494F_CANVAS
++#if N495F_PAGES
++		if (hash == N472AT_F_HELLO || hash == N482_F_HELLO) {
++			n472at_hello = 1;                       /* v495 D2: the Hello page was shown (canvas-stable hashes; not set by "display on": v494 spent its tries on the boot logo) */
++		}
++#elif N494F_CANVAS
 +		n472at_hello = 1;                       /* v494 D5: the display is on (no Hello page hash) */
 +#else
  		if (hash == N472AT_F_HELLO) {
@@ -859,7 +989,7 @@ index 499bbd6..aa425d0 100644
 +#endif
 +	}
 +#if N494F_CANVAS
-+	if (n494_listp(hchg, n472at_ms(now - n472at_hc_at), n472at_ms(now - n472at_t1))) {
++	if (n494_listp(hash, hchg, n472at_ms(now - n472at_hc_at), n472at_ms(now - n472at_t1))) {
 +		n472at_list = 1;                        /* v494 D5: the page moved on after S0 (S1 predicate) */
  	}
 +#else
@@ -870,7 +1000,28 @@ index 499bbd6..aa425d0 100644
  	if (n472at_active != 0) {
  		n472at_move();
  		return;
-@@ -3200,7 +3428,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -2917,6 +3251,20 @@ n471at_tick(void)
+ 		}
+ 	}
+ 	stable = n472at_ms(now - n472at_hc_at);
++#if N495F_PAGES
++	if (n472at_tries[0] != 0 && stable >= N472AT_LIST_STABLE_MS && hash != n495_glast && n495_gn < N495_GLINES) {
++		char gb[96];
++		uint32_t gms = n472at_ms(now - n10_wdt_start_abs);
++		int gn = snprintf(gb, sizeof(gb) - 2, "N495G t=%u.%03u h=%08x dl=%u st=%u\n", gms / 1000u, gms % 1000u, hash,
++		    __atomic_load_n(&n495_dl, __ATOMIC_RELAXED), stable);          /* v495: a settled page after the first S0 press (page hashes = the v496 pins) */
++
++		n495_glast = hash;
++		n495_gn++;
++		if (gn > 0 && gn < (int)sizeof(gb) - 2) {
++			n10_dsslog_final(gb, gn);
++		}
++	}
++#endif
+ 	n481_run(now, hash, hchg, stable);
+ }
+ 
+@@ -3200,7 +3548,7 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  	uint32_t x = ((uint32_t)p[1] << 4) | (p[3] >> 4), y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
  	struct n10_ts_slot *sl = &n10_ts_slots[tid - 1u];
  #if N471F_AUTOTOUCH
@@ -879,7 +1030,7 @@ index 499bbd6..aa425d0 100644
  		n471at_stop();                          /* v471 (0140): releases a replayed finger first */
  	}
  #endif
-@@ -4462,6 +4690,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4462,6 +4810,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (out_scalars >= 2) {
  			args->scalarOutput[0] = N10_FB_WIDTH;
  			args->scalarOutput[1] = N10_FB_HEIGHT;
@@ -888,7 +1039,7 @@ index 499bbd6..aa425d0 100644
  		} else {
  			ret = kIOReturnBadArgument;
  		}
-@@ -4551,7 +4781,6 @@ static const char n10_dt_blob[] =
+@@ -4551,7 +4901,6 @@ static const char n10_dt_blob[] =
  	"\x05" "builtin-mics" "\0" "\x04\x00\x00\x00"
  	"\x05" "has-boot-chime" "\0" "\x00\x00\x00\x00"
  	"\x05" "supports-burnin-mitigation" "\0" "\x01\x00\x00\x00"
@@ -896,7 +1047,7 @@ index 499bbd6..aa425d0 100644
  	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
  	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
  	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
-@@ -5672,8 +5901,8 @@ n10_disp_arm(void)
+@@ -5672,8 +6021,8 @@ n10_disp_arm(void)
  		goto out;
  	}
  	yoff = (n10_disp.off[ch] >> 16) & 0x1fffu;      /* v400: IDMA_SRC_OFFSET y = pan yoffset (scanned half) */
@@ -907,7 +1058,7 @@ index 499bbd6..aa425d0 100644
  	    ((yoff * sw * 4u) & 0xfffu) != 0) {
  		why = "geometry";
  		goto out;
-@@ -5697,7 +5926,7 @@ n10_disp_arm(void)
+@@ -5697,7 +6046,7 @@ n10_disp_arm(void)
  		why = "pt";
  		goto out;
  	}
@@ -916,7 +1067,29 @@ index 499bbd6..aa425d0 100644
  	n10_disp_pt = pt;
  	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
  	n10_disp_len = len;
-@@ -5782,7 +6011,21 @@ n10_disp_sample(const uint8_t *src, uint32_t bpr)
+@@ -5767,22 +6116,40 @@ out:
+ 	    (unsigned long long)(pa >> 20), (unsigned long long)len);
+ }
+ 
+-/* FNV-1a over 64 diagonal pixels of the source frame (sample hash). */
++/* FNV-1a over 64 diagonal pixels of the source frame (sample hash). v495: *dl = how many of the 64 samples are light (luma >= N495_LUMA_LIGHT, BGRA, the bbox formula). */
+ static uint32_t
+-n10_disp_sample(const uint8_t *src, uint32_t bpr)
++n10_disp_sample(const uint8_t *src, uint32_t bpr, uint32_t *dl)
+ {
+-	uint32_t h = 2166136261u;
++	uint32_t h = 2166136261u, lc = 0;
+ 
+ 	for (uint32_t i = 0; i < 64; i++) {
+ 		const uint8_t *p = src + (uint64_t)(i * (N10_FB_HEIGHT / 64)) * bpr + (uint64_t)(i * (N10_FB_WIDTH / 64)) * 4u;
+ 		for (uint32_t b = 0; b < 4; b++) {
+ 			h = (h ^ p[b]) * 16777619u;
+ 		}
++#if N495F_PAGES
++		lc += ((uint32_t)p[2] + 2u * (uint32_t)p[1] + (uint32_t)p[0]) / 4u >= N495_LUMA_LIGHT ? 1u : 0u;
++#endif
+ 	}
++	*dl = lc;
  	return h;
  }
  
@@ -939,7 +1112,7 @@ index 499bbd6..aa425d0 100644
  #if N481F_ASYNC
  /* v481 D2: two pixels per 64 bit word, no per pixel branch (the mode is chosen once); lanes never mix */
  static inline uint64_t
-@@ -5804,47 +6047,34 @@ n481_cv3(uint64_t w)
+@@ -5804,47 +6171,34 @@ n481_cv3(uint64_t w)
  	return ((w & 0x00ffffff00ffffffull) << 8) | 0x000000ff000000ffull;
  }
  
@@ -999,7 +1172,7 @@ index 499bbd6..aa425d0 100644
  
  		d[x] = m == 1u ? (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu) :
  		    m == 2u ? 0xff000000u | (v & 0x0000ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu) : (v << 8) | 0xffu;
-@@ -5852,12 +6082,12 @@ n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
+@@ -5852,12 +6206,12 @@ n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
  }
  #else
  static void
@@ -1014,7 +1187,7 @@ index 499bbd6..aa425d0 100644
  		if (m == 1u) {
  			v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
  		} else if (m == 2u) {                   /* v399 ABGR8888 as bytes R,G,B,A; alpha 0xff */
-@@ -5870,7 +6100,7 @@ n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
+@@ -5870,7 +6224,7 @@ n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
  }
  #endif /* N481F_ASYNC */
  
@@ -1023,7 +1196,7 @@ index 499bbd6..aa425d0 100644
  static void
  n10_disp_put(uint64_t o, uint64_t end, vm_offset_t va, const uint32_t *src, uint32_t bpr)
  {
-@@ -5878,13 +6108,13 @@ n10_disp_put(uint64_t o, uint64_t end, vm_offset_t va, const uint32_t *src, uint
+@@ -5878,13 +6232,13 @@ n10_disp_put(uint64_t o, uint64_t end, vm_offset_t va, const uint32_t *src, uint
  
  	while (o < end) {
  		uint32_t y = (uint32_t)(o / n10_disp_stride), x = (uint32_t)(o % n10_disp_stride) / 4u;
@@ -1040,7 +1213,7 @@ index 499bbd6..aa425d0 100644
  		    (uint32_t)((stop - o) / 4u));
  		o = stop;
  	}
-@@ -5906,6 +6136,7 @@ static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
+@@ -5906,6 +6260,7 @@ static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
   */
  #define N482_BAND               64u
  #define N482_NB                 ((N10_FB_HEIGHT + N482_BAND - 1u) / N482_BAND)
@@ -1048,7 +1221,7 @@ index 499bbd6..aa425d0 100644
  static uint32_t *n482_sh;
  static uint64_t n482_key;
  static uint32_t n482_valid;
-@@ -6082,7 +6313,7 @@ n482_copy(const uint32_t *src, uint32_t bpr)
+@@ -6082,7 +6437,7 @@ n482_copy(const uint32_t *src, uint32_t bpr)
  			n482_bh[b] = hb[b];             /* the hash read before the copy: a source change during the copy shows as a change next frame */
  			n482_rd_t += mach_absolute_time() - t1;
  			t1 = mach_absolute_time();
@@ -1057,7 +1230,7 @@ index 499bbd6..aa425d0 100644
  			n482_wr_t += mach_absolute_time() - t1;
  			n482_bands++;
  		}
-@@ -6158,7 +6389,7 @@ n10_disp_dump(const uint32_t *src, uint32_t bpr, uint32_t how)
+@@ -6158,7 +6513,7 @@ n10_disp_dump(const uint32_t *src, uint32_t bpr, uint32_t how)
  	}
  	for (uint32_t i = 0; i < 5; i++) {
  		uint64_t o = (uint64_t)pts[i][1] * n10_disp_stride + (uint64_t)pts[i][0] * 4u;
@@ -1066,7 +1239,7 @@ index 499bbd6..aa425d0 100644
  		d[i] = 0xdeadbeefu;
  		if (n10_disp_otf) {
  			d[i] = ml_phys_read_word_64(n10_disp_pa(o));
-@@ -6191,7 +6422,7 @@ n10_disp_col(const uint32_t *src, uint32_t bpr, uint32_t how, uint32_t hash)
+@@ -6191,7 +6546,7 @@ n10_disp_col(const uint32_t *src, uint32_t bpr, uint32_t how, uint32_t hash)
  	n10_disp_clines++;
  	n10_disp_chash = hash;
  	for (uint32_t k = 0; k < 12u; k++) {
@@ -1075,7 +1248,7 @@ index 499bbd6..aa425d0 100644
  	}
  	n10_dsslog_trace("N405C n=%u how=%u hash=0x%08x c=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
  	    n10_disp_clines, how, hash, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
-@@ -6216,13 +6447,22 @@ static uint64_t n10_disp_bb_at;
+@@ -6216,13 +6571,22 @@ static uint64_t n10_disp_bb_at;
   * dark (<= 32) samples; N453K before each captured slot's N448C header: wh, bk, total, nine RRGGBB averages ('/' rows).
   */
  #define N10_C_PX                20u
@@ -1098,7 +1271,7 @@ index 499bbd6..aa425d0 100644
  #if N481F_SCRIPT
  static const uint32_t n10_c_until[N10_C_N] = { 0u, 0u, 0xffffffffu };      /* v481: A and B are replaced by K1 .. K3 */
  #else
-@@ -6241,9 +6481,13 @@ static uint32_t n10_c_kh, n10_c_kt, n10_c_khave;
+@@ -6241,9 +6605,13 @@ static uint32_t n10_c_kh, n10_c_kt, n10_c_khave;
  #endif
  #if N481F_SCRIPT
  /* v481 slots K1 .. K3: the scan of the frame that answers the script's request (n481kb_req); rows 105.. (panel y 2100..3039) printed */
@@ -1113,7 +1286,137 @@ index 499bbd6..aa425d0 100644
  #endif
  
  static void
-@@ -6514,7 +6758,7 @@ n479_band_note(const uint8_t *src, uint32_t bpr)
+@@ -6271,6 +6639,16 @@ n10_c_store(uint32_t hash, uint64_t now)
+ 			n481_ks[rq - 1u] = t;
+ 			n481_khave[rq - 1u] = 1;
+ 		}
++#if N495F_PAGES
++		uint32_t cq = __atomic_exchange_n(&n495_creq, 0u, __ATOMIC_ACQ_REL);
++
++		if (cq == 1u || cq == 2u) {                     /* v495: grid A / B = the frame after the press (slots A / B are unused under N481F_SCRIPT) */
++			memcpy(&n10_c_slot[cq - 1u], &n10_c_scan, sizeof(n10_c_scan));
++			n10_c_h[cq - 1u] = hash;
++			n10_c_t[cq - 1u] = t;
++			n10_c_have[cq - 1u] = 1;
++		}
++#endif
+ 	}
+ #elif N479F_KBD
+ 	if (__atomic_load_n(&n479_kfreeze, __ATOMIC_ACQUIRE) == 0) {
+@@ -6338,46 +6716,58 @@ n10_c_colour(uint32_t k)
+ 	}
+ }
+ 
++/* v448: the "N448C k=" header and the non-blank rows of grid slot k (v495: one function; the grid printing order is C, K1 .. K3, A, B under N495F_PAGES). */
++static void
++n10_c_print(uint32_t k)
++{
++	char ub[96], row[N10_C_COLS];
++	uint32_t f = 1, bytes = 0;
++
++	for (uint32_t r = 0; n10_c_have[k] != 0 && r < N10_C_ROWS; r++) {
++		uint32_t len = n10_c_row(&n10_c_slot[k], r, 1u, row);
++		bytes += len != 0 ? len + 18u : 0u;     /* "N347L " + "N448C A000 " + '\n' */
++	}
++	if (bytes > N10_C_CAP) {
++		f = 2;
++	}
++	if (n10_c_have[k] != 0) {
++		n10_c_colour(k);                                /* v453 F65 */
++	}
++	int n = snprintf(ub, sizeof(ub) - 2, "N448C k=%c h=%08x t=%u px=%u have=%u\n", 'A' + (int)k, n10_c_h[k],
++	    n10_c_t[k], N10_C_PX * f, n10_c_have[k]);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_grid(ub, n);
++	}
++	for (uint32_t r = 0; n10_c_have[k] != 0 && r < N10_C_ROWS / f; r++) {
++		uint32_t len = n10_c_row(&n10_c_slot[k], r, f, row);
++		if (len == 0) {
++			continue;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N448C %c%03u %.*s\n", 'A' + (int)k, r, (int)len, row);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_grid(ub, n);
++		}
++	}
++}
++
+ /* v448: one "N448C k=" header and the non-blank rows per captured grid (window end, timer interrupt, last lines). */
+ extern "C" void
+ n10_disp_contrast_final(void)
+ {
+ 	char ub[96], row[N10_C_COLS];
+ 
++#if N481F_SCRIPT && N495F_PAGES
++	n10_c_print(N10_C_N - 1u);                              /* v495: C first, then K1 .. K3, then A and B (a stall run has no K grids; a keyboard run may cut B) */
++#else
+ 	for (uint32_t k = N10_C_N; k-- > 0;) {         /* C (window end), B, A */
+-		uint32_t f = 1, bytes = 0;
+-
+ #if N481F_SCRIPT
+ 		if (k < 2u) {
+ 			continue;                               /* v481: no grid A / B */
+ 		}
+ #endif
+-		for (uint32_t r = 0; n10_c_have[k] != 0 && r < N10_C_ROWS; r++) {
+-			uint32_t len = n10_c_row(&n10_c_slot[k], r, 1u, row);
+-			bytes += len != 0 ? len + 18u : 0u;     /* "N347L " + "N448C A000 " + '\n' */
+-		}
+-		if (bytes > N10_C_CAP) {
+-			f = 2;
+-		}
+-		if (n10_c_have[k] != 0) {
+-			n10_c_colour(k);                                /* v453 F65 */
+-		}
+-		int n = snprintf(ub, sizeof(ub) - 2, "N448C k=%c h=%08x t=%u px=%u have=%u\n", 'A' + (int)k, n10_c_h[k],
+-		    n10_c_t[k], N10_C_PX * f, n10_c_have[k]);
+-		if (n > 0 && n < (int)sizeof(ub) - 2) {
+-			n10_dsslog_grid(ub, n);
+-		}
+-		for (uint32_t r = 0; n10_c_have[k] != 0 && r < N10_C_ROWS / f; r++) {
+-			uint32_t len = n10_c_row(&n10_c_slot[k], r, f, row);
+-			if (len == 0) {
+-				continue;
+-			}
+-			n = snprintf(ub, sizeof(ub) - 2, "N448C %c%03u %.*s\n", 'A' + (int)k, r, (int)len, row);
+-			if (n > 0 && n < (int)sizeof(ub) - 2) {
+-				n10_dsslog_grid(ub, n);
+-			}
+-		}
++		n10_c_print(k);
+ 	}
++#endif
+ #if N481F_SCRIPT
+ 	for (uint32_t q = 0; q < 3u; q++) {                     /* v481 slots K1 .. K3 (v486: slot 4 = the F2 scan, not printed): rows 105..151, the same 20 / 40 px cap rule */
+ 		uint32_t f = 1, bytes = 0;
+@@ -6433,6 +6823,13 @@ n10_disp_contrast_final(void)
+ 		}
+ 	}
+ #endif
++#if N481F_SCRIPT && N495F_PAGES
++	for (uint32_t k = 0; k < 2u; k++) {                     /* v495: A (the language list at the S1 press) and B (the last pressed / stall page), last so they never cut C or K */
++		if (n10_c_have[k] != 0) {
++			n10_c_print(k);
++		}
++	}
++#endif
+ }
+ 
+ static void
+@@ -6446,8 +6843,11 @@ n10_disp_bbox(const uint32_t *src, uint32_t bpr, uint32_t hash)
+ 	if (!line && n10_disp_bb_at != 0 && now - n10_disp_bb_at < sec
+ #if N481F_SCRIPT
+ 	    && __atomic_load_n(&n481kb_req, __ATOMIC_ACQUIRE) == 0
++#if N495F_PAGES
++	    && __atomic_load_n(&n495_creq, __ATOMIC_ACQUIRE) == 0
+ #endif
+-	    ) {                                         /* v432: stored value, one scan a second (v481: not while a K grid is requested) */
++#endif
++	    ) {                                         /* v432: stored value, one scan a second (v481: not while a K grid is requested; v495: nor while a grid A / B is requested) */
+ 		return;
+ 	}
+ 	n10_disp_bb_at = now;
+@@ -6514,7 +6914,7 @@ n479_band_note(const uint8_t *src, uint32_t bpr)
  {
  	uint32_t h = 2166136261u;
  
@@ -1122,7 +1425,7 @@ index 499bbd6..aa425d0 100644
  		const uint8_t *row = src + (uint64_t)y * bpr;
  		for (uint32_t x = 0; x < N10_FB_WIDTH; x += 16u) {
  			for (uint32_t b = 0; b < 4u; b++) {
-@@ -6637,16 +6881,46 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
+@@ -6637,16 +7037,46 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
  	return n;
  }
  
@@ -1171,7 +1474,7 @@ index 499bbd6..aa425d0 100644
  		bool key = n481kb_wrow(src, bpr, y, NULL, NULL) >= 90u;
  
  		if (key) {
-@@ -6681,47 +6955,39 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6681,47 +7111,39 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  		ym = ((rt[0] + rb[0]) / 2u) & ~3u;
  		(void)n481kb_wrow(src, bpr, ym, &lb, &rbx);
  		kt = nr >= 3u ? rt[nr - 1u] : 0u;
@@ -1242,7 +1545,7 @@ index 499bbd6..aa425d0 100644
  	}
  	__atomic_store_n(&n481kb_kt, kt, __ATOMIC_RELAXED);
  	__atomic_store_n(&n481kb_req, 0u, __ATOMIC_RELEASE);
-@@ -6732,6 +6998,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6732,6 +7154,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  static void
  n481kb_request(uint32_t k)
  {
@@ -1250,7 +1553,7 @@ index 499bbd6..aa425d0 100644
  	__atomic_store_n(&n481kb_req, k, __ATOMIC_RELEASE);
  #if N481F_ASYNC
  	{
-@@ -6783,12 +7050,27 @@ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
+@@ -6783,12 +7206,27 @@ n10_disp_swap_trace(const uint8_t *rec, uint32_t want)
  	}
  }
  
@@ -1279,7 +1582,7 @@ index 499bbd6..aa425d0 100644
  
  	bzero(rec, sizeof(rec));
  	if (args->structureInputDescriptor != NULL) {
-@@ -6827,8 +7109,17 @@ n10_disp_swap(IOExternalMethodArguments *args)
+@@ -6827,8 +7265,17 @@ n10_disp_swap(IOExternalMethodArguments *args)
  	}
  #endif
  	__atomic_store_n(&n10_disp_se_seen, 1u, __ATOMIC_RELAXED);      /* v402: SwapEnd frames replace timer frames */
@@ -1298,7 +1601,7 @@ index 499bbd6..aa425d0 100644
  		/* v481 D1: no copy and no TE wait in the caller; the thread n481d presents the newest id (older ones are coalesced) */
  		if (__atomic_exchange_n(&n479d_pend, want, __ATOMIC_ACQ_REL) != 0) {
  			__atomic_fetch_add(&n479d_co, 1u, __ATOMIC_RELAXED);
-@@ -6837,7 +7128,19 @@ n10_disp_swap(IOExternalMethodArguments *args)
+@@ -6837,7 +7284,19 @@ n10_disp_swap(IOExternalMethodArguments *args)
  		return;
  	}
  #endif
@@ -1319,7 +1622,7 @@ index 499bbd6..aa425d0 100644
  }
  
  /* v424: no non-black pixel at every 8th pixel of every 8th row (alpha ignored). */
-@@ -6864,15 +7167,20 @@ n10_con_render(void)
+@@ -6864,15 +7323,20 @@ n10_con_render(void)
  	for (uint64_t i = 0; i < (uint64_t)N10_FB_WIDTH * N10_FB_HEIGHT; i++) {
  		n10_con_fb[i] = 0xff000000u;
  	}
@@ -1343,7 +1646,16 @@ index 499bbd6..aa425d0 100644
  					p[0] = p[1] = p[N10_FB_WIDTH] = p[N10_FB_WIDTH + 1] = 0xffd0d0d0u;
  				}
  			}
-@@ -6965,6 +7273,13 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+@@ -6945,7 +7409,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+ 		n10_disp_ui = 1;                        /* v424: iOS draws: console off for good */
+ 		n10_dsslog_trace("N424U ui surf=%u con_frames=%u", want, n10_con_frames);
+ 	}
+-	uint32_t held = 0, hash = 0, bad = 0;
++	uint32_t held = 0, hash = 0, bad = 0, dl = 0;
+ 	uint64_t cp0 = 0, cp1 = 0, te0 = 0, te1 = 0;
+ 	n482_rd_t = n482_wr_t = 0;                      /* v482 (0149): this frame's read / write ticks and changed bands (0 for a held frame) */
+ 	n482_bands = 0;
+@@ -6965,6 +7429,13 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  		src = NULL;
  		held = 1;
  	}
@@ -1357,15 +1669,17 @@ index 499bbd6..aa425d0 100644
  	if (held == 0 && src == NULL && tmr == 1u && n10_disp_black != NULL && n10_disp_black_sent == 0) {     /* v409: tmr 2 never */
  		src = n10_disp_black;                   /* v409 black frame (once): bpr 0 repeats the row */
  		how = 3;
-@@ -6975,6 +7290,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+@@ -6975,7 +7446,8 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  		return;
  	}
  	if (held == 0) {                                /* v440 F31b: copy, hash and dumps only */
+-		hash = n10_disp_sample((const uint8_t *)src, bpr);
 +		__atomic_store_n(&n493_cur, want, __ATOMIC_RELAXED);    /* v493 D2: the id being copied (0 again after the block) */
- 		hash = n10_disp_sample((const uint8_t *)src, bpr);
++		hash = n10_disp_sample((const uint8_t *)src, bpr, &dl);
  #if N479F_KBD
  		n479_band_note((const uint8_t *)src, bpr);      /* v479: band hash of rows 1700.. */
-@@ -7000,6 +7316,10 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+ #endif
+@@ -7000,6 +7472,10 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  			}
  		}
  		n = ++n10_disp_copies;                          /* single in-flight (n10_disp_busy) */
@@ -1376,7 +1690,7 @@ index 499bbd6..aa425d0 100644
  		if (n == 1 || (n & 63u) == 0 || bad != 0) {
  			n10_dsslog_trace("N400F copies=%u runs=%u pages=%u bad=%u hash=0x%08x", n, n10_disp_nrun, n10_disp_pages, bad,
  			    hash);
-@@ -7010,6 +7330,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+@@ -7010,12 +7486,16 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  			if (md != NULL) {
  				md->release();
  			}
@@ -1384,7 +1698,16 @@ index 499bbd6..aa425d0 100644
  			return;
  		}
  		__builtin_arm_dsb(0xf);
-@@ -7039,6 +7360,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
+ 		cp1 = mach_absolute_time();
+ 		if (hash != n10_disp_hlast) {                   /* v432 F7: every copied frame (single in-flight) */
+ 			n10_disp_hlast = hash;
++#if N495F_PAGES
++			__atomic_store_n(&n495_dl, dl, __ATOMIC_RELAXED);       /* v495: the light count of the frame the hash belongs to */
++#endif
+ 			n10_disp_hchg++;
+ 			n10_disp_hchg_abs = mach_absolute_time();
+ 			uint64_t cns = 0;                       /* v448 F49 N448G */
+@@ -7039,6 +7519,7 @@ n10_disp_frame_body(uint32_t want, uint32_t tmr)
  		if (md != NULL) {                               /* v432: retained until the source reads above are done */
  			md->release();
  		}
@@ -1392,7 +1715,7 @@ index 499bbd6..aa425d0 100644
  	}
  
  	/* one frame: same order as Linux decon_reg_update_req_and_unmask / decon_reg_wait_update_done_and_mask */
-@@ -7107,6 +7429,7 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
+@@ -7107,6 +7588,7 @@ n10_disp_frame(uint32_t want, uint32_t tmr)
  			if (t != 0 || id == 0) {
  				return;
  			}
@@ -1400,7 +1723,7 @@ index 499bbd6..aa425d0 100644
  			if (__atomic_exchange_n(&n479d_pend, id, __ATOMIC_ACQ_REL) != 0) {
  				__atomic_fetch_add(&n479d_co, 1u, __ATOMIC_RELAXED);
  			}
-@@ -7455,6 +7778,17 @@ n10_disp_final(void)
+@@ -7455,6 +7937,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -1418,7 +1741,7 @@ index 499bbd6..aa425d0 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +7932,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +8091,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -1436,7 +1759,7 @@ index 499bbd6..aa425d0 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7717,6 +8057,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +8216,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
