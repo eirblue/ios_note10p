@@ -154,7 +154,7 @@ index c3df3f6..65c01e9 100644
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..23bc1d0 100644
+index 499bbd6..7ded97c 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -456,6 +456,89 @@ enum { N10_FB_C_SURF, N10_FB_C_SB, N10_FB_C_SE, N10_FB_C_SW, N10_FB_C_DS, N10_FB
@@ -351,7 +351,7 @@ index 499bbd6..23bc1d0 100644
 +static uint32_t n481_x, n481_y, n481_hold, n481_back, n481_fr0, n481_halt, n481_pc, n481_lastc, n481_sub;
 +static uint32_t n489_i;                                 /* v489: N485L i of the tap in progress */
 +static uint32_t n491_k[8];                              /* v491 N491K: K2 / K2b / K3 plane class and the tap results, chars ('-' = not reached): 0 e1a, 1 k2, 2 e1b, 3 k2b, 4 tb, 5 k3, 6 sh */
-+static uint32_t n491_kdone, n491_tbg;                   /* v491: N491K line written; scan slot of the 123 plane the tap back point comes from (1 = K2, 4 = K2b) */
++static uint32_t n491_kdone, n491_tbg, n491_sr_why;                   /* v491: N491K line written; scan slot of the 123 plane the tap back point comes from (1 = K2, 4 = K2b) */
  static uint32_t n483_rx, n483_ry, n483_h0, n483_nx, n483_np, n483_nb;   /* v483: probe point (raw), hash before the probe, kx (v485: 0), ladder points done, tap backs */
 -static uint32_t n483_g[4][4];                           /* v483: N481KB numbers of K1 .. K3 (v485: K4): l1, lb, kb, kt (display thread writes, then n481kb_done) */
 +static uint32_t n483_g[6][7];                           /* v483: N481KB numbers of K1 .. K3 (v485: K4, v491: K5 K6): l1, lb, kb, kt, l2, l3, y3 (display thread writes, then n481kb_done) */
@@ -361,7 +361,7 @@ index 499bbd6..23bc1d0 100644
  extern "C" void n485_ipc_read(uint32_t *o);             /* osfmk/ipc/ipc_kmsg.c: backboardd -> Setup / SpringBoard / other message counts */
  static uint64_t n481_ph_at;
  static uint32_t n481kb_req, n481kb_done, n481kb_kt;     /* v481: grid + N481KB request (script) / completions / keyboard top found by the last scan */
-@@ -2546,7 +2668,27 @@ n472at_move(void)
+@@ -2546,7 +2668,26 @@ n472at_move(void)
  	n10_ts_emit();
  }
  
@@ -376,8 +376,7 @@ index 499bbd6..23bc1d0 100644
 +	if (__atomic_exchange_n(&n491_kdone, 1u, __ATOMIC_RELAXED) != 0) {
 +		return;
 +	}
-+	n = snprintf(ub, sizeof(ub) - 2, "N491K k1=%u e1a=%c k2=%c e1b=%c k2b=%c tb=%c k3=%c sh=%c stop=%u
-+", __atomic_load_n(&n483_g[0][0], __ATOMIC_RELAXED),
++	n = snprintf(ub, sizeof(ub) - 2, "N491K k1=%u e1a=%c k2=%c e1b=%c k2b=%c tb=%c k3=%c sh=%c stop=%u\n", __atomic_load_n(&n483_g[0][0], __ATOMIC_RELAXED),
 +	    n491_k[0] != 0 ? (char)n491_k[0] : '-', n491_k[1] != 0 ? (char)n491_k[1] : '-', n491_k[2] != 0 ? (char)n491_k[2] : '-',
 +	    n491_k[3] != 0 ? (char)n491_k[3] : '-', n491_k[4] != 0 ? (char)n491_k[4] : '-', n491_k[5] != 0 ? (char)n491_k[5] : '-',
 +	    n491_k[6] != 0 ? (char)n491_k[6] : '-', why);
@@ -390,7 +389,7 @@ index 499bbd6..23bc1d0 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,6 +2709,7 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,6 +2708,7 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -398,7 +397,7 @@ index 499bbd6..23bc1d0 100644
  }
  
  /* v483: the numbers of scan K<gi + 1> (panel px) are usable: a key row of at least 130 px at the bottom, two keys wide left of the space key
-@@ -2580,21 +2723,30 @@ n483_geom_ok(uint32_t gi)
+@@ -2580,21 +2722,30 @@ n483_geom_ok(uint32_t gi)
  	return kt != 0 && kb >= 1000u && kb <= 3036u && kb > kt + 400u && l1 < 400u && lb > l1 + 150u && lb < 700u;
  }
  
@@ -412,7 +411,7 @@ index 499bbd6..23bc1d0 100644
 +{
 +	uint32_t l1 = __atomic_load_n(&n483_g[gi][0], __ATOMIC_RELAXED), l2 = __atomic_load_n(&n483_g[gi][4], __ATOMIC_RELAXED);
 +
-+	return n486_nr[gi] != 4u ? 'U' : l2 < l1 + 36u ? '1' : 'L';
++	return n486_nr[gi] != 4u || l2 == 0 ? 'U' : l2 < l1 + 36u ? '1' : 'L';
 +}
 +
 +/* v491: the mode key point (123 on the letters plane, ABC on the 123 plane; panel px, raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry from the
@@ -438,7 +437,7 @@ index 499bbd6..23bc1d0 100644
  	if (px + 30u >= lb || py > 3030u) {
  		return false;
  	}
-@@ -2603,6 +2755,52 @@ n483_probe(uint32_t pi)
+@@ -2603,6 +2754,52 @@ n483_probe(uint32_t pi)
  	return true;
  }
  
@@ -491,7 +490,7 @@ index 499bbd6..23bc1d0 100644
  /* v481: the gesture is 1500 ms past its release: its N481S line, then the checks of the step that follow it */
  static void
  n481_log(uint32_t hash, uint32_t hchg)
-@@ -2632,7 +2830,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2632,7 +2829,7 @@ n481_log(uint32_t hash, uint32_t hchg)
  	}
  	n481_lastc = (uint32_t)c;
  	if (p == 9u) {                                  /* v487: E1 points (i = 11 .. 14); + 10 = its tap back; the points are in the design table */
@@ -500,7 +499,7 @@ index 499bbd6..23bc1d0 100644
  		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
  	} else {
  		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
-@@ -2644,7 +2842,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2644,7 +2841,7 @@ n481_log(uint32_t hash, uint32_t hchg)
  		n10_dsslog_final(ub, n);
  	}
  	if (p == 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
@@ -509,7 +508,14 @@ index 499bbd6..23bc1d0 100644
  		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
  		if (n > 0 && n < (int)sizeof(ub) - 2) {
  			n472at_lines++;
-@@ -2674,17 +2872,18 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2668,23 +2865,24 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 	if (__atomic_load_n(&n481_halt, __ATOMIC_RELAXED) != 0) {
+ 		return;
+ 	}
+-	if (ms >= N481_STOP_MS) {
++	if (ms >= N481_STOP_MS && !((pc == N491_PC_K6 || pc == N491_PC_SR) && ms < N481_STOP_MS + 60000u)) {     /* v491: a tapped shift key is restored first (at most 60 s more) */
+ 		if (pc < N481_PROG) {
+ 			n481_stopit(1u, hash);
  		}
  		return;
  	}
@@ -533,7 +539,7 @@ index 499bbd6..23bc1d0 100644
  					n481_sub = 1u;
  					n481_ph_at = now;
  					n481kb_request(k);
-@@ -2692,78 +2891,109 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2692,78 +2890,115 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  					n481_stopit(5u, hash);
  				}
  			} else if (__atomic_load_n(&n481kb_done, __ATOMIC_ACQUIRE) == k) {
@@ -589,7 +595,14 @@ index 499bbd6..23bc1d0 100644
 +					return;
  				}
  			} else if (n472at_ms(now - n481_ph_at) >= N481_KB_WAIT_MS) {
- 				n481_stopit(6u, hash);
+-				n481_stopit(6u, hash);
++				if (k == 6u) {                  /* the shift tap is not restored yet: restore it, then stop 6 */
++					n491_sr_why = 6u;
++					n481_pc = N491_PC_SR;
++					n481_sub = 0;
++				} else {
++					n481_stopit(6u, hash);
++				}
  			}
  			return;
  		}
@@ -680,7 +693,7 @@ index 499bbd6..23bc1d0 100644
 -			n481_pc = pc + 1u;                      /* the point would not be safe: skipped */
 +			n481_pc = N491_PC_K3;
 +		} else if (pc == N491_PC_SR) {                  /* the shift restore is finished and logged: the shift key hit, the mode key is dead */
-+			n481_stopit(10u, hash);
++			n481_stopit(n491_sr_why != 0u ? n491_sr_why : 10u, hash);
  			return;
 +		} else {                                        /* E1a / E1b / SH finished and logged */
 +			n491_k[pc == N491_PC_E1A ? 0u : pc == N491_PC_E1B ? 2u : 6u] = n481_lastc;
@@ -696,7 +709,7 @@ index 499bbd6..23bc1d0 100644
  		return;
  	}
  	if (n472at_tries[3] != 0) {                     /* S3 done: S4 on the network page, or the S3 retry */
-@@ -4462,6 +4692,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4462,6 +4697,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (out_scalars >= 2) {
  			args->scalarOutput[0] = N10_FB_WIDTH;
  			args->scalarOutput[1] = N10_FB_HEIGHT;
@@ -705,7 +718,7 @@ index 499bbd6..23bc1d0 100644
  		} else {
  			ret = kIOReturnBadArgument;
  		}
-@@ -4551,7 +4783,6 @@ static const char n10_dt_blob[] =
+@@ -4551,7 +4788,6 @@ static const char n10_dt_blob[] =
  	"\x05" "builtin-mics" "\0" "\x04\x00\x00\x00"
  	"\x05" "has-boot-chime" "\0" "\x00\x00\x00\x00"
  	"\x05" "supports-burnin-mitigation" "\0" "\x01\x00\x00\x00"
@@ -713,7 +726,7 @@ index 499bbd6..23bc1d0 100644
  	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
  	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
  	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
-@@ -6637,12 +6868,42 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
+@@ -6637,12 +6873,42 @@ n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t
  	return n;
  }
  
@@ -757,7 +770,7 @@ index 499bbd6..23bc1d0 100644
  	uint64_t ns = 0;
  	int n;
  
-@@ -6681,15 +6942,30 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6681,15 +6947,30 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  		ym = ((rt[0] + rb[0]) / 2u) & ~3u;
  		(void)n481kb_wrow(src, bpr, ym, &lb, &rbx);
  		kt = nr >= 3u ? rt[nr - 1u] : 0u;
@@ -792,7 +805,7 @@ index 499bbd6..23bc1d0 100644
  
  		for (uint32_t c = 0; c < 1u; c++) {
  			char vb[184];
-@@ -6716,12 +6992,15 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6716,12 +6997,15 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  			}
  		}
  	}
@@ -810,7 +823,7 @@ index 499bbd6..23bc1d0 100644
  	}
  	__atomic_store_n(&n481kb_kt, kt, __ATOMIC_RELAXED);
  	__atomic_store_n(&n481kb_req, 0u, __ATOMIC_RELEASE);
-@@ -6732,6 +7011,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+@@ -6732,6 +7016,7 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
  static void
  n481kb_request(uint32_t k)
  {
@@ -818,7 +831,7 @@ index 499bbd6..23bc1d0 100644
  	__atomic_store_n(&n481kb_req, k, __ATOMIC_RELEASE);
  #if N481F_ASYNC
  	{
-@@ -7598,11 +7878,19 @@ n10_iomfb_publish(void)
+@@ -7598,11 +7883,19 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;

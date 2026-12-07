@@ -482,7 +482,7 @@ OVERLAY = (
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
     ('0158-exynos9825-n10-v491-kbd-class-canvas.patch',
-     '16328fd83fe3bc90b4423feaca3f8146dc96c425b7cea4a13f0108291201bc9c',
+     '8ba150705b9e363a45b79c0dc53ba52bed092f2a74258c08fbaf88914ac1d3b3',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
 )
