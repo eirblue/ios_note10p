@@ -477,6 +477,10 @@ OVERLAY = (
      '0b81d84a5f12a341967797237886a276acc75988330a5a05201ad40650281680',
      ('iokit/Kernel/NoteFramebuffer.cpp',
       'osfmk/arm64/note10/n10_wifi.c')),
+    ('0155-exynos9825-n10-v488-kbd-subtype2436.patch',
+     '079d66708ba18ff9bd668b3cb476f72017e607584872f75a0ba4434089511b90',
+     ('iokit/Kernel/IOUserClient.cpp',
+      'iokit/Kernel/NoteFramebuffer.cpp')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
