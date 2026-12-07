@@ -1,0 +1,330 @@
+diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
+index 3b33a93..6e7514f 100644
+--- a/iokit/Kernel/NoteFramebuffer.cpp
++++ b/iokit/Kernel/NoteFramebuffer.cpp
+@@ -2267,7 +2267,20 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * N486D replaces N485D: cpu / mask, rdu, rdc, hs, bz (present busy permille since the first frame), sei / sem (SwapEnd interval us avg
+  * / min), h2 (frames hashed split) / hto (helper timeouts).
+  */
+-#define N486_NL                 3u
++/*
++ * v487 (0154, ios16_wifi5r_0154) next keyboard probe (resolution stays 1440x3040). v486 result: D1 (the 123 key centre, y = kb - 63) dead,
++ * the touch cut lies between kb - 144 and kb - 140 at x = 80, the bottom row is outside the hit bounds, the dock band was never probed;
++ * F2 ran too late (after S6 / S7 had recentred). Password page pc: K1, F2 (pc 1, first show, waits for N486C or the 30 s limit), S8 delete,
++ * K2, E1 (pc 4 .. 7), K3 (pc 8). S6 / S7 are removed. E1 (N485L i = 11 .. 14, + 10 = tap back, hold 150 ms, 2 s apart): the 123 column x = 101
++ * at y = 2840 / 2920 / 3000 (the grey dock band below the key rows) and x = 261 y = 2700 (the emoji key, 115 px left of the space key,
++ * inside the bottom row); each point is skipped unless x + 30 < lb and kb is 2760 .. 2800 (row bottom). Never a letter, space, return or Join.
++ * N486V: only K2, only the column x = 101 (display luma classes). E4: the cpu 7 hash helper is not started (n10_wifi.c), so the present
++ * thread hashes all 64 bands (v485 timing); N487D replaces N486D without the helper counters h2 / hto.
++ */
++#define N487_NE                 4u
++#define N487_PC_F2              1u
++#define N487_PC_S8              2u
++#define N487_F2_WAIT_MS         30000u
+ #define N486_F2_CNT             3u
+ #define N486_F2_SCANS           40u
+ #define N486_F2_STABLE_MS       1500u
+@@ -2285,12 +2298,11 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+  * x >= lb - 30 (space row), letters, space, return, Join or the password field. S0 priming: one tap at the screen centre (step 5,
+  * the unused S5 slot) N483_PRIME_MS before the Hello drag (the first injected gesture of each boot was swallowed in v481 / v482).
+  */
+-#define N481_PROG               10u             /* program counter: K1 S6 S7 S8 K2 L6..L8 D1 K3 (v486; v485: L0..L5 G1 K4 G2 K3) */
+-#define N483_PC_K2              4u
+-#define N483_PC_P0              5u              /* v486: ladder L6 .. L8 (pc 5 .. 7) */
+-#define N483_NP                 N486_NL
+-#define N486_PC_D1              8u
+-#define N483_PC_K3              9u
++#define N481_PROG               9u              /* program counter: K1 F2 S8 K2 E1 x4 K3 (v487; v486: K1 S6 S7 S8 K2 L6..L8 D1 K3) */
++#define N483_PC_K2              3u
++#define N483_PC_P0              4u              /* v487: E1 points (pc 4 .. 7) */
++#define N483_NP                 N487_NE
++#define N483_PC_K3              8u
+ #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
+ #define N481_GAP_MS             2000u
+ #define N481_S1_AGAIN_MS        3000u
+@@ -2310,7 +2322,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+ #define N482_S3_LOST_MS         20000u          /* S3: neither the Wi-Fi page nor the bottom control page this long after the release */
+ #define N472AT_SLOT             0u
+ #if N474F_TOUCH3
+-#define N472AT_STEPS            11u             /* v486: S10 = D1 (the 123 key tap); v485: the G1 / G2 slides */
++#define N472AT_STEPS            10u             /* v487: S6 / S7 unused, S9 = the E1 points (v486: S10 = D1) */
+ #define N474AT_RELAUNCH_MS      5000u
+ #define N474AT_WINDOW_MS        120000u         /* S3 only this long after the S2 press */
+ #else
+@@ -2347,14 +2359,13 @@ static const struct {
+ 	{ 2150, 3880, 2150, 3880, 0 },                  /* S3 bottom control of the page after the relaunch */
+ 	{ 2750, 1460, 2750, 1460, 0 },                  /* S4 first network row of the list (83d1c820: 2550,1220) */
+ 	{ 2048, 2048, 2048, 2048, 150 },                /* S5 (v483) S0 priming tap, screen centre; the grid K1 is a request, not a gesture */
+-	{ 427, 3422, 427, 3422, 150 },                  /* S6 shift (v483: panel 150 px, 2540 px: on the key in the moved and the centred layout) */
+-	{ 427, 3422, 427, 3422, 150 },                  /* S7 shift again */
++	{ 0, 0, 0, 0, 150 },                            /* S6 (v487: removed, F2 recentres at first show) */
++	{ 0, 0, 0, 0, 150 },                            /* S7 (v487: removed) */
+ 	{ 3982, 3422, 3982, 3422, 150 },                /* S8 delete (panel 1400 px, 2540 px) */
+-	{ 0, 0, 0, 0, 150 },                            /* S9 ladder points L6..L8: point from n483_rx / n483_ry (run time, N481KB K2) */
+-	{ 0, 0, 0, 0, 150 },                            /* S10 (v486) D1: the 123 key centre from n483_rx / n483_ry (run time, N481KB K2) */
++	{ 0, 0, 0, 0, 150 },                            /* S9 E1 points: point from n483_rx / n483_ry (run time, table n487_e1, N481KB K2) */
+ };
+-/* S9 fine ladder L6..L8 (v486): rows above kb (panel px); x N485_LX; v485: shift key above 2620, 2645 still shift, 2660 dead (kb 2796) */
+-static const uint8_t n486_ldy[N486_NL] = { 148, 144, 140 };
++/* S9 E1 points (v487, panel px): the 123 column x = 101 in the dock band below the keys (kb 2796) and the emoji key at row height 2700 (bottom row 2668 .. 2800) */
++static const uint16_t n487_e1[N487_NE][2] = { { 101, 2840 }, { 101, 2920 }, { 101, 3000 }, { 261, 2700 } };
+ static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
+ #ifndef N477F_BATTEARLY
+ #define N477F_BATTEARLY         1       /* v477 (0144, ios16_wifi5h_0144): battery once the replay is over; 0 = v474 */
+@@ -2365,7 +2376,10 @@ static uint32_t n481_x, n481_y, n481_hold, n481_pi, n481_back, n481_fr0, n481_ha
+ static uint32_t n483_rx, n483_ry, n483_h0, n483_nx, n483_np, n483_nb;   /* v483: probe point (raw), hash before the probe, kx (v485: 0), ladder points done, tap backs */
+ static uint32_t n483_g[4][4];                           /* v483: N481KB numbers of K1 .. K3 (v485: K4): l1, lb, kb, kt (display thread writes, then n481kb_done) */
+ static uint32_t n485_i0[3], n485_i1[3], n485_i1ok;      /* v485 N485R / v486 N486H: backboardd -> Setup / SpringBoard / other message counters at the press and 300 ms after the release */
+-static uint32_t n486_pstep, n486_nr[4];                 /* v486: step (9 ladder, 10 D1) of the probe in progress; key row runs of the last scan K1 .. K4 */
++static uint32_t n486_pstep, n486_nr[4];                 /* v486: step (v487: 9, the E1 points) of the probe in progress; key row runs of the last scan K1 .. K4 */
++static uint32_t n486_f2_st, n486_f2_n, n486_f2_scans, n486_f2_hc, n486_f2_sc = 0xffffffffu, n486_f2_fin;   /* F2 state (v487: fin = nothing more to do at first show) */
++static uint64_t n486_f2_at, n486_f2_hat;
++static void n486_f2(uint64_t now);
+ extern "C" void n485_ipc_read(uint32_t *o);             /* osfmk/ipc/ipc_kmsg.c: backboardd -> Setup / SpringBoard / other message counts */
+ static uint64_t n481_ph_at;
+ static uint32_t n481kb_req, n481kb_done, n481kb_kt;     /* v481: grid + N481KB request (script) / completions / keyboard top found by the last scan */
+@@ -2482,8 +2496,8 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+ 	} else if (step == 4u && hash == N481_F_ROW1) {
+ 		n481_x = 2550;
+ 		n481_y = 1220;
+-	} else if (step == 9u || step == 10u) {
+-		n481_x = n483_rx;                               /* v486: ladder point / D1 point from the N481KB numbers of K2 (n483_probe / n486_d1) */
++	} else if (step == 9u) {
++		n481_x = n483_rx;                               /* v487: E1 point (n483_probe) */
+ 		n481_y = n483_ry;
+ 		n481_hold = 150u;
+ 	}
+@@ -2567,39 +2581,25 @@ n483_geom_ok(void)
+ 	return kt != 0 && kb >= 1000u && kb <= 3036u && kb > kt + 400u && l1 < 400u && lb > l1 + 150u && lb < 700u;
+ }
+ 
+-/* v486: ladder point pi (panel px from K2: x N485_LX, y kb - n486_ldy[pi]; raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry;
+- * false = not safe (skipped); the point is left of the space key (x < lb - 30) and above the dock */
++/* v487: E1 point pi (table n487_e1, panel px; raw = px * 4096 / 1440, py * 4096 / 3040) into n483_rx / n483_ry; false = not safe (skipped):
++ * K2 numbers usable, the point left of the space key (x + 30 < lb) and the K2 key rows end at kb 2760 .. 2800 (so y 2840 .. 3000 is the dock band
++ * below the keys and y 2700 is inside the bottom row) */
+ static bool
+ n483_probe(uint32_t pi)
+ {
+ 	uint32_t lb = __atomic_load_n(&n483_g[1][1], __ATOMIC_RELAXED), kb = __atomic_load_n(&n483_g[1][2], __ATOMIC_RELAXED);
+-	uint32_t py;
++	uint32_t px, py;
+ 
+-	if (pi >= N483_NP || !n483_geom_ok() || N485_LX + 30u >= lb) {
++	if (pi >= N483_NP || !n483_geom_ok() || kb < 2760u || kb > 2800u) {
+ 		return false;
+ 	}
+-	py = kb - n486_ldy[pi];
+-	n483_rx = (N485_LX * 4096u + 720u) / 1440u;
+-	n483_ry = (py * 4096u + 1520u) / 3040u;
+-	return true;
+-}
+-
+-/* v486 D1: the 123 key centre (panel px from K2: x = l1 + (lb - l1 - 18) / 4, y = kb - 63) into n483_rx / n483_ry, raw; false = not safe */
+-static bool
+-n486_d1(void)
+-{
+-	uint32_t l1 = __atomic_load_n(&n483_g[1][0], __ATOMIC_RELAXED), lb = __atomic_load_n(&n483_g[1][1], __ATOMIC_RELAXED),
+-	    kb = __atomic_load_n(&n483_g[1][2], __ATOMIC_RELAXED), x1;
+-
+-	if (!n483_geom_ok()) {
++	px = n487_e1[pi][0];
++	py = n487_e1[pi][1];
++	if (px + 30u >= lb) {
+ 		return false;
+ 	}
+-	x1 = l1 + (lb - l1 - 18u) / 4u;
+-	if (x1 + 30u >= lb || kb < 80u) {
+-		return false;
+-	}
+-	n483_rx = (x1 * 4096u + 720u) / 1440u;
+-	n483_ry = ((kb - 63u) * 4096u + 1520u) / 3040u;
++	n483_rx = (px * 4096u + 720u) / 1440u;
++	n483_ry = (py * 4096u + 1520u) / 3040u;
+ 	return true;
+ }
+ 
+@@ -2631,8 +2631,8 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		}
+ 	}
+ 	n481_lastc = (uint32_t)c;
+-	if (p == 9u || p == 10u) {                      /* v486: ladder L6 .. L8 (i = 6 .. 8), D1 (i = 9); + 10 = its tap back; the offsets are in the design table */
+-		n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", (p == 9u ? 6u + n481_pi : 9u) + (n481_back != 0 ? 10u : 0u),
++	if (p == 9u) {                                  /* v487: E1 points (i = 11 .. 14); + 10 = its tap back; the points are in the design table */
++		n = snprintf(ub, sizeof(ub) - 2, "N485L i=%u c=%c b=%d h=%08x\n", 11u + n481_pi + (n481_back != 0 ? 10u : 0u),
+ 		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
+ 	} else {
+ 		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
+@@ -2643,9 +2643,9 @@ n481_log(uint32_t hash, uint32_t hchg)
+ 		n472at_lines++;
+ 		n10_dsslog_final(ub, n);
+ 	}
+-	if (p >= 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
+-		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", (p == 9u ? 6u + n481_pi : 9u) + (n481_back != 0 ? 10u : 0u),
+-		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, L6 .. L8 and D1 */
++	if (p == 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
++		n = snprintf(ub, sizeof(ub) - 2, "N486H i=%u st=%u sb=%u ot=%u\n", 11u + n481_pi + (n481_back != 0 ? 10u : 0u),
++		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n472at_lines++;
+ 			n10_dsslog_final(ub, n);
+@@ -2705,6 +2705,20 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 			}
+ 			return;
+ 		}
++		if (pc == N487_PC_F2) {                         /* v487 E2: F2 at the first show (between K1 and K2); done = N486C written, nothing to recentre, caps, or the wait limit */
++			if (n481_sub == 0u) {
++				n481_sub = 1u;
++				n481_ph_at = now;
++			}
++			if (n486_f2_fin != 0u || n486_f2_n >= N486_F2_CNT || n486_f2_scans >= N486_F2_SCANS ||
++			    n472at_ms(now - n481_ph_at) >= N487_F2_WAIT_MS) {
++				n481_pc = pc + 1u;
++				n481_sub = 0;
++			} else {
++				n486_f2(now);
++			}
++			return;
++		}
+ 		if (pc >= N483_PC_P0 && n481_sub != 0u) {       /* v483: a probe or its tap back is finished and logged */
+ 			bool plane = n481_lastc == 'd' || n481_lastc == '2' || n481_lastc == 'u';
+ 
+@@ -2737,25 +2751,17 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+ 		if (since < N481_GAP_MS) {
+ 			return;
+ 		}
+-		if (pc >= 1u && pc <= 3u) {                     /* S6 shift, S7 shift, S8 delete */
++		if (pc == N487_PC_S8) {                         /* S8 delete (v487: S6 / S7 removed) */
+ 			n481_pc = pc + 1u;
+-			n472at_start(pc == 1u ? 6u : pc == 2u ? 7u : 8u, hash, hchg);
++			n472at_start(8u, hash, hchg);
+ 			return;
+ 		}
+-		if (pc == N486_PC_D1) {                         /* v486 D1: the 123 key tap, once per boot */
+-			if (!n486_d1()) {
+-				n481_pc = pc + 1u;              /* the point would not be safe: skipped */
+-				return;
+-			}
+-			n486_pstep = 10u;
+-		} else {
+-			n481_pi = pc - N483_PC_P0;              /* S9 ladder point L6 .. L8 */
+-			if (!n483_probe(n481_pi)) {
+-				n481_pc = pc + 1u;              /* the point would not be safe: skipped */
+-				return;
+-			}
+-			n486_pstep = 9u;
++		n481_pi = pc - N483_PC_P0;                      /* S9 E1 point (v487) */
++		if (!n483_probe(n481_pi)) {
++			n481_pc = pc + 1u;                      /* the point would not be safe: skipped */
++			return;
+ 		}
++		n486_pstep = 9u;
+ 		n481_back = 0;
+ 		n481_sub = 1u;
+ 		n483_h0 = hash;
+@@ -2834,9 +2840,6 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+  * 1500 ms later a second scan: N486C n= ok= (ok = l1 < N486_F2_L1). At most N486_F2_CNT recentres and N486_F2_SCANS scans per boot,
+  * only with no finger down and the HID client open. Never a letter, digit, space, return or Join.
+  */
+-static uint32_t n486_f2_st, n486_f2_n, n486_f2_scans, n486_f2_hc, n486_f2_sc = 0xffffffffu;
+-static uint64_t n486_f2_at, n486_f2_hat;
+-
+ static void
+ n486_f2_tap(bool down)
+ {
+@@ -2909,6 +2912,7 @@ n486_f2(uint64_t now)
+ 		if (__atomic_load_n(&n481kb_done, __ATOMIC_ACQUIRE) != 4u) {
+ 			if (ms > 8000u) {
+ 				n486_f2_st = 0;
++				n486_f2_fin = 1u;
+ 			}
+ 			return;
+ 		}
+@@ -2918,6 +2922,7 @@ n486_f2(uint64_t now)
+ 				n10_dsslog_final(ub, n);
+ 			}
+ 			n486_f2_st = 0;
++			n486_f2_fin = 1u;
+ 			return;
+ 		}
+ 		n486_f2_st = 0;
+@@ -2929,6 +2934,8 @@ n486_f2(uint64_t now)
+ 			n486_f2_tap(true);
+ 			n486_f2_st = 2u;
+ 			n486_f2_at = now;
++		} else if (idle && n486_nr[3] == 4u && l1 < N486_F2_L1) {
++			n486_f2_fin = 1u;                       /* v487: the layout is already centred, nothing to do */
+ 		}
+ 		return;
+ 	}
+@@ -6826,10 +6833,10 @@ n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
+ 			n10_dsslog_final(ub, n);
+ 		}
+ 	}
+-	if (k == 1u || k == 2u) {                       /* v486 N486V: luma classes of the columns x = 8 and x = 720, rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
+-		static const uint16_t cols[2] = { 8u, 720u };
++	if (k == 2u) {                                  /* v487 N486V: luma classes of the column x = 101 (123 key column), rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
++		static const uint16_t cols[1] = { 101u };
+ 
+-		for (uint32_t c = 0; c < 2u; c++) {
++		for (uint32_t c = 0; c < 1u; c++) {
+ 			char vb[184];
+ 			uint32_t pairs = 0, last = 9u;
+ 			int m = snprintf(vb, sizeof(vb) - 2, "N486V k=%u x=%u", k, (uint32_t)cols[c]);
+@@ -7591,7 +7598,7 @@ n10_disp_final(void)
+ 		}
+ 	}
+ #if N481F_ASYNC
+-	{                                                       /* v486 N486D (replaces N485D): plain loads and divisions only */
++	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
+ 		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
+ 		uint64_t bns = 0, wns = n486_t0 != 0 ? mach_absolute_time() - n486_t0 : 0, wn2 = 0;
+ 		uint32_t sn = __atomic_load_n(&n486_se_n, __ATOMIC_RELAXED);
+@@ -7599,11 +7606,11 @@ n10_disp_final(void)
+ 		absolutetime_to_nanoseconds(n486_busy, &bns);
+ 		absolutetime_to_nanoseconds(wns, &wn2);
+ 		n = snprintf(ub, sizeof(ub) - 2,
+-		    "N486D cpu=%u/%x rdu=%u rdc=%u hs=%u n=%u/%u bz=%u sei=%u sem=%u h2=%u hto=%u\n", n485d_cpu, n485d_cpum,
++		    "N487D cpu=%u/%x rdu=%u rdc=%u hs=%u n=%u/%u bz=%u sei=%u sem=%u\n", n485d_cpu, n485d_cpum,
+ 		    (uint32_t)(n485d_rusum / ru), (uint32_t)(n485d_rcsum / rc), (uint32_t)(n485d_hssum / (hn != 0 ? hn : 1u)), n485d_run,
+ 		    n485d_rcn, wn2 != 0 ? (uint32_t)(bns * 1000u / wn2) : 0u,
+ 		    sn != 0 ? (uint32_t)(__atomic_load_n(&n486_se_sum, __ATOMIC_RELAXED) / sn) : 0u,
+-		    sn != 0 ? n486_se_min : 0u, n486_h2, n486_hto);
++		    sn != 0 ? n486_se_min : 0u);                /* v487: N486D without the helper counters h2 / hto (the helper is not started) */
+ 		if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 			n10_dsslog_final(ub, n);
+ 		}
+diff --git a/osfmk/arm64/note10/n10_wifi.c b/osfmk/arm64/note10/n10_wifi.c
+index a1ee469..5294c55 100644
+--- a/osfmk/arm64/note10/n10_wifi.c
++++ b/osfmk/arm64/note10/n10_wifi.c
+@@ -1699,7 +1699,7 @@ n481d_thread(void *arg, wait_result_t w)
+ extern void n486h_work(void);           /* iokit/Kernel/NoteFramebuffer.cpp: hashes the lower half of the bands of the published job */
+ extern uint32_t n486h_pend(void);       /* 1 = a job is waiting */
+ uint32_t n486h_up;
+-static uint32_t n486h_ev, n486h_once;
++static uint32_t n486h_ev;
+ 
+ void n486h_kick(void);
+ 
+@@ -1709,7 +1709,7 @@ n486h_kick(void)
+ 	thread_wakeup((event_t)&n486h_ev);
+ }
+ 
+-static void
++static void __attribute__((unused))
+ n486h_thread(void *arg, wait_result_t w)
+ {
+ 	uint32_t bound = 0;
+@@ -1745,10 +1745,7 @@ n481d_start(void)
+ 	if (kernel_thread_start(n481d_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
+-	if (__atomic_exchange_n(&n486h_once, 1u, __ATOMIC_RELAXED) == 0 &&
+-	    kernel_thread_start(n486h_thread, NULL, &th) == KERN_SUCCESS) {
+-		thread_deallocate(th);
+-	}
++	/* v487 E4: the cpu 7 hash helper (n486h_thread) is not started (v486 fps 23-24 against 26-27); n486h_up stays 0 */
+ }
+ #endif /* N481F_ASYNC */
+ 
