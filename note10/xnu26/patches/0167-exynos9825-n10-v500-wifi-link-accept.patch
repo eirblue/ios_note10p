@@ -2719,10 +2719,27 @@ index 499bbd6..2d5b0bd 100644
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
 diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
-index 1a81801..1f17b47 100644
+index 1a81801..402b6ef 100644
 --- a/osfmk/arm64/note10/n10_wifi_mb.c
 +++ b/osfmk/arm64/note10/n10_wifi_mb.c
-@@ -1080,7 +1080,148 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
+@@ -352,6 +352,16 @@ _Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80
+ #if N479F_HOSTSUP && !N479F_DATA
+ #error "N479F_HOSTSUP needs N479F_DATA"
+ #endif
++/*
++ * v500 (0167, ios16_wifi5v_0167): the v499 open join got SET_SSID status 2 (WLC_E_STATUS_TIMEOUT) although AUTH, ASSOC and LINK-up were seen, and was torn down (phase 0, every answer refused).
++ * N500F_LINKOK: an open join (psk == 0) whose LINK is up and with no disassoc since the request is kept although the SET_SSID status is not 0 (counted in n500w_lkok, N479WC lkok=). 0 = v499.
++ */
++#ifndef N500F_LINKOK
++#define N500F_LINKOK            1
++#endif
++#if N500F_LINKOK && !N479F_DATA
++#error "N500F_LINKOK needs N479F_DATA"
++#endif
+ #define N479W_END_S             885u            /* N10_WDT_DEADLINE_S (900, n10_wdt.c) - 15 s */
+ 
+ #if N479F_DATA
+@@ -1080,7 +1090,148 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
  	memcpy(r->ssid, n464w_bss[i].raw, sl);
  }
  
@@ -2872,7 +2889,7 @@ index 1a81801..1f17b47 100644
  int
  n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  {
-@@ -1090,7 +1231,11 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
+@@ -1090,7 +1241,11 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  		return 0;
  	}
  	for (uint32_t i = 0; i < uniq; i++) {
@@ -2885,7 +2902,15 @@ index 1a81801..1f17b47 100644
  			continue;
  		}
  		n471f_fill(i, buf, len);
-@@ -1867,6 +2012,79 @@ n479w_var_set(const char *name, uint32_t v)
+@@ -1781,6 +1936,7 @@ n464w_sequence(void)
+ #endif
+ 
+ static uint32_t n479w_dis_snap, n479w_cur_ri;
++static uint32_t n500w_lkok;                     /* v500: joins kept on LINK although SET_SSID status != 0 (wifi thread only) */
+ 
+ /* ms since the watchdog start (the window clock) */
+ static uint32_t
+@@ -1867,6 +2023,79 @@ n479w_var_set(const char *name, uint32_t v)
  #if N479F_DATA
  /* ---- J2: classes and counts (rx / tx), headers only ---- */
  
@@ -2965,7 +2990,7 @@ index 1a81801..1f17b47 100644
  static void
  n479w_dhcp_type(const uint8_t *f, uint32_t len, uint32_t pay)
  {
-@@ -1909,6 +2127,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1909,6 +2138,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  		c = N479W_C_EAPOL;
  	} else if (et == 0x0806u) {
  		c = N479W_C_ARP;
@@ -2977,7 +3002,7 @@ index 1a81801..1f17b47 100644
  	} else if (et == 0x86ddu) {
  		c = N479W_C_V6;
  	} else if (et == 0x0800u && len >= 34u && (f[14] >> 4) == 4u) {
-@@ -1924,6 +2147,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1924,6 +2158,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  				if ((sp == 67u || sp == 68u) && (dp == 67u || dp == 68u)) {
  					c = N479W_C_DHCP;
  					n479w_dhcp_type(f, len, l4 + 8u);
@@ -2989,7 +3014,27 @@ index 1a81801..1f17b47 100644
  				} else if (sp == 53u || dp == 53u) {
  					c = N479W_C_DNS;
  				}
-@@ -3358,6 +3586,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
+@@ -3142,9 +3381,18 @@ n479w_do_join(void)
+ 	}
+ 	rec->tj = n479w_ms() - t0;
+ 	rec->ss = n479w_ssid_ev != 0u ? n479w_ssid_st : 255;
+-	if (n479w_ssid_ev == 0u || n479w_ssid_st != 0) {
++	if (n479w_ssid_ev == 0u || (n479w_ssid_st != 0
++#if N500F_LINKOK
++	    && !(psk == 0u && n479w_link != 0u && n479w_dis_ev == n479w_dis_snap)
++#endif
++	    )) {
+ 		goto fail;
+ 	}
++#if N500F_LINKOK
++	if (n479w_ssid_st != 0) {
++		n500w_lkok++;
++	}
++#endif
+ 	t1 = n479w_ms();
+ 	while (n479w_link == 0u && n479w_dis_ev == n479w_dis_snap && n479w_ms() - t1 < N479W_LINK_S) {
+ 		why = n479w_pump();
+@@ -3358,6 +3606,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
  	return 1;
  }
  
@@ -3014,3 +3059,13 @@ index 1a81801..1f17b47 100644
  /* DHCP option 53 types seen: discover, offer, request, ack, nak */
  void
  n479w_dhcp(uint32_t *o)
+@@ -3678,7 +3944,8 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+ 	}
+ #if N479F_STAY
+ 	if (n479w_cap_have != 0u) {
+-		n = snprintf(ub, 190, "N479WC idsup=%u sae=%u len=%u", n479w_cap_idsup, n479w_cap_sae, n479w_cap_len);
++		n = snprintf(ub, 190, "N479WC idsup=%u sae=%u len=%u lkok=%u", n479w_cap_idsup, n479w_cap_sae, n479w_cap_len,
++		    n500w_lkok);
+ 		n464w_line(ub, n);
+ 	}
+ 	for (uint32_t i = 0; i < N479W_JMAX; i++) {
