@@ -97,7 +97,7 @@ index 54cf480..e8af7f4 100644
  		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
  		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
 diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
-index a977e60..5bf5391 100644
+index a977e60..59b6b4d 100644
 --- a/bsd/net/n10_wlan_if.c
 +++ b/bsd/net/n10_wlan_if.c
 @@ -43,6 +43,9 @@
@@ -110,7 +110,7 @@ index a977e60..5bf5391 100644
  #include <net/net_kev.h>
  #include <netinet/in.h>
  #include <stddef.h>
-@@ -56,7 +59,111 @@
+@@ -56,7 +59,126 @@
  #if N481F_AG
  extern uint32_t n481_real(void);        /* iokit/Kernel/NoteFramebuffer.cpp: 1 after the first hardware contact of the boot */
  static uint32_t n481ag_req;
@@ -219,10 +219,25 @@ index a977e60..5bf5391 100644
 +static uint32_t n502_ua;                /* accepted in user mode */
 +static uint32_t n502_jb;                /* n479w_join_post: join budget exhausted (2) */
 +static uint32_t n502_jy;                /* n479w_join_post: a join is already running (1) */
++#endif
++/*
++ * v503 (0170, ios16_wifi5w_0170): the v501 / v502 boot hang was a data abort (FAR 8) in SHA1Init: the static crypto table (g_crypto_funcs) has no SHA-1 digest, and the first SIOCLL_CGASTART on en0
++ * reached it through in6_cga_generate. N503F_CGA (bsd/netinet6/in6_cga.c) refuses the CGA address when that entry is missing; N503F_S256 (libkern/crypto/corecrypto_sha2.c) lets SHA256_Init / Update /
++ * Final use the static corecrypto SHA-256 when the table has no entry. N503F_ISN (bsd/netinet/tcp_subr.c): tcp_new_isn hashed every TCP connection with MD5Init (the table has no MD5 either), so it derives the
++ * ISN from SHA-256 when the MD5 entry is missing. N503F_DIAG: one N503C line at the window end (atomic loads of the three counters those files own). 0 = v502.
++ * N503F_DIAG needs the three other flags (their counters exist only with them; all four default 1, the flags of the other files are not visible here).
++ */
++#ifndef N503F_DIAG
++#define N503F_DIAG      1
++#endif
++#if N503F_DIAG
++extern uint32_t n503_cga;               /* bsd/netinet6/in6_cga.c: CGA generations refused (no SHA-1 in the crypto table) */
++extern uint32_t n503_s256;              /* libkern/crypto/corecrypto_sha2.c: SHA-256 digests taken from the static corecrypto fallback */
++extern uint32_t n503_isn;               /* bsd/netinet/tcp_subr.c: TCP ISNs derived from SHA-256 (no MD5 in the crypto table) */
  #endif
  
  #ifndef N470F_BRIDGE
-@@ -342,6 +449,9 @@ n479f_link(uint32_t up, const uint8_t *mac)
+@@ -342,6 +464,9 @@ n479f_link(uint32_t up, const uint8_t *mac)
  			(void)ifnet_set_lladdr(n464f_ifp, mac, ETHER_ADDR_LEN);
  		}
  		(void)ifnet_set_flags(n464f_ifp, IFF_RUNNING, IFF_RUNNING);
@@ -232,7 +247,7 @@ index a977e60..5bf5391 100644
  		__atomic_store_n(&n479f_linked, 1u, __ATOMIC_RELEASE);
  		(void)dlil_post_msg(n464f_ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_ON, NULL, 0, FALSE);
  	} else if (__atomic_exchange_n(&n479f_linked, 0u, __ATOMIC_ACQ_REL) != 0u) {
-@@ -361,6 +471,30 @@ n479f_event(uint32_t code, uint32_t status)
+@@ -361,6 +486,30 @@ n479f_event(uint32_t code, uint32_t status)
  {
  	uint32_t d[2] = { 1u, status };
  
@@ -263,7 +278,7 @@ index a977e60..5bf5391 100644
  	n470f_event_data(code, code == 9u ? d : NULL, code == 9u ? (uint32_t)sizeof(d) : 0u);
  }
  
-@@ -388,12 +522,344 @@ n479f_v4(void)
+@@ -388,12 +537,351 @@ n479f_v4(void)
  	return v4;
  }
  
@@ -544,6 +559,13 @@ index a977e60..5bf5391 100644
 +		n10_dsslog_final(line, n);
 +	}
 +#endif
++#if N503F_DIAG
++	n = snprintf(line, sizeof(line) - 1, "N503C cga=%u s256=%u isn=%u", __atomic_load_n(&n503_cga, __ATOMIC_RELAXED), __atomic_load_n(&n503_s256, __ATOMIC_RELAXED), __atomic_load_n(&n503_isn, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++#endif
 +	n498w_lease(l);
 +	if (l[0] != 0u) {
 +		uint32_t pl = 0;
@@ -609,7 +631,7 @@ index a977e60..5bf5391 100644
  }
  #endif /* N479F_JOIN */
  
-@@ -591,13 +1057,46 @@ n479f_assoc(user_addr_t from)
+@@ -591,13 +1079,46 @@ n479f_assoc(user_addr_t from)
  	if (__atomic_exchange_n(&n479f_abusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
  		return EBUSY;
  	}
@@ -656,7 +678,7 @@ index a977e60..5bf5391 100644
  			if (upper == 0u && n479f_u32(n479f_abuf + 60) == 0u) {
  				cls = 'o';
  			} else if (upper == 8u || upper == 0xAu) {
-@@ -611,7 +1110,20 @@ n479f_assoc(user_addr_t from)
+@@ -611,7 +1132,20 @@ n479f_assoc(user_addr_t from)
  					cls = 'q';
  				}
  			}
@@ -677,7 +699,7 @@ index a977e60..5bf5391 100644
  		}
  	}
  	bzero(n479f_abuf, sizeof(n479f_abuf));
-@@ -663,6 +1175,14 @@ n479f_get(const struct n464f_req *r)
+@@ -663,6 +1197,14 @@ n479f_get(const struct n464f_req *r)
  		w[2] = ch;
  		w[3] = fl;
  		return r->len == 16u ? copyout(w, (user_addr_t)r->data, sizeof(w)) : -1;
@@ -692,7 +714,7 @@ index a977e60..5bf5391 100644
  	default:
  		return -1;
  	}
-@@ -688,6 +1208,15 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -688,6 +1230,15 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  			case N464F_T_STATE:                     /* RUN once joined and traffic is allowed, else INIT */
  				v = n479w_up() != 0u ? (int32_t)N479F_STATE_RUN : 0;
  				break;
@@ -708,7 +730,7 @@ index a977e60..5bf5391 100644
  #else
  			case N464F_T_STATE:                     /* INIT */
  #endif
-@@ -750,7 +1279,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -750,7 +1301,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  	}
  #if N479F_JOIN
  	if (r->type == N479F_T_ASSOCIATE && r->len == N479F_ASSOC_LEN && r->data != 0) {
@@ -717,7 +739,7 @@ index a977e60..5bf5391 100644
  		if (n481_real() == 0u) {                        /* v481: the script's boot never associates: counted and refused */
  			(void)__atomic_fetch_add(&n481ag_req, 1u, __ATOMIC_RELAXED);
  			return EPERM;
-@@ -778,6 +1307,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -778,6 +1329,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  }
  #endif /* N471F_ANSWERS */
  
@@ -834,7 +856,7 @@ index a977e60..5bf5391 100644
  /* one line per distinct (caller, direction, type, length) */
  static void
  n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
-@@ -790,6 +1429,9 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+@@ -790,6 +1451,9 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
  	proc_selfname(comm, (int)sizeof(comm));
  	if (strcmp(comm, "wifid") == 0) {
  		n477_wm_wifid(proc_selfpid());          /* v477 (0144): follows a relaunched wifid */
@@ -844,7 +866,7 @@ index a977e60..5bf5391 100644
  	}
  	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
  		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
-@@ -905,6 +1547,12 @@ n470f_final(void)
+@@ -905,6 +1569,12 @@ n470f_final(void)
  #endif
  	}
  #endif
@@ -857,7 +879,7 @@ index a977e60..5bf5391 100644
  #if N471F_DIAG
  	for (uint32_t i = 0; i < N471F_TIMES; i++) {
  		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
-@@ -1073,6 +1721,18 @@ static errno_t
+@@ -1073,6 +1743,18 @@ static errno_t
  n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
  {
  	(void)ifp;
@@ -876,7 +898,7 @@ index a977e60..5bf5391 100644
  	if (data == NULL) {
  		return EOPNOTSUPP;
  	}
-@@ -1122,6 +1782,9 @@ static errno_t
+@@ -1122,6 +1804,9 @@ static errno_t
  n464f_output(ifnet_t ifp, mbuf_t m)
  {
  	(void)ifp;
@@ -886,7 +908,7 @@ index a977e60..5bf5391 100644
  #if N479F_JOIN
  	if (m != NULL && mbuf_nextpkt(m) == NULL) {
  		return n479f_enqueue(m);                /* v479: queued for the wifi thread, or dropped (link down / full) */
-@@ -1177,6 +1840,9 @@ n471f_start(char path)
+@@ -1177,6 +1862,9 @@ n471f_start(char path)
  		}
  	}
  	if (error == 0) {
@@ -896,6 +918,125 @@ index a977e60..5bf5391 100644
  		svc = n464f_iface_publish(n464f_mac);
  	}
  	absolutetime_to_nanoseconds(t0 - n10_wdt_start_abs, &ns0);
+diff --git a/bsd/netinet/tcp_subr.c b/bsd/netinet/tcp_subr.c
+index 7e8c712..2a6d6ca 100644
+--- a/bsd/netinet/tcp_subr.c
++++ b/bsd/netinet/tcp_subr.c
+@@ -143,6 +143,8 @@
+ #include <corecrypto/ccaes.h>
+ #include <libkern/crypto/aes.h>
+ #include <libkern/crypto/md5.h>
++#include <libkern/crypto/sha2.h>
++#include <libkern/crypto/crypto_internal.h>
+ #include <sys/kdebug.h>
+ #include <mach/sdt.h>
+ #include <pexpert/pexpert.h>
+@@ -3025,6 +3027,19 @@ tcp6_ctlinput(int cmd, struct sockaddr *sa, void *d, __unused struct ifnet *ifp)
+ 
+ #define ISN_BYTES_PER_SECOND 1048576
+ 
++/*
++ * v503 (0170, ios16_wifi5w_0170): N503F_ISN. tcp_new_isn runs for every TCP connection (active connect and inbound SYN); MD5Init reads g_crypto_funcs->ccmd5_di, which is NULL in the Note10 static
++ * crypto table (data abort, same class as the SHA1Init fault). When the MD5 entry is missing the ISN base and the timestamp offset come from SHA-256 over the same inputs (SHA256_* use the static
++ * corecrypto fallback, N503F_S256); the table entry present keeps the MD5 path. Stack only: no lock, allocation or thread. n503_isn counts the SHA-256 ISNs (atomic add, read by n10_wlan_if.c
++ * n498_final). 0 = v502.
++ */
++#ifndef N503F_ISN
++#define N503F_ISN       1
++#endif
++#if N503F_ISN
++uint32_t n503_isn;
++#endif
++
+ tcp_seq
+ tcp_new_isn(struct tcpcb *tp)
+ {
+@@ -3035,6 +3050,31 @@ tcp_new_isn(struct tcpcb *tp)
+ 
+ 	nanouptime(&timenow);
+ 
++#if N503F_ISN
++	if (g_crypto_funcs == NULL || g_crypto_funcs->ccmd5_di == NULL) {
++		SHA256_CTX n503_ctx;
++		uint32_t n503_dig[8];
++
++		(void)__atomic_fetch_add(&n503_isn, 1u, __ATOMIC_RELAXED);
++		SHA256_Init(&n503_ctx);
++		SHA256_Update(&n503_ctx, &tp->t_inpcb->inp_fport, sizeof(u_short));
++		SHA256_Update(&n503_ctx, &tp->t_inpcb->inp_lport, sizeof(u_short));
++		if ((tp->t_inpcb->inp_vflag & INP_IPV6) != 0) {
++			SHA256_Update(&n503_ctx, &tp->t_inpcb->in6p_faddr, sizeof(struct in6_addr));
++			SHA256_Update(&n503_ctx, &tp->t_inpcb->in6p_laddr, sizeof(struct in6_addr));
++		} else {
++			SHA256_Update(&n503_ctx, &tp->t_inpcb->inp_faddr, sizeof(struct in_addr));
++			SHA256_Update(&n503_ctx, &tp->t_inpcb->inp_laddr, sizeof(struct in_addr));
++		}
++		SHA256_Update(&n503_ctx, &isn_secret, sizeof(isn_secret));
++		SHA256_Final(n503_dig, &n503_ctx);
++		md5_buffer[0] = n503_dig[0];
++		md5_buffer[1] = n503_dig[1];
++		md5_buffer[2] = n503_dig[2];
++		md5_buffer[3] = n503_dig[3];
++		goto n503_isn_done;
++	}
++#endif
+ 	/* Compute the md5 hash and return the ISN. */
+ 	MD5Init(&isn_ctx);
+ 	MD5Update(&isn_ctx, (u_char *) &tp->t_inpcb->inp_fport,
+@@ -3055,6 +3095,9 @@ tcp_new_isn(struct tcpcb *tp)
+ 	MD5Update(&isn_ctx, (u_char *) &isn_secret, sizeof(isn_secret));
+ 	MD5Final((u_char *) &md5_buffer, &isn_ctx);
+ 
++#if N503F_ISN
++n503_isn_done:
++#endif
+ 	new_isn = (tcp_seq) md5_buffer[0];
+ 
+ 	/*
+diff --git a/bsd/netinet6/in6_cga.c b/bsd/netinet6/in6_cga.c
+index c6d2337..584434a 100644
+--- a/bsd/netinet6/in6_cga.c
++++ b/bsd/netinet6/in6_cga.c
+@@ -32,6 +32,7 @@
+ #include <kern/locks.h>
+ 
+ #include <libkern/crypto/sha1.h>
++#include <libkern/crypto/crypto_internal.h>
+ 
+ #include <net/if.h>
+ 
+@@ -41,6 +42,18 @@
+ #include <netinet6/ip6_var.h>
+ #include <netinet6/nd6.h>
+ 
++/*
++ * v503 (0170, ios16_wifi5w_0170): N503F_CGA. The Note10 static crypto table (g_crypto_funcs) has no SHA-1 digest (ccsha1_di == NULL), so SHA1Init in the CGA code read through a NULL digest
++ * pointer (data abort, FAR 8) at the first SIOCLL_CGASTART. in6_cga_generate refuses (EADDRNOTAVAIL, the caller logs "no CGA available" and returns) before any SHA-1 call; the caller holds the CGA
++ * node lock, nothing is taken or allocated here. n503_cga counts the refusals (atomic add, read by n10_wlan_if.c n498_final). 0 = v502.
++ */
++#ifndef N503F_CGA
++#define N503F_CGA       1
++#endif
++#if N503F_CGA
++uint32_t n503_cga;
++#endif
++
+ #define IN6_CGA_HASH1_LENGTH    8
+ #define IN6_CGA_HASH2_LENGTH    14
+ #define IN6_CGA_PREPARE_ZEROES  9
+@@ -307,6 +320,12 @@ in6_cga_generate(struct in6_cga_prepare *prepare, u_int8_t collisions,
+ 	in6_cga_node_lock_assert(LCK_MTX_ASSERT_OWNED);
+ 	VERIFY(in6 != NULL);
+ 
++#if N503F_CGA
++	if (g_crypto_funcs == NULL || g_crypto_funcs->ccsha1_di == NULL) {
++		(void)__atomic_fetch_add(&n503_cga, 1u, __ATOMIC_RELAXED);
++		return EADDRNOTAVAIL;
++	}
++#endif
+ 	if (prepare == NULL) {
+ 		prepare = &in6_cga.cga_prepare;
+ 	} else {
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index c3df3f6..2a031b7 100644
 --- a/iokit/Kernel/IOUserClient.cpp
@@ -2996,6 +3137,96 @@ index 499bbd6..f3114bf 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 7392f0c..b4e1695 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -31,6 +31,29 @@
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#include <corecrypto/ccsha2.h>
++
++/*
++ * v503 (0170, ios16_wifi5w_0170): N503F_S256. The Note10 static crypto table (g_crypto_funcs) fills only some entries (no SHA-1; the SHA-2 digest-info and init / update entries may be NULL). SHA256_Init /
++ * Update / Final use the table entry when it is there, else the static corecrypto SHA-256 (ccsha256_di(), ccdigest_init, ccdigest_update; no allocation, no lock). n503_s256 counts the digest selections
++ * that had to use the fallback (atomic add, read by n10_wlan_if.c n498_final). SHA-384 / SHA-512 are unchanged. 0 = v502.
++ */
++#ifndef N503F_S256
++#define N503F_S256      1
++#endif
++#if N503F_S256
++uint32_t n503_s256;
++
++static const struct ccdigest_info *
++n503_s256_di(void)
++{
++	if (g_crypto_funcs != NULL && g_crypto_funcs->ccsha256_di != NULL) {
++		return g_crypto_funcs->ccsha256_di;
++	}
++	(void)__atomic_fetch_add(&n503_s256, 1u, __ATOMIC_RELAXED);
++	return ccsha256_di();
++}
++#endif
+ 
+ #if defined(CRYPTO_SHA2)
+ 
+@@ -38,30 +61,55 @@ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if N503F_S256
++	di = n503_s256_di();
++#else
+ 	di = g_crypto_funcs->ccsha256_di;
++#endif
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+ 	if (ccdigest_di_size(di) > sizeof(SHA256_CTX)) {
+ 		panic("%s: inconsistent size for SHA256 context", __FUNCTION__);
+ 	}
+ 
++#if N503F_S256
++	if (g_crypto_funcs != NULL && g_crypto_funcs->ccdigest_init_fn != NULL) {
++		g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
++	} else {
++		ccdigest_init(di, ctx->ctx);
++	}
++#else
+ 	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
++#endif
+ }
+ 
+ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++#if N503F_S256
++	di = n503_s256_di();
++	if (g_crypto_funcs != NULL && g_crypto_funcs->ccdigest_update_fn != NULL) {
++		g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
++	} else {
++		ccdigest_update(di, ctx->ctx, len, data);
++	}
++#else
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
++#endif
+ }
+ 
+ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if N503F_S256
++	di = n503_s256_di();
++#else
+ 	di = g_crypto_funcs->ccsha256_di;
++#endif
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }
 diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
 index 1a81801..f4e19aa 100644
 --- a/osfmk/arm64/note10/n10_wifi_mb.c
