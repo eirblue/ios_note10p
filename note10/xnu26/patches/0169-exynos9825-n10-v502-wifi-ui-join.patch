@@ -97,7 +97,7 @@ index 54cf480..e8af7f4 100644
  		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
  		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
 diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
-index a977e60..ca61319 100644
+index a977e60..5bf5391 100644
 --- a/bsd/net/n10_wlan_if.c
 +++ b/bsd/net/n10_wlan_if.c
 @@ -43,6 +43,9 @@
@@ -110,20 +110,20 @@ index a977e60..ca61319 100644
  #include <net/net_kev.h>
  #include <netinet/in.h>
  #include <stddef.h>
-@@ -56,9 +59,86 @@
+@@ -56,7 +59,111 @@
  #if N481F_AG
  extern uint32_t n481_real(void);        /* iokit/Kernel/NoteFramebuffer.cpp: 1 after the first hardware contact of the boot */
  static uint32_t n481ag_req;
 +#ifndef N498F_GUARD
 +#define N498F_GUARD     1               /* v498 (0165, ios16_wifi5t_0165): in the script boot only the open guest network G may be associated (n498_guest in n10_wifi_mb.c); every other ASSOCIATE stays refused (N481AG req); 0 = v497 */
-+#endif
+ #endif
 +#if N498F_GUARD
 +extern uint32_t n498_guest(const uint8_t *ssid, uint32_t len);  /* n10_wifi_mb.c: 1 = the bytes are G (SHA-256 pin, length 16) */
 +static uint32_t n498g_ok;               /* ASSOCIATE of G posted in the script boot */
 +#endif
- #endif
- #endif
- 
++#endif
++#endif
++
 +/*
 + * v499 (0166, ios16_wifi5u_0166): the v498 run joined the open guest network G but wifid's ASSOCIATE_RESULT get (type 21, value-only) was refused (102), so wifid never reported the join and
 + * en0 never started DHCP. N499F_RESULT: that get is answered 0 (APPLE80211_RESULT_SUCCESS; not proven) while the link is up (n479w_up), else refused as before; N499F_WSTOP: n499_joined() = the
@@ -194,10 +194,35 @@ index a977e60..ca61319 100644
 +static uint32_t n501_fl0;               /* ifnet_flags at link-up (wifi thread, atomic store) */
 +#endif
 +
- #ifndef N470F_BRIDGE
- #define N470F_BRIDGE    1               /* v470 (0138): wifid request bridge and events; 0 = v469 */
++/*
++ * v502 (0169, ios16_wifi5w_0169): the v501 run never sent the guest tap to the chip: three secured requests (class p, PMK in the request) had used the 3 join slots (n479w_jn), and the v498 guard was
++ * switched off by the first user touch (n481_real). N502F_GUARD: n479f_assoc copies only the 64 byte request header (version, auth upper, ssid length, ssid, key length: no cipher, no key, no PMK is ever read
++ * into the kernel), classifies open (o) or other (x), and accepts only the open guest network G in every mode; every other request is refused (EPERM) before n479w_join_post, so it never uses a join slot.
++ * N502F_DIAG: one N502J line at the window end (atomic loads only). Both 0 = v501.
++ */
++#ifndef N502F_GUARD
++#define N502F_GUARD     1
++#endif
++#ifndef N502F_DIAG
++#define N502F_DIAG      1
++#endif
++#if (N502F_GUARD || N502F_DIAG) && !(N481F_AG && N498F_GUARD)
++#error "N502F_GUARD / N502F_DIAG need N481F_AG and N498F_GUARD"
++#endif
++#if N502F_DIAG && !N502F_GUARD
++#error "N502F_DIAG needs N502F_GUARD"
++#endif
++#define N502F_HDR_LEN   64u             /* bytes of the ASSOCIATE request that are copied in: up to and including the key length (+60) */
++#if N502F_GUARD
++static uint32_t n502_ur;                /* refused in user mode (n481_real() != 0): any request that is not open G (ioctl thread, atomic add) */
++static uint32_t n502_up;                /* of those, secured requests (auth upper 8 / 0xA) */
++static uint32_t n502_ua;                /* accepted in user mode */
++static uint32_t n502_jb;                /* n479w_join_post: join budget exhausted (2) */
++static uint32_t n502_jy;                /* n479w_join_post: a join is already running (1) */
  #endif
-@@ -342,6 +422,9 @@ n479f_link(uint32_t up, const uint8_t *mac)
+ 
+ #ifndef N470F_BRIDGE
+@@ -342,6 +449,9 @@ n479f_link(uint32_t up, const uint8_t *mac)
  			(void)ifnet_set_lladdr(n464f_ifp, mac, ETHER_ADDR_LEN);
  		}
  		(void)ifnet_set_flags(n464f_ifp, IFF_RUNNING, IFF_RUNNING);
@@ -207,7 +232,7 @@ index a977e60..ca61319 100644
  		__atomic_store_n(&n479f_linked, 1u, __ATOMIC_RELEASE);
  		(void)dlil_post_msg(n464f_ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_ON, NULL, 0, FALSE);
  	} else if (__atomic_exchange_n(&n479f_linked, 0u, __ATOMIC_ACQ_REL) != 0u) {
-@@ -361,6 +444,30 @@ n479f_event(uint32_t code, uint32_t status)
+@@ -361,6 +471,30 @@ n479f_event(uint32_t code, uint32_t status)
  {
  	uint32_t d[2] = { 1u, status };
  
@@ -238,7 +263,7 @@ index a977e60..ca61319 100644
  	n470f_event_data(code, code == 9u ? d : NULL, code == 9u ? (uint32_t)sizeof(d) : 0u);
  }
  
-@@ -388,12 +495,335 @@ n479f_v4(void)
+@@ -388,12 +522,344 @@ n479f_v4(void)
  	return v4;
  }
  
@@ -510,6 +535,15 @@ index a977e60..ca61319 100644
 +		n10_dsslog_final(line, n);
 +	}
 +#endif
++#if N502F_DIAG
++	n = snprintf(line, sizeof(line) - 1, "N502J ur=%u up=%u ua=%u jb=%u jy=%u", __atomic_load_n(&n502_ur, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n502_up, __ATOMIC_RELAXED), __atomic_load_n(&n502_ua, __ATOMIC_RELAXED), __atomic_load_n(&n502_jb, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n502_jy, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++#endif
 +	n498w_lease(l);
 +	if (l[0] != 0u) {
 +		uint32_t pl = 0;
@@ -575,7 +609,54 @@ index a977e60..ca61319 100644
  }
  #endif /* N479F_JOIN */
  
-@@ -611,7 +1041,19 @@ n479f_assoc(user_addr_t from)
+@@ -591,13 +1057,46 @@ n479f_assoc(user_addr_t from)
+ 	if (__atomic_exchange_n(&n479f_abusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+ 		return EBUSY;
+ 	}
++#if N502F_GUARD
++	error = copyin(from, n479f_abuf, N502F_HDR_LEN);
++#else
+ 	error = copyin(from, n479f_abuf, N479F_ASSOC_LEN);
++#endif
+ 	if (error == 0) {
+ 		ssid_len = n479f_u32(n479f_abuf + 12);
+ 		memcpy(&upper, n479f_abuf + 8, sizeof(upper));
+ 		if (n479f_u32(n479f_abuf) != 1u || ssid_len == 0u || ssid_len > 32u) {
+ 			error = EINVAL;
+ 		} else {
++#if N502F_GUARD
++			/* v502 (0169): header only (no key / PMK bytes in the kernel); open guest G in every mode, everything else refused before n479w_join_post */
++			cls = (upper == 0u && n479f_u32(n479f_abuf + 60) == 0u) ? 'o' : 'x';
++			if (cls == 'o' && n498_guest(n479f_abuf + 16, ssid_len) != 0u) {
++				uint32_t jr;
++
++				(void)__atomic_fetch_add(&n498g_ok, 1u, __ATOMIC_RELAXED);
++				if (n481_real() != 0u) {
++					(void)__atomic_fetch_add(&n502_ua, 1u, __ATOMIC_RELAXED);
++				}
++				jr = n479w_join_post(n479f_abuf + 16, ssid_len, cls, pmk);
++				if (jr == 2u) {
++					(void)__atomic_fetch_add(&n502_jb, 1u, __ATOMIC_RELAXED);
++				} else if (jr == 1u) {
++					(void)__atomic_fetch_add(&n502_jy, 1u, __ATOMIC_RELAXED);
++				}
++				error = jr == 0u ? 0 : EOPNOTSUPP;
++			} else {
++				if (n481_real() == 0u) {
++					(void)__atomic_fetch_add(&n481ag_req, 1u, __ATOMIC_RELAXED);
++				} else {
++					(void)__atomic_fetch_add(&n502_ur, 1u, __ATOMIC_RELAXED);
++					if (upper == 8u || upper == 0xAu) {
++						(void)__atomic_fetch_add(&n502_up, 1u, __ATOMIC_RELAXED);
++					}
++				}
++				error = EPERM;
++			}
++#else
+ 			if (upper == 0u && n479f_u32(n479f_abuf + 60) == 0u) {
+ 				cls = 'o';
+ 			} else if (upper == 8u || upper == 0xAu) {
+@@ -611,7 +1110,20 @@ n479f_assoc(user_addr_t from)
  					cls = 'q';
  				}
  			}
@@ -592,10 +673,11 @@ index a977e60..ca61319 100644
 +#else
  			error = n479w_join_post(n479f_abuf + 16, ssid_len, cls, pmk) == 0u ? 0 : EOPNOTSUPP;
 +#endif
++#endif
  		}
  	}
  	bzero(n479f_abuf, sizeof(n479f_abuf));
-@@ -663,6 +1105,14 @@ n479f_get(const struct n464f_req *r)
+@@ -663,6 +1175,14 @@ n479f_get(const struct n464f_req *r)
  		w[2] = ch;
  		w[3] = fl;
  		return r->len == 16u ? copyout(w, (user_addr_t)r->data, sizeof(w)) : -1;
@@ -610,7 +692,7 @@ index a977e60..ca61319 100644
  	default:
  		return -1;
  	}
-@@ -688,6 +1138,15 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -688,6 +1208,15 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  			case N464F_T_STATE:                     /* RUN once joined and traffic is allowed, else INIT */
  				v = n479w_up() != 0u ? (int32_t)N479F_STATE_RUN : 0;
  				break;
@@ -626,7 +708,7 @@ index a977e60..ca61319 100644
  #else
  			case N464F_T_STATE:                     /* INIT */
  #endif
-@@ -750,7 +1209,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -750,7 +1279,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  	}
  #if N479F_JOIN
  	if (r->type == N479F_T_ASSOCIATE && r->len == N479F_ASSOC_LEN && r->data != 0) {
@@ -635,7 +717,7 @@ index a977e60..ca61319 100644
  		if (n481_real() == 0u) {                        /* v481: the script's boot never associates: counted and refused */
  			(void)__atomic_fetch_add(&n481ag_req, 1u, __ATOMIC_RELAXED);
  			return EPERM;
-@@ -778,6 +1237,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -778,6 +1307,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  }
  #endif /* N471F_ANSWERS */
  
@@ -752,7 +834,7 @@ index a977e60..ca61319 100644
  /* one line per distinct (caller, direction, type, length) */
  static void
  n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
-@@ -790,6 +1359,9 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+@@ -790,6 +1429,9 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
  	proc_selfname(comm, (int)sizeof(comm));
  	if (strcmp(comm, "wifid") == 0) {
  		n477_wm_wifid(proc_selfpid());          /* v477 (0144): follows a relaunched wifid */
@@ -762,7 +844,7 @@ index a977e60..ca61319 100644
  	}
  	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
  		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
-@@ -905,6 +1477,12 @@ n470f_final(void)
+@@ -905,6 +1547,12 @@ n470f_final(void)
  #endif
  	}
  #endif
@@ -775,7 +857,7 @@ index a977e60..ca61319 100644
  #if N471F_DIAG
  	for (uint32_t i = 0; i < N471F_TIMES; i++) {
  		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
-@@ -1073,6 +1651,18 @@ static errno_t
+@@ -1073,6 +1721,18 @@ static errno_t
  n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
  {
  	(void)ifp;
@@ -794,7 +876,7 @@ index a977e60..ca61319 100644
  	if (data == NULL) {
  		return EOPNOTSUPP;
  	}
-@@ -1122,6 +1712,9 @@ static errno_t
+@@ -1122,6 +1782,9 @@ static errno_t
  n464f_output(ifnet_t ifp, mbuf_t m)
  {
  	(void)ifp;
@@ -804,7 +886,7 @@ index a977e60..ca61319 100644
  #if N479F_JOIN
  	if (m != NULL && mbuf_nextpkt(m) == NULL) {
  		return n479f_enqueue(m);                /* v479: queued for the wifi thread, or dropped (link down / full) */
-@@ -1177,6 +1770,9 @@ n471f_start(char path)
+@@ -1177,6 +1840,9 @@ n471f_start(char path)
  		}
  	}
  	if (error == 0) {
@@ -2915,7 +2997,7 @@ index 499bbd6..f3114bf 100644
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
 diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
-index 1a81801..402b6ef 100644
+index 1a81801..f4e19aa 100644
 --- a/osfmk/arm64/note10/n10_wifi_mb.c
 +++ b/osfmk/arm64/note10/n10_wifi_mb.c
 @@ -352,6 +352,16 @@ _Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80
@@ -2935,7 +3017,7 @@ index 1a81801..402b6ef 100644
  #define N479W_END_S             885u            /* N10_WDT_DEADLINE_S (900, n10_wdt.c) - 15 s */
  
  #if N479F_DATA
-@@ -1080,7 +1090,148 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
+@@ -1080,7 +1090,163 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
  	memcpy(r->ssid, n464w_bss[i].raw, sl);
  }
  
@@ -2948,6 +3030,17 @@ index 1a81801..402b6ef 100644
 + */
 +#ifndef N498F_LIST
 +#define N498F_LIST              1
++#endif
++/*
++ * v502 (0169, ios16_wifi5w_0169): N502F_LISTG: after the first user touch Settings lists only G (open) too (n498_vis has no n481_real bypass), so the UI offers no secured network and asks for no password.
++ * N502F_OPENONLY (thread context): n479w_join_post refuses every class but 'o' (the PMK copy is compiled out, the PSK / host supplicant code stays unreachable), and n479w_do_join refuses a cached entry
++ * that is not the open G (a secured AP with the same name; record cls 's'). Both 0 = v501.
++ */
++#ifndef N502F_LISTG
++#define N502F_LISTG             1
++#endif
++#ifndef N502F_OPENONLY
++#define N502F_OPENONLY          1
 +#endif
 +extern uint32_t n481_real(void);                                /* iokit/Kernel/NoteFramebuffer.cpp: 1 after the first hardware contact of the boot */
 +
@@ -3065,7 +3158,11 @@ index 1a81801..402b6ef 100644
 +static bool
 +n498_vis(uint32_t i)
 +{
++#if N502F_LISTG
++	return n498_is_g(i);
++#else
 +	return n481_real() != 0u || n498_is_g(i);
++#endif
 +}
 +
 +/* N498G gl=: usable cached entries that are G (open) */
@@ -3085,7 +3182,7 @@ index 1a81801..402b6ef 100644
  int
  n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  {
-@@ -1090,7 +1241,11 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
+@@ -1090,7 +1256,11 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  		return 0;
  	}
  	for (uint32_t i = 0; i < uniq; i++) {
@@ -3098,7 +3195,7 @@ index 1a81801..402b6ef 100644
  			continue;
  		}
  		n471f_fill(i, buf, len);
-@@ -1781,6 +1936,7 @@ n464w_sequence(void)
+@@ -1781,6 +1951,7 @@ n464w_sequence(void)
  #endif
  
  static uint32_t n479w_dis_snap, n479w_cur_ri;
@@ -3106,7 +3203,7 @@ index 1a81801..402b6ef 100644
  
  /* ms since the watchdog start (the window clock) */
  static uint32_t
-@@ -1867,6 +2023,79 @@ n479w_var_set(const char *name, uint32_t v)
+@@ -1867,6 +2038,79 @@ n479w_var_set(const char *name, uint32_t v)
  #if N479F_DATA
  /* ---- J2: classes and counts (rx / tx), headers only ---- */
  
@@ -3186,7 +3283,7 @@ index 1a81801..402b6ef 100644
  static void
  n479w_dhcp_type(const uint8_t *f, uint32_t len, uint32_t pay)
  {
-@@ -1909,6 +2138,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1909,6 +2153,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  		c = N479W_C_EAPOL;
  	} else if (et == 0x0806u) {
  		c = N479W_C_ARP;
@@ -3198,7 +3295,7 @@ index 1a81801..402b6ef 100644
  	} else if (et == 0x86ddu) {
  		c = N479W_C_V6;
  	} else if (et == 0x0800u && len >= 34u && (f[14] >> 4) == 4u) {
-@@ -1924,6 +2158,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1924,6 +2173,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  				if ((sp == 67u || sp == 68u) && (dp == 67u || dp == 68u)) {
  					c = N479W_C_DHCP;
  					n479w_dhcp_type(f, len, l4 + 8u);
@@ -3210,7 +3307,20 @@ index 1a81801..402b6ef 100644
  				} else if (sp == 53u || dp == 53u) {
  					c = N479W_C_DNS;
  				}
-@@ -3142,9 +3381,18 @@ n479w_do_join(void)
+@@ -3037,6 +3291,12 @@ n479w_do_join(void)
+ 		rec->cls = 'n';                                         /* not in the scan cache */
+ 		goto fin;
+ 	}
++#if N502F_OPENONLY
++	if (!n498_is_g(i)) {
++		rec->cls = 's';                                         /* v502: the cached entry is not the open guest network (privacy bit / RSN / WPA element, or another name) */
++		goto fin;
++	}
++#endif
+ #if N479F_HOSTSUP
+ 	if (n479w_att >= N479W_JMAX) {
+ 		rec->cls = 'b';                                         /* 3 attempts per run (a host pass after a firmware pass counts) */
+@@ -3142,9 +3402,18 @@ n479w_do_join(void)
  	}
  	rec->tj = n479w_ms() - t0;
  	rec->ss = n479w_ssid_ev != 0u ? n479w_ssid_st : 255;
@@ -3230,7 +3340,47 @@ index 1a81801..402b6ef 100644
  	t1 = n479w_ms();
  	while (n479w_link == 0u && n479w_dis_ev == n479w_dis_snap && n479w_ms() - t1 < N479W_LINK_S) {
  		why = n479w_pump();
-@@ -3358,6 +3606,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
+@@ -3283,7 +3552,12 @@ n479w_service(void)
+ 
+ /* ---- exports for bsd/net/n10_wlan_if.c (any thread) ---- */
+ 
+-/* an accepted or refused ASSOCIATE: cls 'o' open, 'p' WPA2-PSK (pmk = 32 bytes), others refused. 0 accepted */
++#if N502F_OPENONLY
++#define N502_CLS_OK(c)  ((c) == 'o')
++#else
++#define N502_CLS_OK(c)  ((c) == 'o' || (c) == 'p')
++#endif
++/* an accepted or refused ASSOCIATE: cls 'o' open ('p' WPA2-PSK, pmk = 32 bytes, only without N502F_OPENONLY), others refused. 0 accepted */
+ uint32_t
+ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk)
+ {
+@@ -3298,9 +3572,9 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
+ 	n479w_jr[ri].ss = 255;
+ 	n479w_jr[ri].ps = -1;
+ 	n479w_jr[ri].fr = 255;
+-	if ((cls != 'o' && cls != 'p') || len == 0u || len > 32u ||
++	if (!N502_CLS_OK(cls) || len == 0u || len > 32u ||
+ 	    !__atomic_compare_exchange_n(&n479w_jq.st, &idle, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+-		if (cls == 'o' || cls == 'p') {
++		if (N502_CLS_OK(cls)) {
+ 			n479w_jr[ri].cls = 'b';                         /* a join is already running */
+ 		}
+ 		__atomic_store_n(&n479w_jr[ri].valid, 1, __ATOMIC_RELEASE);
+@@ -3311,9 +3585,13 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
+ 	n479w_jq.ssid_len = len;
+ 	n479w_jq.cls = (uint8_t)cls;
+ 	n479w_jq.ri = ri;
++#if N502F_OPENONLY
++	(void)pmk;                                                     /* v502: no key bytes are ever copied */
++#else
+ 	if (cls == 'p') {
+ 		memcpy(n479w_pmk, pmk, sizeof(n479w_pmk));
+ 	}
++#endif
+ 	n479w_jr[ri].acc = 1;
+ 	__atomic_store_n(&n479w_jr[ri].valid, 1, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&n479w_jq.st, 2u, __ATOMIC_RELEASE);
+@@ -3358,6 +3636,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
  	return 1;
  }
  
@@ -3255,7 +3405,7 @@ index 1a81801..402b6ef 100644
  /* DHCP option 53 types seen: discover, offer, request, ack, nak */
  void
  n479w_dhcp(uint32_t *o)
-@@ -3678,7 +3944,8 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3678,7 +3974,8 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  	}
  #if N479F_STAY
  	if (n479w_cap_have != 0u) {
