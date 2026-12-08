@@ -97,7 +97,7 @@ index 54cf480..e8af7f4 100644
  		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
  		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
 diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
-index a977e60..59b6b4d 100644
+index a977e60..8e0bcdf 100644
 --- a/bsd/net/n10_wlan_if.c
 +++ b/bsd/net/n10_wlan_if.c
 @@ -43,6 +43,9 @@
@@ -237,7 +237,166 @@ index a977e60..59b6b4d 100644
  #endif
  
  #ifndef N470F_BRIDGE
-@@ -342,6 +464,9 @@ n479f_link(uint32_t up, const uint8_t *mac)
+@@ -90,6 +212,141 @@ void n470f_scan_done(uint32_t uniq);                            /* called by n10
+ void n470f_final(void);                                         /* called by n10_wifi_final */
+ #endif
+ 
++/*
++ * v504 (0171, ios16_wifi5w_0171): the v503 run joined the open guest network G three times (link up, ASSOC_DONE posted), but the ASSOCIATE_RESULT get (type 21) was answered 0. IO80211.framework maps
++ * the result word through its table (1 = success, 2 .. 35 = errors, 0 or > 35 = -3902), so wifid saw every join as failed and dropped the link-up event. N504F_RESULT: that get is answered 1
++ * (N504F_ASSOC_SUCCESS) while the link is up, else refused as before. N504F_EVCAP: the per-boot post cap N470F_EV_MAX applies only to POWER (1) and SCAN_DONE (10); the join events (2 / 3 / 4 / 9) always
++ * post (bounded by the 3-join budget and the link-downs); a capped post counts n504_evdrop. N504F_DIAG: counters written in thread context only (link events, active media answers, protocol attach /
++ * detach on en0, the requests that follow the first successful ASSOC_DONE) and three window-end lines N504R / N504P / N504Q (atomic loads only; numbers and fixed letters only, no name, no address,
++ * no payload). No new thread, lock or allocation. All three 0 = v503 text.
++ */
++#ifndef N504F_RESULT
++#define N504F_RESULT    1
++#endif
++#ifndef N504F_EVCAP
++#define N504F_EVCAP     1
++#endif
++#ifndef N504F_DIAG
++#define N504F_DIAG      1
++#endif
++#define N504F_ASSOC_SUCCESS     1u      /* IO80211 result map 0x1d3ec1744 / table 0x1d3ef90d0 (iOS 16.7.16, unslid): result 1 -> 0 (success), 0 -> -3902 */
++#if N504F_RESULT && !(N479F_JOIN && N499F_RESULT)
++#error "N504F_RESULT needs N479F_JOIN and N499F_RESULT"
++#endif
++#if N504F_EVCAP && !N470F_BRIDGE
++#error "N504F_EVCAP needs N470F_BRIDGE"
++#endif
++#if N504F_DIAG && !(N470F_BRIDGE && N479F_JOIN && (N499F_RESULT || N499F_DIAG))
++#error "N504F_DIAG needs N470F_BRIDGE, N479F_JOIN and the n499_r21 counter"
++#endif
++#if N504F_EVCAP || N504F_DIAG
++static uint32_t n504_evdrop;            /* event posts dropped by the cap (POWER / SCAN_DONE only; wifi / ioctl thread, atomic add) */
++#endif
++#if N504F_DIAG
++#define N504F_Q         24u             /* post-join request list: first occurrence of each (caller tag, direction, type) */
++static uint32_t n504_kon;               /* KEV_DL_LINK_ON posts (wifi thread, atomic add) */
++static uint32_t n504_koff;              /* KEV_DL_LINK_OFF posts (wifi thread, atomic add) */
++static uint32_t n504_gma;               /* SIOCGIFMEDIA answers with IFM_ACTIVE (ioctl thread, atomic add) */
++static uint32_t n504_ap4;               /* en0 protocol attach PF_INET (ifnet_attach_protocol, thread context, atomic add) */
++static uint32_t n504_ap6;               /* en0 protocol attach PF_INET6 */
++static uint32_t n504_apo;               /* en0 protocol attach, other families */
++static uint32_t n504_dp;                /* en0 protocol detach */
++static uint32_t n504_t4;                /* first PF_INET attach: ms on the wdt clock + 1 (compare-exchange from 0; 0 = never) */
++static uint32_t n504_t0;                /* first successful ASSOC_DONE: ms on the wdt clock + 1 (compare-exchange from 0; 0 = not armed) */
++static uint32_t n504_req;               /* requests after arm (ioctl thread, atomic add) */
++static struct {
++	uint64_t key;                           /* 0 = free; claimed by compare-exchange */
++	uint32_t ready;                         /* 1 = fields written (release) */
++	uint16_t dt;                            /* deciseconds after arm (capped) */
++	uint16_t type, len;                     /* request type / length (capped at 65535) */
++	int16_t ret;                            /* return value (clamped) */
++	uint8_t tag;                            /* 'w' wifid, 'c' configd, 'o' other */
++	uint8_t set;                            /* 's' set, 'g' get */
++} n504_q[N504F_Q];
++
++/* ms since the watchdog start (the n497w_now clock; that helper is defined later under N497F_TRAIL) */
++static uint32_t
++n504_now(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	return (uint32_t)(ns / 1000000ull);
++}
++
++/* ioctl thread (n470f_note): after arm, count every request and keep the first occurrence of each (tag, direction, type); no payload, no name */
++static void
++n504_note(const char *comm, uint32_t set, uint32_t type, uint32_t len, int ret)
++{
++	uint32_t t0 = __atomic_load_n(&n504_t0, __ATOMIC_ACQUIRE);
++	uint8_t tag;
++	uint64_t key;
++
++	if (t0 == 0u) {
++		return;
++	}
++	(void)__atomic_fetch_add(&n504_req, 1u, __ATOMIC_RELAXED);
++	tag = strcmp(comm, "wifid") == 0 ? 'w' : (strcmp(comm, "configd") == 0 ? 'c' : 'o');
++	key = (1ull << 48) | ((uint64_t)tag << 40) | ((uint64_t)(set != 0u ? 1u : 0u) << 32) | (uint64_t)type;
++	for (uint32_t i = 0; i < N504F_Q; i++) {
++		uint64_t cur = 0;
++
++		if (__atomic_compare_exchange_n(&n504_q[i].key, &cur, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			uint32_t now = n504_now(), dt = now >= t0 - 1u ? (now - (t0 - 1u)) / 100u : 0u;
++
++			n504_q[i].dt = (uint16_t)(dt > 0xffffu ? 0xffffu : dt);
++			n504_q[i].type = (uint16_t)(type > 0xffffu ? 0xffffu : type);
++			n504_q[i].len = (uint16_t)(len > 0xffffu ? 0xffffu : len);
++			n504_q[i].ret = (int16_t)(ret < -32768 ? -32768 : (ret > 32767 ? 32767 : ret));
++			n504_q[i].tag = tag;
++			n504_q[i].set = set != 0u ? 's' : 'g';
++			__atomic_store_n(&n504_q[i].ready, 1u, __ATOMIC_RELEASE);
++			return;
++		}
++		if (cur == key) {
++			return;
++		}
++	}
++}
++
++/* window end (n498_final): N504Q lines, k = 0 .. 3 (six entries each), n on k = 0 only; empty lines k >= 1 skipped; atomic loads only */
++static void
++n504_final_q(void)
++{
++	char q[200];
++	int n;
++
++	for (uint32_t k = 0; k < N504F_Q / 6u; k++) {
++		uint32_t pos, cnt = 0;
++
++		if (k == 0u) {
++			n = snprintf(q, sizeof(q) - 1, "N504Q k=%u n=%u", k, __atomic_load_n(&n504_req, __ATOMIC_RELAXED));
++		} else {
++			n = snprintf(q, sizeof(q) - 1, "N504Q k=%u", k);
++		}
++		pos = n > 0 ? (uint32_t)n : 0u;
++		for (uint32_t j = k * 6u; j < k * 6u + 6u; j++) {
++			if (__atomic_load_n(&n504_q[j].ready, __ATOMIC_ACQUIRE) == 0u) {
++				continue;
++			}
++			n = snprintf(q + pos, sizeof(q) - 1 - pos, " %u:%c:%c:%u:%u:%d", (uint32_t)n504_q[j].dt, n504_q[j].tag, n504_q[j].set,
++			    (uint32_t)n504_q[j].type, (uint32_t)n504_q[j].len, (int)n504_q[j].ret);
++			if (n > 0 && pos + (uint32_t)n < sizeof(q) - 1) {
++				pos += (uint32_t)n;
++				cnt++;
++			} else {
++				break;
++			}
++		}
++		if (k != 0u && cnt == 0u) {
++			continue;
++		}
++		q[pos++] = '\n';
++		n10_dsslog_final(q, (int)pos);
++	}
++}
++#endif
++
+ #if N470F_BRIDGE
+ #define N464F_SIOCSA80211       0x802869C8ul                    /* v470: _IOW('i', 200, req), IO80211.framework */
+ #else
+@@ -182,9 +439,16 @@ n470f_event_data(uint32_t code, void *data, uint32_t dlen)
+ 	int ret, n;
+ 
+ 	at = __atomic_fetch_add(&n470f_ev_posts, 1u, __ATOMIC_RELAXED);
++#if N504F_EVCAP
++	if (at >= N470F_EV_MAX && (code == 1u || code == 10u)) {    /* v504 (0171): POWER / SCAN_DONE only; the join events always post */
++		(void)__atomic_fetch_add(&n504_evdrop, 1u, __ATOMIC_RELAXED);
++		return;
++	}
++#else
+ 	if (at >= N470F_EV_MAX) {
+ 		return;
+ 	}
++#endif
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.vendor_code = KEV_VENDOR_APPLE;
+ 	msg.kev_class = KEV_IEEE80211_CLASS;
+@@ -342,12 +606,21 @@ n479f_link(uint32_t up, const uint8_t *mac)
  			(void)ifnet_set_lladdr(n464f_ifp, mac, ETHER_ADDR_LEN);
  		}
  		(void)ifnet_set_flags(n464f_ifp, IFF_RUNNING, IFF_RUNNING);
@@ -246,11 +405,30 @@ index a977e60..59b6b4d 100644
 +#endif
  		__atomic_store_n(&n479f_linked, 1u, __ATOMIC_RELEASE);
  		(void)dlil_post_msg(n464f_ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_ON, NULL, 0, FALSE);
++#if N504F_DIAG
++		(void)__atomic_fetch_add(&n504_kon, 1u, __ATOMIC_RELAXED);
++#endif
  	} else if (__atomic_exchange_n(&n479f_linked, 0u, __ATOMIC_ACQ_REL) != 0u) {
-@@ -361,6 +486,30 @@ n479f_event(uint32_t code, uint32_t status)
+ 		__atomic_store_n(&n479f_v4_flag, 0u, __ATOMIC_RELAXED);
+ 		(void)ifnet_set_flags(n464f_ifp, 0, IFF_RUNNING);
+ 		(void)dlil_post_msg(n464f_ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_OFF, NULL, 0, FALSE);
++#if N504F_DIAG
++		(void)__atomic_fetch_add(&n504_koff, 1u, __ATOMIC_RELAXED);
++#endif
+ 		while (n479f_tx_pull(scratch, sizeof(scratch)) != 0u) {
+ 			;                                       /* queued frames of the old link are dropped */
+ 		}
+@@ -361,6 +634,37 @@ n479f_event(uint32_t code, uint32_t status)
  {
  	uint32_t d[2] = { 1u, status };
  
++#if N504F_DIAG
++	if (code == 9u && status == 0u) {
++		uint32_t zero = 0;
++
++		(void)__atomic_compare_exchange_n(&n504_t0, &zero, n504_now() + 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++	}
++#endif
 +#if N501F_LINKDATA
 +	if (code == 4u) {
 +		/* v501 (0168): apple80211_link_changed_event_data (public apple80211_var.h layout, 20 bytes; not proven for iOS 16): zero except isLinkDown and reason */
@@ -278,7 +456,7 @@ index a977e60..59b6b4d 100644
  	n470f_event_data(code, code == 9u ? d : NULL, code == 9u ? (uint32_t)sizeof(d) : 0u);
  }
  
-@@ -388,12 +537,351 @@ n479f_v4(void)
+@@ -388,12 +692,372 @@ n479f_v4(void)
  	return v4;
  }
  
@@ -566,6 +744,27 @@ index a977e60..59b6b4d 100644
 +		n10_dsslog_final(line, n);
 +	}
 +#endif
++#if N504F_DIAG
++	n = snprintf(line, sizeof(line) - 1, "N504R v=%u r21=%u evd=%u kon=%u koff=%u gma=%u", N504F_RESULT ? N504F_ASSOC_SUCCESS : 0u,
++	    __atomic_load_n(&n499_r21, __ATOMIC_RELAXED), __atomic_load_n(&n504_evdrop, __ATOMIC_RELAXED), __atomic_load_n(&n504_kon, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n504_koff, __ATOMIC_RELAXED), __atomic_load_n(&n504_gma, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++	{
++		uint32_t t4 = __atomic_load_n(&n504_t4, __ATOMIC_RELAXED);
++
++		n = snprintf(line, sizeof(line) - 1, "N504P a4=%u a6=%u ao=%u dp=%u t4=%u", __atomic_load_n(&n504_ap4, __ATOMIC_RELAXED),
++		    __atomic_load_n(&n504_ap6, __ATOMIC_RELAXED), __atomic_load_n(&n504_apo, __ATOMIC_RELAXED), __atomic_load_n(&n504_dp, __ATOMIC_RELAXED),
++		    t4 != 0u ? (t4 - 1u) / 1000u : 0u);
++		if (n > 0 && n < (int)sizeof(line) - 1) {
++			line[n++] = '\n';
++			n10_dsslog_final(line, n);
++		}
++	}
++	n504_final_q();
++#endif
 +	n498w_lease(l);
 +	if (l[0] != 0u) {
 +		uint32_t pl = 0;
@@ -631,7 +830,7 @@ index a977e60..59b6b4d 100644
  }
  #endif /* N479F_JOIN */
  
-@@ -591,13 +1079,46 @@ n479f_assoc(user_addr_t from)
+@@ -591,13 +1255,46 @@ n479f_assoc(user_addr_t from)
  	if (__atomic_exchange_n(&n479f_abusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
  		return EBUSY;
  	}
@@ -678,7 +877,7 @@ index a977e60..59b6b4d 100644
  			if (upper == 0u && n479f_u32(n479f_abuf + 60) == 0u) {
  				cls = 'o';
  			} else if (upper == 8u || upper == 0xAu) {
-@@ -611,7 +1132,20 @@ n479f_assoc(user_addr_t from)
+@@ -611,7 +1308,20 @@ n479f_assoc(user_addr_t from)
  					cls = 'q';
  				}
  			}
@@ -699,7 +898,7 @@ index a977e60..59b6b4d 100644
  		}
  	}
  	bzero(n479f_abuf, sizeof(n479f_abuf));
-@@ -663,6 +1197,14 @@ n479f_get(const struct n464f_req *r)
+@@ -663,6 +1373,14 @@ n479f_get(const struct n464f_req *r)
  		w[2] = ch;
  		w[3] = fl;
  		return r->len == 16u ? copyout(w, (user_addr_t)r->data, sizeof(w)) : -1;
@@ -714,7 +913,7 @@ index a977e60..59b6b4d 100644
  	default:
  		return -1;
  	}
-@@ -688,6 +1230,15 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -688,6 +1406,19 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  			case N464F_T_STATE:                     /* RUN once joined and traffic is allowed, else INIT */
  				v = n479w_up() != 0u ? (int32_t)N479F_STATE_RUN : 0;
  				break;
@@ -723,14 +922,18 @@ index a977e60..59b6b4d 100644
 +				if (n479w_up() == 0u) {
 +					return -1;
 +				}
++#if N504F_RESULT
++				v = (int32_t)N504F_ASSOC_SUCCESS;     /* v504 (0171): IO80211 maps result 1 to success, 0 to -3902 */
++#else
 +				v = 0;
++#endif
 +				(void)__atomic_fetch_add(&n499_r21, 1u, __ATOMIC_RELAXED);
 +				break;
 +#endif
  #else
  			case N464F_T_STATE:                     /* INIT */
  #endif
-@@ -750,7 +1301,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -750,7 +1481,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  	}
  #if N479F_JOIN
  	if (r->type == N479F_T_ASSOCIATE && r->len == N479F_ASSOC_LEN && r->data != 0) {
@@ -739,7 +942,7 @@ index a977e60..59b6b4d 100644
  		if (n481_real() == 0u) {                        /* v481: the script's boot never associates: counted and refused */
  			(void)__atomic_fetch_add(&n481ag_req, 1u, __ATOMIC_RELAXED);
  			return EPERM;
-@@ -778,6 +1329,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -778,6 +1509,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  }
  #endif /* N471F_ANSWERS */
  
@@ -856,7 +1059,7 @@ index a977e60..59b6b4d 100644
  /* one line per distinct (caller, direction, type, length) */
  static void
  n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
-@@ -790,6 +1451,9 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+@@ -790,7 +1631,13 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
  	proc_selfname(comm, (int)sizeof(comm));
  	if (strcmp(comm, "wifid") == 0) {
  		n477_wm_wifid(proc_selfpid());          /* v477 (0144): follows a relaunched wifid */
@@ -864,9 +1067,13 @@ index a977e60..59b6b4d 100644
 +		n497w_push(set, r->type, r->len, ret);  /* v497 (0164) */
 +#endif
  	}
++#if N504F_DIAG
++	n504_note(comm, set, r->type, r->len, ret);            /* v504 (0171): requests after the first successful ASSOC_DONE */
++#endif
  	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
  		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
-@@ -905,6 +1569,12 @@ n470f_final(void)
+ 	}
+@@ -905,6 +1752,12 @@ n470f_final(void)
  #endif
  	}
  #endif
@@ -879,7 +1086,7 @@ index a977e60..59b6b4d 100644
  #if N471F_DIAG
  	for (uint32_t i = 0; i < N471F_TIMES; i++) {
  		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
-@@ -1073,6 +1743,18 @@ static errno_t
+@@ -1073,6 +1926,18 @@ static errno_t
  n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
  {
  	(void)ifp;
@@ -898,7 +1105,19 @@ index a977e60..59b6b4d 100644
  	if (data == NULL) {
  		return EOPNOTSUPP;
  	}
-@@ -1122,6 +1804,9 @@ static errno_t
+@@ -1083,6 +1948,11 @@ n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ 		m->ifm_mask = 0;
+ #if N479F_JOIN
+ 		m->ifm_status = IFM_AVALID | (__atomic_load_n(&n479f_linked, __ATOMIC_ACQUIRE) != 0u ? IFM_ACTIVE : 0);
++#if N504F_DIAG
++		if ((m->ifm_status & IFM_ACTIVE) != 0) {
++			(void)__atomic_fetch_add(&n504_gma, 1u, __ATOMIC_RELAXED);
++		}
++#endif
+ #else
+ 		m->ifm_status = IFM_AVALID;             /* valid, not active */
+ #endif
+@@ -1122,6 +1992,9 @@ static errno_t
  n464f_output(ifnet_t ifp, mbuf_t m)
  {
  	(void)ifp;
@@ -908,7 +1127,55 @@ index a977e60..59b6b4d 100644
  #if N479F_JOIN
  	if (m != NULL && mbuf_nextpkt(m) == NULL) {
  		return n479f_enqueue(m);                /* v479: queued for the wifi thread, or dropped (link down / full) */
-@@ -1177,6 +1862,9 @@ n471f_start(char path)
+@@ -1131,6 +2004,33 @@ n464f_output(ifnet_t ifp, mbuf_t m)
+ 	return ENETDOWN;
+ }
+ 
++#if N504F_DIAG
++/* v504 (0171): en0 protocol attach (ifnet_attach_protocol, thread context): counted, then ether_add_proto unchanged (its result returned as is) */
++static errno_t
++n504_add_proto(ifnet_t ifp, protocol_family_t pf, const struct ifnet_demux_desc *demux __counted_by(dc), u_int32_t dc)
++{
++	if (pf == PF_INET) {
++		uint32_t zero = 0;
++
++		(void)__atomic_fetch_add(&n504_ap4, 1u, __ATOMIC_RELAXED);
++		(void)__atomic_compare_exchange_n(&n504_t4, &zero, n504_now() + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++	} else if (pf == PF_INET6) {
++		(void)__atomic_fetch_add(&n504_ap6, 1u, __ATOMIC_RELAXED);
++	} else {
++		(void)__atomic_fetch_add(&n504_apo, 1u, __ATOMIC_RELAXED);
++	}
++	return ether_add_proto(ifp, pf, demux, dc);
++}
++
++/* v504 (0171): en0 protocol detach (thread context): counted, then ether_del_proto unchanged */
++static errno_t
++n504_del_proto(ifnet_t ifp, protocol_family_t pf)
++{
++	(void)__atomic_fetch_add(&n504_dp, 1u, __ATOMIC_RELAXED);
++	return ether_del_proto(ifp, pf);
++}
++#endif
++
+ /* thread context, once: path 't' = n462w_thread 60 s after the watchdog start, 'b' = bsd_init before launchd */
+ static void
+ n471f_start(char path)
+@@ -1155,8 +2055,13 @@ n471f_start(char path)
+ 	init.type = IFT_ETHER;
+ 	init.output = n464f_output;
+ 	init.demux = ether_demux;
++#if N504F_DIAG
++	init.add_proto = n504_add_proto;                /* v504 (0171): counts, then ether_add_proto */
++	init.del_proto = n504_del_proto;                /* v504 (0171): counts, then ether_del_proto */
++#else
+ 	init.add_proto = ether_add_proto;
+ 	init.del_proto = ether_del_proto;
++#endif
+ 	init.check_multi = ether_check_multi;
+ 	init.framer_extended = ether_frameout_extended;
+ 	init.ioctl = n464f_ioctl;
+@@ -1177,6 +2082,9 @@ n471f_start(char path)
  		}
  	}
  	if (error == 0) {
