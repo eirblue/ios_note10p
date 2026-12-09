@@ -22,10 +22,10 @@ index aa9d71a..98e44d7 100644
  }
  
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..e8af7f4 100644
+index 54cf480..3c51d44 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -409,6 +409,18 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +409,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -44,7 +44,21 @@ index 54cf480..e8af7f4 100644
  #define N10_XR_SLOTS            32u
  #define N10_XR_PER_NAME         8u
  #define N10_XR_NAMES            10u
-@@ -417,6 +429,12 @@ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+ extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
++/* v514 (0180): N514F_DIAG exits of the activation processes (n514_pb buckets 0 .. 7) after the quiet point, printed at the window end by n10_wlan_if.c (N514X). 0 = v513 text. */
++#ifndef N514F_DIAG
++#define N514F_DIAG      1
++#endif
++#if N514F_DIAG
++extern uint32_t n514_now(void);                 /* bsd/net/n10_wlan_if.c */
++extern uint32_t n514_pb(const char *name);
++extern uint32_t n10_dss_quiet;                  /* osfmk/arm64/note10/n10_dsslog.c */
++uint32_t n514_xn[8];
++uint32_t n514_xt[8];
++uint32_t n514_xs[8];                            /* last exit: status, or 100 + signal */
++uint32_t n514_xr[8];                            /* last exit reason: namespace * 100 + min(code, 99), 0 = none */
++#endif
+ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
  extern void n10_disp_hbq(uint32_t *hash, uint32_t *hchg, uint32_t *press, uint32_t *events, uint32_t *ts);
  extern void n10_tr_last(uint32_t *ms, uint32_t *xy);    /* iokit/Kernel/NoteFramebuffer.cpp (v457): last touch */
  void n10_xr_final(void);
@@ -57,7 +71,7 @@ index 54cf480..e8af7f4 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +449,7 @@ static struct {
+@@ -431,7 +462,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -66,7 +80,7 @@ index 54cf480..e8af7f4 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +663,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +676,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -75,7 +89,7 @@ index 54cf480..e8af7f4 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +732,7 @@ n10_xr_final(void)
+@@ -714,7 +745,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -84,7 +98,7 @@ index 54cf480..e8af7f4 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -2646,6 +2664,11 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2677,29 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -96,6 +110,24 @@ index 54cf480..e8af7f4 100644
  		n10_dsslog_trace("N376X pid=%d %s sig=%d st=%d ns=%u code=0x%llx %.48s",
  		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
  		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0u,
+ 		    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ull,
+ 		    n10_desc ? n10_desc : "");
++#if N514F_DIAG
++		if (n10_dss_quiet != 0) {
++			uint32_t n514_b = n514_pb(p->p_comm);
++
++			if (n514_b <= 7u) {
++				(void)__atomic_fetch_add(&n514_xn[n514_b], 1u, __ATOMIC_RELAXED);
++				__atomic_store_n(&n514_xt[n514_b], n514_now(), __ATOMIC_RELAXED);
++				__atomic_store_n(&n514_xs[n514_b], (uint32_t)(WIFSIGNALED(rv) ? 100 + WTERMSIG(rv) : WEXITSTATUS(rv)), __ATOMIC_RELAXED);
++				__atomic_store_n(&n514_xr[n514_b], PROC_HAS_EXITREASON(p) ? (uint32_t)p->p_exit_reason->osr_namespace * 100u +
++				    (uint32_t)(p->p_exit_reason->osr_code < 99 ? p->p_exit_reason->osr_code : 99) : 0u, __ATOMIC_RELAXED);
++			}
++		}
++#endif
+ 		if (WIFSIGNALED(rv) && p == current_proc()) {
+ 			n10_exit_frames(p, WTERMSIG(rv), n10_xs);
+ 		}
 diff --git a/bsd/net/bpf.c b/bsd/net/bpf.c
 index bcb30d5..d7240a9 100644
 --- a/bsd/net/bpf.c
@@ -215,7 +247,7 @@ index 0f9ad48..2ae8e52 100644
  		return;
  	}
 diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
-index a977e60..4f88449 100644
+index a977e60..562e811 100644
 --- a/bsd/net/n10_wlan_if.c
 +++ b/bsd/net/n10_wlan_if.c
 @@ -39,10 +39,16 @@
@@ -362,7 +394,7 @@ index a977e60..4f88449 100644
  #endif
  
  #ifndef N470F_BRIDGE
-@@ -90,6 +215,388 @@ void n470f_scan_done(uint32_t uniq);                            /* called by n10
+@@ -90,6 +215,466 @@ void n470f_scan_done(uint32_t uniq);                            /* called by n10
  void n470f_final(void);                                         /* called by n10_wifi_final */
  #endif
  
@@ -748,34 +780,153 @@ index a977e60..4f88449 100644
 +static uint32_t n513_ku;                /* auth upper of the last secured request */
 +#endif
 +
++/*
++ * v514 (0180, ios16_wifi5w_0180): why Activation still fails although the clock, the captive check, TLS and memory are good. The kernel log drops userland lines after 120 s, so N514F_DIAG keeps counters and prints
++ * them at the window end: N514A (AppleKeyStore wrap / unwrap / selector 43, counted in the NoteKeyStore.cpp overlay), N514T (TCP connects / bytes per process bucket, tcp_subr.c), N514D (DNS of Apple activation
++ * hosts, n10_wifi_mb.c), N514F (FairPlay lookups and extra missing-service slots, IOUserClient.cpp), N514X (exits of activation processes, kern_exit.c). Counters, bucket indices and uptime seconds only; no name,
++ * address or key. n514_now / n514_pb are shared by all of them (pure functions, any context). All N514F_* 0 = v513 text.
++ */
++#ifndef N514F_DIAG
++#define N514F_DIAG      1
++#endif
++#if N514F_DIAG && !N513F_DIAG
++#error "N514F_DIAG needs N513F_DIAG"
++#endif
++#if N514F_DIAG
++#define N514_PB         9u              /* process buckets: 0 Setup, 1 mobileactivationd, 2 fairplayd, 3 securityd, 4 lockdownd, 5 nsurlsessiond, 6 akd, 7 apsd, 8 other */
++uint32_t n514_now(void);
++uint32_t n514_pb(const char *name);
++extern uint32_t n514_aw[2];             /* NoteKeyStore.cpp: selector 10 ok / fail */
++extern uint32_t n514_au[2];             /* selector 11 ok / fail */
++extern uint32_t n514_am43;              /* mobileactivationd selector 43 calls */
++extern uint32_t n514_am43t0;            /* first / last of them (n514_now) */
++extern uint32_t n514_am43t1;
++extern uint32_t n514_amop;              /* first DER INTEGER of the last one's input, 999 = none */
++extern uint32_t n514_aot;               /* other unsupported selectors != 43, any process */
++extern uint32_t n514_aot1;              /* time of the last one */
++extern uint32_t n514_tc[N514_PB][3];    /* tcp_subr.c: connects to 443 / 80 / other */
++extern uint32_t n514_tt[N514_PB];       /* last connect */
++extern uint32_t n514_tcl[N514_PB];      /* tracked connections closed */
++extern uint32_t n514_trx[N514_PB];      /* their rx / tx KB */
++extern uint32_t n514_ttx[N514_PB];
++extern void *n514_tsp[16];              /* open tracked connections (pointer compare only) */
++extern uint32_t n514_tsb[16];           /* their bucket */
++extern uint32_t n514_xn[8];             /* kern_exit.c: exits after the quiet point */
++extern uint32_t n514_xt[8];
++extern uint32_t n514_xs[8];
++extern uint32_t n514_xr[8];
++
++/* seconds since the watchdog start + 1 (the N421H / N457W / N481S clock; 0 = never) */
++uint32_t
++n514_now(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	return (uint32_t)(ns / 1000000000ull) + 1u;
++}
++
++/* process bucket, compare only, nothing stored */
++uint32_t
++n514_pb(const char *name)
++{
++	if (strcmp(name, "Setup") == 0) {
++		return 0u;
++	}
++	if (strncmp(name, "mobileactivatio", 15) == 0) {
++		return 1u;
++	}
++	if (strncmp(name, "fairplayd", 9) == 0) {
++		return 2u;
++	}
++	if (strcmp(name, "securityd") == 0) {
++		return 3u;
++	}
++	if (strcmp(name, "lockdownd") == 0) {
++		return 4u;
++	}
++	if (strcmp(name, "nsurlsessiond") == 0) {
++		return 5u;
++	}
++	if (strcmp(name, "akd") == 0) {
++		return 6u;
++	}
++	if (strcmp(name, "apsd") == 0) {
++		return 7u;
++	}
++	return 8u;
++}
++#endif
++
  #if N470F_BRIDGE
  #define N464F_SIOCSA80211       0x802869C8ul                    /* v470: _IOW('i', 200, req), IO80211.framework */
  #else
-@@ -148,6 +655,224 @@ static const uint8_t n464f_mac[ETHER_ADDR_LEN] = { 0x02, 0x4e, 0x31, 0x30, 0x00,
+@@ -148,85 +733,314 @@ static const uint8_t n464f_mac[ETHER_ADDR_LEN] = { 0x02, 0x4e, 0x31, 0x30, 0x00,
  static ifnet_t n464f_ifp;
  static uint32_t n464f_once;
  
+-#if N470F_BRIDGE
+-#define N470F_T_SCAN_REQ        10u
+-#define N470F_T_CAPABILITIES    12u
+-#define N470F_CAPS_MIN          8u
+-#define N470F_CAPS_MAX          128u
+-#define N470F_EV_POWER          1u              /* APPLE80211_M_POWER_CHANGED */
+-#define N470F_EV_SCAN_DONE      10u             /* APPLE80211_M_SCAN_DONE */
+-#define N470F_EV_MAX            (N471F_ANSWERS ? 64u : 16u)     /* posts per boot (v471: 64) */
+-#define N470F_SEEN_MAX          64u
+-#define N470F_TYPES             40u
+-_Static_assert(sizeof(struct n464f_u32pair) == 8 && sizeof(struct n464f_power) == 24 &&
+-    sizeof(struct n464f_country) == 8 && sizeof(struct n464f_version) == 264 && sizeof(union n464f_answer) == 264,
+-    "answer sizes");
 +#if N507F_DIAG
 +/* v507 (0174): caller tag of the current thread (fixed letters; the name is never stored) */
 +static uint32_t
 +n507_tag(void)
 +{
 +	char comm[MAXCOMLEN + 1] = { 0 };
-+
+ 
+-static uint32_t n470f_power;                    /* last accepted POWER set, state[0] (drives nothing) */
+-static uint32_t n470f_ev_posts, n470f_ev_seen;
+-static uint32_t n470f_cache_ready, n470f_scan_pending;
+-static uint64_t n470f_seen[N470F_SEEN_MAX];
+-static struct {
+-	uint64_t key;                           /* request type + 1; 0 = free */
+-	uint32_t g, s, ok;
+-} n470f_types[N470F_TYPES];
 +	proc_selfname(comm, (int)sizeof(comm));
 +	return strcmp(comm, "configd") == 0 ? 'c' : (strcmp(comm, "wifid") == 0 ? 'w' : (strcmp(comm, "mDNSResponder") == 0 ? 'm' : 'o'));
 +}
-+
+ 
+-/* thread context only: kernel event {Apple, IEEE80211, subclass 1, code}, data = the interface name */
+-static void
+-n470f_event_data(uint32_t code, void *data, uint32_t dlen)
 +/* v507 (0174): bsd/net/if.c ifioctl done: on en0 (thread context): first occurrence of each (command, tag, error or not) with its error and time, then a count; SIOCGIFMEDIA / apple80211 are counted elsewhere */
 +void
 +n507_ifioc(uint32_t cmd, int error)
-+{
+ {
+-	char ifname[IFNAMSIZ] = "en0";
+-	struct kev_msg msg;
+-	char line[64];
+-	uint32_t at, bit;
+-	int ret, n;
 +	uint32_t tag;
 +	uint64_t key;
-+
+ 
+-	at = __atomic_fetch_add(&n470f_ev_posts, 1u, __ATOMIC_RELAXED);
+-	if (at >= N470F_EV_MAX) {
 +	if (cmd == (uint32_t)SIOCGIFMEDIA32 || cmd == (uint32_t)SIOCGIFMEDIA64 || cmd == (uint32_t)N464F_SIOCSA80211 || cmd == (uint32_t)N464F_SIOCGA80211) {
-+		return;
-+	}
+ 		return;
+ 	}
+-	memset(&msg, 0, sizeof(msg));
+-	msg.vendor_code = KEV_VENDOR_APPLE;
+-	msg.kev_class = KEV_IEEE80211_CLASS;
+-	msg.kev_subclass = 1;
+-	msg.event_code = code;
+-	msg.dv[0].data_length = (u_int32_t)sizeof(ifname);
+-	msg.dv[0].data_ptr = ifname;
+-	if (data != NULL) {                             /* v479: an event with data (ASSOC_DONE: version, status) */
+-		msg.dv[1].data_length = dlen;
+-		msg.dv[1].data_ptr = data;
 +	tag = n507_tag();
 +	key = (1ull << 48) | ((uint64_t)tag << 40) | ((uint64_t)(error != 0 ? 1u : 0u) << 32) | (uint64_t)cmd;
 +	for (uint32_t i = 0; i < N507F_IQ; i++) {
@@ -794,7 +945,12 @@ index a977e60..4f88449 100644
 +			(void)__atomic_fetch_add(&n507_iq[i].cnt, 1u, __ATOMIC_RELAXED);
 +			return;
 +		}
-+	}
+ 	}
+-	ret = kev_post_msg(&msg);
+-	bit = 1u << (code & 31u);
+-	if ((__atomic_fetch_or(&n470f_ev_seen, bit, __ATOMIC_RELAXED) & bit) == 0u) {
+-		n = snprintf(line, sizeof(line), "N470FE ev=%u ret=%d n=%u", code, ret, at + 1u);
+-		n10_wifi_note(line, n);
 +	(void)__atomic_fetch_add(&n507_iov, 1u, __ATOMIC_RELAXED);
 +}
 +
@@ -806,13 +962,16 @@ index a977e60..4f88449 100644
 +		__atomic_store_n(&n507_bmf, 1u, __ATOMIC_RELAXED);
 +	} else {
 +		__atomic_store_n(&n507_bmj, (uint32_t)maj + 1u, __ATOMIC_RELAXED);
-+	}
-+}
-+
+ 	}
+ }
+ 
+-static void
+-n470f_event(uint32_t code)
 +/* v507 (0174): bsd/net/bpf.c bpfopen (thread context, bpf_mlock dropped): 0 = opened (count, tag of the first), else the ENXIO / ENOMEM return */
 +void
 +n507_bpf_open(int error)
-+{
+ {
+-	n470f_event_data(code, NULL, 0);
 +	if (error == 0) {
 +		uint32_t zero = 0;
 +
@@ -824,14 +983,30 @@ index a977e60..4f88449 100644
 +		(void)__atomic_fetch_add(&n507_boe, 1u, __ATOMIC_RELAXED);
 +		__atomic_store_n(&n507_bol, (int32_t)error, __ATOMIC_RELAXED);
 +	}
-+}
-+
+ }
+ 
+-#if N479F_JOIN
+-/*
+- * v479 (0146, ios16_wifi5j_0146): the join and data path side of en0. The chip is only touched by the wifi thread in
+- * n10_wifi_mb.c: en0 output enqueues into a lock free many producer / one consumer queue that the thread drains
+- * (n479f_tx_pull); the thread hands received frames to en0 (n479f_rx). Nothing here prints an address or a name.
+- */
+-struct net_event_data;
+-extern int dlil_post_msg(struct ifnet *, u_int32_t, u_int32_t, struct net_event_data *, u_int32_t, boolean_t);
+-extern uint32_t n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk);  /* n10_wifi_mb.c */
+-extern uint32_t n479w_up(void);
+-extern uint32_t n479w_joined(uint8_t *ssid, uint32_t *ssid_len, uint8_t *bssid, uint32_t *ch, uint32_t *fl, uint32_t *psk);
+-extern uint32_t n479w_joined_record(uint8_t *buf, uint32_t len);
+-extern void n479w_dhcp(uint32_t *o);
 +/* v507 (0174): bsd/net/bpf.c BIOCSETIF (thread context): every call counted; on en0 the result, the first time and its caller tag */
 +void
 +n507_bpf_setif(ifnet_t ifp, int error)
 +{
 +	uint32_t zero = 0;
-+
+ 
+-#define N479F_Q         32u
+-#define N479F_QLEN      1600u
+-static struct {
 +	(void)__atomic_fetch_add(&n507_bs, 1u, __ATOMIC_RELAXED);
 +	if (ifp == NULL || ifp != __atomic_load_n(&n464f_ifp, __ATOMIC_RELAXED)) {
 +		return;
@@ -973,38 +1148,100 @@ index a977e60..4f88449 100644
 +}
 +#endif
 +
- #if N470F_BRIDGE
- #define N470F_T_SCAN_REQ        10u
- #define N470F_T_CAPABILITIES    12u
-@@ -182,9 +907,16 @@ n470f_event_data(uint32_t code, void *data, uint32_t dlen)
- 	int ret, n;
- 
- 	at = __atomic_fetch_add(&n470f_ev_posts, 1u, __ATOMIC_RELAXED);
++#if N470F_BRIDGE
++#define N470F_T_SCAN_REQ        10u
++#define N470F_T_CAPABILITIES    12u
++#define N470F_CAPS_MIN          8u
++#define N470F_CAPS_MAX          128u
++#define N470F_EV_POWER          1u              /* APPLE80211_M_POWER_CHANGED */
++#define N470F_EV_SCAN_DONE      10u             /* APPLE80211_M_SCAN_DONE */
++#define N470F_EV_MAX            (N471F_ANSWERS ? 64u : 16u)     /* posts per boot (v471: 64) */
++#define N470F_SEEN_MAX          64u
++#define N470F_TYPES             40u
++_Static_assert(sizeof(struct n464f_u32pair) == 8 && sizeof(struct n464f_power) == 24 &&
++    sizeof(struct n464f_country) == 8 && sizeof(struct n464f_version) == 264 && sizeof(union n464f_answer) == 264,
++    "answer sizes");
++
++static uint32_t n470f_power;                    /* last accepted POWER set, state[0] (drives nothing) */
++static uint32_t n470f_ev_posts, n470f_ev_seen;
++static uint32_t n470f_cache_ready, n470f_scan_pending;
++static uint64_t n470f_seen[N470F_SEEN_MAX];
++static struct {
++	uint64_t key;                           /* request type + 1; 0 = free */
++	uint32_t g, s, ok;
++} n470f_types[N470F_TYPES];
++
++/* thread context only: kernel event {Apple, IEEE80211, subclass 1, code}, data = the interface name */
++static void
++n470f_event_data(uint32_t code, void *data, uint32_t dlen)
++{
++	char ifname[IFNAMSIZ] = "en0";
++	struct kev_msg msg;
++	char line[64];
++	uint32_t at, bit;
++	int ret, n;
++
++	at = __atomic_fetch_add(&n470f_ev_posts, 1u, __ATOMIC_RELAXED);
 +#if N504F_EVCAP
 +	if (at >= N470F_EV_MAX && (code == 1u || code == 10u)) {    /* v504 (0171): POWER / SCAN_DONE only; the join events always post */
 +		(void)__atomic_fetch_add(&n504_evdrop, 1u, __ATOMIC_RELAXED);
 +		return;
 +	}
 +#else
- 	if (at >= N470F_EV_MAX) {
- 		return;
- 	}
++	if (at >= N470F_EV_MAX) {
++		return;
++	}
 +#endif
- 	memset(&msg, 0, sizeof(msg));
- 	msg.vendor_code = KEV_VENDOR_APPLE;
- 	msg.kev_class = KEV_IEEE80211_CLASS;
-@@ -218,6 +950,10 @@ n470f_event(uint32_t code)
-  */
- struct net_event_data;
- extern int dlil_post_msg(struct ifnet *, u_int32_t, u_int32_t, struct net_event_data *, u_int32_t, boolean_t);
++	memset(&msg, 0, sizeof(msg));
++	msg.vendor_code = KEV_VENDOR_APPLE;
++	msg.kev_class = KEV_IEEE80211_CLASS;
++	msg.kev_subclass = 1;
++	msg.event_code = code;
++	msg.dv[0].data_length = (u_int32_t)sizeof(ifname);
++	msg.dv[0].data_ptr = ifname;
++	if (data != NULL) {                             /* v479: an event with data (ASSOC_DONE: version, status) */
++		msg.dv[1].data_length = dlen;
++		msg.dv[1].data_ptr = data;
++	}
++	ret = kev_post_msg(&msg);
++	bit = 1u << (code & 31u);
++	if ((__atomic_fetch_or(&n470f_ev_seen, bit, __ATOMIC_RELAXED) & bit) == 0u) {
++		n = snprintf(line, sizeof(line), "N470FE ev=%u ret=%d n=%u", code, ret, at + 1u);
++		n10_wifi_note(line, n);
++	}
++}
++
++static void
++n470f_event(uint32_t code)
++{
++	n470f_event_data(code, NULL, 0);
++}
++
++#if N479F_JOIN
++/*
++ * v479 (0146, ios16_wifi5j_0146): the join and data path side of en0. The chip is only touched by the wifi thread in
++ * n10_wifi_mb.c: en0 output enqueues into a lock free many producer / one consumer queue that the thread drains
++ * (n479f_tx_pull); the thread hands received frames to en0 (n479f_rx). Nothing here prints an address or a name.
++ */
++struct net_event_data;
++extern int dlil_post_msg(struct ifnet *, u_int32_t, u_int32_t, struct net_event_data *, u_int32_t, boolean_t);
 +#if N505F_BPF
 +struct flowadv;
 +extern int dlil_output(ifnet_t, protocol_family_t, mbuf_t, void *, const struct sockaddr *, int, struct flowadv *);       /* dlil.h; v505 (0172): the BPF raw send */
 +#endif
- extern uint32_t n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk);  /* n10_wifi_mb.c */
- extern uint32_t n479w_up(void);
- extern uint32_t n479w_joined(uint8_t *ssid, uint32_t *ssid_len, uint8_t *bssid, uint32_t *ch, uint32_t *fl, uint32_t *psk);
-@@ -305,95 +1041,837 @@ n479f_rx(const uint8_t *f, uint32_t len)
++extern uint32_t n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk);  /* n10_wifi_mb.c */
++extern uint32_t n479w_up(void);
++extern uint32_t n479w_joined(uint8_t *ssid, uint32_t *ssid_len, uint8_t *bssid, uint32_t *ch, uint32_t *fl, uint32_t *psk);
++extern uint32_t n479w_joined_record(uint8_t *buf, uint32_t len);
++extern void n479w_dhcp(uint32_t *o);
++
++#define N479F_Q         32u
++#define N479F_QLEN      1600u
++static struct {
+ 	uint32_t ready, len;
+ 	uint8_t d[N479F_QLEN];
+ } n479f_q[N479F_Q];
+@@ -305,95 +1119,891 @@ n479f_rx(const uint8_t *f, uint32_t len)
  {
  	mbuf_t m = NULL;
  	unsigned int chunks = 1;
@@ -1648,6 +1885,57 @@ index a977e60..4f88449 100644
 +#endif
 +}
 +
++#if N514F_DIAG
++/* v514 (0180): window end (n498_final, after N513K): N514A, N514T (bucket 8 always, the others only with a connect), N514X (buckets with an exit); atomic loads only */
++static void
++n514_final(void)
++{
++	char line[128];
++	int n;
++
++	n = snprintf(line, sizeof(line) - 1, "N514A w=%u/%u u=%u/%u m43=%u t=%u/%u op=%u ou=%u ot=%u", __atomic_load_n(&n514_aw[0], __ATOMIC_RELAXED), __atomic_load_n(&n514_aw[1], __ATOMIC_RELAXED),
++	    __atomic_load_n(&n514_au[0], __ATOMIC_RELAXED), __atomic_load_n(&n514_au[1], __ATOMIC_RELAXED), __atomic_load_n(&n514_am43, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n514_am43t0, __ATOMIC_RELAXED), __atomic_load_n(&n514_am43t1, __ATOMIC_RELAXED), __atomic_load_n(&n514_amop, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n514_aot, __ATOMIC_RELAXED), __atomic_load_n(&n514_aot1, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++	for (uint32_t b = 0; b < N514_PB; b++) {
++		uint32_t c0 = __atomic_load_n(&n514_tc[b][0], __ATOMIC_RELAXED), c1 = __atomic_load_n(&n514_tc[b][1], __ATOMIC_RELAXED), c2 = __atomic_load_n(&n514_tc[b][2], __ATOMIC_RELAXED);
++		uint32_t o = 0;
++
++		if (b != N514_PB - 1u && (c0 | c1 | c2) == 0u) {
++			continue;
++		}
++		for (uint32_t i = 0; i < 16u; i++) {
++			if (__atomic_load_n(&n514_tsp[i], __ATOMIC_ACQUIRE) != NULL && __atomic_load_n(&n514_tsb[i], __ATOMIC_RELAXED) == b) {
++				o++;
++			}
++		}
++		n = snprintf(line, sizeof(line) - 1, "N514T b=%u c=%u/%u/%u t=%u cl=%u rx=%u tx=%u o=%u", b, c0, c1, c2, __atomic_load_n(&n514_tt[b], __ATOMIC_RELAXED),
++		    __atomic_load_n(&n514_tcl[b], __ATOMIC_RELAXED), __atomic_load_n(&n514_trx[b], __ATOMIC_RELAXED), __atomic_load_n(&n514_ttx[b], __ATOMIC_RELAXED), o);
++		if (n > 0 && n < (int)sizeof(line) - 1) {
++			line[n++] = '\n';
++			n10_dsslog_final(line, n);
++		}
++	}
++	for (uint32_t b = 0; b < 8u; b++) {
++		uint32_t cnt = __atomic_load_n(&n514_xn[b], __ATOMIC_RELAXED);
++
++		if (cnt == 0u) {
++			continue;
++		}
++		n = snprintf(line, sizeof(line) - 1, "N514X b=%u n=%u t=%u s=%u r=%u", b, cnt, __atomic_load_n(&n514_xt[b], __ATOMIC_RELAXED), __atomic_load_n(&n514_xs[b], __ATOMIC_RELAXED),
++		    __atomic_load_n(&n514_xr[b], __ATOMIC_RELAXED));
++		if (n > 0 && n < (int)sizeof(line) - 1) {
++			line[n++] = '\n';
++			n10_dsslog_final(line, n);
++		}
++	}
++}
++#endif
++
 +/* v498 (0165): window end, atomic loads only. G: posted ASSOCIATEs of G, refused ones (N481AG req), G entries in the scan cache; L: the first DHCP ACK (private device log only); A: router ARP reply; D / T: probes */
 +static void
 +n498_final(void)
@@ -1702,6 +1990,9 @@ index a977e60..4f88449 100644
 +		line[n++] = '\n';
 +		n10_dsslog_final(line, n);
 +	}
++#endif
++#if N514F_DIAG
++	n514_final();                                  /* v514 (0180): N514A / N514T / N514X, atomic loads only */
 +#endif
 +#if N503F_DIAG
 +	n = snprintf(line, sizeof(line) - 1, "N503C cga=%u s256=%u isn=%u", __atomic_load_n(&n503_cga, __ATOMIC_RELAXED), __atomic_load_n(&n503_s256, __ATOMIC_RELAXED), __atomic_load_n(&n503_isn, __ATOMIC_RELAXED));
@@ -1903,7 +2194,7 @@ index a977e60..4f88449 100644
  }
  #endif /* N479F_JOIN */
  
-@@ -591,13 +2069,102 @@ n479f_assoc(user_addr_t from)
+@@ -591,13 +2201,102 @@ n479f_assoc(user_addr_t from)
  	if (__atomic_exchange_n(&n479f_abusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
  		return EBUSY;
  	}
@@ -2006,7 +2297,7 @@ index a977e60..4f88449 100644
  			if (upper == 0u && n479f_u32(n479f_abuf + 60) == 0u) {
  				cls = 'o';
  			} else if (upper == 8u || upper == 0xAu) {
-@@ -611,7 +2178,20 @@ n479f_assoc(user_addr_t from)
+@@ -611,7 +2310,20 @@ n479f_assoc(user_addr_t from)
  					cls = 'q';
  				}
  			}
@@ -2027,7 +2318,7 @@ index a977e60..4f88449 100644
  		}
  	}
  	bzero(n479f_abuf, sizeof(n479f_abuf));
-@@ -663,6 +2243,14 @@ n479f_get(const struct n464f_req *r)
+@@ -663,6 +2375,14 @@ n479f_get(const struct n464f_req *r)
  		w[2] = ch;
  		w[3] = fl;
  		return r->len == 16u ? copyout(w, (user_addr_t)r->data, sizeof(w)) : -1;
@@ -2042,7 +2333,7 @@ index a977e60..4f88449 100644
  	default:
  		return -1;
  	}
-@@ -688,6 +2276,19 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -688,6 +2408,19 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  			case N464F_T_STATE:                     /* RUN once joined and traffic is allowed, else INIT */
  				v = n479w_up() != 0u ? (int32_t)N479F_STATE_RUN : 0;
  				break;
@@ -2062,7 +2353,7 @@ index a977e60..4f88449 100644
  #else
  			case N464F_T_STATE:                     /* INIT */
  #endif
-@@ -750,7 +2351,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -750,7 +2483,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  	}
  #if N479F_JOIN
  	if (r->type == N479F_T_ASSOCIATE && r->len == N479F_ASSOC_LEN && r->data != 0) {
@@ -2071,7 +2362,7 @@ index a977e60..4f88449 100644
  		if (n481_real() == 0u) {                        /* v481: the script's boot never associates: counted and refused */
  			(void)__atomic_fetch_add(&n481ag_req, 1u, __ATOMIC_RELAXED);
  			return EPERM;
-@@ -778,6 +2379,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -778,6 +2511,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  }
  #endif /* N471F_ANSWERS */
  
@@ -2188,7 +2479,7 @@ index a977e60..4f88449 100644
  /* one line per distinct (caller, direction, type, length) */
  static void
  n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
-@@ -790,7 +2501,13 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+@@ -790,7 +2633,13 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
  	proc_selfname(comm, (int)sizeof(comm));
  	if (strcmp(comm, "wifid") == 0) {
  		n477_wm_wifid(proc_selfpid());          /* v477 (0144): follows a relaunched wifid */
@@ -2202,7 +2493,7 @@ index a977e60..4f88449 100644
  	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
  		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
  	}
-@@ -905,6 +2622,12 @@ n470f_final(void)
+@@ -905,6 +2754,12 @@ n470f_final(void)
  #endif
  	}
  #endif
@@ -2215,7 +2506,7 @@ index a977e60..4f88449 100644
  #if N471F_DIAG
  	for (uint32_t i = 0; i < N471F_TIMES; i++) {
  		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
-@@ -1073,21 +2796,90 @@ static errno_t
+@@ -1073,21 +2928,90 @@ static errno_t
  n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
  {
  	(void)ifp;
@@ -2306,7 +2597,7 @@ index a977e60..4f88449 100644
  		return 0;
  	}
  	if (cmd == N464F_SIOCSA80211 || cmd == N464F_SIOCGA80211) {
-@@ -1122,15 +2914,96 @@ static errno_t
+@@ -1122,15 +3046,96 @@ static errno_t
  n464f_output(ifnet_t ifp, mbuf_t m)
  {
  	(void)ifp;
@@ -2403,7 +2694,7 @@ index a977e60..4f88449 100644
  /* thread context, once: path 't' = n462w_thread 60 s after the watchdog start, 'b' = bsd_init before launchd */
  static void
  n471f_start(char path)
-@@ -1155,8 +3028,13 @@ n471f_start(char path)
+@@ -1155,8 +3160,13 @@ n471f_start(char path)
  	init.type = IFT_ETHER;
  	init.output = n464f_output;
  	init.demux = ether_demux;
@@ -2417,7 +2708,7 @@ index a977e60..4f88449 100644
  	init.check_multi = ether_check_multi;
  	init.framer_extended = ether_frameout_extended;
  	init.ioctl = n464f_ioctl;
-@@ -1164,6 +3042,10 @@ n471f_start(char path)
+@@ -1164,6 +3174,10 @@ n471f_start(char path)
  	init.broadcast_len = ETHER_ADDR_LEN;
  	error = ifnet_allocate_extended(&init, &n464f_ifp);
  	if (error == 0) {
@@ -2428,7 +2719,7 @@ index a977e60..4f88449 100644
  		memset(&sdl, 0, sizeof(sdl));
  		sdl.sdl_len = sizeof(sdl);
  		sdl.sdl_family = AF_LINK;
-@@ -1177,6 +3059,18 @@ n471f_start(char path)
+@@ -1177,6 +3191,18 @@ n471f_start(char path)
  		}
  	}
  	if (error == 0) {
@@ -2447,7 +2738,7 @@ index a977e60..4f88449 100644
  		svc = n464f_iface_publish(n464f_mac);
  	}
  	absolutetime_to_nanoseconds(t0 - n10_wdt_start_abs, &ns0);
-@@ -1191,6 +3085,23 @@ n471f_start(char path)
+@@ -1191,6 +3217,23 @@ n471f_start(char path)
  	n = snprintf(line, sizeof(line), "N464FN if=%d svc=%d t=%u", error == 0 ? 1 : -(int)error, svc,
  	    (uint32_t)(ns / 1000000000ull));
  	n10_wifi_note(line, n);
@@ -2472,7 +2763,7 @@ index a977e60..4f88449 100644
  	n = snprintf(line, sizeof(line), "N471EN t=%u path=%c if=%d svc=%d ctl=%d", (uint32_t)(ns / 1000000000ull), path,
  	    error == 0 ? 1 : -(int)error, svc, n471f_ctl_ok());
 diff --git a/bsd/netinet/tcp_subr.c b/bsd/netinet/tcp_subr.c
-index 7e8c712..2a6d6ca 100644
+index 7e8c712..a1fd44b 100644
 --- a/bsd/netinet/tcp_subr.c
 +++ b/bsd/netinet/tcp_subr.c
 @@ -143,6 +143,8 @@
@@ -2484,7 +2775,85 @@ index 7e8c712..2a6d6ca 100644
  #include <sys/kdebug.h>
  #include <mach/sdt.h>
  #include <pexpert/pexpert.h>
-@@ -3025,6 +3027,19 @@ tcp6_ctlinput(int cmd, struct sockaddr *sa, void *d, __unused struct ifnet *ifp)
+@@ -1772,6 +1774,67 @@ tcp_reass_qent_free(struct protosw *proto, struct tseg_qent *te)
+ 	zfree(tcp_reass_zone, te);
+ }
+ 
++/*
++ * v514 (0180): N514F_DIAG. Who opens TCP connections (process bucket n514_pb of the connecting thread's process), to 443 / 80 / other, and how many KB the buckets 0 .. 7 move: the pcb is remembered in a 16 slot
++ * ring at tcp_new_isn (state SYN_SENT = active connect) and its inp_mstat totals are added at tcp_close. Pointer compare only, no lock; printed at the window end by n10_wlan_if.c (N514T). 0 = v513 text.
++ */
++#ifndef N514F_DIAG
++#define N514F_DIAG      1
++#endif
++#if N514F_DIAG
++extern uint32_t n514_now(void);                 /* bsd/net/n10_wlan_if.c */
++extern uint32_t n514_pb(const char *name);
++uint32_t n514_tc[9][3];
++uint32_t n514_tt[9];
++uint32_t n514_tcl[9];
++uint32_t n514_trx[9];
++uint32_t n514_ttx[9];
++void *n514_tsp[16];
++uint32_t n514_tsb[16];
++static uint32_t n514_tsn;
++
++static void
++n514_tcp_open(struct tcpcb *tp)
++{
++	char nm[32] = { 0 };
++	uint32_t b, k, port;
++
++	proc_selfname(nm, sizeof(nm));
++	b = n514_pb(nm);
++	port = ntohs(tp->t_inpcb->inp_fport);
++	k = port == 443u ? 0u : (port == 80u ? 1u : 2u);
++	(void)__atomic_fetch_add(&n514_tc[b][k], 1u, __ATOMIC_RELAXED);
++	__atomic_store_n(&n514_tt[b], n514_now(), __ATOMIC_RELAXED);
++	if (b < 8u) {
++		uint32_t i = __atomic_fetch_add(&n514_tsn, 1u, __ATOMIC_RELAXED) % 16u;
++
++		__atomic_store_n(&n514_tsp[i], NULL, __ATOMIC_RELEASE);
++		__atomic_store_n(&n514_tsb[i], b, __ATOMIC_RELAXED);
++		__atomic_store_n(&n514_tsp[i], (void *)tp->t_inpcb, __ATOMIC_RELEASE);
++	}
++}
++
++static void
++n514_tcp_close(struct inpcb *inp)
++{
++	for (uint32_t i = 0; i < 16u; i++) {
++		void *want = (void *)inp;
++		uint32_t b;
++
++		if (__atomic_load_n(&n514_tsp[i], __ATOMIC_ACQUIRE) != want) {
++			continue;
++		}
++		b = __atomic_load_n(&n514_tsb[i], __ATOMIC_RELAXED);
++		if (!__atomic_compare_exchange_n(&n514_tsp[i], &want, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			continue;
++		}
++		(void)__atomic_fetch_add(&n514_trx[b], (uint32_t)(inp->inp_mstat.ms_total.ts_rxbytes >> 10), __ATOMIC_RELAXED);
++		(void)__atomic_fetch_add(&n514_ttx[b], (uint32_t)(inp->inp_mstat.ms_total.ts_txbytes >> 10), __ATOMIC_RELAXED);
++		(void)__atomic_fetch_add(&n514_tcl[b], 1u, __ATOMIC_RELAXED);
++	}
++}
++#endif
++
+ /*
+  * Close a TCP control block:
+  *	discard all space held by the tcp
+@@ -1793,6 +1856,9 @@ tcp_close(struct tcpcb *tp)
+ 	if (inp->inp_ppcb == NULL) {
+ 		return NULL;
+ 	}
++#if N514F_DIAG
++	n514_tcp_close(inp);                    /* v514 (0180) */
++#endif
+ 
+ 	tcp_del_fsw_flow(tp);
+ 
+@@ -3025,6 +3091,19 @@ tcp6_ctlinput(int cmd, struct sockaddr *sa, void *d, __unused struct ifnet *ifp)
  
  #define ISN_BYTES_PER_SECOND 1048576
  
@@ -2504,10 +2873,16 @@ index 7e8c712..2a6d6ca 100644
  tcp_seq
  tcp_new_isn(struct tcpcb *tp)
  {
-@@ -3035,6 +3050,31 @@ tcp_new_isn(struct tcpcb *tp)
+@@ -3035,6 +3114,37 @@ tcp_new_isn(struct tcpcb *tp)
  
  	nanouptime(&timenow);
  
++#if N514F_DIAG
++	if (tp->t_state == TCPS_SYN_SENT) {
++		n514_tcp_open(tp);              /* v514 (0180): active connect (tcp_connect / tcp6_connect); tcp_input callers are not SYN_SENT */
++	}
++#endif
++
 +#if N503F_ISN
 +	if (g_crypto_funcs == NULL || g_crypto_funcs->ccmd5_di == NULL) {
 +		SHA256_CTX n503_ctx;
@@ -2536,7 +2911,7 @@ index 7e8c712..2a6d6ca 100644
  	/* Compute the md5 hash and return the ISN. */
  	MD5Init(&isn_ctx);
  	MD5Update(&isn_ctx, (u_char *) &tp->t_inpcb->inp_fport,
-@@ -3055,6 +3095,9 @@ tcp_new_isn(struct tcpcb *tp)
+@@ -3055,6 +3165,9 @@ tcp_new_isn(struct tcpcb *tp)
  	MD5Update(&isn_ctx, (u_char *) &isn_secret, sizeof(isn_secret));
  	MD5Final((u_char *) &md5_buffer, &isn_ctx);
  
@@ -2653,10 +3028,73 @@ index 6cca4f6..c12f1a1 100644
  		ifnet_release(ifp);
  	}
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..2a031b7 100644
+index c3df3f6..4430747 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2882,6 +2882,96 @@ n488p_note(const char *arg)
+@@ -2767,6 +2767,16 @@ static uint32_t n10_iokit_lines;
+  * by n10_lm_final (N457W). Passive: the lookup and its result are unchanged.
+  */
+ #define N10_LM_SLOTS    24u
++/*
++ * v514 (0180): N514F_DIAG. FairPlayIOKit lookups per process, and for the activation processes (n514_pb buckets 0 .. 7) the lookups pass the N389I line cap like wifid and get 8 more N457W slots (24 .. 31) when the
++ * 24 general ones are used. Window end: the extra slots and one N514F line (n10_lm_final). 0 = v513 text.
++ */
++#ifndef N514F_DIAG
++#define N514F_DIAG      1
++#endif
++#if N514F_DIAG
++#define N514_LM_SLOTS   8u
++#endif
+ extern "C" uint32_t n10_dss_quiet;              /* osfmk/arm64/note10/n10_dsslog.c */
+ extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
+ extern "C" void n10_dsslog_final(const char *s, int n);
+@@ -2776,7 +2786,11 @@ extern "C" void n10_lm_final(void);
+ static struct {
+ 	uint32_t ready, t;
+ 	char txt[111];
++#if N514F_DIAG
++} n10_lm[N10_LM_SLOTS + N514_LM_SLOTS];
++#else
+ } n10_lm[N10_LM_SLOTS];
++#endif
+ static uint32_t n10_lm_n;
+ 
+ /* Slot index, or -1 (not in the quiet phase / ring full). */
+@@ -2804,6 +2818,33 @@ n10_lm_end(int i)
+ 	__atomic_store_n(&n10_lm[i].ready, 1u, __ATOMIC_RELEASE);
+ }
+ 
++#if N514F_DIAG
++extern "C" uint32_t n514_now(void);             /* bsd/net/n10_wlan_if.c */
++extern "C" uint32_t n514_pb(const char *name);
++static uint32_t n514_lm_n;                      /* activation slot claims */
++static uint32_t n514_fp[3], n514_fpt;           /* FairPlayIOKit lookups: mobileactivationd / fairplayd / other; time of the last */
++
++/* Activation slot index 24 .. 31, or -1 (same quiet test as n10_lm_claim). */
++static int
++n514_lm_claim(void)
++{
++	uint64_t ns = 0;
++	uint32_t i;
++
++	if (n10_dss_quiet == 0 || __atomic_load_n(&n514_lm_n, __ATOMIC_RELAXED) >= N514_LM_SLOTS) {
++		return -1;
++	}
++	i = __atomic_fetch_add(&n514_lm_n, 1u, __ATOMIC_RELAXED);
++	if (i >= N514_LM_SLOTS) {
++		return -1;
++	}
++	i += N10_LM_SLOTS;
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n10_lm[i].t = (uint32_t)(ns / 1000000000ull);
++	return (int)i;
++}
++#endif
++
+ /*
+  * Note10 (v480, 0147, ios16_wifi5k_0147, N480P): which processes read the registry property artwork-device-subtype (any process; hook = the property read
+  * calls of n10_iok8_note, ops p / y / b; io_registry_entry_get_properties, the whole dictionary, is not covered). At most
+@@ -2882,6 +2923,96 @@ n488p_note(const char *arg)
  	}
  }
  
@@ -2753,7 +3191,34 @@ index c3df3f6..2a031b7 100644
  /* Window end (n10_sb_final, timer interrupt): acquire loads only. */
  extern "C" void
  n10_lm_final(void)
-@@ -2932,6 +3022,44 @@ n10_lm_final(void)
+@@ -2890,7 +3021,11 @@ n10_lm_final(void)
+ 	int n;
+ 	uint32_t claims = __atomic_load_n(&n10_lm_n, __ATOMIC_RELAXED);
+ 
++#if N514F_DIAG
++	for (uint32_t i = 0; i < N10_LM_SLOTS + N514_LM_SLOTS; i++) {
++#else
+ 	for (uint32_t i = 0; i < N10_LM_SLOTS; i++) {
++#endif
+ 		if (__atomic_load_n(&n10_lm[i].ready, __ATOMIC_ACQUIRE) == 0) {
+ 			continue;
+ 		}
+@@ -2903,6 +3038,14 @@ n10_lm_final(void)
+ 	if (n > 0 && n < (int)sizeof(ub) - 2) {
+ 		n10_dsslog_final(ub, n);
+ 	}
++#if N514F_DIAG
++	n = snprintf(ub, sizeof(ub) - 2, "N514F fp=%u/%u/%u t=%u lm=%u", __atomic_load_n(&n514_fp[0], __ATOMIC_RELAXED), __atomic_load_n(&n514_fp[1], __ATOMIC_RELAXED),
++	    __atomic_load_n(&n514_fp[2], __ATOMIC_RELAXED), __atomic_load_n(&n514_fpt, __ATOMIC_RELAXED), __atomic_load_n(&n514_lm_n, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		ub[n++] = '\n';
++		n10_dsslog_final(ub, n);
++	}
++#endif
+ 	for (uint32_t i = 0; i < N480P_SLOTS; i++) {                    /* v480 N480P */
+ 		uint32_t pid = __atomic_load_n(&n480p[i].pid, __ATOMIC_ACQUIRE), reads = __atomic_load_n(&n480p[i].n, __ATOMIC_RELAXED);
+ 
+@@ -2932,6 +3075,44 @@ n10_lm_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -2798,7 +3263,86 @@ index c3df3f6..2a031b7 100644
  }
  
  static const char *
-@@ -3252,6 +3380,8 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
+@@ -3078,13 +3259,32 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ 	if (op == 'g' && strcmp(cls, "IONetworkInterface") == 0) {
+ 		n472ns_lookup();                        /* v472 (0141): before the line cap; configd's setup uses 'n' */
+ 	}
++#endif
++#if N514F_DIAG
++	bool n514_act;                                          /* v514 (0180): an activation process (also bypasses the line cap) */
++	{
++		char n514_nm[MAXCOMLEN + 1];
++		uint32_t n514_b;
++
++		proc_selfname(n514_nm, sizeof(n514_nm));
++		n514_b = n514_pb(n514_nm);
++		n514_act = n514_b <= 7u;
++		if (strcmp(cls, "com_apple_driver_FairPlayIOKit") == 0) {   /* before the line cap and the dedupe */
++			(void)__atomic_fetch_add(&n514_fp[n514_b == 1u ? 0 : (n514_b == 2u ? 1 : 2)], 1u, __ATOMIC_RELAXED);
++			__atomic_store_n(&n514_fpt, n514_now(), __ATOMIC_RELAXED);
++		}
++	}
+ #endif
+ 	bool spent = __atomic_load_n(&n10_iokit_lines, __ATOMIC_RELAXED) >= N10_IOKIT_MAX;
+ 	bool wifid = false;
+ #if N470F_DIAG
+ 	wifid = !known_missing && n470f_wifid();                /* v470: its lines go on after the N389I cap */
+ #endif
++#if N514F_DIAG
++	if (spent && !wifid && !n514_act) {
++#else
+ 	if (spent && !wifid) {
++#endif
+ 		return;
+ 	}
+ 	if (!known_missing) {
+@@ -3099,7 +3299,11 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ 			return;
+ 		}
+ 	}
++#if N514F_DIAG
++	if (spent && !n514_act) {
++#else
+ 	if (spent) {
++#endif
+ 		return;
+ 	}
+ 	char name[MAXCOMLEN + 1];
+@@ -3141,12 +3345,21 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+ 	}
+ 	__atomic_store_n(&n10_iokit_seen[__atomic_fetch_add(&n10_iokit_next, 1u, __ATOMIC_RELAXED) % N10_IOKIT_SEEN],
+ 	    h, __ATOMIC_RELAXED);
++#if N514F_DIAG
++	if (__atomic_fetch_add(&n10_iokit_lines, 1u, __ATOMIC_RELAXED) >= N10_IOKIT_MAX && !n514_act) {
++#else
+ 	if (__atomic_fetch_add(&n10_iokit_lines, 1u, __ATOMIC_RELAXED) >= N10_IOKIT_MAX) {
++#endif
+ 		return;
+ 	}
+ 	n10_dsslog_trace("N389I %s %c c=%.36s n=%.28s r=%.20s b=%.8s p=%.20s=%.12s k=%u",
+ 	    name, op, cls, nm, res, bsd, pk, pv, dict->getCount());
+ 	int lm = n10_lm_claim();                        /* v457 R4 */
++#if N514F_DIAG
++	if (lm < 0 && n514_act) {
++		lm = n514_lm_claim();           /* v514 (0180) */
++	}
++#endif
+ 	if (lm >= 0) {
+ 		snprintf(n10_lm[lm].txt, sizeof(n10_lm[lm].txt), "N389I %s %c c=%.36s n=%.28s r=%.20s b=%.8s p=%.20s=%.12s k=%u",
+ 		    name, op, cls, nm, res, bsd, pk, pv, dict->getCount());
+@@ -3216,6 +3429,11 @@ n10_path_miss(const char *path, uint32_t ool)
+ 	__atomic_store_n(&n10_path_seen[n], h, __ATOMIC_RELAXED);
+ 	n10_dsslog_trace("N394P %s o=%u p=%.100s", name, ool, path);
+ 	int lm = n10_lm_claim();                        /* v457 R4 */
++#if N514F_DIAG
++	if (lm < 0 && n514_pb(name) <= 7u) {
++		lm = n514_lm_claim();           /* v514 (0180) */
++	}
++#endif
+ 	if (lm >= 0) {
+ 		snprintf(n10_lm[lm].txt, sizeof(n10_lm[lm].txt), "N394P %s o=%u p=%.100s", name, ool, path);
+ 		n10_lm_end(lm);
+@@ -3252,6 +3470,8 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
  	if (op == 'p' || op == 'y' || op == 'b') {
  		n480p_note(arg);                        /* v480 N480P: any process, before the SpringBoard / backboardd filter */
  		n488p_note(arg);                        /* v488 N488P */
@@ -5100,7 +5644,7 @@ index 7392f0c..b4e1695 100644
  	ccdigest_final(di, ctx->ctx, digest);
  }
 diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
-index 1a81801..c276a04 100644
+index 1a81801..55679d1 100644
 --- a/osfmk/arm64/note10/n10_wifi_mb.c
 +++ b/osfmk/arm64/note10/n10_wifi_mb.c
 @@ -352,6 +352,51 @@ _Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80
@@ -5201,7 +5745,7 @@ index 1a81801..c276a04 100644
  #endif
  #endif /* N479F_STAY */
  
-@@ -1080,7 +1150,228 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
+@@ -1080,7 +1150,245 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
  	memcpy(r->ssid, n464w_bss[i].raw, sl);
  }
  
@@ -5287,6 +5831,23 @@ index 1a81801..c276a04 100644
 +static uint32_t n513_alr;                                       /* rx TLS alert records */
 +static uint32_t n513_n123;                                      /* tx UDP to port 123 */
 +static uint32_t n513_r123;                                      /* rx UDP from port 123 */
++#endif
++
++/* v514 (0180): N514F_DIAG counts DNS queries / replies of fixed Apple activation host names in the IPv4 UDP port 53 frames (wifi thread, plain counters, nothing of a name is stored), printed as N514D after N513P. 0 = v513 text. */
++#ifndef N514F_DIAG
++#define N514F_DIAG              1
++#endif
++#if N514F_DIAG && !N513F_DIAG
++#error "N514F_DIAG needs N513F_DIAG"
++#endif
++#if N514F_DIAG
++#define N514_DN                 10u
++/* wire format: 0 albert, 1 humb, 2 static.ess, 3 identity.ess, 4 gs, 5 init.itunes, 6 tbsc, 7 static.ips, 8 captive, 9 time-ios; index 10 = another name under apple.com, 11 = anything else */
++static const char *const n514_dn[N514_DN] = {
++	"\006albert\005apple\003com", "\004humb\005apple\003com", "\006static\003ess\005apple\003com", "\010identity\003ess\005apple\003com", "\002gs\005apple\003com",
++	"\004init\006itunes\005apple\003com", "\004tbsc\005apple\003com", "\006static\003ips\005apple\003com", "\007captive\005apple\003com", "\010time-ios\005apple\003com"
++};
++static uint32_t n514_dq[N514_DN + 2u][4];                        /* queries, replies, error rcodes, replies with answers */
 +#endif
 +
 +static const uint32_t n498_k[64] = {
@@ -5431,7 +5992,7 @@ index 1a81801..c276a04 100644
  int
  n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  {
-@@ -1089,10 +1380,24 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
+@@ -1089,10 +1397,24 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  	if (len != sizeof(struct n471f_scan_result)) {
  		return 0;
  	}
@@ -5457,7 +6018,7 @@ index 1a81801..c276a04 100644
  		n471f_fill(i, buf, len);
  		return 1;
  	}
-@@ -1605,6 +1910,33 @@ n464w_sequence(void)
+@@ -1605,6 +1927,33 @@ n464w_sequence(void)
  	memcpy(n464w_mac, rsp, 3);
  #if N479F_STAY
  	memcpy(n479w_mac, rsp, 6);                                      /* v479: the whole address, never printed */
@@ -5491,7 +6052,7 @@ index 1a81801..c276a04 100644
  #endif
  	n464w_step = 13;                                             /* I3 */
  	why = n464w_clm_load();
-@@ -1708,6 +2040,20 @@ n464w_sequence(void)
+@@ -1708,6 +2057,20 @@ n464w_sequence(void)
  	if (n464w_ist != 0) {
  		return 25;
  	}
@@ -5512,7 +6073,7 @@ index 1a81801..c276a04 100644
  	n464w_step = 21;                                                /* S1: scan_ver decides the parameter version (K) */
  	why = n464w_get_var("scan_ver", 32u);
  	if (why != 0u) {
-@@ -1781,6 +2127,7 @@ n464w_sequence(void)
+@@ -1781,6 +2144,7 @@ n464w_sequence(void)
  #endif
  
  static uint32_t n479w_dis_snap, n479w_cur_ri;
@@ -5520,7 +6081,7 @@ index 1a81801..c276a04 100644
  
  /* ms since the watchdog start (the window clock) */
  static uint32_t
-@@ -1867,6 +2214,79 @@ n479w_var_set(const char *name, uint32_t v)
+@@ -1867,6 +2231,79 @@ n479w_var_set(const char *name, uint32_t v)
  #if N479F_DATA
  /* ---- J2: classes and counts (rx / tx), headers only ---- */
  
@@ -5600,7 +6161,7 @@ index 1a81801..c276a04 100644
  static void
  n479w_dhcp_type(const uint8_t *f, uint32_t len, uint32_t pay)
  {
-@@ -1897,6 +2317,36 @@ n479w_dhcp_type(const uint8_t *f, uint32_t len, uint32_t pay)
+@@ -1897,6 +2334,106 @@ n479w_dhcp_type(const uint8_t *f, uint32_t len, uint32_t pay)
  	}
  }
  
@@ -5634,10 +6195,80 @@ index 1a81801..c276a04 100644
 +}
 +#endif
 +
++#if N514F_DIAG
++/* p[0 .. k) equals the lower case bytes s[0 .. k), ASCII letters folded */
++static int
++n514_eq(const uint8_t *p, const char *s, uint32_t k)
++{
++	for (uint32_t j = 0; j < k; j++) {
++		uint32_t c = p[j];
++
++		if (c >= 'A' && c <= 'Z') {
++			c += 32u;
++		}
++		if (c != (uint8_t)s[j]) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++/* v514 (0180): f = an IPv4 UDP port 53 frame with len >= l4 + 8 (checked by the caller); dir 0 rx (reply), 1 tx (query). Reads stay below min(len, the IP total length). */
++static void
++n514_dns(const uint8_t *f, uint32_t len, uint32_t dir, uint32_t l4)
++{
++	uint32_t d = l4 + 8u, ipend = 14u + (((uint32_t)f[16] << 8) | f[17]), lim = len < ipend ? len : ipend;
++	uint32_t off, wl = 0, apple = 0, ok = 0, ix = 11u;
++
++	if (d + 12u >= lim || (uint32_t)(f[d + 2u] >> 7) != (dir == 1u ? 0u : 1u)) {
++		return;
++	}
++	for (off = d + 12u; off < lim;) {
++		uint32_t l = f[off];
++
++		wl += l + 1u;
++		if (l > 63u || wl > 255u || off + 1u + l > lim) {        /* compression pointer, too long, truncated */
++			break;
++		}
++		if (off + 11u <= lim && n514_eq(f + off, "\005apple\003com", 11u)) {
++			apple = 1;
++		}
++		if (l == 0u) {
++			ok = 1;
++			break;
++		}
++		off += l + 1u;
++	}
++	if (ok != 0u) {
++		if (apple != 0u) {
++			ix = 10u;
++		}
++		for (uint32_t i = 0; i < N514_DN; i++) {
++			uint32_t k = (uint32_t)strlen(n514_dn[i]) + 1u;
++
++			if (wl == k && n514_eq(f + d + 12u, n514_dn[i], k)) {
++				ix = i;
++			}
++		}
++	}
++	if (dir == 1u) {
++		n514_dq[ix][0]++;
++	} else {
++		n514_dq[ix][1]++;
++		if ((f[d + 3u] & 15u) != 0u) {
++			n514_dq[ix][2]++;
++		}
++		if ((f[d + 6u] | f[d + 7u]) != 0u) {
++			n514_dq[ix][3]++;
++		}
++	}
++}
++#endif
++
  /* dir 0 rx, 1 tx; f = an ethernet II frame of len >= 14 */
  static void
  n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
-@@ -1905,10 +2355,20 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1905,10 +2442,20 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  
  	n479w_frames[dir]++;
  	n479w_bytes[dir] += len;
@@ -5658,10 +6289,15 @@ index 1a81801..c276a04 100644
  	} else if (et == 0x86ddu) {
  		c = N479W_C_V6;
  	} else if (et == 0x0800u && len >= 34u && (f[14] >> 4) == 4u) {
-@@ -1921,14 +2381,36 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1921,14 +2468,41 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  			uint32_t sp = ((uint32_t)f[l4] << 8) | f[l4 + 1u], dp = ((uint32_t)f[l4 + 2u] << 8) | f[l4 + 3u];
  
  			if (proto == 17u) {
++#if N514F_DIAG
++				if ((dir == 1u && dp == 53u) || (dir == 0u && sp == 53u)) {
++					n514_dns(f, len, dir, l4);
++				}
++#endif
 +#if N513F_DIAG
 +				if (dir == 1u && dp == 123u) {
 +					n513_n123++;
@@ -5695,7 +6331,7 @@ index 1a81801..c276a04 100644
  				if (len >= l4 + 14u) {
  					uint32_t fl = f[l4 + 13u] & 0x12u;
  
-@@ -2027,6 +2509,9 @@ n479w_rx_pump(void)
+@@ -2027,6 +2601,9 @@ n479w_rx_pump(void)
  {
  	uint32_t w = n464w_idx_rd(n464w_d2h_w_ptr, 2u), done = 0, why = 0, posted = 0;
  
@@ -5705,7 +6341,7 @@ index 1a81801..c276a04 100644
  	if (w >= N479W_RXC_MAX) {
  		return w == 0xffffu ? 14u : 26u;
  	}
-@@ -2035,17 +2520,36 @@ n479w_rx_pump(void)
+@@ -2035,17 +2612,36 @@ n479w_rx_pump(void)
  
  		why = n479w_d2h_get(N464W_OFF_D2H_RX, 40u, n479w_rx_rd, n479w_rx_sq, it);
  		if (why != 0u) {
@@ -5742,7 +6378,7 @@ index 1a81801..c276a04 100644
  			continue;
  		}
  		n479w_rx_posted[id - 1u] = 0;
-@@ -2054,11 +2558,30 @@ n479w_rx_pump(void)
+@@ -2054,11 +2650,30 @@ n479w_rx_pump(void)
  		if ((int16_t)(it[2] & 0xffffu) != 0 || dl < 14u || dl > N479W_FRAME_MAX || off > N479W_RXLEN ||
  		    dl > N479W_RXLEN - off) {
  			n479w_rxbad++;
@@ -5773,7 +6409,7 @@ index 1a81801..c276a04 100644
  			if ((((uint32_t)f[12] << 8) | f[13]) == 0x888eu) {
  #if N479F_HOSTSUP
  				/* EAPOL: to the host handshake while it runs (one frame at a time), else counted only */
-@@ -2078,9 +2601,16 @@ n479w_rx_pump(void)
+@@ -2078,9 +2693,16 @@ n479w_rx_pump(void)
  		why = n479w_rx_post(id - 1u);
  		posted = 1;
  		if (why != 0u) {
@@ -5790,7 +6426,7 @@ index 1a81801..c276a04 100644
  	if (done != 0u) {
  		n464w_tcm_wr32(n464w_d2h_r_ptr + 8u, n479w_rx_rd);
  	}
-@@ -2096,6 +2626,9 @@ n479w_txc_pump(void)
+@@ -2096,6 +2718,9 @@ n479w_txc_pump(void)
  {
  	uint32_t w = n464w_idx_rd(n464w_d2h_w_ptr, 1u), done = 0, why = 0;
  
@@ -5800,7 +6436,7 @@ index 1a81801..c276a04 100644
  	if (w >= N479W_TXC_MAX) {
  		return w == 0xffffu ? 14u : 26u;
  	}
-@@ -2110,6 +2643,15 @@ n479w_txc_pump(void)
+@@ -2110,6 +2735,15 @@ n479w_txc_pump(void)
  		n479w_txc_rd = (n479w_txc_rd + 1u) % N479W_TXC_MAX;
  		done++;
  		id = it[1];
@@ -5816,7 +6452,7 @@ index 1a81801..c276a04 100644
  		if ((it[0] & 0xffu) == N479W_T_TX_CPL && id >= 1u && id <= N479W_N_TX && n479w_tx_busy[id - 1u] != 0u) {
  			n479w_tx_busy[id - 1u] = 0;
  			if ((int16_t)(it[2] & 0xffffu) != 0) {
-@@ -2969,6 +3511,99 @@ n479w_find(const uint8_t *ssid, uint32_t len)
+@@ -2969,6 +3603,99 @@ n479w_find(const uint8_t *ssid, uint32_t len)
  	return best;
  }
  
@@ -5916,7 +6552,7 @@ index 1a81801..c276a04 100644
  /* WLC_DISASSOC (scb_val_t: val, ea = 0); the result is not needed */
  static uint32_t
  n479w_disassoc(void)
-@@ -3008,6 +3643,12 @@ n479w_do_join(void)
+@@ -3008,6 +3735,12 @@ n479w_do_join(void)
  	uint8_t *rq = (uint8_t *)n464w_req;
  	uint32_t why = 0, i, ch, t0, t1, psk = n479w_jq.cls == 'p' ? 1u : 0u, u32;
  	uint16_t cs;
@@ -5929,7 +6565,7 @@ index 1a81801..c276a04 100644
  #if N479F_HOSTSUP
  	uint32_t host = (psk != 0u && (n479w_cap_idsup == 0u || n479w_force_host != 0u)) ? 1u : 0u, retry = 0;
  #endif
-@@ -3037,6 +3678,19 @@ n479w_do_join(void)
+@@ -3037,6 +3770,19 @@ n479w_do_join(void)
  		rec->cls = 'n';                                         /* not in the scan cache */
  		goto fin;
  	}
@@ -5949,7 +6585,7 @@ index 1a81801..c276a04 100644
  #if N479F_HOSTSUP
  	if (n479w_att >= N479W_JMAX) {
  		rec->cls = 'b';                                         /* 3 attempts per run (a host pass after a firmware pass counts) */
-@@ -3053,6 +3707,13 @@ n479w_do_join(void)
+@@ -3053,6 +3799,13 @@ n479w_do_join(void)
  	ch = n478w_channel(i);
  	cs = (uint16_t)(ch | 0x1000u | (ch <= 14u ? 0u : 0xc000u));     /* 20 MHz, primary channel */
  	n479w_cur_i = i;
@@ -5963,7 +6599,7 @@ index 1a81801..c276a04 100644
  	n479w_cur_psk = (uint8_t)psk;
  	n479w_ssid_ev = 0;
  	n479w_ssid_st = 255;
-@@ -3070,7 +3731,22 @@ n479w_do_join(void)
+@@ -3070,7 +3823,22 @@ n479w_do_join(void)
  #if N479F_HOSTSUP
  		uint32_t rsn;
  
@@ -5986,7 +6622,7 @@ index 1a81801..c276a04 100644
  		n479w_hs_reset();
  		rsn = n479w_rsn_build(i, n479s.ie);
  		if (host != 0u) {
-@@ -3123,6 +3799,9 @@ n479w_do_join(void)
+@@ -3123,6 +3891,9 @@ n479w_do_join(void)
  			}
  		}
  	}
@@ -5996,7 +6632,7 @@ index 1a81801..c276a04 100644
  	memset(n464w_req, 0, sizeof(n464w_req));                        /* wl_join_params: ssid, bssid, 1 chanspec (50 bytes) */
  	u32 = n479w_jq.ssid_len;
  	memcpy(rq, &u32, 4);
-@@ -3131,6 +3810,11 @@ n479w_do_join(void)
+@@ -3131,6 +3902,11 @@ n479w_do_join(void)
  	u32 = 1u;
  	memcpy(rq + 44, &u32, 4);
  	memcpy(rq + 48, &cs, 2);
@@ -6008,7 +6644,7 @@ index 1a81801..c276a04 100644
  	N479W_STEP(7u, n464w_ioctl(26u, 50u));                          /* WLC_SET_SSID */
  	t1 = n479w_ms();
  	while (n479w_ssid_ev == 0u && n479w_ms() - t1 < N479W_ASSOC_S) {
-@@ -3142,9 +3826,51 @@ n479w_do_join(void)
+@@ -3142,9 +3918,51 @@ n479w_do_join(void)
  	}
  	rec->tj = n479w_ms() - t0;
  	rec->ss = n479w_ssid_ev != 0u ? n479w_ssid_st : 255;
@@ -6061,7 +6697,7 @@ index 1a81801..c276a04 100644
  	t1 = n479w_ms();
  	while (n479w_link == 0u && n479w_dis_ev == n479w_dis_snap && n479w_ms() - t1 < N479W_LINK_S) {
  		why = n479w_pump();
-@@ -3156,6 +3882,15 @@ n479w_do_join(void)
+@@ -3156,6 +3974,15 @@ n479w_do_join(void)
  	if (n479w_link == 0u) {
  		goto fail;
  	}
@@ -6077,7 +6713,7 @@ index 1a81801..c276a04 100644
  	why = n479w_data_start();                                       /* rx buffers + flow ring, before keying */
  	if (why != 0u) {
  		goto abort;
-@@ -3199,6 +3934,11 @@ n479w_do_join(void)
+@@ -3199,6 +4026,11 @@ n479w_do_join(void)
  		}
  	}
  	n479w_dis_snap = n479w_dis_ev;
@@ -6089,7 +6725,7 @@ index 1a81801..c276a04 100644
  	n479w_phase = 3;                                                /* traffic allowed */
  	n479f_link(1u, n479w_mac);
  	n479f_event(9u, 0u);                                            /* ASSOC_DONE */
-@@ -3246,11 +3986,34 @@ n479w_service(void)
+@@ -3246,11 +4078,34 @@ n479w_service(void)
  {
  	uint32_t why = 0, v4s = 0xffffffffu;
  
@@ -6124,7 +6760,7 @@ index 1a81801..c276a04 100644
  		}
  		if (n479w_jq.st == 2u) {
  			why = n479w_do_join();
-@@ -3277,13 +4040,22 @@ n479w_service(void)
+@@ -3277,13 +4132,22 @@ n479w_service(void)
  		}
  	}
  	n479w_phase = 0;
@@ -6148,7 +6784,7 @@ index 1a81801..c276a04 100644
  uint32_t
  n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk)
  {
-@@ -3298,9 +4070,12 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
+@@ -3298,9 +4162,12 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
  	n479w_jr[ri].ss = 255;
  	n479w_jr[ri].ps = -1;
  	n479w_jr[ri].fr = 255;
@@ -6163,7 +6799,7 @@ index 1a81801..c276a04 100644
  			n479w_jr[ri].cls = 'b';                         /* a join is already running */
  		}
  		__atomic_store_n(&n479w_jr[ri].valid, 1, __ATOMIC_RELEASE);
-@@ -3311,9 +4086,27 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
+@@ -3311,9 +4178,27 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
  	n479w_jq.ssid_len = len;
  	n479w_jq.cls = (uint8_t)cls;
  	n479w_jq.ri = ri;
@@ -6191,7 +6827,7 @@ index 1a81801..c276a04 100644
  	n479w_jr[ri].acc = 1;
  	__atomic_store_n(&n479w_jr[ri].valid, 1, __ATOMIC_RELEASE);
  	__atomic_store_n(&n479w_jq.st, 2u, __ATOMIC_RELEASE);
-@@ -3358,6 +4151,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
+@@ -3358,6 +4243,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
  	return 1;
  }
  
@@ -6216,7 +6852,7 @@ index 1a81801..c276a04 100644
  /* DHCP option 53 types seen: discover, offer, request, ack, nak */
  void
  n479w_dhcp(uint32_t *o)
-@@ -3621,6 +4432,13 @@ out:
+@@ -3621,6 +4524,13 @@ out:
  	return enabled;
  }
  
@@ -6230,7 +6866,7 @@ index 1a81801..c276a04 100644
  /* window end (from n10_wifi_final): prior = the N463WL why; cmd / g0d / f2d / pmu = readbacks of the v463 / v462 teardown */
  void
  n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t pmu)
-@@ -3662,7 +4480,7 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3662,7 +4572,7 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  	}
  	if (n464w_have_i != 0u) {
  		n = snprintf(ub, 190, "N464WI v=%u fw=%.48s mac=%02x:%02x:%02x:xx:xx:xx clm=%d cc=%.3s/%d up=%d", n464w_wlcver,
@@ -6239,7 +6875,7 @@ index 1a81801..c276a04 100644
  		    n464w_up);
  		n464w_line(ub, n);
  	}
-@@ -3672,13 +4490,19 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3672,13 +4582,19 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  	for (uint32_t i = 0; i < uniq; i++) {                   /* PRIVATE: scan results */
  		const uint8_t *b = n464w_bss[i].bssid;
  
@@ -6260,7 +6896,7 @@ index 1a81801..c276a04 100644
  		n464w_line(ub, n);
  	}
  	for (uint32_t i = 0; i < N479W_JMAX; i++) {
-@@ -3690,6 +4514,11 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3690,6 +4606,11 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  		    n479w_jr[i].ps, n479w_jr[i].rs, n479w_jr[i].tj, n479w_jr[i].tk, n479w_jr[i].fr);
  		n464w_line(ub, n);
  	}
@@ -6272,7 +6908,7 @@ index 1a81801..c276a04 100644
  #if N479F_HOSTSUP
  	if (n479w_hs_kat != 0u || n479w_force_host != 0u) {
  		n = snprintf(ub, 190, "N479WS kat=%u fh=%u att=%u st=%u fail=%u m=%u/%u/%u/%u mic=%u/%u kp=%d kg=%d au=%d fp=%d eapdrop=%u",
-@@ -3714,6 +4543,26 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3714,6 +4635,26 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  	if (n > 6) {
  		n464w_line(ub, n);
  	}
@@ -6299,7 +6935,7 @@ index 1a81801..c276a04 100644
  #if N479F_DATA
  	if (n479w_rxbufs != 0u) {
  		n = snprintf(ub, 190, "N479WD rx=%u tx=%u rb=%llu tb=%llu eapol=%u/%u arp=%u/%u dhcp=%u/%u dns=%u/%u", n479w_frames[0],
-@@ -3726,6 +4575,43 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3726,6 +4667,52 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  		    n479w_cnt[1][N479W_C_ICMP], n479w_cnt[0][N479W_C_V6], n479w_cnt[1][N479W_C_V6], n479w_cnt[0][N479W_C_OTH],
  		    n479w_cnt[1][N479W_C_OTH], n479w_drop + n479f_txdrop() + n479w_txerr + n479w_rxbad);
  		n464w_line(ub, n);
@@ -6307,6 +6943,15 @@ index 1a81801..c276a04 100644
 +		n = snprintf(ub, 190, "N513P s443=%u a443=%u s80=%u a80=%u rr=%u tr=%u b443=%u al=%u alr=%u n123=%u r123=%u", n513_s443, n513_a443, n513_s80, n513_a80,
 +		    n513_rr, n513_tr, n513_b443 >> 10, n513_al, n513_alr, n513_n123, n513_r123);
 +		n464w_line(ub, n);
++#endif
++#if N514F_DIAG
++		for (uint32_t k = 0; k < 2u; k++) {
++			const uint32_t (*c)[4] = (const uint32_t (*)[4])&n514_dq[k * 6u];
++
++			n = snprintf(ub, 190, "N514D k=%u %u/%u/%u/%u %u/%u/%u/%u %u/%u/%u/%u %u/%u/%u/%u %u/%u/%u/%u %u/%u/%u/%u", k, c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[1][2], c[1][3],
++			    c[2][0], c[2][1], c[2][2], c[2][3], c[3][0], c[3][1], c[3][2], c[3][3], c[4][0], c[4][1], c[4][2], c[4][3], c[5][0], c[5][1], c[5][2], c[5][3]);
++			n464w_line(ub, n);
++		}
 +#endif
 +#if N509F_DIAG
 +		{

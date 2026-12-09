@@ -24,6 +24,28 @@
 #include <libkern/c++/OSString.h>
 #include <sys/proc.h>
 
+/*
+ * v514 (0180). N514F_AKSWRAP: aks_wrap_key (selector 10) and aks_unwrap_key (selector 11). There is no SEP and no hardware key here, so the "wrapped" blob is the key itself behind an 8 byte header
+ * ("N10W" + class): the keychain works, its item keys are as readable as the rest of the unencrypted data partition. N514F_DIAG: counters printed at the window end by bsd/net/n10_wlan_if.c (N514A).
+ * Both 0 = v513 text.
+ */
+#ifndef N514F_AKSWRAP
+#define N514F_AKSWRAP   1
+#endif
+#ifndef N514F_DIAG
+#define N514F_DIAG      1
+#endif
+#if N514F_DIAG
+extern "C" uint32_t n514_now(void);             /* bsd/net/n10_wlan_if.c */
+extern "C" uint32_t n514_pb(const char *name);
+extern "C" {
+uint32_t n514_aw[2], n514_au[2];                /* selector 10 / 11: ok, fail */
+uint32_t n514_am43, n514_am43t0, n514_am43t1;   /* mobileactivationd selector 43: count, first, last */
+uint32_t n514_amop = 999u;                      /* first DER INTEGER of its last input */
+uint32_t n514_aot, n514_aot1;                   /* other unsupported selectors != 43: count, last */
+}
+#endif
+
 /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
 enum {
 	kAKSOpen             = 0,
@@ -212,6 +234,40 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutputCount = 0;
 		ret = aks_device_state(args);
 		break;
+#if N514F_AKSWRAP
+	case kAKSWrapKey:                     /* scalars {handle, class}; struct in = key; scalar out = class; struct out = wrapped */
+		if (in_scalars < 2 || out_scalars < 1 || args->structureInputDescriptor != NULL ||
+		    args->structureInput == NULL || in_struct == 0 || in_struct > 64) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		{
+			uint8_t w[72];
+			uint32_t c = (uint32_t)args->scalarInput[1];
+
+			memcpy(w, "N10W", 4);
+			memcpy(w + 4, &c, 4);
+			memcpy(w + 8, args->structureInput, in_struct);
+			ret = aks_struct_out(args, w, in_struct + 8);   /* kIOReturnNoSpace if the caller's buffer is short */
+			if (ret == kIOReturnSuccess) {
+				args->scalarOutput[0] = c;
+				args->scalarOutputCount = 1;
+			} else {
+				args->scalarOutputCount = 0;
+			}
+			bzero(w, sizeof(w));
+		}
+		break;
+	case kAKSUnwrapKey:                   /* scalars {handle, class}; struct in = wrapped; struct out = key; no scalar out */
+		args->scalarOutputCount = 0;
+		if (in_scalars < 2 || args->structureInputDescriptor != NULL || args->structureInput == NULL ||
+		    in_struct < 9 || in_struct > 72 || memcmp(args->structureInput, "N10W", 4) != 0) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		ret = aks_struct_out(args, (const uint8_t *)args->structureInput + 8, in_struct - 8);
+		break;
+#endif
 	default:
 		ret = kIOReturnUnsupported;
 		break;
@@ -219,6 +275,37 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	char name[32];
 	proc_selfname(name, sizeof(name));
+#if N514F_DIAG
+	if (selector == kAKSWrapKey) {
+		(void)__atomic_fetch_add(&n514_aw[ret == kIOReturnSuccess ? 0 : 1], 1u, __ATOMIC_RELAXED);
+	} else if (selector == kAKSUnwrapKey) {
+		(void)__atomic_fetch_add(&n514_au[ret == kIOReturnSuccess ? 0 : 1], 1u, __ATOMIC_RELAXED);
+	}
+	if (selector != 43u) {
+		if (ret == kIOReturnUnsupported) {
+			(void)__atomic_fetch_add(&n514_aot, 1u, __ATOMIC_RELAXED);
+			__atomic_store_n(&n514_aot1, n514_now(), __ATOMIC_RELAXED);
+		}
+	} else if (n514_pb(name) == 1u) {                 /* mobileactivationd: ref / system key multiplexer */
+		uint32_t t = n514_now(), zero = 0, op = 999;
+		const uint8_t *in = (const uint8_t *)args->structureInput;
+
+		if (in != NULL && args->structureInputDescriptor == NULL) {
+			uint32_t lim = args->structureInputSize < 64 ? args->structureInputSize : 64;
+
+			for (uint32_t i = 0; i + 2 < lim; i++) {
+				if (in[i] == 0x02 && in[i + 1] == 0x01) {
+					op = in[i + 2];
+					break;
+				}
+			}
+		}
+		(void)__atomic_fetch_add(&n514_am43, 1u, __ATOMIC_RELAXED);
+		(void)__atomic_compare_exchange_n(&n514_am43t0, &zero, t, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		__atomic_store_n(&n514_am43t1, t, __ATOMIC_RELAXED);
+		__atomic_store_n(&n514_amop, op, __ATOMIC_RELAXED);
+	}
+#endif
 	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
 	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
 	return ret;
