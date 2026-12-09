@@ -215,7 +215,7 @@ index 0f9ad48..2ae8e52 100644
  		return;
  	}
 diff --git a/bsd/net/n10_wlan_if.c b/bsd/net/n10_wlan_if.c
-index a977e60..f9b35df 100644
+index a977e60..89fbf3e 100644
 --- a/bsd/net/n10_wlan_if.c
 +++ b/bsd/net/n10_wlan_if.c
 @@ -39,10 +39,14 @@
@@ -360,7 +360,7 @@ index a977e60..f9b35df 100644
  #endif
  
  #ifndef N470F_BRIDGE
-@@ -90,6 +213,241 @@ void n470f_scan_done(uint32_t uniq);                            /* called by n10
+@@ -90,6 +213,271 @@ void n470f_scan_done(uint32_t uniq);                            /* called by n10
  void n470f_final(void);                                         /* called by n10_wifi_final */
  #endif
  
@@ -599,10 +599,40 @@ index a977e60..f9b35df 100644
 +void n507_ip6(ifnet_t ifp, int error);
 +#endif
 +
++/*
++ * v509 (0175, ios16_wifi5w_0175): v508 joined G and en0 sent (N507S n=19, N479WD tx=7), but DHCP never started (N507P bo=0, N479WH dis=0): IPConfiguration reads the link with SIOCGIFMEDIA64 and takes
++ * an answer with ifm_count < 1 as an invalid link status; a wireless interface with an invalid link stays INACTIVE. N509F_MEDIA: the SIOCGIFMEDIA answer lists one medium (ifm_count 1; IFM_IEEE80211 |
++ * IFM_AUTO copied out to the caller's list when it gave one, as ifmedia_ioctl; ioctl thread). N509F_MACSYNC: n509f_en0_addr gives the en0 link address to n10_wifi_mb.c (the chip takes it before WLC_UP),
++ * and n479f_link sets the link address only when it differs (no spurious link address change). N509F_DIAG: media answers and ifnet_input results, line N509M at the window end (atomic loads only,
++ * numbers only). No new thread, lock or allocation. All 0 = v508 text. N509F_MACSYNC must match n10_wifi_mb.c (it calls n509f_en0_addr).
++ */
++#ifndef N509F_MEDIA
++#define N509F_MEDIA     1
++#endif
++#ifndef N509F_MACSYNC
++#define N509F_MACSYNC   1
++#endif
++#ifndef N509F_DIAG
++#define N509F_DIAG      1
++#endif
++#if N509F_MACSYNC && !N479F_JOIN
++#error "N509F_MACSYNC needs N479F_JOIN"
++#endif
++#if N509F_MACSYNC
++static uint32_t n509_en0ok;             /* 1 after ifnet_attach succeeded (release store): the en0 link address exists */
++#endif
++#if N509F_DIAG
++static uint32_t n509_m1;                /* SIOCGIFMEDIA answers with ifm_count 1 (ioctl thread, atomic add) */
++static uint32_t n509_ul;                /* media list entries copied out */
++static uint32_t n509_ue;                /* media list copyout failures */
++static uint32_t n509_in;                /* n479f_rx: ifnet_input returned 0 (wifi thread, atomic add) */
++static uint32_t n509_ie;                /* n479f_rx: dropped (length, allocation or ifnet_input error; also counted in n479f_rxdrop) */
++#endif
++
  #if N470F_BRIDGE
  #define N464F_SIOCSA80211       0x802869C8ul                    /* v470: _IOW('i', 200, req), IO80211.framework */
  #else
-@@ -148,6 +506,182 @@ static const uint8_t n464f_mac[ETHER_ADDR_LEN] = { 0x02, 0x4e, 0x31, 0x30, 0x00,
+@@ -148,6 +536,199 @@ static const uint8_t n464f_mac[ETHER_ADDR_LEN] = { 0x02, 0x4e, 0x31, 0x30, 0x00,
  static ifnet_t n464f_ifp;
  static uint32_t n464f_once;
  
@@ -782,10 +812,27 @@ index a977e60..f9b35df 100644
 +}
 +#endif
 +
++#if N509F_DIAG
++/* v509 (0175): window end (n498_final, after N507I): N509M; atomic loads only */
++static void
++n509_final(void)
++{
++	char line[96];
++	int n;
++
++	n = snprintf(line, sizeof(line) - 1, "N509M m1=%u ul=%u ue=%u in=%u ie=%u", __atomic_load_n(&n509_m1, __ATOMIC_RELAXED), __atomic_load_n(&n509_ul, __ATOMIC_RELAXED),
++	    __atomic_load_n(&n509_ue, __ATOMIC_RELAXED), __atomic_load_n(&n509_in, __ATOMIC_RELAXED), __atomic_load_n(&n509_ie, __ATOMIC_RELAXED));
++	if (n > 0 && n < (int)sizeof(line) - 1) {
++		line[n++] = '\n';
++		n10_dsslog_final(line, n);
++	}
++}
++#endif
++
  #if N470F_BRIDGE
  #define N470F_T_SCAN_REQ        10u
  #define N470F_T_CAPABILITIES    12u
-@@ -182,9 +716,16 @@ n470f_event_data(uint32_t code, void *data, uint32_t dlen)
+@@ -182,9 +763,16 @@ n470f_event_data(uint32_t code, void *data, uint32_t dlen)
  	int ret, n;
  
  	at = __atomic_fetch_add(&n470f_ev_posts, 1u, __ATOMIC_RELAXED);
@@ -802,7 +849,7 @@ index a977e60..f9b35df 100644
  	memset(&msg, 0, sizeof(msg));
  	msg.vendor_code = KEV_VENDOR_APPLE;
  	msg.kev_class = KEV_IEEE80211_CLASS;
-@@ -218,6 +759,10 @@ n470f_event(uint32_t code)
+@@ -218,6 +806,10 @@ n470f_event(uint32_t code)
   */
  struct net_event_data;
  extern int dlil_post_msg(struct ifnet *, u_int32_t, u_int32_t, struct net_event_data *, u_int32_t, boolean_t);
@@ -813,8 +860,50 @@ index a977e60..f9b35df 100644
  extern uint32_t n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk);  /* n10_wifi_mb.c */
  extern uint32_t n479w_up(void);
  extern uint32_t n479w_joined(uint8_t *ssid, uint32_t *ssid_len, uint8_t *bssid, uint32_t *ch, uint32_t *fl, uint32_t *psk);
-@@ -342,12 +887,35 @@ n479f_link(uint32_t up, const uint8_t *mac)
+@@ -309,11 +901,17 @@ n479f_rx(const uint8_t *f, uint32_t len)
+ 	if (n464f_ifp == NULL || len < ETHER_HDR_LEN || len > N479F_QLEN ||
+ 	    mbuf_allocpacket(MBUF_DONTWAIT, len, &chunks, &m) != 0 || m == NULL) {
+ 		(void)__atomic_fetch_add(&n479f_rxdrop, 1u, __ATOMIC_RELAXED);
++#if N509F_DIAG
++		(void)__atomic_fetch_add(&n509_ie, 1u, __ATOMIC_RELAXED);
++#endif
+ 		return;
+ 	}
+ 	if (mbuf_len(m) < len) {
+ 		mbuf_freem(m);
+ 		(void)__atomic_fetch_add(&n479f_rxdrop, 1u, __ATOMIC_RELAXED);
++#if N509F_DIAG
++		(void)__atomic_fetch_add(&n509_ie, 1u, __ATOMIC_RELAXED);
++#endif
+ 		return;
+ 	}
+ 	memcpy(mbuf_data(m), f, len);
+@@ -324,6 +922,11 @@ n479f_rx(const uint8_t *f, uint32_t len)
+ 	mbuf_adj(m, ETHER_HDR_LEN);
+ 	if (ifnet_input(n464f_ifp, m, NULL) != 0) {     /* the mbuf is freed by ifnet_input */
+ 		(void)__atomic_fetch_add(&n479f_rxdrop, 1u, __ATOMIC_RELAXED);
++#if N509F_DIAG
++		(void)__atomic_fetch_add(&n509_ie, 1u, __ATOMIC_RELAXED);
++	} else {
++		(void)__atomic_fetch_add(&n509_in, 1u, __ATOMIC_RELAXED);
++#endif
+ 	}
+ }
+ 
+@@ -339,61 +942,535 @@ n479f_link(uint32_t up, const uint8_t *mac)
+ 	}
+ 	if (up != 0u) {
+ 		if (mac != NULL) {
++#if N509F_MACSYNC
++			uint8_t cur[ETHER_ADDR_LEN];
++
++			/* v509 (0175): the chip took the en0 address before WLC_UP; set it only when it differs (no spurious link address change) */
++			if (ifnet_lladdr_copy_bytes(n464f_ifp, cur, ETHER_ADDR_LEN) != 0 || memcmp(cur, mac, ETHER_ADDR_LEN) != 0) {
++				(void)ifnet_set_lladdr(n464f_ifp, mac, ETHER_ADDR_LEN);
++			}
++#else
  			(void)ifnet_set_lladdr(n464f_ifp, mac, ETHER_ADDR_LEN);
++#endif
  		}
  		(void)ifnet_set_flags(n464f_ifp, IFF_RUNNING, IFF_RUNNING);
 +#if N501F_DIAG
@@ -849,10 +938,35 @@ index a977e60..f9b35df 100644
  		while (n479f_tx_pull(scratch, sizeof(scratch)) != 0u) {
  			;                                       /* queued frames of the old link are dropped */
  		}
-@@ -361,6 +929,37 @@ n479f_event(uint32_t code, uint32_t status)
- {
- 	uint32_t d[2] = { 1u, status };
+ 	}
+ }
  
+-/* the wifi thread: an apple80211 kernel event. ASSOC_DONE (9) carries {version 1, status} (layout not proven) */
+-void n479f_event(uint32_t code, uint32_t status);
+-void
+-n479f_event(uint32_t code, uint32_t status)
++#if N509F_MACSYNC
++/* v509 (0175): the wifi thread (n10_wifi_mb.c step 12): the en0 link address into out; 1 = copied, 0 = en0 not attached or no address. Never printed */
++uint32_t n509f_en0_addr(uint8_t out[6]);
++uint32_t
++n509f_en0_addr(uint8_t out[6])
++{
++	ifnet_t ifp = __atomic_load_n(&n464f_ifp, __ATOMIC_RELAXED);
++
++	if (__atomic_load_n(&n509_en0ok, __ATOMIC_ACQUIRE) == 0u || ifp == NULL) {
++		return 0;
++	}
++	return ifnet_lladdr_copy_bytes(ifp, out, ETHER_ADDR_LEN) == 0 ? 1u : 0u;
++}
++#endif
++
++/* the wifi thread: an apple80211 kernel event. ASSOC_DONE (9) carries {version 1, status} (layout not proven) */
++void n479f_event(uint32_t code, uint32_t status);
++void
++n479f_event(uint32_t code, uint32_t status)
++{
++	uint32_t d[2] = { 1u, status };
++
 +#if N504F_DIAG
 +	if (code == 9u && status == 0u) {
 +		uint32_t zero = 0;
@@ -884,13 +998,33 @@ index a977e60..f9b35df 100644
 +		return;
 +	}
 +#endif
- 	n470f_event_data(code, code == 9u ? d : NULL, code == 9u ? (uint32_t)sizeof(d) : 0u);
- }
- 
-@@ -388,12 +987,405 @@ n479f_v4(void)
- 	return v4;
- }
- 
++	n470f_event_data(code, code == 9u ? d : NULL, code == 9u ? (uint32_t)sizeof(d) : 0u);
++}
++
++/* 1 = en0 has a routable IPv4 address (not 169.254/16) */
++static uint32_t
++n479f_v4(void)
++{
++	uint16_t cnt = 0;
++	ifaddr_t *addrs = NULL;
++	uint32_t v4 = 0;
++
++	if (n464f_ifp == NULL || ifnet_get_address_list_family_with_count(n464f_ifp, &addrs, &cnt, AF_INET) != 0) {
++		return 0;
++	}
++	for (uint16_t i = 0; i < cnt; i++) {
++		struct sockaddr_in sin;
++
++		memset(&sin, 0, sizeof(sin));
++		if (ifaddr_address(addrs[i], (struct sockaddr *)&sin, sizeof(sin)) == 0 && sin.sin_family == AF_INET &&
++		    sin.sin_addr.s_addr != 0u && (sin.sin_addr.s_addr & 0xffffu) != 0xfea9u) {
++			v4 = 1;
++		}
++	}
++	ifnet_address_list_free_counted_by(addrs, cnt);
++	return v4;
++}
++
 +/*
 + * v498 (0165, ios16_wifi5t_0165, N498F_PROBE): one probe thread per boot, started by n479f_v4_poll at the first routable IPv4 address. P1: one DNS A query (UDP, 3 s receive timeout) for a fixed
 + * name to the DNS server of the first DHCP ACK; P2: a non-blocking TCP connect to the router :80 (<= 5 s); P3: the same to the first A address of P1 :80. Nothing is sent over the TCP sockets,
@@ -1098,31 +1232,47 @@ index a977e60..f9b35df 100644
 +
 +static void
 +n498p_start(void)
-+{
+ {
+-	uint32_t d[2] = { 1u, status };
 +	thread_t th = THREAD_NULL;
-+
+ 
+-	n470f_event_data(code, code == 9u ? d : NULL, code == 9u ? (uint32_t)sizeof(d) : 0u);
 +	if (kernel_thread_start(n498p_thread, NULL, &th) == KERN_SUCCESS) {
 +		thread_deallocate(th);
 +	}
-+}
+ }
 +#endif /* N498F_PROBE */
-+
+ 
+-/* 1 = en0 has a routable IPv4 address (not 169.254/16) */
 +#if N499F_DIAG
 +/* v499 (0166): number of addresses of the family fam on en0 (count only, nothing printed); wifi thread only (n479f_v4_poll), like n479f_v4 */
-+static uint32_t
+ static uint32_t
+-n479f_v4(void)
 +n499_acount(sa_family_t fam)
-+{
-+	uint16_t cnt = 0;
-+	ifaddr_t *addrs = NULL;
-+
+ {
+ 	uint16_t cnt = 0;
+ 	ifaddr_t *addrs = NULL;
+-	uint32_t v4 = 0;
+ 
+-	if (n464f_ifp == NULL || ifnet_get_address_list_family_with_count(n464f_ifp, &addrs, &cnt, AF_INET) != 0) {
 +	if (n464f_ifp == NULL || ifnet_get_address_list_family_with_count(n464f_ifp, &addrs, &cnt, fam) != 0) {
-+		return 0;
-+	}
-+	ifnet_address_list_free_counted_by(addrs, cnt);
+ 		return 0;
+ 	}
+-	for (uint16_t i = 0; i < cnt; i++) {
+-		struct sockaddr_in sin;
+-
+-		memset(&sin, 0, sizeof(sin));
+-		if (ifaddr_address(addrs[i], (struct sockaddr *)&sin, sizeof(sin)) == 0 && sin.sin_family == AF_INET &&
+-		    sin.sin_addr.s_addr != 0u && (sin.sin_addr.s_addr & 0xffffu) != 0xfea9u) {
+-			v4 = 1;
+-		}
+-	}
+ 	ifnet_address_list_free_counted_by(addrs, cnt);
+-	return v4;
 +	return cnt;
-+}
+ }
 +#endif
-+
+ 
  /* v480: the wifi thread (n479w_service, about once a second): the only caller of n479f_v4 (it allocates and takes the ifnet head lock) */
  void n479f_v4_poll(void);
  void
@@ -1229,6 +1379,9 @@ index a977e60..f9b35df 100644
 +#if N507F_DIAG
 +	n507_final();                                  /* v507 (0174): N507M / N507P / N507S / N507I, atomic loads only */
 +#endif
++#if N509F_DIAG
++	n509_final();                                  /* v509 (0175): N509M, atomic loads only */
++#endif
 +	n498w_lease(l);
 +	if (l[0] != 0u) {
 +		uint32_t pl = 0;
@@ -1294,7 +1447,7 @@ index a977e60..f9b35df 100644
  }
  #endif /* N479F_JOIN */
  
-@@ -591,13 +1583,46 @@ n479f_assoc(user_addr_t from)
+@@ -591,13 +1668,46 @@ n479f_assoc(user_addr_t from)
  	if (__atomic_exchange_n(&n479f_abusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
  		return EBUSY;
  	}
@@ -1341,7 +1494,7 @@ index a977e60..f9b35df 100644
  			if (upper == 0u && n479f_u32(n479f_abuf + 60) == 0u) {
  				cls = 'o';
  			} else if (upper == 8u || upper == 0xAu) {
-@@ -611,7 +1636,20 @@ n479f_assoc(user_addr_t from)
+@@ -611,7 +1721,20 @@ n479f_assoc(user_addr_t from)
  					cls = 'q';
  				}
  			}
@@ -1362,7 +1515,7 @@ index a977e60..f9b35df 100644
  		}
  	}
  	bzero(n479f_abuf, sizeof(n479f_abuf));
-@@ -663,6 +1701,14 @@ n479f_get(const struct n464f_req *r)
+@@ -663,6 +1786,14 @@ n479f_get(const struct n464f_req *r)
  		w[2] = ch;
  		w[3] = fl;
  		return r->len == 16u ? copyout(w, (user_addr_t)r->data, sizeof(w)) : -1;
@@ -1377,7 +1530,7 @@ index a977e60..f9b35df 100644
  	default:
  		return -1;
  	}
-@@ -688,6 +1734,19 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -688,6 +1819,19 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  			case N464F_T_STATE:                     /* RUN once joined and traffic is allowed, else INIT */
  				v = n479w_up() != 0u ? (int32_t)N479F_STATE_RUN : 0;
  				break;
@@ -1397,7 +1550,7 @@ index a977e60..f9b35df 100644
  #else
  			case N464F_T_STATE:                     /* INIT */
  #endif
-@@ -750,7 +1809,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -750,7 +1894,7 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  	}
  #if N479F_JOIN
  	if (r->type == N479F_T_ASSOCIATE && r->len == N479F_ASSOC_LEN && r->data != 0) {
@@ -1406,7 +1559,7 @@ index a977e60..f9b35df 100644
  		if (n481_real() == 0u) {                        /* v481: the script's boot never associates: counted and refused */
  			(void)__atomic_fetch_add(&n481ag_req, 1u, __ATOMIC_RELAXED);
  			return EPERM;
-@@ -778,6 +1837,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
+@@ -778,6 +1922,116 @@ n471f_apple80211(unsigned long cmd, const struct n464f_req *r, uint8_t *data)
  }
  #endif /* N471F_ANSWERS */
  
@@ -1523,7 +1676,7 @@ index a977e60..f9b35df 100644
  /* one line per distinct (caller, direction, type, length) */
  static void
  n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
-@@ -790,7 +1959,13 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
+@@ -790,7 +2044,13 @@ n470f_note(uint32_t set, const struct n464f_req *r, uint32_t ver, int ret)
  	proc_selfname(comm, (int)sizeof(comm));
  	if (strcmp(comm, "wifid") == 0) {
  		n477_wm_wifid(proc_selfpid());          /* v477 (0144): follows a relaunched wifid */
@@ -1537,7 +1690,7 @@ index a977e60..f9b35df 100644
  	for (uint32_t i = 0; i < 8u && comm[i] != 0; i++) {
  		key = (key ^ (uint8_t)comm[i]) * 1099511628211ull;
  	}
-@@ -905,6 +2080,12 @@ n470f_final(void)
+@@ -905,6 +2165,12 @@ n470f_final(void)
  #endif
  	}
  #endif
@@ -1550,7 +1703,7 @@ index a977e60..f9b35df 100644
  #if N471F_DIAG
  	for (uint32_t i = 0; i < N471F_TIMES; i++) {
  		uint32_t key = __atomic_load_n(&n471f_times[i].key, __ATOMIC_RELAXED);
-@@ -1073,9 +2254,47 @@ static errno_t
+@@ -1073,21 +2339,90 @@ static errno_t
  n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
  {
  	(void)ifp;
@@ -1597,8 +1750,13 @@ index a977e60..f9b35df 100644
 +#endif
  	if (cmd == SIOCGIFMEDIA32 || cmd == SIOCGIFMEDIA64) {
  		struct ifmediareq32 *m = data;          /* the fields used here are common to both layouts */
++#if N509F_MEDIA
++		int ucount = m->ifm_count;              /* v509 (0175): the caller's list size and address, read before any field is written (as if.c compat_ifmu_ulist) */
++		user_addr_t ulist = cmd == SIOCGIFMEDIA64 ? CAST_USER_ADDR_T(((struct ifmediareq64 *)data)->ifmu_ulist) :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)data)->ifmu_ulist);
++#endif
  
-@@ -1083,6 +2302,11 @@ n464f_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ 		m->ifm_current = IFM_IEEE80211 | IFM_AUTO;
  		m->ifm_mask = 0;
  #if N479F_JOIN
  		m->ifm_status = IFM_AVALID | (__atomic_load_n(&n479f_linked, __ATOMIC_ACQUIRE) != 0u ? IFM_ACTIVE : 0);
@@ -1610,7 +1768,33 @@ index a977e60..f9b35df 100644
  #else
  		m->ifm_status = IFM_AVALID;             /* valid, not active */
  #endif
-@@ -1122,15 +2346,96 @@ static errno_t
+ 		m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
++#if N509F_MEDIA
++		if (ucount > 0 && ulist != USER_ADDR_NULL) {  /* v509 (0175): the one supported medium into the caller's list (ioctl thread) */
++			int w = IFM_IEEE80211 | IFM_AUTO;
++			int cerr = copyout(&w, ulist, sizeof(w));
++
++			if (cerr != 0) {
++#if N509F_DIAG
++				(void)__atomic_fetch_add(&n509_ue, 1u, __ATOMIC_RELAXED);
++#endif
++				return cerr;
++			}
++#if N509F_DIAG
++			(void)__atomic_fetch_add(&n509_ul, 1u, __ATOMIC_RELAXED);
++#endif
++		}
++		m->ifm_count = 1;                       /* v509 (0175): one supported medium (IPConfiguration takes count 0 as an invalid link) */
++#if N509F_DIAG
++		(void)__atomic_fetch_add(&n509_m1, 1u, __ATOMIC_RELAXED);
++#endif
++#else
+ 		m->ifm_count = 0;
++#endif
+ 		return 0;
+ 	}
+ 	if (cmd == N464F_SIOCSA80211 || cmd == N464F_SIOCGA80211) {
+@@ -1122,15 +2457,96 @@ static errno_t
  n464f_output(ifnet_t ifp, mbuf_t m)
  {
  	(void)ifp;
@@ -1707,7 +1891,7 @@ index a977e60..f9b35df 100644
  /* thread context, once: path 't' = n462w_thread 60 s after the watchdog start, 'b' = bsd_init before launchd */
  static void
  n471f_start(char path)
-@@ -1155,8 +2460,13 @@ n471f_start(char path)
+@@ -1155,8 +2571,13 @@ n471f_start(char path)
  	init.type = IFT_ETHER;
  	init.output = n464f_output;
  	init.demux = ether_demux;
@@ -1721,7 +1905,7 @@ index a977e60..f9b35df 100644
  	init.check_multi = ether_check_multi;
  	init.framer_extended = ether_frameout_extended;
  	init.ioctl = n464f_ioctl;
-@@ -1164,6 +2474,10 @@ n471f_start(char path)
+@@ -1164,6 +2585,10 @@ n471f_start(char path)
  	init.broadcast_len = ETHER_ADDR_LEN;
  	error = ifnet_allocate_extended(&init, &n464f_ifp);
  	if (error == 0) {
@@ -1732,10 +1916,13 @@ index a977e60..f9b35df 100644
  		memset(&sdl, 0, sizeof(sdl));
  		sdl.sdl_len = sizeof(sdl);
  		sdl.sdl_family = AF_LINK;
-@@ -1177,6 +2491,15 @@ n471f_start(char path)
+@@ -1177,6 +2602,18 @@ n471f_start(char path)
  		}
  	}
  	if (error == 0) {
++#if N509F_MACSYNC
++		__atomic_store_n(&n509_en0ok, 1u, __ATOMIC_RELEASE);                  /* v509 (0175): attached, the link address exists */
++#endif
 +#if N507F_DIAG
 +		__atomic_store_n(&n507_mtu, ifnet_mtu(n464f_ifp), __ATOMIC_RELAXED);    /* v507 (0174): the en0 MTU after ifnet_attach */
 +#endif
@@ -4377,10 +4564,10 @@ index 7392f0c..b4e1695 100644
  	ccdigest_final(di, ctx->ctx, digest);
  }
 diff --git a/osfmk/arm64/note10/n10_wifi_mb.c b/osfmk/arm64/note10/n10_wifi_mb.c
-index 1a81801..3a5d3da 100644
+index 1a81801..b44e548 100644
 --- a/osfmk/arm64/note10/n10_wifi_mb.c
 +++ b/osfmk/arm64/note10/n10_wifi_mb.c
-@@ -352,6 +352,16 @@ _Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80
+@@ -352,6 +352,34 @@ _Static_assert(sizeof(n464w_escan_v1_t) == 72 && sizeof(n464w_escan_v2_t) == 80
  #if N479F_HOSTSUP && !N479F_DATA
  #error "N479F_HOSTSUP needs N479F_DATA"
  #endif
@@ -4394,10 +4581,66 @@ index 1a81801..3a5d3da 100644
 +#if N500F_LINKOK && !N479F_DATA
 +#error "N500F_LINKOK needs N479F_DATA"
 +#endif
++/*
++ * v509 (0175): N509F_MACSYNC: at step 12 (before WLC_UP) the chip takes the en0 link address (cur_etheraddr set + read back; the printed OUI stays the first read). A firmware refusal keeps the
++ * chip address (v508). N509F_ALLMULTI: "allmulti" 1 after event_msgs (group-addressed frames reach the host; status recorded only). N509F_DIAG: rx / tx completion ring, rx post and dongle read
++ * index counters (the wifi thread only), lines N509A / N509R / N509F / N509T at the N479WD site (loads + snprintf only; numbers and fixed letters only, no address). 0 = v508.
++ * N509F_MACSYNC must match bsd/net/n10_wlan_if.c (n509f_en0_addr).
++ */
++#ifndef N509F_MACSYNC
++#define N509F_MACSYNC           1
++#endif
++#ifndef N509F_ALLMULTI
++#define N509F_ALLMULTI          1
++#endif
++#ifndef N509F_DIAG
++#define N509F_DIAG              1
++#endif
++#if (N509F_MACSYNC && !N479F_STAY) || (N509F_DIAG && !N479F_DATA)
++#error "N509F_MACSYNC needs N479F_STAY, N509F_DIAG needs N479F_DATA"
++#endif
  #define N479W_END_S             885u            /* N10_WDT_DEADLINE_S (900, n10_wdt.c) - 15 s */
  
  #if N479F_DATA
-@@ -1080,7 +1090,163 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
+@@ -534,6 +562,17 @@ static uint32_t n479w_fr_wr, n479w_fr_ph, n479w_fr_sq = N464W_EPOCH_INIT;
+ static uint8_t n479w_rx_posted[N479W_N_RX], n479w_tx_busy[N479W_N_TX];
+ static uint32_t n479w_tx_next, n479w_rxbufs, n479w_flow_ok;
+ static uint32_t n479w_fbuf[(N479W_RXLEN + 8u) / 4u];    /* one rx frame / one tx frame (the loop is single threaded) */
++#if N509F_DIAG
++/* v509 (0175): the wifi thread only (plain stores, as the N479W counters); read at the window end */
++static uint32_t n509_ms, n509_mrb, n509_am;     /* cur_etheraddr set sent / read back equal to en0; allmulti set sent */
++static int32_t n509_mst, n509_amst;             /* their firmware status */
++static uint32_t n509_rw, n509_rn, n509_rc, n509_ro, n509_rot, n509_rg, n509_rbi, n509_rbs, n509_rbl, n509_rpf, n509_rpw, n509_rt1;
++static int32_t n509_rbsl;
++static uint32_t n509_pr, n509_pwr;              /* dongle RD index of the rx post ring / host WR (once a second, phase >= 3) */
++static uint32_t n509_bc, n509_mc, n509_uc, n509_uo;     /* good rx frames by destination (compare only) */
++static uint32_t n509_tw, n509_tn, n509_tse, n509_tsm, n509_tcm;
++static int32_t n509_tsl;
++#endif
+ #if N479F_HOSTSUP
+ #define N479W_EAPMAX            512u
+ static uint8_t n479w_eap[N479W_EAPMAX];         /* one received EAPOL frame (802.3) for the host handshake; 0 length = free */
+@@ -590,6 +629,9 @@ extern uint32_t n479f_txdrop(void);
+ extern void n479f_link(uint32_t up, const uint8_t *mac);                /* IFF_RUNNING + link event */
+ extern void n479f_event(uint32_t code, uint32_t status);                /* APPLE80211 kernel event */
+ extern void n479f_v4_poll(void);                                        /* v480: refresh the en0 IPv4 flag (wifi thread) */
++#if N509F_MACSYNC
++extern uint32_t n509f_en0_addr(uint8_t out[6]);                         /* v509 (0175): the en0 link address, 1 = copied */
++#endif
+ #else
+ __attribute__((unused)) static void n479f_rx(const uint8_t *f, uint32_t len) { (void)f; (void)len; }
+ __attribute__((unused)) static uint32_t n479f_tx_pull(uint8_t *buf, uint32_t max) { (void)buf; (void)max; return 0; }
+@@ -597,6 +639,9 @@ __attribute__((unused)) static uint32_t n479f_txdrop(void) { return 0; }
+ __attribute__((unused)) static void n479f_link(uint32_t up, const uint8_t *mac) { (void)up; (void)mac; }
+ __attribute__((unused)) static void n479f_event(uint32_t code, uint32_t status) { (void)code; (void)status; }
+ __attribute__((unused)) static void n479f_v4_poll(void) { }
++#if N509F_MACSYNC
++__attribute__((unused)) static uint32_t n509f_en0_addr(uint8_t out[6]) { (void)out; return 0; }
++#endif
+ #endif
+ #endif /* N479F_STAY */
+ 
+@@ -1080,7 +1125,163 @@ n471f_fill(uint32_t i, uint8_t *buf, uint32_t len)
  	memcpy(r->ssid, n464w_bss[i].raw, sl);
  }
  
@@ -4562,7 +4805,7 @@ index 1a81801..3a5d3da 100644
  int
  n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  {
-@@ -1090,7 +1256,11 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
+@@ -1090,7 +1291,11 @@ n471f_scan_result(uint32_t at, uint8_t *buf, uint32_t len)
  		return 0;
  	}
  	for (uint32_t i = 0; i < uniq; i++) {
@@ -4575,7 +4818,62 @@ index 1a81801..3a5d3da 100644
  			continue;
  		}
  		n471f_fill(i, buf, len);
-@@ -1781,6 +1951,7 @@ n464w_sequence(void)
+@@ -1605,6 +1810,33 @@ n464w_sequence(void)
+ 	memcpy(n464w_mac, rsp, 3);
+ #if N479F_STAY
+ 	memcpy(n479w_mac, rsp, 6);                                      /* v479: the whole address, never printed */
++#endif
++#if N509F_MACSYNC
++	{
++		uint8_t a[6];
++
++		/* v509 (0175): the chip takes the en0 link address before WLC_UP (as DHD preinit with a host MAC); a refusal keeps the chip address. Never printed */
++		if (n509f_en0_addr(a) == 1u && memcmp(a, rsp, 6) != 0) {
++			why = n464w_set_var("cur_etheraddr", a, 6u);
++			if (why != 0u) {
++				return why;
++			}
++#if N509F_DIAG
++			n509_ms = 1;
++			n509_mst = n464w_ist;
++#endif
++			why = n464w_get_var("cur_etheraddr", 32u);
++			if (why != 0u) {
++				return why;
++			}
++			if (n464w_ist == 0 && n464w_rlen >= 6u) {
++				memcpy(n479w_mac, rsp, 6);                    /* the read-back address (the chip MAC again when the set was refused) */
++#if N509F_DIAG
++				n509_mrb = memcmp(rsp, a, 6) == 0 ? 1u : 0u;
++#endif
++			}
++		}
++	}
+ #endif
+ 	n464w_step = 13;                                             /* I3 */
+ 	why = n464w_clm_load();
+@@ -1708,6 +1940,20 @@ n464w_sequence(void)
+ 	if (n464w_ist != 0) {
+ 		return 25;
+ 	}
++#if N509F_ALLMULTI
++	{
++		uint32_t one = 1u;
++
++		why = n464w_set_var("allmulti", &one, 4u);           /* v509 (0175): group-addressed frames to the host; a firmware status is recorded only */
++		if (why != 0u) {
++			return why;
++		}
++#if N509F_DIAG
++		n509_am = 1;
++		n509_amst = n464w_ist;
++#endif
++	}
++#endif
+ 	n464w_step = 21;                                                /* S1: scan_ver decides the parameter version (K) */
+ 	why = n464w_get_var("scan_ver", 32u);
+ 	if (why != 0u) {
+@@ -1781,6 +2027,7 @@ n464w_sequence(void)
  #endif
  
  static uint32_t n479w_dis_snap, n479w_cur_ri;
@@ -4583,7 +4881,7 @@ index 1a81801..3a5d3da 100644
  
  /* ms since the watchdog start (the window clock) */
  static uint32_t
-@@ -1867,6 +2038,79 @@ n479w_var_set(const char *name, uint32_t v)
+@@ -1867,6 +2114,79 @@ n479w_var_set(const char *name, uint32_t v)
  #if N479F_DATA
  /* ---- J2: classes and counts (rx / tx), headers only ---- */
  
@@ -4663,7 +4961,16 @@ index 1a81801..3a5d3da 100644
  static void
  n479w_dhcp_type(const uint8_t *f, uint32_t len, uint32_t pay)
  {
-@@ -1909,6 +2153,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1905,10 +2225,20 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+ 
+ 	n479w_frames[dir]++;
+ 	n479w_bytes[dir] += len;
++#if N509F_DIAG
++	if (dir == 1u && memcmp(f + 6, n479w_mac, 6) != 0) {
++		n509_tsm++;                                             /* v509 (0175): tx source != the chip address (compare only) */
++	}
++#endif
+ 	if (et == 0x888eu) {
  		c = N479W_C_EAPOL;
  	} else if (et == 0x0806u) {
  		c = N479W_C_ARP;
@@ -4675,10 +4982,15 @@ index 1a81801..3a5d3da 100644
  	} else if (et == 0x86ddu) {
  		c = N479W_C_V6;
  	} else if (et == 0x0800u && len >= 34u && (f[14] >> 4) == 4u) {
-@@ -1924,6 +2173,11 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
+@@ -1924,6 +2254,16 @@ n479w_count(const uint8_t *f, uint32_t len, uint32_t dir)
  				if ((sp == 67u || sp == 68u) && (dp == 67u || dp == 68u)) {
  					c = N479W_C_DHCP;
  					n479w_dhcp_type(f, len, l4 + 8u);
++#if N509F_DIAG
++					if (dir == 1u && len >= l4 + 8u + 34u && memcmp(f + l4 + 8u + 28u, n479w_mac, 6) != 0) {
++						n509_tcm++;                             /* v509 (0175): tx DHCP chaddr != the chip address (compare only) */
++					}
++#endif
 +#if N498F_LEASE
 +					if (dir == 0u) {
 +						n498_ack(f, len, l4 + 8u);
@@ -4687,7 +4999,125 @@ index 1a81801..3a5d3da 100644
  				} else if (sp == 53u || dp == 53u) {
  					c = N479W_C_DNS;
  				}
-@@ -3037,6 +3291,12 @@ n479w_do_join(void)
+@@ -2027,6 +2367,9 @@ n479w_rx_pump(void)
+ {
+ 	uint32_t w = n464w_idx_rd(n464w_d2h_w_ptr, 2u), done = 0, why = 0, posted = 0;
+ 
++#if N509F_DIAG
++	n509_rw = w;
++#endif
+ 	if (w >= N479W_RXC_MAX) {
+ 		return w == 0xffffu ? 14u : 26u;
+ 	}
+@@ -2035,17 +2378,33 @@ n479w_rx_pump(void)
+ 
+ 		why = n479w_d2h_get(N464W_OFF_D2H_RX, 40u, n479w_rx_rd, n479w_rx_sq, it);
+ 		if (why != 0u) {
++#if N509F_DIAG
++			n509_rg += why == 26u ? 1u : 0u;
++#endif
+ 			break;
+ 		}
+ 		n479w_rx_sq++;
+ 		n479w_rx_rd = (n479w_rx_rd + 1u) % N479W_RXC_MAX;
+ 		done++;
+ 		if ((it[0] & 0xffu) != N479W_T_RX_CPL) {
++#if N509F_DIAG
++			n509_ro++;
++			n509_rot = it[0] & 0xffu;
++#endif
+ 			continue;
+ 		}
++#if N509F_DIAG
++		n509_rc++;
++		if (n509_rt1 == 0u) {
++			n509_rt1 = n479w_ms() / 1000u + 1u;
++		}
++#endif
+ 		id = it[1];
+ 		if (id == 0u || id > N479W_N_RX || n479w_rx_posted[id - 1u] == 0u) {
+ 			n479w_rxbad++;
++#if N509F_DIAG
++			n509_rbi++;
++#endif
+ 			continue;
+ 		}
+ 		n479w_rx_posted[id - 1u] = 0;
+@@ -2054,11 +2413,30 @@ n479w_rx_pump(void)
+ 		if ((int16_t)(it[2] & 0xffffu) != 0 || dl < 14u || dl > N479W_FRAME_MAX || off > N479W_RXLEN ||
+ 		    dl > N479W_RXLEN - off) {
+ 			n479w_rxbad++;
++#if N509F_DIAG
++			if ((int16_t)(it[2] & 0xffffu) != 0) {
++				n509_rbs++;
++				n509_rbsl = (int16_t)(it[2] & 0xffffu);
++			} else {
++				n509_rbl++;
++			}
++#endif
+ 		} else {
+ 			const uint8_t *f = (const uint8_t *)n479w_fbuf + (off & 3u);
+ 
+ 			n464w_pool_rd(N479W_OFF_RX + (id - 1u) * N479W_RXLEN + (off & ~3u), n479w_fbuf, ((off & 3u) + dl + 3u) / 4u);
+ 			n479w_count(f, dl, 0u);
++#if N509F_DIAG
++			if ((f[0] & f[1] & f[2] & f[3] & f[4] & f[5]) == 0xffu) {   /* destination class, compare only */
++				n509_bc++;
++			} else if ((f[0] & 1u) != 0u) {
++				n509_mc++;
++			} else if (memcmp(f, n479w_mac, 6) == 0) {
++				n509_uc++;
++			} else {
++				n509_uo++;
++			}
++#endif
+ 			if ((((uint32_t)f[12] << 8) | f[13]) == 0x888eu) {
+ #if N479F_HOSTSUP
+ 				/* EAPOL: to the host handshake while it runs (one frame at a time), else counted only */
+@@ -2078,9 +2456,16 @@ n479w_rx_pump(void)
+ 		why = n479w_rx_post(id - 1u);
+ 		posted = 1;
+ 		if (why != 0u) {
++#if N509F_DIAG
++			n509_rpf++;
++			n509_rpw = why;
++#endif
+ 			break;
+ 		}
+ 	}
++#if N509F_DIAG
++	n509_rn += done;
++#endif
+ 	if (done != 0u) {
+ 		n464w_tcm_wr32(n464w_d2h_r_ptr + 8u, n479w_rx_rd);
+ 	}
+@@ -2096,6 +2481,9 @@ n479w_txc_pump(void)
+ {
+ 	uint32_t w = n464w_idx_rd(n464w_d2h_w_ptr, 1u), done = 0, why = 0;
+ 
++#if N509F_DIAG
++	n509_tw = w;
++#endif
+ 	if (w >= N479W_TXC_MAX) {
+ 		return w == 0xffffu ? 14u : 26u;
+ 	}
+@@ -2110,6 +2498,15 @@ n479w_txc_pump(void)
+ 		n479w_txc_rd = (n479w_txc_rd + 1u) % N479W_TXC_MAX;
+ 		done++;
+ 		id = it[1];
++#if N509F_DIAG
++		if ((it[0] & 0xffu) == N479W_T_TX_CPL) {
++			n509_tn++;
++			if ((int16_t)(it[2] & 0xffffu) != 0) {
++				n509_tse++;
++				n509_tsl = (int16_t)(it[2] & 0xffffu);
++			}
++		}
++#endif
+ 		if ((it[0] & 0xffu) == N479W_T_TX_CPL && id >= 1u && id <= N479W_N_TX && n479w_tx_busy[id - 1u] != 0u) {
+ 			n479w_tx_busy[id - 1u] = 0;
+ 			if ((int16_t)(it[2] & 0xffffu) != 0) {
+@@ -3037,6 +3434,12 @@ n479w_do_join(void)
  		rec->cls = 'n';                                         /* not in the scan cache */
  		goto fin;
  	}
@@ -4700,7 +5130,7 @@ index 1a81801..3a5d3da 100644
  #if N479F_HOSTSUP
  	if (n479w_att >= N479W_JMAX) {
  		rec->cls = 'b';                                         /* 3 attempts per run (a host pass after a firmware pass counts) */
-@@ -3142,9 +3402,18 @@ n479w_do_join(void)
+@@ -3142,9 +3545,18 @@ n479w_do_join(void)
  	}
  	rec->tj = n479w_ms() - t0;
  	rec->ss = n479w_ssid_ev != 0u ? n479w_ssid_st : 255;
@@ -4720,7 +5150,18 @@ index 1a81801..3a5d3da 100644
  	t1 = n479w_ms();
  	while (n479w_link == 0u && n479w_dis_ev == n479w_dis_snap && n479w_ms() - t1 < N479W_LINK_S) {
  		why = n479w_pump();
-@@ -3283,7 +3552,12 @@ n479w_service(void)
+@@ -3251,6 +3663,10 @@ n479w_service(void)
+ 		if (n479w_phase >= 3u && n479w_ms() / 1000u != v4s) {          /* v480: IPv4 flag about once a second, thread context */
+ 			v4s = n479w_ms() / 1000u;
+ 			n479f_v4_poll();
++#if N509F_DIAG
++			n509_pr = n464w_idx_rd(n464w_h2d_r_ptr, 1u);      /* v509 (0175): dongle RD of the rx post ring (the same TCM index read as n479w_h2d_put) */
++			n509_pwr = n479w_rxp_wr;
++#endif
+ 		}
+ 		if (n479w_jq.st == 2u) {
+ 			why = n479w_do_join();
+@@ -3283,7 +3699,12 @@ n479w_service(void)
  
  /* ---- exports for bsd/net/n10_wlan_if.c (any thread) ---- */
  
@@ -4734,7 +5175,7 @@ index 1a81801..3a5d3da 100644
  uint32_t
  n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *pmk)
  {
-@@ -3298,9 +3572,9 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
+@@ -3298,9 +3719,9 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
  	n479w_jr[ri].ss = 255;
  	n479w_jr[ri].ps = -1;
  	n479w_jr[ri].fr = 255;
@@ -4746,7 +5187,7 @@ index 1a81801..3a5d3da 100644
  			n479w_jr[ri].cls = 'b';                         /* a join is already running */
  		}
  		__atomic_store_n(&n479w_jr[ri].valid, 1, __ATOMIC_RELEASE);
-@@ -3311,9 +3585,13 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
+@@ -3311,9 +3732,13 @@ n479w_join_post(const uint8_t *ssid, uint32_t len, uint32_t cls, const uint8_t *
  	n479w_jq.ssid_len = len;
  	n479w_jq.cls = (uint8_t)cls;
  	n479w_jq.ri = ri;
@@ -4760,7 +5201,7 @@ index 1a81801..3a5d3da 100644
  	n479w_jr[ri].acc = 1;
  	__atomic_store_n(&n479w_jr[ri].valid, 1, __ATOMIC_RELEASE);
  	__atomic_store_n(&n479w_jq.st, 2u, __ATOMIC_RELEASE);
-@@ -3358,6 +3636,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
+@@ -3358,6 +3783,24 @@ n479w_joined_record(uint8_t *buf, uint32_t len)
  	return 1;
  }
  
@@ -4785,7 +5226,7 @@ index 1a81801..3a5d3da 100644
  /* DHCP option 53 types seen: discover, offer, request, ack, nak */
  void
  n479w_dhcp(uint32_t *o)
-@@ -3621,6 +3917,13 @@ out:
+@@ -3621,6 +4064,13 @@ out:
  	return enabled;
  }
  
@@ -4799,7 +5240,7 @@ index 1a81801..3a5d3da 100644
  /* window end (from n10_wifi_final): prior = the N463WL why; cmd / g0d / f2d / pmu = readbacks of the v463 / v462 teardown */
  void
  n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t pmu)
-@@ -3672,13 +3975,19 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+@@ -3672,13 +4122,19 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
  	for (uint32_t i = 0; i < uniq; i++) {                   /* PRIVATE: scan results */
  		const uint8_t *b = n464w_bss[i].bssid;
  
@@ -4820,3 +5261,34 @@ index 1a81801..3a5d3da 100644
  		n464w_line(ub, n);
  	}
  	for (uint32_t i = 0; i < N479W_JMAX; i++) {
+@@ -3726,6 +4182,30 @@ n464w_final(uint32_t prior, uint32_t cmd, uint32_t g0d, uint32_t f2d, uint32_t p
+ 		    n479w_cnt[1][N479W_C_ICMP], n479w_cnt[0][N479W_C_V6], n479w_cnt[1][N479W_C_V6], n479w_cnt[0][N479W_C_OTH],
+ 		    n479w_cnt[1][N479W_C_OTH], n479w_drop + n479f_txdrop() + n479w_txerr + n479w_rxbad);
+ 		n464w_line(ub, n);
++#if N509F_DIAG
++		{
++			uint32_t t1 = __atomic_load_n(&n509_rt1, __ATOMIC_RELAXED);
++
++			n = snprintf(ub, 190, "N509A ms=%u mst=%d mrb=%u am=%u amst=%d", __atomic_load_n(&n509_ms, __ATOMIC_RELAXED),
++			    (int)__atomic_load_n(&n509_mst, __ATOMIC_RELAXED), __atomic_load_n(&n509_mrb, __ATOMIC_RELAXED), __atomic_load_n(&n509_am, __ATOMIC_RELAXED),
++			    (int)__atomic_load_n(&n509_amst, __ATOMIC_RELAXED));
++			n464w_line(ub, n);
++			n = snprintf(ub, 190, "N509R w=%u n=%u c=%u o=%u ot=%x g=%u bi=%u bs=%u bsl=%d bl=%u pf=%u pw=%u pr=%u pwr=%u t1=%u",
++			    __atomic_load_n(&n509_rw, __ATOMIC_RELAXED), __atomic_load_n(&n509_rn, __ATOMIC_RELAXED), __atomic_load_n(&n509_rc, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_ro, __ATOMIC_RELAXED), __atomic_load_n(&n509_rot, __ATOMIC_RELAXED), __atomic_load_n(&n509_rg, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_rbi, __ATOMIC_RELAXED), __atomic_load_n(&n509_rbs, __ATOMIC_RELAXED), (int)__atomic_load_n(&n509_rbsl, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_rbl, __ATOMIC_RELAXED), __atomic_load_n(&n509_rpf, __ATOMIC_RELAXED), __atomic_load_n(&n509_rpw, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_pr, __ATOMIC_RELAXED), __atomic_load_n(&n509_pwr, __ATOMIC_RELAXED), t1 != 0u ? t1 - 1u : 0u);
++			n464w_line(ub, n);
++			n = snprintf(ub, 190, "N509F bc=%u mc=%u uc=%u uo=%u", __atomic_load_n(&n509_bc, __ATOMIC_RELAXED), __atomic_load_n(&n509_mc, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_uc, __ATOMIC_RELAXED), __atomic_load_n(&n509_uo, __ATOMIC_RELAXED));
++			n464w_line(ub, n);
++			n = snprintf(ub, 190, "N509T w=%u n=%u se=%u sl=%d sm=%u cm=%u", __atomic_load_n(&n509_tw, __ATOMIC_RELAXED), __atomic_load_n(&n509_tn, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_tse, __ATOMIC_RELAXED), (int)__atomic_load_n(&n509_tsl, __ATOMIC_RELAXED), __atomic_load_n(&n509_tsm, __ATOMIC_RELAXED),
++			    __atomic_load_n(&n509_tcm, __ATOMIC_RELAXED));
++			n464w_line(ub, n);
++		}
++#endif
+ 	}
+ #endif
+ #endif
