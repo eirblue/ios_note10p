@@ -62,10 +62,13 @@ enum {
 	kAKSLockBag          = 13,
 	kAKSGetSystem        = 14,
 	kAKSGetDeviceState   = 17,
+	kAKSGetExtDeviceState = 35,      /* aks_get_extended_device_state */
 	kAKSAssertHold       = 26,
 	kAKSAssertDrop       = 27,
 	kAKSUnloadSessionBags = 55,
 	kAKSNotifyStateSet   = 102,
+	kAKSNotifyStateIsSet = 103,
+	kAKSAssertConsume    = 101,      /* aks_assert_consume */
 };
 
 /* The system (device) bag handle. */
@@ -210,6 +213,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kAKSLockBag:
 	case kAKSAssertHold:
 	case kAKSAssertDrop:
+	case kAKSAssertConsume:
 	case kAKSUnloadSessionBags:
 	case kAKSNotifyStateSet:
 		args->scalarOutputCount = 0;
@@ -230,7 +234,17 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutput[0] = AKS_LOCK_STATE;
 		args->scalarOutputCount = 1;
 		break;
+	case kAKSNotifyStateIsSet:
+		/* Nothing was ever set: answer "not set". */
+		if (out_scalars < 1) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		args->scalarOutput[0] = 0;
+		args->scalarOutputCount = 1;
+		break;
 	case kAKSGetDeviceState:
+	case kAKSGetExtDeviceState:
 		args->scalarOutputCount = 0;
 		ret = aks_device_state(args);
 		break;
