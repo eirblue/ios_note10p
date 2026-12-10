@@ -30,7 +30,12 @@ def encode_early_adt(*, cpu_affinity, timebase_frequency, dram_base, dram_size):
         'device_type': b'cpu\0', 'reg': struct.pack('<I', cpu_affinity),
         'state': b'running\0', 'timebase-frequency': struct.pack('<I', timebase_frequency)})
     chosen = Node('chosen', {'dram-base': struct.pack('<Q', dram_base),
-                             'dram-size': struct.pack('<Q', dram_size)})
+                             'dram-size': struct.pack('<Q', dram_size),
+			     'certificate-production-status': struct.pack('<I', 0),
+        		     'effective-production-status-ap': struct.pack('<I', 0),
+        		     'certificate-security-mode': struct.pack('<I', 1),
+        		     'effective-security-mode-sep': struct.pack('<I', 1)}
+				)
     return encode(Node('device-tree', children=[Node('cpus', children=[cpu]), chosen]))
 
 
@@ -47,7 +52,7 @@ def decode_early_adt(raw):
     if cpus.properties or len(cpus.children) != 1 or chosen.children:
         raise ValueError('Selected MAX_CPUS=1 profile required')
     cpu = cpus.children[0]
-    if cpu.children or set(cpu.properties) != {'device_type', 'reg', 'state', 'timebase-frequency'} or set(chosen.properties) != {'dram-base', 'dram-size'}:
+    if cpu.children or set(cpu.properties) != {'device_type', 'reg', 'state', 'timebase-frequency'} or set(chosen.properties) != {'dram-base', 'dram-size', 'certificate-production-status', 'effective-production-status-ap', 'certificate-security-mode', 'effective-security-mode-sep'}:
         raise ValueError('Unexpected or missing early properties')
     if cpu.properties['device_type'] != b'cpu\0' or cpu.properties['state'] != b'running\0':
         raise ValueError('Selected synthetic CPU markers required')
