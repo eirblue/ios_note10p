@@ -481,9 +481,10 @@ OVERLAY = (
      '079d66708ba18ff9bd668b3cb476f72017e607584872f75a0ba4434089511b90',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
-    ('0188-exynos9825-n10-v522-ios16-skip-setup.patch',
-     'd885edc2df0d5324a57c6e1db9acd02974aaa28717cc393a3e94340d0ee04373',
+    ('0189-exynos9825-n10-v523-ios16-perf-drivers.patch',
+     'fb33e1c6f581fc80fb970d2004d9c776551cd4ee28b504cb061873abf9a5102e',
      ('bsd/dev/arm/systemcalls.c',
+      'bsd/dev/n10_ufs.c',
       'bsd/kern/kern_exit.c',
       'bsd/net/bpf.c',
       'bsd/net/if.c',
@@ -495,7 +496,11 @@ OVERLAY = (
       'iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp',
       'libkern/crypto/corecrypto_sha2.c',
-      'osfmk/arm64/note10/n10_wifi_mb.c')),
+      'osfmk/arm64/arm_vm_init.c',
+      'osfmk/arm64/note10/n10_dsslog.c',
+      'osfmk/arm64/note10/n10_wdt.c',
+      'osfmk/arm64/note10/n10_wifi_mb.c',
+      'osfmk/arm64/start.s')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
 
