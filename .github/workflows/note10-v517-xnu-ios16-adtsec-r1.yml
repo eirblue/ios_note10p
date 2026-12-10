@@ -1,4 +1,4 @@
-name: v517 XNU iOS 16 ADT security mode build qualification (v454 loader with the v517 contract: four /chosen security-mode properties; no device execution, no XNU image or patch in CI)
+name: v517 XNU iOS 16 ADT security mode build qualification (v454 loader with the v517 contract, four /chosen security-mode properties; no device execution, no XNU image or patch in CI)
 run-name: "v517 XNU iOS16 adtsec R1 | ${{ inputs.expected_source_head }}"
 on:
   workflow_dispatch:
