@@ -360,7 +360,7 @@ index 8c5292c..2af6665 100644
  	    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
  	n10_churn_exec(p);                      /* v424 N424C */
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..d51523d 100644
+index 54cf480..1a757bc 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -177,6 +177,10 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
@@ -374,7 +374,7 @@ index 54cf480..d51523d 100644
  struct vm_shared_region;
  extern struct vm_shared_region *vm_shared_region_get(struct task *task);
  extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region,
-@@ -386,6 +390,22 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -386,6 +390,32 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
  	struct uthread *ut = current_uthread();
  	char wpc[48], wlr[48], wf0[48], wf1[48];
  
@@ -393,11 +393,21 @@ index 54cf480..d51523d 100644
 +		    (unsigned long long)get_saved_state_reg(rs, 0), (unsigned long long)get_saved_state_reg(rs, 1),
 +		    (unsigned long long)get_saved_state_reg(rs, 2), (unsigned long long)get_saved_state_reg(rs, 3),
 +		    (unsigned long long)get_saved_state_sp(rs));
++		if ((sig == SIGILL || sig == SIGSEGV) && pc != 0) {
++			/* v536 (0202): the instruction word at the fault pc (exiting thread context; copyin returns an error, it does not panic) */
++			uint32_t insn = 0;
++
++			if (copyin((user_addr_t)pc, &insn, sizeof(insn)) == 0) {
++				n533_crash_trace("N536I pid=%d insn=%08x", proc_getpid(p), insn);
++			} else {
++				n533_crash_trace("N536I pid=%d insn=?", proc_getpid(p));
++			}
++		}
 +	}
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +429,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +439,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -443,7 +453,7 @@ index 54cf480..d51523d 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +482,7 @@ static struct {
+@@ -431,7 +492,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -452,7 +462,7 @@ index 54cf480..d51523d 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +696,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +706,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -461,7 +471,7 @@ index 54cf480..d51523d 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +765,7 @@ n10_xr_final(void)
+@@ -714,7 +775,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -470,7 +480,7 @@ index 54cf480..d51523d 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -2646,11 +2697,37 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2707,37 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -508,6 +518,54 @@ index 54cf480..d51523d 100644
  		if (WIFSIGNALED(rv) && p == current_proc()) {
  			n10_exit_frames(p, WTERMSIG(rv), n10_xs);
  		}
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..fc68113 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -270,6 +270,29 @@ mmap_sanitize(
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * v536 (0202, ios16_wifi6i_0202), F6 N536F_NOJIT: v535 WebContent died with SIGILL / SIGSEGV when it entered freshly written JIT code, so mmap()
++ * refuses MAP_JIT for every process (EPERM, as the code signing monitor refusal below); JavaScriptCore is then expected to run without the JIT
++ * (not proven on the device). One N536J line per refusal, at most 8 lines. 0 = v535.
++ */
++#ifndef N536F_NOJIT
++#define N536F_NOJIT             1
++#endif
++#if N536F_NOJIT
++extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);    /* n10_dsslog.c */
++static uint32_t n536_jit_denied;
++
++static void
++n536_jit_deny(proc_t p, uint64_t size)
++{
++	if (__atomic_fetch_add(&n536_jit_denied, 1u, __ATOMIC_RELAXED) < 8u) {
++		n531_web_trace("N536J pid=%d %.16s size=0x%llx", proc_getpid(p), p->p_comm, (unsigned long long)size);
++	}
++}
++#endif
++#endif
++
+ /*
+  * XXX Internally, we use VM_PROT_* somewhat interchangeably, but the correct
+  * XXX usage is PROT_* from an interface perspective.  Thus the values of
+@@ -475,6 +498,13 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825) && N536F_NOJIT
++	if (flags & MAP_JIT) {                          /* v536 F6: no working JIT on this port */
++		n536_jit_deny(p, (uint64_t)user_size);
++		return EPERM;
++	}
++#endif
++
+ 	/* Entitlement check against code signing monitor */
+ 	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
+ 		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 index 2998e76..1d28d59 100644
 --- a/bsd/kern/kern_sig.c
