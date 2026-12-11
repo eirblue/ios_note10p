@@ -360,21 +360,22 @@ index 8c5292c..2af6665 100644
  	    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
  	n10_churn_exec(p);                      /* v424 N424C */
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..1a757bc 100644
+index 54cf480..1f9c1cd 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -177,6 +177,10 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
+@@ -177,6 +177,11 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
 +extern int n531_web(const char *comm);                                  /* v531 L2 (n10_dsslog.c) */
 +extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
 +extern void n533_crash_trace(const char *fmt, ...) __printflike(1, 2);   /* v533 */
++extern void n537_exit(int pid);                                          /* v537 N537S */
 +extern void n533_exit(int pid);
  struct vm_shared_region;
  extern struct vm_shared_region *vm_shared_region_get(struct task *task);
  extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region,
-@@ -386,6 +390,32 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -386,6 +391,32 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
  	struct uthread *ut = current_uthread();
  	char wpc[48], wlr[48], wf0[48], wf1[48];
  
@@ -407,7 +408,7 @@ index 54cf480..1a757bc 100644
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +439,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +440,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -453,7 +454,7 @@ index 54cf480..1a757bc 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +492,7 @@ static struct {
+@@ -431,7 +493,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -462,7 +463,7 @@ index 54cf480..1a757bc 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +706,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +707,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -471,7 +472,7 @@ index 54cf480..1a757bc 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +775,7 @@ n10_xr_final(void)
+@@ -714,7 +776,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -480,7 +481,7 @@ index 54cf480..1a757bc 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -2646,11 +2707,37 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2708,38 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -489,6 +490,7 @@ index 54cf480..1a757bc 100644
 +			n497w_freeze();                         /* v497 (0164): N497WR / N497WQ */
 +		}
 +#endif
++		n537_exit(proc_getpid(p));                              /* v537 */
 +		if (n531_web(p->p_comm)) {                              /* v531 L2 */
 +			n533_crash_trace("N531X pid=%d %.28s sig=%d st=%d ns=%u code=0x%llx %.32s", proc_getpid(p), p->p_name,
 +			    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
@@ -519,10 +521,10 @@ index 54cf480..1a757bc 100644
  			n10_exit_frames(p, WTERMSIG(rv), n10_xs);
  		}
 diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
-index d3d9993..fc68113 100644
+index d3d9993..8ee2194 100644
 --- a/bsd/kern/kern_mman.c
 +++ b/bsd/kern/kern_mman.c
-@@ -270,6 +270,29 @@ mmap_sanitize(
+@@ -270,6 +270,30 @@ mmap_sanitize(
  	return KERN_SUCCESS;
  }
  
@@ -531,6 +533,7 @@ index d3d9993..fc68113 100644
 + * v536 (0202, ios16_wifi6i_0202), F6 N536F_NOJIT: v535 WebContent died with SIGILL / SIGSEGV when it entered freshly written JIT code, so mmap()
 + * refuses MAP_JIT for every process (EPERM, as the code signing monitor refusal below); JavaScriptCore is then expected to run without the JIT
 + * (not proven on the device). One N536J line per refusal, at most 8 lines. 0 = v535.
++ * v537 (0203): refused only for p_comm com.apple.WebKit* (WebContent / GPU / Networking; only WebContent uses the JIT); every other process as v535.
 + */
 +#ifndef N536F_NOJIT
 +#define N536F_NOJIT             1
@@ -552,12 +555,12 @@ index d3d9993..fc68113 100644
  /*
   * XXX Internally, we use VM_PROT_* somewhat interchangeably, but the correct
   * XXX usage is PROT_* from an interface perspective.  Thus the values of
-@@ -475,6 +498,13 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+@@ -475,6 +499,13 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
  		}
  	}
  
 +#if defined(ARM64_BOARD_CONFIG_EXYNOS9825) && N536F_NOJIT
-+	if (flags & MAP_JIT) {                          /* v536 F6: no working JIT on this port */
++	if ((flags & MAP_JIT) && strncmp(p->p_comm, "com.apple.WebKit", 16) == 0) {    /* v537: WebKit XPC services only */
 +		n536_jit_deny(p, (uint64_t)user_size);
 +		return EPERM;
 +	}
@@ -4384,7 +4387,7 @@ index c3df3f6..9493a30 100644
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..73e21f3 100644
+index 499bbd6..6f6123b 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -10995,7 +10998,7 @@ index 499bbd6..73e21f3 100644
  	"\x11" "front-cam-offset-from-center" "\0" "\xd0\x01\x01\x00\x9e\x1d\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
  	"\x05" "ui-reachability" "\0" "\x01\x00\x00\x00"
  	"\x15" "volume-down-button-location" "\0" "\x78\xb0\x09\x00\xff\x96\x14\x00\x48\xd0\x05\x00\xca\x9d\x01\x00\x10\x27\x00\x00"
-@@ -4677,2695 +7220,6483 @@ static const char n10_dt_blob[] =
+@@ -4677,2695 +7220,6495 @@ static const char n10_dt_blob[] =
  	"\x0e" "vol.fs_mntopts" "\0" "\x6e\x6f\x73\x75\x69\x64\x2c\x6e\x6f\x64\x65\x76\x00"
  	"\x05" "vol.fs_passno" "\0" "\x02\x00\x00\x00";
  
@@ -13142,6 +13145,18 @@ index 499bbd6..73e21f3 100644
 +}
 +_Static_assert(N482_NB <= 64u, "v523 band mask");
 +#endif /* N481F_ASYNC */
++
++/* v537 (0203): the N525D frame count for N537S (n10_dsslog.c) */
++extern "C" uint32_t n537_frames(void);
++uint32_t
++n537_frames(void)
++{
++#if N481F_ASYNC && N524F_DPPSCALE
++	return n525_fr;
++#else
++	return 0;
++#endif
++}
 +
 +/* v400 map=otf: walk and check every page again, map each contiguous chunk, copy, unmap; 0 or the bad code. */
 +static uint32_t
@@ -19643,7 +19658,7 @@ index 499bbd6..73e21f3 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +13786,17 @@ n10_disp_final(void)
+@@ -7455,6 +13798,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -19661,7 +19676,7 @@ index 499bbd6..73e21f3 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +13940,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +13952,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -19679,7 +19694,7 @@ index 499bbd6..73e21f3 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +13985,9 @@ n10_iomfb_publish(void)
+@@ -7637,6 +13997,9 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -19689,7 +19704,7 @@ index 499bbd6..73e21f3 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +14000,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +14012,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -19698,7 +19713,7 @@ index 499bbd6..73e21f3 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7717,6 +14068,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +14080,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -19723,7 +19738,7 @@ index 499bbd6..73e21f3 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +14122,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +14134,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -19849,10 +19864,16 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..7a36d25 100644
+index 8677060..31fe0d0 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
-@@ -67,7 +67,10 @@
+@@ -62,12 +62,16 @@
+ #include <machine/machine_routines.h>
+ #include <kern/startup.h>
+ #include <kern/clock.h>
++#include <string.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
  
  #define N10_DSS_RAM_LO          0x80000000ull
  #define N10_DSS_RAM_HI          0x100000000ull
@@ -19864,7 +19885,7 @@ index 8677060..7a36d25 100644
  #define N10_DSS_LOG_MAX         0x400000ull
  #define N10_DSS_CAPTURE_MIN     512u            /* Linux N347_CAPTURE_BYTES */
  #define N10_DSS_WRAP_GAP        0x4000u         /* v428: wrapped area ends at least 16 KiB below the Linux record */
-@@ -91,6 +94,7 @@ static volatile uint32_t *n10_dss_cursor;
+@@ -91,6 +95,7 @@ static volatile uint32_t *n10_dss_cursor;
  static vm_offset_t n10_dss_map;         /* VA of PA n10_dss_map_pa */
  static uint64_t n10_dss_map_pa, n10_dss_lo, n10_dss_hi, n10_dss_pos;
  static uint32_t n10_dss_dropped;
@@ -19872,7 +19893,7 @@ index 8677060..7a36d25 100644
  /*
   * v407: 300 s window in the same 256 KiB area. n10_wdt calls n10_dsslog_quiet at 120 s: from then on console text
   * (n10_dsslog_console) is dropped, n10_dsslog_trace keeps only the frame lines N402T / N406B / N406W (own cap
-@@ -98,7 +102,7 @@ static uint32_t n10_dss_dropped;
+@@ -98,7 +103,7 @@ static uint32_t n10_dss_dropped;
   * N10_DSS_RESERVE; only n10_dsslog_final (N407G, N407W window-end lines, N376W) may use it. Panic notes
   * (n10_dsslog_putc) and the N347X/N347R capture are unchanged.
   */
@@ -19881,7 +19902,7 @@ index 8677060..7a36d25 100644
  uint32_t n10_dss_quiet;
  static uint32_t n10_dss_final;
  /*
-@@ -110,12 +114,21 @@ static uint32_t n10_dss_final;
+@@ -110,12 +115,21 @@ static uint32_t n10_dss_final;
   * (final 2, n10_dsslog_stop) may use it.
   */
  #define N10_DSS_STOP_RESERVE    3072u
@@ -19904,7 +19925,7 @@ index 8677060..7a36d25 100644
  void n10_dsslog_grid(const char *s, int n);
  void n10_dsslog_stop(const char *s, int n);
  extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
-@@ -275,8 +288,10 @@ n10_dss_emit(void)
+@@ -275,8 +289,10 @@ n10_dss_emit(void)
  	}
  	if (n10_dss_state == N10_DSS_ON) {
  		(void)n10_dss_append(n10_dss_line, len, N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
@@ -19917,7 +19938,7 @@ index 8677060..7a36d25 100644
  	} else if (n10_dss_state == N10_DSS_EARLY_STATE) {
  		if (len <= N10_DSS_EARLY - n10_dss_early_len) {
  			for (uint32_t i = 0; i < len; i++) {
-@@ -391,6 +406,34 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
+@@ -391,6 +407,34 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
  	return n;
  }
  
@@ -19952,7 +19973,7 @@ index 8677060..7a36d25 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -469,6 +512,397 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +513,475 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -20037,6 +20058,82 @@ index 8677060..7a36d25 100644
 +	return 0;
 +}
 +
++/*
++ * v537 (0203, ios16_wifi6j_0203), N537F_STATE (design v537): SpringBoard / backboardd every 30 s, to tell a hung SpringBoard from a stopped renderer.
++ * The pids are taken when their N532N slot is named. st: R on a cpu at one or more 250 ms ticks since the last line, W at none, S suspended,
++ * Z exited, - not seen yet. Runs from the wdt timer, so no lock and no thread walk. Logging only.
++ */
++#ifndef N537F_STATE
++#define N537F_STATE             1
++#endif
++extern uint32_t n537_frames(void);              /* iokit/Kernel/NoteFramebuffer.cpp: the N525D fr count */
++void n537_oncpu(int pid);
++void n537_susp(int pid, int cnt);
++void n537_exit(int pid);
++void n537_periodic(uint32_t t);
++
++static struct {
++	int      pid, susp, gone;
++	uint32_t run;
++} n537_p[2];                                    /* 0 SpringBoard, 1 backboardd */
++
++static void
++n537_note(int pid, const char *comm)
++{
++	int i = strncmp(comm, "SpringBoard", 16) == 0 ? 0 : (strncmp(comm, "backboardd", 16) == 0 ? 1 : -1);
++
++	if (N537F_STATE && i >= 0) {
++		n537_p[i].susp = n537_p[i].gone = 0;
++		__atomic_store_n(&n537_p[i].pid, pid, __ATOMIC_RELAXED);
++	}
++}
++
++void
++n537_oncpu(int pid)
++{
++	for (uint32_t i = 0; i < 2u; i++) {
++		if (pid > 0 && n537_p[i].pid == pid) {
++			__atomic_fetch_add(&n537_p[i].run, 1u, __ATOMIC_RELAXED);
++		}
++	}
++}
++
++void
++n537_susp(int pid, int cnt)
++{
++	for (uint32_t i = 0; i < 2u; i++) {
++		if (pid > 0 && n537_p[i].pid == pid) {
++			n537_p[i].susp = cnt;
++		}
++	}
++}
++
++void
++n537_exit(int pid)
++{
++	for (uint32_t i = 0; i < 2u; i++) {
++		if (pid > 0 && n537_p[i].pid == pid) {
++			n537_p[i].gone = 1;
++		}
++	}
++}
++
++void
++n537_periodic(uint32_t t)
++{
++	char st[2];
++
++	if (!N537F_STATE) {
++		return;
++	}
++	for (uint32_t i = 0; i < 2u; i++) {
++		uint32_t run = __atomic_exchange_n(&n537_p[i].run, 0u, __ATOMIC_RELAXED);
++
++		st[i] = n537_p[i].pid == 0 ? '-' : (n537_p[i].gone ? 'Z' : (n537_p[i].susp > 0 ? 'S' : (run != 0 ? 'R' : 'W')));
++	}
++	n531_web_trace("N537S t=%u sb=%d st=%c bb=%d st=%c fr=%u", t, n537_p[0].pid, st[0], n537_p[1].pid, st[1], n537_frames());
++}
++
 +/* the slot of pid, claimed on first use; NULL when all are taken */
 +static struct n532_slot *
 +n532_slot_of(int pid)
@@ -20062,6 +20159,7 @@ index 8677060..7a36d25 100644
 +		for (uint32_t i = 0; i < 16u && comm[i] != '\0'; i++) {
 +			s->comm[i] = comm[i];
 +		}
++		n537_note(s->pid, s->comm);                   /* v537 */
 +	}
 +}
 +
@@ -20227,7 +20325,8 @@ index 8677060..7a36d25 100644
 +n534_peer(const char *comm)
 +{
 +#if N534F_NECP
-+	static const char *const names[] = { "networkservicepr", "nehelper", "mDNSResponder", "nsurlsessiond" };
++	static const char *const names[] = { "networkservicepr", "nehelper", "mDNSResponder", "nsurlsessiond",
++		"SpringBoard", "backboardd" };                  /* v537: N532N counters and N537S */
 +
 +	for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 +		uint32_t k = 0;
@@ -20364,7 +20463,7 @@ index 7d74612..911001a 100644
  
  int
 diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
-index 5ad11c1..4fcbf2a 100644
+index 5ad11c1..258fcfc 100644
 --- a/osfmk/arm64/note10/n10_wdt.c
 +++ b/osfmk/arm64/note10/n10_wdt.c
 @@ -73,6 +73,9 @@
@@ -20412,7 +20511,7 @@ index 5ad11c1..4fcbf2a 100644
  			}
  		}
  		return false;
-@@ -341,6 +346,201 @@ n10_wdt_tickline(uint64_t now, uint32_t c0, uint32_t c2)
+@@ -341,6 +346,203 @@ n10_wdt_tickline(uint64_t now, uint32_t c0, uint32_t c2)
  	}
  }
  
@@ -20493,6 +20592,8 @@ index 5ad11c1..4fcbf2a 100644
 +extern void n523_nf_final(void);                /* iokit/Kernel/NoteFramebuffer.cpp */
 +extern void n523_swc_final(void);               /* bsd/dev/arm/systemcalls.c N523H */
 +extern void n532_periodic(void);                /* n10_dsslog.c N532N */
++extern void n537_oncpu(int pid);                /* n10_dsslog.c N537S (v537) */
++extern void n537_periodic(uint32_t t);
 +#if N523F_DIAG
 +extern int n523_dline(char *b, int cap, uint32_t t);    /* NoteFramebuffer.cpp N523D */
 +extern void n523_ufs(uint64_t v[5]);            /* bsd/dev/n10_ufs.c */
@@ -20614,17 +20715,20 @@ index 5ad11c1..4fcbf2a 100644
  static void
  n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  {
-@@ -357,6 +557,9 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+@@ -357,6 +559,12 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  	n10_cpu_sample();                               /* v411 N411C */
  	n10_smp_tick(n10_wdt_quiet);                    /* v412 N412Q / N412T (no register access) */
  	n10_dvfs_tick(now);                             /* v455 (F75): n10_dvfs.c */
 +#if N523F_DIAG
 +	n523_sample();                                  /* v523 N523P */
 +#endif
++	for (unsigned int cpu = 0; cpu < N10_DVFS_CPUS && cpu < MAX_CPUS; cpu++) {
++		n537_oncpu(n10_tl_pid(cpu));            /* v537 N537S: which of SpringBoard / backboardd ran */
++	}
  	if (n10_wdt_ticks % N10_WDT_NOTE_EVERY == 0) {
  		n10_tl_tick(now);                       /* v455 (F76) */
  	}
-@@ -401,9 +604,18 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+@@ -401,9 +609,19 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  		if (hn > 0 && hn < (int)sizeof(hb)) {
  			n10_dsslog_stop(hb, hn);
  		}
@@ -20632,6 +20736,7 @@ index 5ad11c1..4fcbf2a 100644
 +		n523_periodic((uint32_t)(hns / NSEC_PER_SEC));  /* v523 N523M / U / C / D */
 +#endif
 +		n532_periodic();                        /* v532 N */
++		n537_periodic((uint32_t)(hns / NSEC_PER_SEC));  /* v537 N537S */
  	}
 -	if (!n10_wdt_final && now + n10_wdt_final_abs >= n10_wdt_deadline_abs) {
 +	if (!n10_wdt_final && now + n10_wdt_final_abs >= __atomic_load_n(&n10_wdt_deadline_abs, __ATOMIC_RELAXED)) {
@@ -22285,10 +22390,10 @@ index eb2462f..b3255f9 100644
  #endif
  
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
-index 215808b..31ace71 100644
+index 215808b..86463b4 100644
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
-@@ -4197,6 +4197,43 @@ get_task_suspended(task_t task)
+@@ -4197,6 +4197,45 @@ get_task_suspended(task_t task)
  	return 0 != task->user_stop_count;
  }
  
@@ -22298,6 +22403,7 @@ index 215808b..31ace71 100644
 +extern int n531_web_take(int pid, int cls, uint32_t key);
 +extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
 +extern void n532_susp(int pid, const char *comm, int cnt);
++extern void n537_susp(int pid, int cnt);                                /* v537 N537S */
 +extern void proc_selfname(char *buf, int size);
 +
 +static void
@@ -22310,6 +22416,7 @@ index 215808b..31ace71 100644
 +	}
 +	const char *comm = proc_name_address(p);
 +
++	n537_susp(proc_pid(p), (int)task->suspend_count);
 +	if (!n531_web(comm)) {
 +		return;
 +	}
@@ -22332,7 +22439,7 @@ index 215808b..31ace71 100644
  /*
   *	task_suspend:
   *
-@@ -4234,6 +4271,7 @@ task_suspend(
+@@ -4234,6 +4273,7 @@ task_suspend(
  	if (kr != KERN_SUCCESS) {
  		return kr;
  	}
@@ -22340,7 +22447,7 @@ index 215808b..31ace71 100644
  
  	/*
  	 * Claim a send right on the task resume port, and request a no-senders
-@@ -4295,6 +4333,9 @@ task_resume(
+@@ -4295,6 +4335,9 @@ task_resume(
  	task_lock(task);
  	kr = release_task_hold(task, TASK_HOLD_LEGACY);
  	task_unlock(task);
@@ -22350,7 +22457,7 @@ index 215808b..31ace71 100644
  
  	itk_lock(task); /* for itk_resume */
  	is_write_lock(space); /* spin lock */
-@@ -4368,6 +4409,7 @@ task_suspend2_grp(
+@@ -4368,6 +4411,7 @@ task_suspend2_grp(
  	 * as a "suspension token," which can be converted into an SO right to
  	 * the now-suspended task's resume port.
  	 */
@@ -22358,7 +22465,7 @@ index 215808b..31ace71 100644
  	task_reference_grp(task, grp);
  	*suspend_token = task;
  
-@@ -4421,6 +4463,9 @@ task_resume2_grp(
+@@ -4421,6 +4465,9 @@ task_resume2_grp(
  	kern_return_t kr;
  
  	kr = task_resume_internal(task);
@@ -22368,7 +22475,7 @@ index 215808b..31ace71 100644
  	task_suspension_token_deallocate_grp(task, grp);
  
  	return kr;
-@@ -4529,6 +4574,10 @@ task_pidsuspend(
+@@ -4529,6 +4576,10 @@ task_pidsuspend(
  
  	task_unlock(task);
  
@@ -22379,7 +22486,7 @@ index 215808b..31ace71 100644
  	if ((KERN_SUCCESS == kr) && task->message_app_suspended) {
  		iokit_task_app_suspended_changed(task);
  		vm_deferred_reclamation_task_suspend(task);
-@@ -4571,6 +4620,9 @@ task_pidresume(
+@@ -4571,6 +4622,9 @@ task_pidresume(
  	kr = release_task_hold(task, TASK_HOLD_PIDSUSPEND);
  
  	task_unlock(task);
