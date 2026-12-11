@@ -360,10 +360,10 @@ index 8c5292c..2af6665 100644
  	    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
  	n10_churn_exec(p);                      /* v424 N424C */
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..53a2d94 100644
+index 54cf480..3c081df 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -177,6 +177,11 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
+@@ -177,6 +177,12 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
@@ -371,11 +371,12 @@ index 54cf480..53a2d94 100644
 +extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
 +extern void n533_crash_trace(const char *fmt, ...) __printflike(1, 2);   /* v533 */
 +extern void n537_exit(int pid);                                          /* v537 N537S */
++extern int n539_ui(const char *comm);                                    /* v539 (n10_dsslog.c) */
 +extern void n533_exit(int pid);
  struct vm_shared_region;
  extern struct vm_shared_region *vm_shared_region_get(struct task *task);
  extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region,
-@@ -386,6 +391,32 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -386,6 +392,42 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
  	struct uthread *ut = current_uthread();
  	char wpc[48], wlr[48], wf0[48], wf1[48];
  
@@ -405,10 +406,20 @@ index 54cf480..53a2d94 100644
 +			}
 +		}
 +	}
++	if (n539_ui(p->p_comm)) {
++		/* v539 (0205) N539F: backboardd / SpringBoard, also SIGABRT and SIGKILL (exiting thread context). Log only. */
++		n10_fault_where(wpc, sizeof(wpc), pc, sc);
++		n10_fault_where(wlr, sizeof(wlr), (uint64_t)get_saved_state_lr(get_user_regs(current_thread())), sc);
++		n10_fault_where(wf0, sizeof(wf0), f0, sc);
++		n10_fault_where(wf1, sizeof(wf1), f1, sc);
++		n533_crash_trace("N539F pid=%d %.16s sig=%d c=0x%llx far=0x%llx pc=%s lr=%s", proc_getpid(p), p->p_comm, sig,
++		    (unsigned long long)ut->uu_code, (unsigned long long)ut->uu_subcode, wpc, wlr);
++		n533_crash_trace("N539F2 pid=%d f0=%s f1=%s", proc_getpid(p), wf0, wf1);
++	}
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +440,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +451,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -454,7 +465,7 @@ index 54cf480..53a2d94 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +493,7 @@ static struct {
+@@ -431,7 +504,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -463,7 +474,7 @@ index 54cf480..53a2d94 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +707,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +718,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -472,7 +483,7 @@ index 54cf480..53a2d94 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +776,7 @@ n10_xr_final(void)
+@@ -714,7 +787,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -481,11 +492,43 @@ index 54cf480..53a2d94 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -2198,6 +2260,35 @@ os_fault_with_payload(struct proc *cur_proc,
+@@ -746,7 +819,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
+ 	unsigned int n;
+ 
+ 	if (sig != SIGABRT && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
+-	    sig != SIGTRAP && sig != SIGFPE) {
++	    sig != SIGTRAP && sig != SIGFPE && !(sig == SIGKILL && n539_ui(p->p_comm))) {   /* v539 N539F */
+ 		return;
+ 	}
+ 	n = backtrace_user(bt, 7, NULL, &info);
+@@ -2198,6 +2271,58 @@ os_fault_with_payload(struct proc *cur_proc,
  }
  
  
 +#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++/*
++ * v539 (0205, ios16_wifi6l_0205): N539R, the exit reason's user description (two pieces of 160 characters) for
++ * backboardd / SpringBoard and the first four RunningBoard kills; N539E, every backboardd / SpringBoard exit. Log only.
++ */
++static void
++n539_exit_note(proc_t p, int rv, const char *desc)
++{
++	static uint32_t rbs;
++	uint32_t ns = PROC_HAS_EXITREASON(p) ? (uint32_t)p->p_exit_reason->osr_namespace : 0u;
++	int ui = n539_ui(p->p_comm);
++
++	if (desc != NULL && (ui || (ns == OS_REASON_RUNNINGBOARD && __atomic_fetch_add(&rbs, 1u, __ATOMIC_RELAXED) < 4u))) {
++		n533_crash_trace("N539R pid=%d ns=%u %.160s", proc_getpid(p), ns, desc);
++		if (strnlen(desc, 161) > 160) {
++			n533_crash_trace("N539R2 pid=%d %.160s", proc_getpid(p), desc + 160);
++		}
++	}
++	if (ui) {
++		n533_crash_trace("N539E pid=%d %.16s st=%d xstat=0x%x ns=%u code=0x%llx", proc_getpid(p), p->p_comm,
++		    WEXITSTATUS(rv), rv, ns, PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ull);
++	}
++}
++
 +/*
 + * v538 (0204, ios16_wifi6k_0204) N538X: where a WebKit / Safari process calls exit(0). The syscall lr is inside libc
 + * exit(), so up to three frame return addresses follow. Thread context of the exiting process, no lock held. Log only.
@@ -517,7 +560,7 @@ index 54cf480..53a2d94 100644
  /*
   * exit --
   *	Death of process.
-@@ -2207,6 +2298,11 @@ void
+@@ -2207,6 +2332,11 @@ void
  exit(proc_t p, struct exit_args *uap, int *retval)
  {
  	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
@@ -529,7 +572,7 @@ index 54cf480..53a2d94 100644
  	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
  
  	thread_exception_return();
-@@ -2646,11 +2742,38 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2776,39 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -539,6 +582,7 @@ index 54cf480..53a2d94 100644
 +		}
 +#endif
 +		n537_exit(proc_getpid(p));                              /* v537 */
++		n539_exit_note(p, rv, n10_desc);                        /* v539 N539R / N539E */
 +		if (n531_web(p->p_comm)) {                              /* v531 L2 */
 +			n533_crash_trace("N531X pid=%d %.28s sig=%d st=%d ns=%u code=0x%llx %.32s", proc_getpid(p), p->p_name,
 +			    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
@@ -568,6 +612,52 @@ index 54cf480..53a2d94 100644
  		if (WIFSIGNALED(rv) && p == current_proc()) {
  			n10_exit_frames(p, WTERMSIG(rv), n10_xs);
  		}
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index d7ed6a8..e3a5d6d 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2372,7 +2372,23 @@ _memstat_record_kill(int32_t priority, memorystatus_kill_cause_t cause)
+ extern uint32_t c_segment_pages_compressed;     /* osfmk/vm/vm_compressor.c */
+ extern uint64_t n10_wdt_start_abs;              /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
+ extern void n10_dsslog_final(const char *s, int n);
++extern void n533_crash_trace(const char *fmt, ...) __printflike(1, 2);   /* v539 */
+ void n10_jetsam_final(void);
++
++/* v539 (0205, ios16_wifi6l_0205) N539J: each jetsam kill of any process as it happens (at most 24 lines). Log only. */
++#ifndef N539F_JETSAM
++#define N539F_JETSAM            1
++#endif
++static void
++n539_jetsam(proc_t p, uint32_t cause, uint64_t footprint)
++{
++	static uint32_t lines;
++
++	if (N539F_JETSAM && __atomic_fetch_add(&lines, 1u, __ATOMIC_RELAXED) < 24u) {
++		n533_crash_trace("N539J pid=%d %.16s cause=%u fp=%lluMB", proc_getpid(p), p->p_comm, cause,
++		    (unsigned long long)(footprint >> 20));
++	}
++}
+ static struct {
+ 	int pid;
+ 	char comm[17];
+@@ -2581,6 +2597,7 @@ memorystatus_do_kill(proc_t p, uint32_t cause, os_reason_t jetsam_reason, uint64
+ 	DTRACE_MEMORYSTATUS4(memorystatus_do_kill, proc_t, p, os_reason_t, jetsam_reason, uint32_t, cause, uint64_t, footprint);
+ #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
+ 	n10_jetsam_note(p, cause, footprint);           /* v453 F60 */
++	n539_jetsam(p, cause, footprint);               /* v539 N539J */
+ #endif
+ 
+ #if CONFIG_JETSAM
+@@ -5685,6 +5702,9 @@ jetsam_on_ledger_cpulimit_exceeded(void)
+ 		memorystatus_log_error("memorystatus: unable to allocate memory for jetsam reason\n");
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n539_jetsam(p, JETSAM_REASON_CPULIMIT, get_task_phys_footprint(proc_task(p)));  /* v539 N539J */
++#endif
+ 	retval = jetsam_do_kill(p, jetsam_flags, jetsam_reason);
+ 
+ 	if (retval) {
 diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
 index d3d9993..8ee2194 100644
 --- a/bsd/kern/kern_mman.c
@@ -618,10 +708,10 @@ index d3d9993..8ee2194 100644
  	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
  		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
-index 2998e76..0cc5e43 100644
+index 2998e76..af1fd24 100644
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c
-@@ -2113,6 +2113,14 @@ build_signal_reason(int signum, const char *procname)
+@@ -2113,6 +2113,15 @@ build_signal_reason(int signum, const char *procname)
  	return signal_reason;
  }
  
@@ -630,17 +720,33 @@ index 2998e76..0cc5e43 100644
 +extern int n531_web_take(int pid, int cls, uint32_t key);
 +extern void n533_crash_trace(const char *fmt, ...) __printflike(1, 2);   /* v538 N538G */
 +extern int n538_first_regs(task_t task, uint64_t *pc, uint64_t *lr, uint64_t *sc, uint32_t *threads);
++extern int n539_ui(const char *comm);                                   /* v539 (n10_dsslog.c) */
 +extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
 +#endif
 +
  /*
   * Send the signal to the process.  If the signal has an action, the action
   * is usually performed by the target process rather than the caller; we add
-@@ -2204,6 +2212,38 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+@@ -2204,6 +2213,53 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
  		return;
  	}
  
 +#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/* v539 (0205) N539K: who signals backboardd / SpringBoard (at most 16 lines). Log only. */
++	if ((signum == SIGKILL || signum == SIGTERM || signum == SIGABRT || signum == SIGQUIT) && sig_proc != PROC_NULL &&
++	    n539_ui(sig_proc->p_comm)) {
++		static uint32_t n539_lines;
++
++		if (__atomic_fetch_add(&n539_lines, 1u, __ATOMIC_RELAXED) < 16u) {
++			char n539_from[MAXCOMLEN + 1] = { 0 };
++
++			proc_selfname(n539_from, sizeof(n539_from));
++			n533_crash_trace("N539K from=%d %.16s to=%d %.16s sig=%d ns=%u code=0x%llx", proc_selfpid(), n539_from,
++			    proc_getpid(sig_proc), sig_proc->p_comm, signum,
++			    signal_reason != OS_REASON_NULL ? (uint32_t)signal_reason->osr_namespace : 0u,
++			    signal_reason != OS_REASON_NULL ? (unsigned long long)signal_reason->osr_code : 0ull);
++		}
++	}
 +	/* v532 K: who kills or stops a WebKit process (every sender comes through here). Log only. */
 +	if ((signum == SIGKILL || signum == SIGTERM || signum == SIGSTOP) && sig_proc != PROC_NULL &&
 +	    n531_web(sig_proc->p_comm) && n531_web_take(proc_getpid(sig_proc), 0, 0)) {
@@ -19946,7 +20052,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..aa5e7e6 100644
+index 8677060..f462120 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,16 @@
@@ -20055,7 +20161,7 @@ index 8677060..aa5e7e6 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -469,6 +513,519 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +513,534 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -20406,6 +20512,21 @@ index 8677060..aa5e7e6 100644
 +	}
 +	return snprintf(text, (size_t)size - 1, "N538S pid=%d c=%.12s cr=%u ex=%u im=%u lk=%u in=%u", s->pid, s->comm,
 +	    s->surf[0], s->surf[1], s->surf[2], s->surf[3], s->surf[4]);
++}
++
++/*
++ * v539 (0205, ios16_wifi6l_0205), N539F_UI (design v539): backboardd / SpringBoard, whose exit takes the UI down. Used by
++ * the N539F / N539K / N539R / N539E lines. Logging only.
++ */
++#ifndef N539F_UI
++#define N539F_UI                1
++#endif
++int n539_ui(const char *comm);
++
++int
++n539_ui(const char *comm)
++{
++	return N539F_UI && (strncmp(comm, "backboardd", 16) == 0 || strncmp(comm, "SpringBoard", 16) == 0);
 +}
 +
 +/* the N532N text of one slot into text; returns its length (v533: q= appended) */
