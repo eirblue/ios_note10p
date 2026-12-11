@@ -1,4 +1,5 @@
 name: Note10 v342 XNU iOS 16 root (HFS + n10_ufs + n10_wdt + static trust caches) compile and link
+# v542: rebuild of the v541 kernel (patch 0207, unchanged); v541 CI only ran on attempt 2.
 on:
   workflow_dispatch:
     inputs:
