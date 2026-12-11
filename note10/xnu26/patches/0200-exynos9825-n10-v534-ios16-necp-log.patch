@@ -1,16 +1,20 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..9bbe4cc 100644
+index aa9d71a..d8eb251 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -23,6 +23,7 @@
+@@ -21,8 +21,11 @@
+ #include <sys/vm.h>
+ #include <sys/proc_internal.h>
  #include <sys/syscall.h>
++#include <sys/file.h>                           /* v534: file_socket */
++#include <sys/kpi_socket.h>                     /* v534: sock_gettype */
  #include <sys/systm.h>
  #include <sys/user.h>
 +#include <sys/file_internal.h>          /* v532: fp_get_ftype */
  #include <sys/errno.h>
  #include <sys/kdebug.h>
  #include <sys/sysent.h>
-@@ -60,6 +61,11 @@ static void     arm_clear_syscall_error(struct arm_saved_state *);
+@@ -60,6 +63,13 @@ static void     arm_clear_syscall_error(struct arm_saved_state *);
   */
  #define N10_XPC_MAX             160u
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
@@ -19,10 +23,12 @@ index aa9d71a..9bbe4cc 100644
 +extern void n532_count(int pid, const char *comm, int what, uint64_t val);
 +extern int n532_conn_err(int pid);
 +extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
++extern int n534_peer(const char *comm);                                 /* v534 (n10_dsslog.c) */
++extern int n534_conn_ok(int pid);
  void n10_xpc_note(int trap, int num, int err);
  static uint32_t n10_xpc_lines;
  #define N10_BBD_MAX             96u
-@@ -146,6 +152,117 @@ n479kx_note(proc_t p, int trap, int num, int err)
+@@ -146,6 +156,147 @@ n479kx_note(proc_t p, int trap, int num, int err)
  }
  #endif /* N479F_KBD123 */
  
@@ -42,6 +48,33 @@ index aa9d71a..9bbe4cc 100644
 +	return 1;
 +}
 +
++/* v534 N534C: family, type and port of a successful connect. Read only: no address bytes are printed. */
++static void
++n534_connected(proc_t p, int code, const uint64_t *a)
++{
++	socket_t so = NULL;
++	int fam = 0, type = 0, proto = 0;
++	uint8_t sa[4] = { 0 };
++	uint64_t dst = 0;
++	uint32_t port = 0;
++
++	if (file_socket((int)a[0], &so) == 0) {
++		(void)sock_gettype(so, &fam, &type, &proto);
++		(void)file_drop((int)a[0]);
++	}
++	if (fam == 2 || fam == 30) {                    /* AF_INET / AF_INET6 */
++		if (code != SYS_connectx) {
++			dst = a[1];
++		} else if (copyin((user_addr_t)a[1] + 24, &dst, sizeof(dst)) != 0) {
++			dst = 0;                        /* sa_endpoints_t.sae_dstaddr */
++		}
++		if (dst != 0 && copyin((user_addr_t)dst, sa, sizeof(sa)) == 0) {
++			port = (uint32_t)sa[2] << 8 | sa[3];
++		}
++	}
++	n531_web_trace("N534C pid=%d fam=%u type=%u port=%u", proc_getpid(p), fam, type, port);
++}
++
 +static void
 +n532_sys_return(proc_t p, struct uthread *ut, int code, const struct sysent *callp, int error)
 +{
@@ -49,7 +82,7 @@ index aa9d71a..9bbe4cc 100644
 +	uint64_t bytes = 0;
 +	int pid, what;
 +
-+	if (!n531_web(p->p_comm)) {
++	if (!n531_web(p->p_comm) && !n534_peer(p->p_comm)) {  /* v534: counted daemons, no lines */
 +		return;
 +	}
 +	pid = proc_getpid(p);
@@ -70,7 +103,10 @@ index aa9d71a..9bbe4cc 100644
 +			return;
 +		}
 +		n532_count(pid, p->p_comm, 1, (uint64_t)error);
-+		if (error != 0 && error != EINPROGRESS && n532_conn_err(pid)) {
++		if ((error == 0 || error == EINPROGRESS) && n531_web(p->p_comm) && n534_conn_ok(pid)) {
++			n534_connected(p, code, a);
++		}
++		if (error != 0 && error != EINPROGRESS && n531_web(p->p_comm) && n532_conn_err(pid)) {
 +			uint8_t sa[16] = { 0 };
 +			uint32_t fam = 0, port = 0;
 +
@@ -132,7 +168,7 @@ index aa9d71a..9bbe4cc 100644
 +static void
 +n532_sys_enter(proc_t p, int code)
 +{
-+	if ((code == SYS_kevent_qos || code == SYS_kevent_id) && n531_web(p->p_comm)) {
++	if ((code == SYS_kevent_qos || code == SYS_kevent_id) && (n531_web(p->p_comm) || n534_peer(p->p_comm))) {
 +		n532_count(proc_getpid(p), p->p_comm, 5, 0);
 +	}
 +}
@@ -140,7 +176,7 @@ index aa9d71a..9bbe4cc 100644
  void
  n10_xpc_note(int trap, int num, int err)
  {
-@@ -154,6 +271,18 @@ n10_xpc_note(int trap, int num, int err)
+@@ -154,6 +305,18 @@ n10_xpc_note(int trap, int num, int err)
  	if (p == PROC_NULL) {
  		return;
  	}
@@ -159,7 +195,7 @@ index aa9d71a..9bbe4cc 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -1684,7 +1813,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +1847,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -168,7 +204,7 @@ index aa9d71a..9bbe4cc 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +1908,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +1942,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -228,7 +264,7 @@ index aa9d71a..9bbe4cc 100644
  static void
  n10_swc_final(void)
  {
-@@ -2913,10 +3095,18 @@ n10_sb_final(void)
+@@ -2913,10 +3129,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -247,7 +283,7 @@ index aa9d71a..9bbe4cc 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +3288,7 @@ unix_syscall(
+@@ -3098,6 +3322,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -255,7 +291,7 @@ index aa9d71a..9bbe4cc 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +3305,7 @@ unix_syscall(
+@@ -3114,6 +3339,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -263,7 +299,7 @@ index aa9d71a..9bbe4cc 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +3393,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +3427,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -3224,6 +3260,248 @@ index a977e60..34fafd9 100644
  #if N471F_EARLY_EN0
  	n = snprintf(line, sizeof(line), "N471EN t=%u path=%c if=%d svc=%d ctl=%d", (uint32_t)(ns / 1000000000ull), path,
  	    error == 0 ? 1 : -(int)error, svc, n471f_ctl_ok());
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+index 13e9296..9ea7d1f 100644
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -14068,3 +14068,37 @@ necp_get_address_string(union necp_sockaddr_union *address, char addr_str[MAX_IP
+ 	}
+ 	return __unsafe_null_terminated_from_indexable(addr_str);
+ }
++
++/*
++ * v534 (0200, ios16_wifi6g_0200), N534F_NECP (design v534): N534O, the process whose NECP session added the matched
++ * socket policy (a session's policies go away with it, so the owner is alive here). Once per policy id, read only.
++ */
++extern int n534_take(int pid, uint32_t key, uint32_t max);              /* n10_dsslog.c */
++extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
++void n534_policy_note(uint32_t pol);
++
++void
++n534_policy_note(uint32_t pol)
++{
++	struct necp_kernel_socket_policy *policy = NULL;
++	char owner[17] = { 0 };
++	uint32_t res = 0;
++	int session_pid = -1;
++
++	if (pol == 0 || !n534_take(-1, pol, 12u)) {
++		return;
++	}
++	lck_rw_lock_shared(&necp_kernel_policy_lock);
++	LIST_FOREACH(policy, &necp_kernel_socket_policies, chain) {
++		if ((uint32_t)policy->id == pol) {
++			session_pid = policy->session_pid;
++			res = (uint32_t)policy->result;
++			break;
++		}
++	}
++	lck_rw_done(&necp_kernel_policy_lock);
++	if (session_pid > 0) {
++		proc_name(session_pid, owner, (int)sizeof(owner));
++	}
++	n531_web_trace("N534O pol=%u owner=%.16s pid=%d res=%u", pol, owner, session_pid, res);
++}
+diff --git a/bsd/net/necp_client.c b/bsd/net/necp_client.c
+index 37885ae..44f6523 100644
+--- a/bsd/net/necp_client.c
++++ b/bsd/net/necp_client.c
+@@ -5095,6 +5095,73 @@ necp_agent_is_removed_by_type(struct necp_aggregate_result *result,
+ 	                                                                                        NECP_PARSED_PARAMETERS_FIELD_REQUIRED_AGENT |           \
+ 	                                                                                        NECP_PARSED_PARAMETERS_FIELD_REQUIRED_AGENT_TYPE)
+ 
++/*
++ * v534 (0200, ios16_wifi6g_0200), N534F_NECP (design v534): the NECP result a web-filter client gets. N534P one line per
++ * distinct (routing result, interface, flags, agents) per pid, N534A each distinct agent once. nsurlsessiond is the
++ * working reference (first 4 results). Read only; formatted and written by the non-blocking log writer.
++ */
++#ifndef N534F_NECP
++#define N534F_NECP              1
++#endif
++extern int n531_web(const char *comm);                                  /* n10_dsslog.c */
++extern int n534_peer(const char *comm);
++extern int n534_take(int pid, uint32_t key, uint32_t max);
++extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
++extern int n534_agent_info(uuid_t uuid, char *dom, char *typ, uint32_t *fl, char *reg);   /* network_agent.c */
++extern void n534_policy_note(uint32_t pol);                             /* necp.c N534O */
++
++static void
++n534_path(proc_t proc, const struct necp_aggregate_result *result, uint32_t flags, uint32_t reason)
++{
++	static uuid_t seen[8];
++	static uint32_t nseen;
++	char name[17] = { 0 };
++	int pid = proc_getpid(proc);
++	uint32_t na = 0, nf = 0, key, rp = 0;
++	int web;
++
++	proc_name(pid, name, (int)sizeof(name));
++	web = n531_web(name);
++	if (!web && n534_peer(name) != 4) {
++		return;
++	}
++	for (int i = 0; i < NECP_MAX_NETAGENTS && !uuid_is_null(result->netagents[i]); i++) {
++		na++;
++		nf |= result->netagent_use_flags[i];
++	}
++	memcpy(&rp, &result->routing_result_parameter, sizeof(rp));
++	key = 2166136261u;                              /* FNV-1a over the fields that make a result distinct */
++	key = (key ^ (uint32_t)result->routing_result) * 16777619u;
++	key = (key ^ (uint32_t)result->routed_interface_index) * 16777619u;
++	key = (key ^ flags) * 16777619u;
++	key = (key ^ na) * 16777619u;
++	if (n534_take(pid, key, web ? 12u : 4u)) {
++		n531_web_trace("N534P pid=%d %.16s rr=%u rp=%u ifi=%u flg=0x%x rsn=%u pol=%u na=%u nf=0x%x", pid, name,
++		    (uint32_t)result->routing_result, rp, (uint32_t)result->routed_interface_index, flags, reason,
++		    (uint32_t)result->policy_id, na, nf);
++		n534_policy_note((uint32_t)result->policy_id);
++	}
++	for (uint32_t i = 0; web && i < na; i++) {
++		char dom[17] = { 0 }, typ[17] = { 0 }, reg[17] = { 0 };
++		uint32_t fl = 0, n = __atomic_load_n(&nseen, __ATOMIC_RELAXED), k = 0;
++
++		while (k < n && k < 8u && uuid_compare(seen[k], result->netagents[i]) != 0) {
++			k++;
++		}
++		if (k < n || n >= 8u) {
++			continue;
++		}
++		n = __atomic_fetch_add(&nseen, 1u, __ATOMIC_RELAXED);
++		if (n >= 8u) {
++			continue;
++		}
++		uuid_copy(seen[n], result->netagents[i]);
++		(void)n534_agent_info(seen[n], dom, typ, &fl, reg);
++		n531_web_trace("N534A pid=%d dom=%.16s typ=%.16s fl=0x%x act=%u reg=%.16s", pid, dom, typ, fl,
++		    (fl & NETAGENT_FLAG_ACTIVE) != 0 ? 1u : 0u, reg);
++	}
++}
++
+ static bool
+ necp_update_client_result(proc_t proc,
+     struct necp_fd_data *client_fd,
+@@ -5190,6 +5257,10 @@ necp_update_client_result(proc_t proc,
+ 		flags |= NECP_CLIENT_RESULT_FLAG_SATISFIED;
+ 	}
+ 
++	if (N534F_NECP) {
++		n534_path(proc, &result, flags, reason);        /* v534: read only */
++	}
++
+ 	bool updated = FALSE;
+ 	u_int8_t * __indexable cursor = client->result;
+ 	cursor = necp_buffer_write_tlv_if_different(cursor, NECP_CLIENT_RESULT_FLAGS, sizeof(flags), &flags, &updated, client->result, sizeof(client->result));
+diff --git a/bsd/net/network_agent.c b/bsd/net/network_agent.c
+index da89c39..c12f95e 100644
+--- a/bsd/net/network_agent.c
++++ b/bsd/net/network_agent.c
+@@ -165,6 +165,7 @@ struct netagent_registration {
+ 	struct netagent_client_list_s pending_triggers_list;
+ 	size_t netagent_alloc_size;
+ 	struct netagent *netagent __sized_by(netagent_alloc_size);
++	char n534_reg[17];                              /* v534: name of the registering process */
+ };
+ 
+ struct netagent_session {
+@@ -1050,6 +1051,24 @@ netagent_packet_get_netagent_data_size(mbuf_t packet, size_t offset, int *err)
+ 	return netagent_peek.netagent_data_size;
+ }
+ 
++/* v534 (0200, ios16_wifi6g_0200), N534F_NECP: N534G on register / update by networkserviceproxy or nehelper */
++#ifndef N534F_NECP
++#define N534F_NECP              1
++#endif
++extern int n534_peer(const char *comm);                                 /* n10_dsslog.c */
++extern void n531_web_trace(const char *fmt, ...) __printflike(1, 2);
++
++static void
++n534_agent_note(const char *reg, const char *dom, const char *typ, uint32_t fl, int up)
++{
++	static uint32_t lines;
++	int who = n534_peer(reg);
++
++	if ((who == 1 || who == 2) && __atomic_fetch_add(&lines, 1u, __ATOMIC_RELAXED) < 8u) {
++		n531_web_trace("N534G reg=%.16s dom=%.16s typ=%.16s fl=0x%x up=%d", reg, dom, typ, fl, up);
++	}
++}
++
+ static errno_t
+ netagent_handle_register_inner(struct netagent_session *session, struct netagent_registration *new_registration)
+ {
+@@ -1088,8 +1107,19 @@ netagent_handle_register_inner(struct netagent_session *session, struct netagent
+ 		netagent_active_count++;
+ 	}
+ 
++	char n534_reg[17] = { 0 }, n534_dom[17] = { 0 }, n534_typ[17] = { 0 };
++	uint32_t n534_fl = new_registration->netagent->netagent_flags;
++
++	proc_selfname(n534_reg, (int)sizeof(n534_reg));
++	memcpy(new_registration->n534_reg, n534_reg, sizeof(n534_reg));
++	memcpy(n534_dom, new_registration->netagent->netagent_domain, 16);
++	memcpy(n534_typ, new_registration->netagent->netagent_type, 16);
++
+ 	NETAGENT_SESSION_UNLOCK(session);
+ 	NETAGENT_LIST_UNLOCK();
++	if (N534F_NECP) {
++		n534_agent_note(n534_reg, n534_dom, n534_typ, n534_fl, 0);
++	}
+ 	return 0;
+ }
+ 
+@@ -1458,6 +1488,14 @@ netagent_handle_update_inner(struct netagent_session *session, struct netagent_r
+ 
+ 	new_registration->generation = g_next_generation++;
+ 	new_registration->use_count = registration->use_count;
++	memcpy(new_registration->n534_reg, registration->n534_reg, sizeof(new_registration->n534_reg));
++
++	char n534_by[17] = { 0 }, n534_dom[17] = { 0 }, n534_typ[17] = { 0 };
++	uint32_t n534_fl = new_registration->netagent->netagent_flags;
++
++	proc_selfname(n534_by, (int)sizeof(n534_by));
++	memcpy(n534_dom, new_registration->netagent->netagent_domain, 16);
++	memcpy(n534_typ, new_registration->netagent->netagent_type, 16);
+ 
+ 	TAILQ_INIT(&new_registration->token_list);
+ 	TAILQ_CONCAT(&new_registration->token_list, &registration->token_list, token_chain);
+@@ -1492,6 +1530,9 @@ netagent_handle_update_inner(struct netagent_session *session, struct netagent_r
+ 
+ 	NETAGENTLOG0(LOG_DEBUG, "Updated agent");
+ 	*agent_changed = TRUE;
++	if (N534F_NECP) {
++		n534_agent_note(n534_by, n534_dom, n534_typ, n534_fl, 1);
++	}
+ 
+ 	return response_error;
+ }
+@@ -2785,6 +2826,28 @@ netagent_get_agent_domain_and_type(uuid_t uuid, char * __sized_by(NETAGENT_DOMAI
+ 	return found;
+ }
+ 
++/* v534 N534A: domain, type, flags and registrant of an agent (netagent_list_lock reader path only) */
++int n534_agent_info(uuid_t uuid, char *dom, char *typ, uint32_t *fl, char *reg);
++
++int
++n534_agent_info(uuid_t uuid, char *dom, char *typ, uint32_t *fl, char *reg)
++{
++	int found = 0;
++
++	NETAGENT_LIST_LOCK_SHARED();
++	struct netagent_registration *registration = netagent_find_agent_with_uuid_and_lock(uuid, false, false);
++	if (registration != NULL) {
++		found = 1;
++		memcpy(dom, registration->netagent->netagent_domain, 16);       /* dom / typ / reg: 17 bytes, zeroed */
++		memcpy(typ, registration->netagent->netagent_type, 16);
++		memcpy(reg, registration->n534_reg, 16);
++		*fl = registration->netagent->netagent_flags;
++		NETAGENT_UNLOCK(registration);
++	}
++	NETAGENT_LIST_UNLOCK();
++	return found;
++}
++
+ int
+ netagent_kernel_trigger(uuid_t uuid)
+ {
 diff --git a/bsd/netinet/tcp_subr.c b/bsd/netinet/tcp_subr.c
 index 7e8c712..a1fd44b 100644
 --- a/bsd/netinet/tcp_subr.c
@@ -19457,7 +19735,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..80fd52a 100644
+index 8677060..7a36d25 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -67,7 +67,10 @@
@@ -19560,7 +19838,7 @@ index 8677060..80fd52a 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -469,6 +512,315 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +512,397 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -19588,7 +19866,7 @@ index 8677060..80fd52a 100644
 +#endif
 +#define N532_WEB_LOW            336u            /* failing calls and lookups stop here; the rest is for the other lines */
 +#define N532_WEB_PID            48u
-+#define N532_PIDS               16u             /* a page load showed 9 such pids (v531) */
++#define N532_PIDS               20u             /* a page load showed 9 such pids (v531); v534: + 4 counted daemons */
 +#define N532_SEEN               12u
 +#define N531_WEB_TEXT           120u
 +int n531_web(const char *comm);
@@ -19600,6 +19878,9 @@ index 8677060..80fd52a 100644
 +void n533_crash_trace(const char *fmt, ...) __printflike(1, 2);
 +void n533_exit(int pid);
 +void n532_periodic(void);
++int n534_peer(const char *comm);
++int n534_take(int pid, uint32_t key, uint32_t max);
++int n534_conn_ok(int pid);
 +extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
 +static uint32_t n531_web_lines;
 +
@@ -19609,6 +19890,7 @@ index 8677060..80fd52a 100644
 +	char     comm[17];
 +	uint32_t so, co_ok, co_ip, co_err, co_logged, ne, ne_err, ke, changed;
 +	uint32_t quiet;                                 /* v533 L1: expected failures not printed */
++	uint32_t okc;                                   /* v534: successful connects printed (N534C) */
 +	uint64_t tx, rx;
 +	int      susp;
 +} n532_s[N532_PIDS];
@@ -19812,6 +20094,84 @@ index 8677060..80fd52a 100644
 +		n += m > 0 ? m : 0;
 +	}
 +	return n;
++}
++
++/*
++ * v534 (0200, ios16_wifi6g_0200), N534F_NECP (design v534): why WebKit Networking opens no socket. The NECP result of
++ * the web filter's clients (N534P / N534A / N534O / N534G) and the first successful connects (N534C). The daemons below
++ * get N532N counters only; nsurlsessiond is the working reference. Logging only.
++ */
++#ifndef N534F_NECP
++#define N534F_NECP              1
++#endif
++#define N534_PIDS               10u
++#define N534_KEYS               12u
++#define N534_TOTAL              80u             /* all keyed N534 lines of one boot */
++
++/* 1 networkserviceproxy, 2 nehelper, 3 mDNSResponder, 4 nsurlsessiond (p_comm, 16 characters kept); else 0 */
++int
++n534_peer(const char *comm)
++{
++#if N534F_NECP
++	static const char *const names[] = { "networkservicepr", "nehelper", "mDNSResponder", "nsurlsessiond" };
++
++	for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		uint32_t k = 0;
++
++		while (k < 16u && names[i][k] != '\0' && comm[k] == names[i][k]) {
++			k++;
++		}
++		if (k == 16u || (names[i][k] == '\0' && comm[k] == '\0')) {
++			return (int)i + 1;
++		}
++	}
++#else
++	(void)comm;
++#endif
++	return 0;
++}
++
++/* may pid print its line of this key? each key once per pid, at most max of them (racy counts) */
++int
++n534_take(int pid, uint32_t key, uint32_t max)
++{
++	static struct {
++		int      pid;
++		uint32_t n, key[N534_KEYS];
++	} slot[N534_PIDS];
++	static uint32_t total;
++
++	for (uint32_t i = 0; N534F_NECP && i < N534_PIDS; i++) {
++		int have = __atomic_load_n(&slot[i].pid, __ATOMIC_RELAXED);
++
++		if (have != pid && !(have == 0 && __atomic_compare_exchange_n(&slot[i].pid, &have, pid, false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) && have != pid) {
++			continue;
++		}
++		uint32_t n = slot[i].n;
++
++		for (uint32_t k = 0; k < n && k < N534_KEYS; k++) {
++			if (slot[i].key[k] == key) {
++				return 0;
++			}
++		}
++		if (n >= max || n >= N534_KEYS || __atomic_fetch_add(&total, 1u, __ATOMIC_RELAXED) >= N534_TOTAL) {
++			return 0;
++		}
++		slot[i].key[n] = key;
++		slot[i].n = n + 1u;
++		return 1;
++	}
++	return 0;
++}
++
++/* one of the first four successful connects of pid? */
++int
++n534_conn_ok(int pid)
++{
++	struct n532_slot *s = n532_slot_of(pid);
++
++	return N534F_NECP && s != NULL && __atomic_fetch_add(&s->okc, 1u, __ATOMIC_RELAXED) < 4u;
 +}
 +
 +/* n10_wdt, every 30 s in the quiet phase: one line per tracked pid whose counters changed */
