@@ -481,12 +481,13 @@ OVERLAY = (
      '079d66708ba18ff9bd668b3cb476f72017e607584872f75a0ba4434089511b90',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
-    ('0197-exynos9825-n10-v531-ios16-battery-surfaces.patch',
-     '6e2039fb0bcf3d854663a5b3705e36271f4eb929e43545736e7bf13bece1c510',
+    ('0198-exynos9825-n10-v532-ios16-webkit-log.patch',
+     '3ab388b8805b87204b06b7644a2e5fd6321dae2ed8424d7c0d18364c368280c4',
      ('bsd/dev/arm/systemcalls.c',
       'bsd/dev/n10_ufs.c',
       'bsd/kern/kern_exec.c',
       'bsd/kern/kern_exit.c',
+      'bsd/kern/kern_sig.c',
       'bsd/net/bpf.c',
       'bsd/net/if.c',
       'bsd/net/n10_wlan_if.c',
@@ -503,6 +504,7 @@ OVERLAY = (
       'osfmk/arm64/note10/n10_wdt.c',
       'osfmk/arm64/note10/n10_wifi_mb.c',
       'osfmk/arm64/start.s',
+      'osfmk/kern/task.c',
       'security/mac_base.c')),
 )
 STAGED_DIRS = ('bsd/n10_hfs/core', 'bsd/n10_hfs/hfs_encodings')
