@@ -482,7 +482,7 @@ OVERLAY = (
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
     ('0218-exynos9825-n10-v553-ios16-surfaces.patch',
-     'f49185926110c31af32fa932727f3cb72908de241470f8bc18907e42e8e09d8c',
+     '27230b4036bcb11080624ae64760de3f7eb2a26cd112ebae14e182b100ad05dc',
      ('bsd/dev/arm/systemcalls.c',
       'bsd/dev/n10_ufs.c',
       'bsd/kern/kern_exec.c',
