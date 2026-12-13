@@ -16209,7 +16209,7 @@ index 7d74612..8ad110e 100644
  			why = 3;
  		} else if ((s1 & 0x21u) != 0x21u) {
 diff --git a/osfmk/arm64/note10/n10_wdt.c b/osfmk/arm64/note10/n10_wdt.c
-index 5ad11c1..3e978b0 100644
+index 5ad11c1..e59eb5b 100644
 --- a/osfmk/arm64/note10/n10_wdt.c
 +++ b/osfmk/arm64/note10/n10_wdt.c
 @@ -73,6 +73,9 @@
@@ -16257,7 +16257,7 @@ index 5ad11c1..3e978b0 100644
  			}
  		}
  		return false;
-@@ -341,6 +346,363 @@ n10_wdt_tickline(uint64_t now, uint32_t c0, uint32_t c2)
+@@ -341,6 +346,383 @@ n10_wdt_tickline(uint64_t now, uint32_t c0, uint32_t c2)
  	}
  }
  
@@ -16352,6 +16352,12 @@ index 5ad11c1..3e978b0 100644
 +
 +static int n543_pid[N543_PIDS];
 +static uint32_t n543_wc, n543_moves, n543_once;
++/* v544 (0209, ios16_wifi6p_0209): v543 r1 stopped petting at t=15.752 (N455W why=3 cpu=-1: the CPU0 governor tick stalled after t=13.7,
++ * before any UI call, so before the N543H thread and the F12 move could run). n544_hon / n544_uon are the run-time
++ * switches of the N543H thread and of the F12 move (1 = on, both 0 in 0209); with both 0 the n543_exec / n543_sample bookkeeping is skipped
++ * as well, so the run is the 0207 behaviour plus the F14 brightness keys and the log lines. N544A prints the switches once. */
++static volatile uint32_t n544_hon = 0, n544_uon = 0;
++static uint32_t n544_once;
 +static uint32_t n543_run[3][3];                 /* [bb, sb, wc][cluster] samples */
 +
 +static bool
@@ -16367,6 +16373,9 @@ index 5ad11c1..3e978b0 100644
 +{
 +	uint32_t slot;
 +
++	if (n544_hon == 0 && n544_uon == 0) {
++		return;
++	}
 +	for (uint32_t i = 0; i < N543_PIDS; i++) {
 +		if (__atomic_load_n(&n543_pid[i], __ATOMIC_RELAXED) == pid) {
 +			__atomic_store_n(&n543_pid[i], 0, __ATOMIC_RELAXED);    /* the pid has a new image */
@@ -16388,6 +16397,9 @@ index 5ad11c1..3e978b0 100644
 +static void
 +n543_sample(void)
 +{
++	if (n544_hon == 0 && n544_uon == 0) {
++		return;
++	}
 +	for (unsigned int cpu = 0; cpu < N10_DVFS_CPUS && cpu < MAX_CPUS; cpu++) {
 +		int32_t pid = n10_tl_pid(cpu);
 +
@@ -16414,6 +16426,14 @@ index 5ad11c1..3e978b0 100644
 +	bzero(n543_run, sizeof(n543_run));
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
++	}
++	if (__atomic_exchange_n(&n544_once, 1u, __ATOMIC_RELAXED) == 0) {
++		char vb[48];
++		int m = snprintf(vb, sizeof(vb) - 2, "N544A h=%u u=%u\n", n544_hon, n544_uon);
++
++		if (m > 0 && m < (int)sizeof(vb) - 2) {
++			n10_dsslog_final(vb, m);
++		}
 +	}
 +}
 +
@@ -16470,14 +16490,14 @@ index 5ad11c1..3e978b0 100644
 +	static const uint32_t order[4] = { 6u, 7u, 4u, 5u };
 +	thread_t th = current_thread();
 +
-+	if (__atomic_load_n(&n543_once, __ATOMIC_RELAXED) == 0 && __atomic_exchange_n(&n543_once, 1u, __ATOMIC_RELAXED) == 0) {
++	if (n544_hon != 0 && __atomic_load_n(&n543_once, __ATOMIC_RELAXED) == 0 && __atomic_exchange_n(&n543_once, 1u, __ATOMIC_RELAXED) == 0) {
 +		thread_t t = THREAD_NULL;
 +
 +		if (kernel_thread_start(n543h_thread, NULL, &t) == KERN_SUCCESS) {
 +			thread_deallocate(t);
 +		}
 +	}
-+	if (!N543F_UIBIG || cpu_number() >= 4 || th->base_pri < 47 || th->bound_processor != PROCESSOR_NULL) {
++	if (!N543F_UIBIG || n544_uon == 0 || cpu_number() >= 4 || th->base_pri < 47 || th->bound_processor != PROCESSOR_NULL) {
 +		return;
 +	}
 +	for (uint32_t i = 0; i < 4u; i++) {
@@ -16621,7 +16641,7 @@ index 5ad11c1..3e978b0 100644
  static void
  n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  {
-@@ -357,6 +719,13 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+@@ -357,6 +739,13 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  	n10_cpu_sample();                               /* v411 N411C */
  	n10_smp_tick(n10_wdt_quiet);                    /* v412 N412Q / N412T (no register access) */
  	n10_dvfs_tick(now);                             /* v455 (F75): n10_dvfs.c */
@@ -16635,7 +16655,7 @@ index 5ad11c1..3e978b0 100644
  	if (n10_wdt_ticks % N10_WDT_NOTE_EVERY == 0) {
  		n10_tl_tick(now);                       /* v455 (F76) */
  	}
-@@ -401,9 +770,19 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+@@ -401,9 +790,19 @@ n10_wdt_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
  		if (hn > 0 && hn < (int)sizeof(hb)) {
  			n10_dsslog_stop(hb, hn);
  		}
