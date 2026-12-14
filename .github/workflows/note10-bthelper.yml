@@ -1,0 +1,30 @@
+name: Note10 bthelper build (iphoneos arm64, ad-hoc signed)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, ad-hoc sign, hash
+        working-directory: note10/userland/n10bthelper
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -o n10bthelper n10bthelper.c
+          codesign -s - --entitlements ent.plist n10bthelper
+          codesign -dv n10bthelper
+          file n10bthelper
+          shasum -a 256 n10bthelper | tee n10bthelper.sha256
+          stat -f '%z' n10bthelper
+      - uses: actions/upload-artifact@v4
+        with:
+          name: note10-n10bthelper
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            note10/userland/n10bthelper/n10bthelper
+            note10/userland/n10bthelper/n10bthelper.sha256

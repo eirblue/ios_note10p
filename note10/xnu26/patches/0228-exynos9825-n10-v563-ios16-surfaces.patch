@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..b8e45d0 100644
+index aa9d71a..c8e7671 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..b8e45d0 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +724,533 @@ static struct {
+@@ -556,6 +724,537 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
@@ -235,9 +235,13 @@ index aa9d71a..b8e45d0 100644
 +#define N561_RX_MAX     20u
 +static uint32_t n561_kw[2], n561_oth[2], n561_noise[2], n561_rx[2], n561_q_done;
 +
++/* v563 (0228) K2: the helper n10bthelper (it runs in place of BlueTool, kernel redirect K1) is logged like BlueTool; 'B' or 'n' = the BlueTool kind (index 1) */
 +static int
 +n557_who(const char *comm)
 +{
++	if (comm[0] == 'n') {
++		return comm[1] == '1' && comm[2] == '0' && strncmp(comm, "n10bthelper", MAXCOMLEN) == 0;
++	}
 +	if (comm[0] != 'b' && comm[0] != 'B') {
 +		return 0;                                   /* every syscall return passes here: a cheap first-letter test */
 +	}
@@ -271,7 +275,7 @@ index aa9d71a..b8e45d0 100644
 +	if (r->pid != pid) {
 +		bzero(r, sizeof(*r));
 +		r->pid = pid;
-+		r->blue = p->p_comm[0] == 'B' ? 1 : 0;
++		r->blue = p->p_comm[0] != 'b' ? 1 : 0;
 +	}
 +	r->code[r->n & 7u] = (int16_t)code;
 +	r->err[r->n & 7u] = (int16_t)error;
@@ -383,7 +387,7 @@ index aa9d71a..b8e45d0 100644
 +		char txt[161];
 +		uint64_t base = a[1], len = a[2], iov[2], now, ns = 0;
 +		int64_t ret = *(const int64_t *)(const void *)&ut->uu_rval[0];
-+		uint32_t i, slot = p->p_comm[0] == 'B' ? 1u : 0u;
++		uint32_t i, slot = p->p_comm[0] != 'b' ? 1u : 0u;
 +
 +		if (error != 0 || ret <= 0 || (a[0] != 1 && a[0] != 2) || __atomic_load_n(&n558_w_lines, __ATOMIC_RELAXED) >= 300u) {
 +			return;
@@ -559,7 +563,7 @@ index aa9d71a..b8e45d0 100644
 +	}
 +	txt[nt] = '\0';
 +	{
-+		uint32_t s = p->p_comm[0] == 'B' ? 1u : 0u;
++		uint32_t s = p->p_comm[0] != 'b' ? 1u : 0u;
 +		int cl = n561_class(txt, nt);
 +
 +		if (cl == 2) {
@@ -618,7 +622,7 @@ index aa9d71a..b8e45d0 100644
 +	uint64_t rv = 0;
 +	int n, m, rf = 0;
 +
-+	if (addr == 0 || size < 32u || __atomic_load_n(&n561_rx[p->p_comm[0] == 'B' ? 1 : 0], __ATOMIC_RELAXED) >= N561_RX_MAX) {
++	if (addr == 0 || size < 32u || __atomic_load_n(&n561_rx[p->p_comm[0] != 'b' ? 1 : 0], __ATOMIC_RELAXED) >= N561_RX_MAX) {
 +		return;
 +	}
 +	n = size < sizeof(b) ? (int)size : (int)sizeof(b);
@@ -660,7 +664,7 @@ index aa9d71a..b8e45d0 100644
 +		return;
 +	}
 +	txt[nt] = '\0';
-+	if (n561_class(txt, nt) != 1 || __atomic_fetch_add(&n561_rx[p->p_comm[0] == 'B' ? 1 : 0], 1u, __ATOMIC_RELAXED) >= N561_RX_MAX) {
++	if (n561_class(txt, nt) != 1 || __atomic_fetch_add(&n561_rx[p->p_comm[0] != 'b' ? 1 : 0], 1u, __ATOMIC_RELAXED) >= N561_RX_MAX) {
 +		return;                                 /* v561: keyword lines only on the receive side */
 +	}
 +	m = snprintf(ub, sizeof(ub) - 2, "N560R %.12s %d via=%c ret=%d sz=%u [%s]", p->p_comm, proc_getpid(p), via, ret, (uint32_t)n, txt);
@@ -735,7 +739,7 @@ index aa9d71a..b8e45d0 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2379,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2383,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -744,7 +748,7 @@ index aa9d71a..b8e45d0 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2474,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2478,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -804,7 +808,7 @@ index aa9d71a..b8e45d0 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2564,45 @@ n10_swc_final(void)
+@@ -1816,6 +2568,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -850,7 +854,7 @@ index aa9d71a..b8e45d0 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +2620,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +2624,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -858,7 +862,7 @@ index aa9d71a..b8e45d0 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +2671,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2675,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -866,7 +870,7 @@ index aa9d71a..b8e45d0 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -2071,7 +2860,7 @@ n10_sb_leave(int num, int ret)
+@@ -2071,7 +2864,7 @@ n10_sb_leave(int num, int ret)
  {
  	int i;
  
@@ -875,7 +879,7 @@ index aa9d71a..b8e45d0 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2913,10 +3702,18 @@ n10_sb_final(void)
+@@ -2913,10 +3706,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -894,7 +898,7 @@ index aa9d71a..b8e45d0 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +3895,7 @@ unix_syscall(
+@@ -3098,6 +3899,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -902,7 +906,7 @@ index aa9d71a..b8e45d0 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +3912,7 @@ unix_syscall(
+@@ -3114,6 +3916,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -910,7 +914,7 @@ index aa9d71a..b8e45d0 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4000,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4004,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -919,7 +923,7 @@ index aa9d71a..b8e45d0 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..d61dfa0 100644
+index 2eff1da..6ea546e 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,14 @@
@@ -961,7 +965,7 @@ index 2eff1da..d61dfa0 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1086,771 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1086,772 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1572,6 +1576,7 @@ index 2eff1da..d61dfa0 100644
 +	}
 +	lck_mtx_unlock(&n553_lock);
 +	n553_log("N557C disc unit=%u tx=%llu rx=%llu ovf=%u\n", unit, n557_txb, n557_rxb, n557_ovf);
++	n553_log("N563C disc keep=1 spd=%u\n", n553_speed);                    /* v563 K3: BT_REG_ON and the UART1 setup stay until the window end (nothing is changed here) */
 +	return 0;
 +}
 +
@@ -1733,7 +1738,7 @@ index 2eff1da..d61dfa0 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +1888,8 @@ n10_ufs_init(void)
+@@ -1098,6 +1889,8 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
@@ -1807,7 +1812,7 @@ index a7e3f29..2f9e47a 100644
  			bcopy(&ctl_info, data, sizeof(ctl_info));
  		}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8c5292c..4598d1a 100644
+index 8c5292c..7e322c4 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -477,7 +477,111 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
@@ -1967,25 +1972,49 @@ index 8c5292c..4598d1a 100644
  	/* If we hit this, we likely would have leaked an exit reason */
  	assert(exec_failure_reason == OS_REASON_NULL);
  	return error;
-@@ -2988,7 +3105,8 @@ static int
+@@ -2988,7 +3105,9 @@ static int
  exec_activate_image(struct image_params *imgp)
  {
  	struct nameidata *ndp = NULL;
 -	const char *excpath;
 +	const char *excpath = NULL;
 +	int n550_st = 0;
++	const char *n563_path = NULL;   /* v563 (0228, ios16_wifi7a_0228) K1: the redirected image path, NULL = none */
  	int error;
  	int resid;
  	int once = 1;   /* save SGUID-ness for interpreted files */
-@@ -3023,6 +3141,7 @@ exec_activate_image(struct image_params *imgp)
- 	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
+@@ -3019,10 +3138,29 @@ exec_activate_image(struct image_params *imgp)
+ 
+ 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	/*
++	 * v563 K1: the one exec of /usr/sbin/BlueTool (launchd's job com.apple.BlueTool, plist unchanged) runs the one added file /usr/libexec/n10bthelper instead, but only if that
++	 * file exists (an ordinary vnode_lookup, the same sleepable lookup the exec itself does next; no lock is held here). argv, env, job, ports and credentials are unchanged;
++	 * a failed lookup leaves the original image.
++	 */
++	if (strcmp(excpath, "/usr/sbin/BlueTool") == 0) {
++		static const char n563_helper[] = "/usr/libexec/n10bthelper";
++		vnode_t n563_vp = NULLVP;
++		int n563_err = vnode_lookup(n563_helper, 0, &n563_vp, imgp->ip_vfs_context);
++
++		if (n563_err == 0) {
++			vnode_put(n563_vp);
++			n563_path = n563_helper;
++		}
++		N551_FINAL("N563X redirect ok=%d err=%d\n", n563_err == 0 ? 1 : 0, n563_err);
++	}
++#endif
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+-	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
++	    UIO_SYSSPACE, CAST_USER_ADDR_T(n563_path != NULL ? n563_path : excpath), imgp->ip_vfs_context);
  
  again:
 +	n550_st = 1;
  	error = namei(ndp);
  	if (error) {
  		if (error == ERESTART) {
-@@ -3032,6 +3151,7 @@ again:
+@@ -3032,6 +3170,7 @@ again:
  	}
  	imgp->ip_ndp = ndp;     /* successful namei(); call nameidone() later */
  	imgp->ip_vp = ndp->ni_vp;       /* if set, need to vnode_put() at some point */
@@ -1993,7 +2022,7 @@ index 8c5292c..4598d1a 100644
  
  	/*
  	 * Before we start the transition from binary A to binary B, make
-@@ -3052,10 +3172,12 @@ again:
+@@ -3052,10 +3191,12 @@ again:
  		goto bad_notrans;
  	}
  
@@ -2006,7 +2035,7 @@ index 8c5292c..4598d1a 100644
  
  	/* Copy; avoid invocation of an interpreter overwriting the original */
  	if (once) {
-@@ -3082,6 +3204,7 @@ encapsulated_binary:
+@@ -3082,6 +3223,7 @@ encapsulated_binary:
  		goto bad;
  	}
  	error = -1;
@@ -2014,17 +2043,20 @@ index 8c5292c..4598d1a 100644
  	for (i = 0; error == -1 && execsw[i].ex_imgact != NULL; i++) {
  		error = (*execsw[i].ex_imgact)(imgp);
  
-@@ -3160,6 +3283,9 @@ bad:
+@@ -3160,6 +3302,12 @@ bad:
  	proc_transend(p, 0);
  
  bad_notrans:
 +#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
 +	n550_exec_log(excpath, n550_st, error, 0);
++	if (n563_path != NULL) {
++		N551_FINAL("N563E cs=0x%x err=%d\n", (unsigned int)imgp->ip_csflags, error);      /* v563 K4: the code-signing flags and the result of the redirected image */
++	}
 +#endif
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -6948,6 +7074,28 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6948,6 +7096,28 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -2054,7 +2086,7 @@ index 8c5292c..4598d1a 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..62d18f3 100644
+index 54cf480..fce964e 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -2373,7 +2405,7 @@ index 54cf480..62d18f3 100644
 +			    n10_desc ? n10_desc : "");
 +			n533_exit(proc_getpid(p));                      /* v533: N533N counters at once */
 +		}
-+		if (strncmp(p->p_comm, "bluetoothd", MAXCOMLEN) == 0 || strncmp(p->p_comm, "BlueTool", MAXCOMLEN) == 0) {
++		if (strncmp(p->p_comm, "bluetoothd", MAXCOMLEN) == 0 || strncmp(p->p_comm, "BlueTool", MAXCOMLEN) == 0 || strncmp(p->p_comm, "n10bthelper", MAXCOMLEN) == 0) {
 +			n557_sys_exit(proc_getpid(p), WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv));
 +		}
 +		if (strncmp(p->p_comm, "bluetoothd", MAXCOMLEN) == 0) {
