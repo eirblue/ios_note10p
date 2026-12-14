@@ -6393,11 +6393,348 @@ index 6cca4f6..c12f1a1 100644
  	if (ifp != NULL) {
  		ifnet_release(ifp);
  	}
+diff --git a/bsd/skywalk/channel/channel.c b/bsd/skywalk/channel/channel.c
+index 93cf638..3d199c6 100644
+--- a/bsd/skywalk/channel/channel.c
++++ b/bsd/skywalk/channel/channel.c
+@@ -59,6 +59,10 @@
+ #include <skywalk/os_skywalk_private.h>
+ #include <skywalk/nexus/netif/nx_netif.h>
+ 
++#ifndef N565_SK_V15
++#define N565_SK_V15 1                   /* 0230: iOS 16 CSM v15 user schema, see nexus_adapter.c */
++#endif
++
+ #include <kern/uipc_domain.h>
+ 
+ #define KEV_EVTID(code) BSDDBG_CODE(DBG_BSD_KEVENT, (code))
+@@ -2522,9 +2526,15 @@ ch_dtor(struct kern_channel *ch)
+ void
+ ch_update_upp_buf_stats(struct kern_channel *ch, struct kern_pbufpool *pp)
+ {
++#if N565_SK_V15
++	/* 0230-B: csm_upp_buf_inuse (v19 offset 0x118) is csm_tx_rings in the v15 schema: no store */
++	(void)ch;
++	(void)pp;
++#else
+ 	uint64_t buf_inuse = pp->pp_u_bufinuse;
+ 	struct __user_channel_schema *csm = ch->ch_schema;
+ 	os_atomic_store(&csm->csm_upp_buf_inuse, buf_inuse, relaxed);
++#endif /* N565_SK_V15 */
+ }
+ 
+ #if SK_LOG
+diff --git a/bsd/skywalk/channel/channel_ring.c b/bsd/skywalk/channel/channel_ring.c
+index 5b9ea07..067e0aa 100644
+--- a/bsd/skywalk/channel/channel_ring.c
++++ b/bsd/skywalk/channel/channel_ring.c
+@@ -36,6 +36,80 @@ static void kr_update_user_stats(struct __kern_channel_ring *,
+ static void kr_externalize_metadata_internal(struct __kern_channel_ring *,
+     const uint32_t, struct __kern_quantum *, struct proc *);
+ 
++/*
++ * 0230-C/D: user buflet and user packet shim for the iOS 16 libsystem_kernel (v15 layout).
++ *   user buflet (offsets from the buflet start; kernel v19 u32 fields dlim 0x1c, doff 0x20, dlen 0x24, flag u16 0x28):
++ *     v15: dlim u16 0x1c, dlen u16 0x1e, doff u16 0x20, flag u16 0x22, gro_len u16 0x24, obj_off u16 0x26
++ *     idx 0x14 and nbft_idx 0x18 are the same in both.
++ *   user packet: v15 bufs_max u16 0x90, bufs_cnt u16 0x92 (kernel v19 0x98 / 0x9a).
++ */
++#ifndef N565_SK_V15
++#define N565_SK_V15 1
++#endif
++extern void n558_log(const char *s, int n);             /* v558 (0223), osfmk/arm64/note10/n10_dsslog.c */
++
++#if N565_SK_V15
++static uint32_t n565_me_n, n565_mi_n;
++
++static inline uint16_t
++n565_r16(const void *base, uintptr_t off)
++{
++	return *(const volatile uint16_t *)((uintptr_t)base + off);
++}
++
++static inline void
++n565_w16(void *base, uintptr_t off, uint16_t v)
++{
++	*(volatile uint16_t *)((uintptr_t)base + off) = v;
++}
++
++static inline void
++n565_ubuf_v15(struct __user_buflet *ub, const struct __kern_buflet *kb)
++{
++	n565_w16(ub, 0x1c, (uint16_t)kb->buf_dlim);
++	n565_w16(ub, 0x1e, (uint16_t)kb->buf_dlen);
++	n565_w16(ub, 0x20, (uint16_t)kb->buf_doff);
++	n565_w16(ub, 0x22, (uint16_t)(kb->buf_flag & BUFLET_FLAG_LARGE_BUF));
++	n565_w16(ub, 0x24, 0);
++	n565_w16(ub, 0x26, 0);
++	n565_w16(ub, 0x28, 0);
++}
++
++__attribute__((noinline))
++static void
++n565_log_ext(uint32_t bcnt, uint32_t bmax, const struct __kern_buflet *kb, uint32_t len)
++{
++	char ub[112];
++	int m;
++
++	if (n565_me_n++ >= 12u) {
++		return;
++	}
++	m = snprintf(ub, sizeof(ub) - 2, "N565M ext bc=%u/%u dl=%u do=%u dlim=%u len=%u\n",
++	    bcnt, bmax, (uint32_t)kb->buf_dlen, (uint32_t)kb->buf_doff, (uint32_t)kb->buf_dlim, len);
++	if (m > 0 && m < (int)sizeof(ub) - 2) {
++		n558_log(ub, m);
++	}
++}
++
++__attribute__((noinline))
++static void
++n565_log_int(uint32_t bcnt, const struct __kern_buflet *kb, uint32_t len, int err)
++{
++	char ub[112];
++	int m;
++
++	if (n565_mi_n++ >= 12u) {
++		return;
++	}
++	m = snprintf(ub, sizeof(ub) - 2, "N565M int bc=%u dl=%u do=%u len=%u err=%d\n",
++	    bcnt, (uint32_t)kb->buf_dlen, (uint32_t)kb->buf_doff, len, err);
++	if (m > 0 && m < (int)sizeof(ub) - 2) {
++		n558_log(ub, m);
++	}
++}
++#endif /* N565_SK_V15 */
++
+ #define KR_TRANSFER_DECAY       2       /* ilog2 of EWMA decay rate (4) */
+ static uint32_t kr_transfer_decay = 0;
+ 
+@@ -1694,6 +1768,16 @@ kr_internalize_metadata(struct kern_channel *ch,
+ 		    ch->ch_info->cinfo_ch_id);
+ 	}
+ 
++#if N565_SK_V15
++	bcnt = n565_r16(upkt, 0x92);            /* 0230-D: v15 pkt_bufs_cnt */
++	bmax = kpkt->pkt_bufs_max;
++	ASSERT(bmax == maxfrags);
++	if (__improbable((bcnt == 0) || (bcnt > bmax) ||
++	    (n565_r16(upkt, 0x90) != bmax))) {  /* v15 pkt_bufs_max */
++		SK_ERR("%s(%d) kring %p bad bufcnt %d, %d, %d",
++		    sk_proc_name(p), sk_proc_pid(p),
++		    SK_KVA(kring), bcnt, bmax, n565_r16(upkt, 0x90));
++#else
+ 	bcnt = upkt->pkt_bufs_cnt;
+ 	bmax = kpkt->pkt_bufs_max;
+ 	ASSERT(bmax == maxfrags);
+@@ -1702,6 +1786,7 @@ kr_internalize_metadata(struct kern_channel *ch,
+ 		SK_ERR("%s(%d) kring %p bad bufcnt %d, %d, %d",
+ 		    sk_proc_name(p), sk_proc_pid(p),
+ 		    SK_KVA(kring), bcnt, bmax, upkt->pkt_bufs_max);
++#endif /* N565_SK_V15 */
+ 		err = ERANGE;
+ 		goto done;
+ 	}
+@@ -1742,8 +1827,13 @@ kr_internalize_metadata(struct kern_channel *ch,
+ 		 */
+ 		ASSERT(kbuf->buf_addr == (mach_vm_address_t)kbuf->buf_objaddr);
+ 
++#if N565_SK_V15
++		kbuf->buf_dlen = n565_r16(ubuf, 0x1e);  /* v15 user buflet dlen */
++		kbuf->buf_doff = n565_r16(ubuf, 0x20);  /* v15 user buflet doff */
++#else
+ 		kbuf->buf_dlen = ubuf->buf_dlen;
+ 		kbuf->buf_doff = ubuf->buf_doff;
++#endif /* N565_SK_V15 */
+ 
+ 		/*
+ 		 * Check:
+@@ -1842,6 +1932,9 @@ done:
+ 		kqum->qum_len = 0;
+ 		kqum->qum_qflags |= (QUM_F_INTERNALIZED | QUM_F_DROPPED);
+ 	}
++#if N565_SK_V15
++	n565_log_int(bcnt, &kpkt->pkt_qum.qum_buf[0], len, err);
++#endif /* N565_SK_V15 */
+ 	return err;
+ }
+ 
+@@ -1899,6 +1992,10 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+ 	static_assert(sizeof(upkt->pkt_bufs_cnt) == sizeof(uint16_t));
+ 	*(uint16_t *)(uintptr_t)&upkt->pkt_bufs_max = bmax;
+ 	*(uint16_t *)(uintptr_t)&upkt->pkt_bufs_cnt = bcnt;
++#if N565_SK_V15
++	n565_w16(upkt, 0x90, bmax);             /* 0230-C: v15 pkt_bufs_max / pkt_bufs_cnt */
++	n565_w16(upkt, 0x92, bcnt);
++#endif /* N565_SK_V15 */
+ 
+ 	ASSERT(bcnt != 0);
+ 	/*
+@@ -1909,6 +2006,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+ 		ubuf = __DECONST(struct __user_buflet *,
+ 		    &kpkt->pkt_qum.qum_user->qum_buf[0]);
+ 		UBUF_INIT(kbuf, ubuf);
++#if N565_SK_V15
++		n565_ubuf_v15(ubuf, kbuf);
++#endif /* N565_SK_V15 */
+ 	}
+ 
+ 	kbuf = pkbuf = NULL;
+@@ -1938,6 +2038,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+ 		ASSERT((kbuf != pkbuf) && (ubuf != pubuf));
+ 		ASSERT(BUF_IN_RANGE(kbuf));
+ 		KBUF_EXTERNALIZE(kbuf, ubuf, kqum->qum_pp);
++#if N565_SK_V15
++		n565_ubuf_v15(ubuf, kbuf);
++#endif /* N565_SK_V15 */
+ 
+ 		/* all good to go */
+ 		len += kbuf->buf_dlen;
+@@ -1947,6 +2050,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+ 
+ 	uqum->qum_len = len;
+ 	uqum->qum_qflags |= QUM_F_FINALIZED;
++#if N565_SK_V15
++	n565_log_ext(bcnt, bmax, &kpkt->pkt_qum.qum_buf[0], len);
++#endif /* N565_SK_V15 */
+ 
+ 	/*
+ 	 * XXX: adi@apple.com -- do this during reclaim instead?
+diff --git a/bsd/skywalk/nexus/nexus_adapter.c b/bsd/skywalk/nexus/nexus_adapter.c
+index 4db51e7..03f4d6b 100644
+--- a/bsd/skywalk/nexus/nexus_adapter.c
++++ b/bsd/skywalk/nexus/nexus_adapter.c
+@@ -58,6 +58,15 @@
+ #include <skywalk/nexus/netif/nx_netif.h>
+ #include <skywalk/nexus/upipe/nx_user_pipe.h>
+ #include <skywalk/nexus/kpipe/nx_kernel_pipe.h>
++
++/*
++ * v565 (0230, ios16_wifi7a_0230): Skywalk user ABI shim for the iOS 16 libsystem_kernel (expects CSM schema version 15, xnu-12377 writes 19).
++ * Only the user mapped copies change (schema, user buflet bytes, user packet buflet counts); kernel structures are untouched.
++ */
++#ifndef N565_SK_V15
++#define N565_SK_V15 1
++#endif
++extern void n558_log(const char *s, int n);             /* v558 (0223), osfmk/arm64/note10/n10_dsslog.c */
+ #include <kern/thread.h>
+ #include <kern/uipc_domain.h>
+ 
+@@ -549,7 +558,9 @@ na_bind_channel(struct nexus_adapter *na, struct kern_channel *ch,
+ 			goto err_free_schema;
+ 		}
+ 		ch->ch_pp = rx_pp;
+-		ch->ch_schema->csm_upp_buf_total = rx_pp->pp_kmd_region->skr_c_obj_cnt;
++#if !N565_SK_V15
++		ch->ch_schema->csm_upp_buf_total = rx_pp->pp_kmd_region->skr_c_obj_cnt;     /* v15 schema: this offset (0x120) is csm_allocator_ring_pairs */
++#endif /* !N565_SK_V15 */
+ 	}
+ 
+ 	if (!NA_IS_ACTIVE(na)) {
+@@ -721,6 +732,89 @@ na_teardown(struct nexus_adapter *na, struct kern_channel *ch,
+ 	na->na_krings_delete(na, ch, defunct);
+ }
+ 
++#if N565_SK_V15
++/*
++ * 0230-A: rewrite the finished v19 schema (xnu-12377) into the v15 layout the iOS 16 libsystem_kernel reads.
++ *   v19 (kernel):  ver 0, flags 4, kern_name 8, kern_uuid 0x108, upp_buf_inuse 0x118, upp_buf_total 0x120, tx_rings 0x128,
++ *                  rx_rings 0x12c, alloc_pairs 0x130, event_rings 0x134, large_buf_alloc_rings 0x138, flowadv_max 0x13c,
++ *                  flowadv_ofs 0x140, md_redzone 0x148, md_type 0x150, md_subtype 0x154, stats_ofs 0x158, stats_type 0x160,
++ *                  nexusadv_ofs 0x168, ring_ofs[] 0x170 (16 bytes each).
++ *   v15 (iOS 16):  ver 0 (= 15), flags 4, kern_name 8, kern_uuid 0x108, tx_rings 0x118, rx_rings 0x11c, alloc_pairs 0x120,
++ *                  event_rings 0x124, flowadv_max 0x128, flowadv_ofs 0x130, md_redzone 0x138, md_type 0x140, md_subtype 0x144,
++ *                  stats_ofs 0x148, stats_type 0x150, nexusadv_ofs 0x158, ring_ofs[] 0x160.
++ * After this call the kernel reads only csm_flags (offset 4) and the name / uuid (unchanged) of the schema.
++ */
++static uint32_t n565_s_n;
++
++static void
++n565_csm_v15(struct __user_channel_schema *csm, size_t osz)
++{
++	uint8_t *b = __unsafe_forge_bidi_indexable(uint8_t *, csm, osz);
++	uint32_t tx = csm->csm_tx_rings, rx = csm->csm_rx_rings, ap = csm->csm_allocator_ring_pairs;
++	uint32_t ev = csm->csm_num_event_rings, lb = csm->csm_large_buf_alloc_rings;
++	uint32_t fmax = csm->csm_flowadv_max, mdt = (uint32_t)csm->csm_md_type, mds = (uint32_t)csm->csm_md_subtype, st = (uint32_t)csm->csm_stats_type;
++	uint64_t fofs = csm->csm_flowadv_ofs, rz = csm->csm_md_redzone_cookie, sofs = csm->csm_stats_ofs, nofs = csm->csm_nexusadv_ofs;
++	size_t nr = (size_t)tx + rx + ap + ev + lb;
++	char ub[112];
++	int m;
++
++	static_assert(offsetof(struct __user_channel_schema, csm_kern_uuid) == 0x108);
++	static_assert(offsetof(struct __user_channel_schema, csm_tx_rings) == 0x128);
++	static_assert(offsetof(struct __user_channel_schema, csm_rx_rings) == 0x12c);
++	static_assert(offsetof(struct __user_channel_schema, csm_allocator_ring_pairs) == 0x130);
++	static_assert(offsetof(struct __user_channel_schema, csm_num_event_rings) == 0x134);
++	static_assert(offsetof(struct __user_channel_schema, csm_large_buf_alloc_rings) == 0x138);
++	static_assert(offsetof(struct __user_channel_schema, csm_flowadv_max) == 0x13c);
++	static_assert(offsetof(struct __user_channel_schema, csm_flowadv_ofs) == 0x140);
++	static_assert(offsetof(struct __user_channel_schema, csm_md_redzone_cookie) == 0x148);
++	static_assert(offsetof(struct __user_channel_schema, csm_md_type) == 0x150);
++	static_assert(offsetof(struct __user_channel_schema, csm_md_subtype) == 0x154);
++	static_assert(offsetof(struct __user_channel_schema, csm_stats_ofs) == 0x158);
++	static_assert(offsetof(struct __user_channel_schema, csm_stats_type) == 0x160);
++	static_assert(offsetof(struct __user_channel_schema, csm_nexusadv_ofs) == 0x168);
++	static_assert(offsetof(struct __user_channel_schema, csm_ring_ofs) == 0x170);
++
++	/*
++	 * Only the ap == 0 && lb == 0 layout (kernel pipe, no user packet pool) is converted: with allocator / free rings the kernel
++	 * writes tx + rx + alloc + free + ev entries and iOS 16 indexes them differently. Anything else stays v19 (no panic path).
++	 * With ap == 0 && lb == 0 nr = tx + rx + ev <= the entries the schema object was sized for, so the move and the 16 byte
++	 * tail clear stay inside 0x170 + nr * 16 <= osz.
++	 */
++	if (ap != 0u || lb != 0u || 0x170u + nr * 16u > osz) {
++		if (n565_s_n++ < 8u) {
++			m = snprintf(ub, sizeof(ub) - 2, "N565S csm skip ap=%u lb=%u\n", ap, lb);
++			if (m > 0 && m < (int)sizeof(ub) - 2) {
++				n558_log(ub, m);
++			}
++		}
++		return;
++	}
++	memmove(b + 0x160, b + 0x170, nr * 16u);        /* csm_ring_ofs[] values are schema-relative: unchanged */
++	bzero(b + 0x160 + nr * 16u, 16u);
++	bzero(b + 0x118, 0x48u);
++	*(uint32_t *)(void *)(b + 0x000) = 15u;         /* CSM version expected by the iOS 16 libsystem_kernel */
++	*(uint32_t *)(void *)(b + 0x118) = tx;
++	*(uint32_t *)(void *)(b + 0x11c) = rx;
++	*(uint32_t *)(void *)(b + 0x120) = ap;
++	*(uint32_t *)(void *)(b + 0x124) = ev;
++	*(uint32_t *)(void *)(b + 0x128) = fmax;
++	*(uint64_t *)(void *)(b + 0x130) = fofs;
++	*(uint64_t *)(void *)(b + 0x138) = rz;
++	*(uint32_t *)(void *)(b + 0x140) = mdt;
++	*(uint32_t *)(void *)(b + 0x144) = mds;
++	*(uint64_t *)(void *)(b + 0x148) = sofs;
++	*(uint32_t *)(void *)(b + 0x150) = st;
++	*(uint64_t *)(void *)(b + 0x158) = nofs;
++	if (n565_s_n++ < 8u) {
++		m = snprintf(ub, sizeof(ub) - 2, "N565S csm v15 tx=%u rx=%u ap=%u ev=%u lb=%u md=%u/%u r0=0x%llx\n",
++		    tx, rx, ap, ev, lb, mdt, mds, *(uint64_t *)(void *)(b + 0x160));
++		if (m > 0 && m < (int)sizeof(ub) - 2) {
++			n558_log(ub, m);
++		}
++	}
++}
++#endif /* N565_SK_V15 */
++
+ /* call with SK_LOCK held */
+ /*
+  * Allocate the per-fd structure __user_channel_schema.
+@@ -1063,6 +1157,9 @@ na_schema_alloc(struct kern_channel *ch)
+ 		*(mach_vm_offset_t *)(uintptr_t)&csm->csm_nexusadv_ofs = 0;
+ 	}
+ 
++#if N565_SK_V15
++	n565_csm_v15(csm, SKMEM_OBJ_SIZE(&csm_oi));      /* 0230-A: last write to the schema */
++#endif /* N565_SK_V15 */
+ 	ch->ch_schema = csm;
+ 	ch->ch_schema_offset = base;
+ 
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
-index 4967c16..3e88dc6 100644
+index 4967c16..e15d139 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -257,6 +257,111 @@ void n10_setup_final(void);
+@@ -257,6 +257,168 @@ void n10_setup_final(void);
  static const char *volatile n10_hide_cc = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter";
  static const char *volatile n10_hide_bt = "/usr/sbin/bluetoothd";
  
@@ -6506,10 +6843,67 @@ index 4967c16..3e88dc6 100644
 +	}
 +}
 +
++/*
++ * v565 (0230-E): log only. mediaserverd lookups of audio related paths (any result incl. 0), cap 80, deduped by path+error.
++ */
++#define N565V_N_MAX 80u
++static uint32_t n565v_n_lines, n565v_n_seen[N565V_N_MAX];
++
++static bool
++n565v_has(const char *path, const char *pat)
++{
++	uint32_t i, j;
++
++	for (i = 0; i < 160u && path[i] != '\0'; i++) {
++		for (j = 0; pat[j] != '\0' && i + j < 160u && path[i + j] == pat[j]; j++) {
++		}
++		if (pat[j] == '\0') {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++n565v_lookup(const char *path, int error)
++{
++	char ub[160];
++	proc_t p = current_proc();
++	uint32_t h = 2166136261u, i, n;
++	int m;
++
++	if (path == NULL || strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) != 0) {
++		return;
++	}
++	if (!n565v_has(path, "Audio") && !n565v_has(path, "Plug-Ins") && !n565v_has(path, "Tunings") &&
++	    !n565v_has(path, "MobileGestalt") && !n565v_has(path, "com.apple.coreaudio") && !n565v_has(path, ".plist")) {
++		return;
++	}
++	for (i = 0; path[i] != '\0' && i < 120u; i++) {
++		h = (h ^ (uint8_t)path[i]) * 16777619u;
++	}
++	h = (h ^ (uint32_t)error) * 16777619u;
++	n = __atomic_load_n(&n565v_n_lines, __ATOMIC_RELAXED);
++	for (i = 0; i < n && i < N565V_N_MAX; i++) {
++		if (n565v_n_seen[i] == h) {
++			return;
++		}
++	}
++	i = __atomic_fetch_add(&n565v_n_lines, 1u, __ATOMIC_RELAXED);
++	if (i >= N565V_N_MAX) {
++		return;
++	}
++	n565v_n_seen[i] = h;
++	m = snprintf(ub, sizeof(ub) - 2, "N565V %.12s %.100s err=%d\n", p->p_comm, path, error);
++	if (m > 0 && m < (int)sizeof(ub) - 2) {
++		n558_log(ub, m);
++	}
++}
++
  /*
   * v435 (F16): count the lookups of the purplebuddy preference file after XNU wrote it (/var or /private/var form;
   * compare only, nothing refused). N435R (window end): count and the first N10_SETUP_PIDS distinct pid:p_comm.
-@@ -336,7 +441,8 @@ n10_setup_hidden(const char *path)
+@@ -336,7 +498,8 @@ n10_setup_hidden(const char *path)
  
  	if ((n10_setup_hide_on == 0 || strncmp(path, want, N10_SETUP_LEN) != 0 ||
  	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) &&
@@ -6519,7 +6913,7 @@ index 4967c16..3e88dc6 100644
  		return false;
  	}
  	p = current_proc();
-@@ -710,6 +816,7 @@ retry_copy:
+@@ -710,6 +873,7 @@ retry_copy:
  		goto error_out;
  	}
  	n10_buddy_lookup(cnp->cn_pnbuf);                /* v435 N435R: compare and count only */
@@ -6527,12 +6921,25 @@ index 4967c16..3e88dc6 100644
  
  	if (ndp->ni_flag & NAMEI_ATFD && !(cnp->cn_flags & USEDVP)) {
  		error = namei_setup_at_dir(ndp, cnp, &put_usedvp);
-@@ -996,6 +1103,9 @@ error_out:
+@@ -923,6 +1087,9 @@ retry_copy:
+ 				volfs_vp = NULLVP;
+ 			}
+ 
++			if (cnp->cn_flags & HASBUF) {
++				n565v_lookup(cnp->cn_pnbuf, 0);         /* v565 N565V: log only (success path) */
++			}
+ 			return 0;
+ 		}
+ 
+@@ -996,6 +1163,12 @@ error_out:
  		volfs_vp = NULLVP;
  	}
  
 +	if ((error == ENOENT || error == EACCES || error == EPERM) && (cnp->cn_flags & HASBUF)) {
 +		n558_lookup_err(cnp->cn_pnbuf, error);          /* v558 N558N: log only */
++	}
++	if (cnp->cn_flags & HASBUF) {
++		n565v_lookup(cnp->cn_pnbuf, error);             /* v565 N565V: log only */
 +	}
  	if ((cnp->cn_flags & HASBUF)) {
  		cnp->cn_flags &= ~HASBUF;
