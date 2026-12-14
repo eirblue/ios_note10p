@@ -11,13 +11,54 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioccom.h>
 #include <sys/ioctl.h>
-#include <sys/kern_control.h>
 #include <sys/socket.h>
-#include <sys/sys_domain.h>
+#include <sys/types.h>
 #include <termios.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
+
+/* sys/kern_control.h and sys/sys_domain.h are private (not in the iOS SDK): the layouts below are copied from xnu bsd/sys/kern_control.h and
+ * bsd/sys/sys_domain.h (struct names are prefixed so they cannot clash with an SDK definition; the kernel checks sa_len == sizeof(struct sockaddr_ctl) == 32) */
+#ifndef AF_SYSTEM
+#define AF_SYSTEM 32
+#endif
+#ifndef PF_SYSTEM
+#define PF_SYSTEM AF_SYSTEM
+#endif
+#ifndef SYSPROTO_CONTROL
+#define SYSPROTO_CONTROL 2
+#endif
+#ifndef AF_SYS_CONTROL
+#define AF_SYS_CONTROL 2
+#endif
+#define N10_MAX_KCTL_NAME 96
+
+struct n10_ctl_info {
+	u_int32_t ctl_id;
+	char ctl_name[N10_MAX_KCTL_NAME];
+};
+
+struct n10_sockaddr_ctl {
+	u_char sc_len;
+	u_char sc_family;
+	u_int16_t ss_sysaddr;
+	u_int32_t sc_id;
+	u_int32_t sc_unit;
+	u_int32_t sc_reserved[5];
+};
+
+#ifndef CCTS_OFLOW
+#define CCTS_OFLOW 0x00010000
+#endif
+#ifndef CRTS_IFLOW
+#define CRTS_IFLOW 0x00020000
+#endif
+
+#define N10_CTLIOCGINFO _IOWR('N', 3, struct n10_ctl_info)
+
+_Static_assert(sizeof(struct n10_ctl_info) == 100 && sizeof(struct n10_sockaddr_ctl) == 32, "kernel control ABI");
 
 #define CTL_NAME "com.apple.uart.bluetooth"
 #define STEP_TIMEOUT_MS 2000
@@ -102,8 +143,8 @@ static int parse_addr(const char *s, uint8_t out[6])
 
 static int boot(const char *btaddress, int64_t *manuf, char *fw, size_t fwmax)
 {
-	struct ctl_info ci;
-	struct sockaddr_ctl sc;
+	struct n10_ctl_info ci;
+	struct n10_sockaddr_ctl sc;
 	struct termios t;
 	uint8_t ret[64], addr[6];
 	size_t rl = 0;
@@ -117,7 +158,7 @@ static int boot(const char *btaddress, int64_t *manuf, char *fw, size_t fwmax)
 	}
 	memset(&ci, 0, sizeof(ci));
 	strlcpy(ci.ctl_name, CTL_NAME, sizeof(ci.ctl_name));
-	if (ioctl(fd, CTLIOCGINFO, &ci) != 0) {
+	if (ioctl(fd, N10_CTLIOCGINFO, &ci) != 0) {
 		say("ctliocginfo", errno, NULL);
 		goto out;
 	}
