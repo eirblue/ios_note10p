@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..71195c7 100644
+index aa9d71a..5a6c79f 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -14,7 +14,7 @@ index aa9d71a..71195c7 100644
  #include <sys/errno.h>
  #include <sys/kdebug.h>
  #include <sys/sysent.h>
-@@ -60,7 +63,16 @@ static void     arm_clear_syscall_error(struct arm_saved_state *);
+@@ -60,7 +63,17 @@ static void     arm_clear_syscall_error(struct arm_saved_state *);
   */
  #define N10_XPC_MAX             160u
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
@@ -26,12 +26,13 @@ index aa9d71a..71195c7 100644
 +extern int n534_peer(const char *comm);                                 /* v534 (n10_dsslog.c) */
 +extern int n534_conn_ok(int pid);
  void n10_xpc_note(int trap, int num, int err);
-+static void n557_sys_note(proc_t p, int code, int error);       /* v557 F-LOG (0222) */
++static void n557_sys_note(proc_t p, struct uthread *ut, int code, int error);       /* v557 F-LOG (0222); v558 adds the arguments */
++static void n558_sys_log(proc_t p, struct uthread *ut, int code, int error);         /* v558 F-LOG2 / F-LOG5 (0223) */
 +void n557_sys_exit(int pid, int sig, int st);
  static uint32_t n10_xpc_lines;
  #define N10_BBD_MAX             96u
  static uint32_t n10_bbd_lines;
-@@ -146,6 +158,148 @@ n479kx_note(proc_t p, int trap, int num, int err)
+@@ -146,6 +159,149 @@ n479kx_note(proc_t p, int trap, int num, int err)
  }
  #endif /* N479F_KBD123 */
  
@@ -85,7 +86,8 @@ index aa9d71a..71195c7 100644
 +	uint64_t bytes = 0;
 +	int pid, what;
 +
-+	n557_sys_note(p, code, error);
++	n557_sys_note(p, ut, code, error);
++	n558_sys_log(p, ut, code, error);
 +	if (!n531_web(p->p_comm) && !n534_peer(p->p_comm)) {  /* v534: counted daemons, no lines */
 +		return;
 +	}
@@ -180,7 +182,7 @@ index aa9d71a..71195c7 100644
  void
  n10_xpc_note(int trap, int num, int err)
  {
-@@ -154,6 +308,18 @@ n10_xpc_note(int trap, int num, int err)
+@@ -154,6 +310,18 @@ n10_xpc_note(int trap, int num, int err)
  	if (p == PROC_NULL) {
  		return;
  	}
@@ -199,10 +201,11 @@ index aa9d71a..71195c7 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +722,91 @@ static struct {
+@@ -556,6 +724,252 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
++extern void n558_log(const char *s, int n);                /* v558: osfmk/arm64/note10/n10_dsslog.c, mode 5 (keeps the window-end room free) */
 +
 +/*
 + * v557 F-LOG (0222): the last 8 BSD syscalls (number, errno) of bluetoothd / BlueTool, kept per pid (4 slots) and written once at an exit with a non-zero
@@ -214,6 +217,11 @@ index aa9d71a..71195c7 100644
 +	uint32_t n;
 +	int16_t  code[8];
 +	int16_t  err[8];
++	uint8_t  blue;                  /* v558: the process is BlueTool */
++	uint32_t sw_n;                  /* v558 N558T: the last 2 __semwait_signal timeouts */
++	int64_t  sw_sec[2];
++	int32_t  sw_nsec[2];
++	int32_t  sw_rel[2];
 +};
 +static struct n557_ring n557_r[N557_SLOTS];
 +
@@ -227,10 +235,11 @@ index aa9d71a..71195c7 100644
 +}
 +
 +static void
-+n557_sys_note(proc_t p, int code, int error)
++n557_sys_note(proc_t p, struct uthread *ut, int code, int error)
 +{
 +	int pid, i, f = -1;
 +	struct n557_ring *r;
++	const uint64_t *a = (const uint64_t *)&ut->uu_arg[0];
 +
 +	if (!n557_who(p->p_comm)) {
 +		return;
@@ -252,17 +261,39 @@ index aa9d71a..71195c7 100644
 +	if (r->pid != pid) {
 +		bzero(r, sizeof(*r));
 +		r->pid = pid;
++		r->blue = p->p_comm[0] == 'B' ? 1 : 0;
 +	}
 +	r->code[r->n & 7u] = (int16_t)code;
 +	r->err[r->n & 7u] = (int16_t)error;
 +	r->n++;
++	if (code == 334 || code == 423) {               /* v558 N558T: __semwait_signal(cond, mutex, timeout, relative, tv_sec, tv_nsec) / _nocancel */
++		uint32_t s = r->sw_n++ & 1u;
++
++		r->sw_sec[s] = (int64_t)a[4];
++		r->sw_nsec[s] = (int32_t)a[5];
++		r->sw_rel[s] = (int32_t)a[3];
++	}
++}
++
++/* v558: the last syscalls of a ring as " code:errno" pieces appended to ub (size bytes) */
++static int
++n558_tail(char *ub, int n, int size, const struct n557_ring *r)
++{
++	int k, cnt = r->n < 8u ? (int)r->n : 8;
++
++	for (k = cnt; k > 0 && n > 0 && n < size - 24; k--) {
++		uint32_t idx = (r->n - (uint32_t)k) & 7u;
++
++		n += snprintf(ub + n, (size_t)(size - n), " %d:%d", (int)r->code[idx], (int)r->err[idx]);
++	}
++	return n;
 +}
 +
 +void
 +n557_sys_exit(int pid, int sig, int st)
 +{
 +	char ub[200];
-+	int i, n, k, cnt;
++	int i, n;
 +	struct n557_ring *r = NULL;
 +
 +	for (i = 0; i < N557_SLOTS; i++) {
@@ -274,24 +305,156 @@ index aa9d71a..71195c7 100644
 +		return;
 +	}
 +	if (st != 0 || sig != 0) {
-+		cnt = r->n < 8u ? (int)r->n : 8;
 +		n = snprintf(ub, sizeof(ub) - 2, "N557X pid=%d st=%d sig=%d n=%u last", pid, st, sig, r->n);
-+		for (k = cnt; k > 0 && n > 0 && n < (int)sizeof(ub) - 24; k--) {
-+			uint32_t idx = (r->n - (uint32_t)k) & 7u;
-+
-+			n += snprintf(ub + n, sizeof(ub) - 2 - (size_t)n, " %d:%d", (int)r->code[idx], (int)r->err[idx]);
-+		}
++		n = n558_tail(ub, n, (int)sizeof(ub) - 2, r);
 +		if (n > 0 && n < (int)sizeof(ub) - 3) {
 +			ub[n++] = '\n';
 +			n10_dsslog_final(ub, n);
 +		}
++		if (r->blue == 0) {                             /* v558: a bluetoothd exit: its timeout context (N558T) and BlueTool's own ring (N558X; BlueTool stays alive under -R) */
++			if (r->sw_n != 0) {
++				uint32_t s1 = (r->sw_n - 1u) & 1u, s0 = r->sw_n > 1u ? (r->sw_n - 2u) & 1u : s1;
++
++				n = snprintf(ub, sizeof(ub) - 2, "N558T pid=%d cnt=%u s1=%lld/%d/%d s2=%lld/%d/%d", pid, r->sw_n, (long long)r->sw_sec[s0], (int)r->sw_nsec[s0],
++				    (int)r->sw_rel[s0], (long long)r->sw_sec[s1], (int)r->sw_nsec[s1], (int)r->sw_rel[s1]);
++				if (n > 0 && n < (int)sizeof(ub) - 3) {
++					ub[n++] = '\n';
++					n558_log(ub, n);
++				}
++			}
++			for (i = 0; i < N557_SLOTS; i++) {
++				if (n557_r[i].pid != 0 && n557_r[i].blue != 0) {
++					n = snprintf(ub, sizeof(ub) - 2, "N558X BlueTool pid=%d n=%u last", n557_r[i].pid, n557_r[i].n);
++					n = n558_tail(ub, n, (int)sizeof(ub) - 2, &n557_r[i]);
++					if (n > 0 && n < (int)sizeof(ub) - 3) {
++						ub[n++] = '\n';
++						n558_log(ub, n);
++					}
++				}
++			}
++		}
 +	}
 +	r->pid = 0;
++}
++
++/*
++ * v558 (0223) F-LOG2 N558W: the first 160 bytes of what bluetoothd / BlueTool write to fd 1 / 2 (write, writev: the first iovec), printable only; at most 300 lines in all and
++ * 2 KiB per second per process kind. F-LOG5 N558K: socket() and connect() results of the two processes (60 lines). Log only, written in mode 5 (n558_log).
++ */
++static uint32_t n558_w_lines, n558_k_lines;
++static uint64_t n558_w_t0[2];
++static uint32_t n558_w_b[2];
++
++static void
++n558_sys_log(proc_t p, struct uthread *ut, int code, int error)
++{
++	const uint64_t *a = (const uint64_t *)&ut->uu_arg[0];
++	char ub[232];
++	int n, pid;
++
++	if (!n557_who(p->p_comm)) {
++		return;
++	}
++	pid = proc_getpid(p);
++	switch (code) {
++	case SYS_write:
++	case SYS_write_nocancel:
++	case 121:               /* writev */
++	case 412: {             /* writev_nocancel */
++		uint8_t raw[160];
++		char txt[161];
++		uint64_t base = a[1], len = a[2], iov[2], now, ns = 0;
++		int64_t ret = *(const int64_t *)(const void *)&ut->uu_rval[0];
++		uint32_t i, slot = p->p_comm[0] == 'B' ? 1u : 0u;
++
++		if (error != 0 || ret <= 0 || (a[0] != 1 && a[0] != 2) || __atomic_load_n(&n558_w_lines, __ATOMIC_RELAXED) >= 300u) {
++			return;
++		}
++		if (code == 121 || code == 412) {
++			if (a[2] == 0 || copyin((user_addr_t)a[1], iov, sizeof(iov)) != 0) {
++				return;
++			}
++			base = iov[0];
++			len = iov[1];
++		}
++		if (len > (uint64_t)ret) {
++			len = (uint64_t)ret;
++		}
++		if (len > sizeof(raw)) {
++			len = sizeof(raw);
++		}
++		if (len == 0) {
++			return;
++		}
++		now = mach_absolute_time();
++		absolutetime_to_nanoseconds(now - n558_w_t0[slot], &ns);
++		if (n558_w_t0[slot] == 0 || ns >= NSEC_PER_SEC) {
++			n558_w_t0[slot] = now;
++			n558_w_b[slot] = 0;
++		}
++		if (n558_w_b[slot] + len > 2048u) {
++			return;
++		}
++		n558_w_b[slot] += (uint32_t)len;
++		if (copyin((user_addr_t)base, raw, (size_t)len) != 0) {
++			return;
++		}
++		for (i = 0; i < (uint32_t)len; i++) {
++			txt[i] = (raw[i] >= 0x20 && raw[i] < 0x7f && raw[i] != '[' && raw[i] != ']') ? (char)raw[i] : '.';
++		}
++		txt[len] = '\0';
++		if (__atomic_fetch_add(&n558_w_lines, 1u, __ATOMIC_RELAXED) >= 300u) {
++			return;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N558W %.12s %d fd=%d n=%d [%s]", p->p_comm, pid, (int)a[0], (int)len, txt);
++		if (n > 0) {
++			if (n > (int)sizeof(ub) - 3) {
++				n = (int)sizeof(ub) - 3;
++			}
++			ub[n++] = '\n';
++			n558_log(ub, n);
++		}
++		return;
++	}
++	case SYS_socket:
++		if (__atomic_fetch_add(&n558_k_lines, 1u, __ATOMIC_RELAXED) >= 60u) {
++			return;
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N558K sock %.12s %d d=%u t=%u p=%u err=%d ret=%d\n", p->p_comm, pid, (uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2], error,
++		    error == 0 ? (int)ut->uu_rval[0] : -1);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n558_log(ub, n);
++		}
++		return;
++	case SYS_connect:
++	case SYS_connect_nocancel: {
++		uint8_t sa[32] = { 0 };
++		uint32_t id = 0, unit = 0;
++
++		if (error == ERESTART || error == EJUSTRETURN || __atomic_fetch_add(&n558_k_lines, 1u, __ATOMIC_RELAXED) >= 60u) {
++			return;
++		}
++		if (a[2] >= 4 && copyin((user_addr_t)a[1], sa, a[2] < sizeof(sa) ? (size_t)a[2] : sizeof(sa)) != 0) {
++			bzero(sa, sizeof(sa));
++		}
++		if (sa[1] == 32 && a[2] >= 12) {                /* AF_SYSTEM sockaddr_ctl: sc_id at 4, sc_unit at 8 */
++			memcpy(&id, &sa[4], 4);
++			memcpy(&unit, &sa[8], 4);
++		}
++		n = snprintf(ub, sizeof(ub) - 2, "N558K conn %.12s %d fd=%d fam=%u id=%u unit=%u err=%d\n", p->p_comm, pid, (int)a[0], (uint32_t)sa[1], id, unit, error);
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n558_log(ub, n);
++		}
++		return;
++	}
++	default:
++		return;
++	}
 +}
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +1935,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2098,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -300,7 +463,7 @@ index aa9d71a..71195c7 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2030,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2193,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -360,7 +523,7 @@ index aa9d71a..71195c7 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2120,45 @@ n10_swc_final(void)
+@@ -1816,6 +2283,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -406,7 +569,7 @@ index aa9d71a..71195c7 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1883,6 +2226,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2389,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -414,7 +577,7 @@ index aa9d71a..71195c7 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -2913,10 +3257,18 @@ n10_sb_final(void)
+@@ -2913,10 +3420,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -433,7 +596,7 @@ index aa9d71a..71195c7 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +3450,7 @@ unix_syscall(
+@@ -3098,6 +3613,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -441,7 +604,7 @@ index aa9d71a..71195c7 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +3467,7 @@ unix_syscall(
+@@ -3114,6 +3630,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -449,7 +612,7 @@ index aa9d71a..71195c7 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +3555,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +3718,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1282,7 +1445,7 @@ index 2eff1da..d61dfa0 100644
  	    n10_ufs_part, nu.first_block, nu.nblocks * UFS_BLOCK >> 20, nu.first_block + N10_UFS_DATA_OFF,
  	    nu.first_block + N10_UFS_DATA_OFF + N10_UFS_DATA_BLOCKS - 1, N10_UFS_DATA_BLOCKS * UFS_BLOCK >> 20);
 diff --git a/bsd/kern/kern_control.c b/bsd/kern/kern_control.c
-index a7e3f29..e9eff4f 100644
+index a7e3f29..2f9e47a 100644
 --- a/bsd/kern/kern_control.c
 +++ b/bsd/kern/kern_control.c
 @@ -48,6 +48,7 @@
@@ -1293,16 +1456,17 @@ index a7e3f29..e9eff4f 100644
  #include <sys/kauth.h>
  #include <sys/sysctl.h>
  #include <sys/proc_info.h>
-@@ -60,6 +61,8 @@
+@@ -60,6 +61,9 @@
  #include <net/sockaddr_utils.h>
  
  extern const int copysize_limit_panic;
 +extern void n10_dsslog_final(const char *s, int n);     /* v557 F-LOG (0222) */
-+static uint32_t n557_k_miss_n;
++static uint32_t n557_k_miss_n, n558_k_hit_n;
++extern void n558_log(const char *s, int n);                /* v558 (0223) */
  
  struct kctl {
  	TAILQ_ENTRY(kctl)       next;           /* controller chain */
-@@ -1465,6 +1468,7 @@ ctl_ioctl(struct socket *so, u_long cmd,
+@@ -1465,6 +1469,7 @@ ctl_ioctl(struct socket *so, u_long cmd,
  		struct ctl_info ctl_info;
  		struct kctl *__single kctl = 0;
  		size_t name_len;
@@ -1310,7 +1474,7 @@ index a7e3f29..e9eff4f 100644
  
  		bcopy(data, &ctl_info, sizeof(ctl_info));
  		name_len = strnlen(ctl_info.ctl_name, MAX_KCTL_NAME);
-@@ -1480,9 +1484,19 @@ ctl_ioctl(struct socket *so, u_long cmd,
+@@ -1480,9 +1485,33 @@ ctl_ioctl(struct socket *so, u_long cmd,
  			error = 0;
  		} else {
  			error = ENOENT;
@@ -1325,6 +1489,20 @@ index a7e3f29..e9eff4f 100644
 +
 +			if (n557 > 0 && n557 < (int)sizeof(ub557) - 2) {
 +				n10_dsslog_final(ub557, n557);
++			}
++		}
++		if (error == 0) {
++			/* v558 N558K: a CTLIOCGINFO of bluetoothd / BlueTool that found its control (log only, 24 lines) */
++			char ub558[120], nm558[MAXCOMLEN + 1];
++			int n558 = 0;
++
++			proc_selfname(nm558, sizeof(nm558));
++			if ((strncmp(nm558, "bluetoothd", MAXCOMLEN) == 0 || strncmp(nm558, "BlueTool", MAXCOMLEN) == 0) &&
++			    __atomic_fetch_add(&n558_k_hit_n, 1u, __ATOMIC_RELAXED) < 24u) {
++				n558 = snprintf(ub558, sizeof(ub558) - 2, "N558K getinfo name=%.64s id=%u pid=%d\n", __unsafe_null_terminated_from_indexable(ctl_info.ctl_name), ctl_info.ctl_id, proc_selfpid());
++			}
++			if (n558 > 0 && n558 < (int)sizeof(ub558) - 2) {
++				n558_log(ub558, n558);
 +			}
 +		}
  		if (error == 0) {
@@ -5367,10 +5545,10 @@ index 6cca4f6..c12f1a1 100644
  		ifnet_release(ifp);
  	}
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
-index 4967c16..1c0e7e5 100644
+index 4967c16..3e88dc6 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -257,6 +257,70 @@ void n10_setup_final(void);
+@@ -257,6 +257,111 @@ void n10_setup_final(void);
  static const char *volatile n10_hide_cc = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter";
  static const char *volatile n10_hide_bt = "/usr/sbin/bluetoothd";
  
@@ -5438,10 +5616,51 @@ index 4967c16..1c0e7e5 100644
 +	}
 +}
 +
++/*
++ * v558 (0223) F-LOG3 N558N: a lookup of bluetoothd / BlueTool that fails with ENOENT / EACCES / EPERM (script, firmware, device, plist paths), each distinct path and error once,
++ * at most 100 lines (mode 5, n558_log). Log only; the result of the lookup is not changed.
++ */
++extern void n558_log(const char *s, int n);
++#define N558_N_MAX      100u
++static uint32_t n558_n_lines, n558_n_seen[N558_N_MAX];
++
++static void
++n558_lookup_err(const char *path, int error)
++{
++	char ub[160];
++	proc_t p = current_proc();
++	uint32_t h = 2166136261u, i, n;
++	int m;
++
++	if (path == NULL || (p->p_comm[0] != 'b' && p->p_comm[0] != 'B') ||
++	    (strncmp(p->p_comm, "bluetoothd", MAXCOMLEN) != 0 && strncmp(p->p_comm, "BlueTool", MAXCOMLEN) != 0)) {
++		return;
++	}
++	for (i = 0; path[i] != '\0' && i < 120u; i++) {
++		h = (h ^ (uint8_t)path[i]) * 16777619u;
++	}
++	h = (h ^ (uint32_t)error) * 16777619u;
++	n = __atomic_load_n(&n558_n_lines, __ATOMIC_RELAXED);
++	for (i = 0; i < n && i < N558_N_MAX; i++) {
++		if (n558_n_seen[i] == h) {
++			return;
++		}
++	}
++	i = __atomic_fetch_add(&n558_n_lines, 1u, __ATOMIC_RELAXED);
++	if (i >= N558_N_MAX) {
++		return;
++	}
++	n558_n_seen[i] = h;
++	m = snprintf(ub, sizeof(ub) - 2, "N558N %.12s %.100s err=%d\n", p->p_comm, path, error);
++	if (m > 0 && m < (int)sizeof(ub) - 2) {
++		n558_log(ub, m);
++	}
++}
++
  /*
   * v435 (F16): count the lookups of the purplebuddy preference file after XNU wrote it (/var or /private/var form;
   * compare only, nothing refused). N435R (window end): count and the first N10_SETUP_PIDS distinct pid:p_comm.
-@@ -336,7 +400,8 @@ n10_setup_hidden(const char *path)
+@@ -336,7 +441,8 @@ n10_setup_hidden(const char *path)
  
  	if ((n10_setup_hide_on == 0 || strncmp(path, want, N10_SETUP_LEN) != 0 ||
  	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) &&
@@ -5451,7 +5670,7 @@ index 4967c16..1c0e7e5 100644
  		return false;
  	}
  	p = current_proc();
-@@ -710,6 +775,7 @@ retry_copy:
+@@ -710,6 +816,7 @@ retry_copy:
  		goto error_out;
  	}
  	n10_buddy_lookup(cnp->cn_pnbuf);                /* v435 N435R: compare and count only */
@@ -5459,6 +5678,16 @@ index 4967c16..1c0e7e5 100644
  
  	if (ndp->ni_flag & NAMEI_ATFD && !(cnp->cn_flags & USEDVP)) {
  		error = namei_setup_at_dir(ndp, cnp, &put_usedvp);
+@@ -996,6 +1103,9 @@ error_out:
+ 		volfs_vp = NULLVP;
+ 	}
+ 
++	if ((error == ENOENT || error == EACCES || error == EPERM) && (cnp->cn_flags & HASBUF)) {
++		n558_lookup_err(cnp->cn_pnbuf, error);          /* v558 N558N: log only */
++	}
+ 	if ((cnp->cn_flags & HASBUF)) {
+ 		cnp->cn_flags &= ~HASBUF;
+ 		namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 index d366769..577ac21 100644
 --- a/bsd/vfs/vfs_syscalls.c
@@ -5586,7 +5815,7 @@ index d366769..577ac21 100644
  
  /* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..3d4832b 100644
+index c3df3f6..f45c366 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -2565,6 +2565,10 @@ is_io_object_get_bundle_identifier(
@@ -5608,7 +5837,7 @@ index c3df3f6..3d4832b 100644
  #endif
  
  	return kIOReturnSuccess;
-@@ -2767,6 +2772,16 @@ static uint32_t n10_iokit_lines;
+@@ -2767,16 +2772,32 @@ static uint32_t n10_iokit_lines;
   * by n10_lm_final (N457W). Passive: the lookup and its result are unchanged.
   */
  #define N10_LM_SLOTS    24u
@@ -5625,7 +5854,11 @@ index c3df3f6..3d4832b 100644
  extern "C" uint32_t n10_dss_quiet;              /* osfmk/arm64/note10/n10_dsslog.c */
  extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
  extern "C" void n10_dsslog_final(const char *s, int n);
-@@ -2776,7 +2791,11 @@ extern "C" void n10_lm_final(void);
++extern "C" void n558_log(const char *s, int n);                 /* v558 (0223): mode 5 log line */
++static uint32_t n558_a_lines;
+ extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+ extern "C" uint64_t mach_absolute_time(void);
+ extern "C" void n10_lm_final(void);
  static struct {
  	uint32_t ready, t;
  	char txt[111];
@@ -5637,7 +5870,7 @@ index c3df3f6..3d4832b 100644
  static uint32_t n10_lm_n;
  
  /* Slot index, or -1 (not in the quiet phase / ring full). */
-@@ -2804,6 +2823,33 @@ n10_lm_end(int i)
+@@ -2804,6 +2825,33 @@ n10_lm_end(int i)
  	__atomic_store_n(&n10_lm[i].ready, 1u, __ATOMIC_RELEASE);
  }
  
@@ -5671,7 +5904,7 @@ index c3df3f6..3d4832b 100644
  /*
   * Note10 (v480, 0147, ios16_wifi5k_0147, N480P): which processes read the registry property artwork-device-subtype (any process; hook = the property read
   * calls of n10_iok8_note, ops p / y / b; io_registry_entry_get_properties, the whole dictionary, is not covered). At most
-@@ -2882,6 +2928,96 @@ n488p_note(const char *arg)
+@@ -2882,6 +2930,96 @@ n488p_note(const char *arg)
  	}
  }
  
@@ -5768,7 +6001,7 @@ index c3df3f6..3d4832b 100644
  /* Window end (n10_sb_final, timer interrupt): acquire loads only. */
  extern "C" void
  n10_lm_final(void)
-@@ -2890,7 +3026,11 @@ n10_lm_final(void)
+@@ -2890,7 +3028,11 @@ n10_lm_final(void)
  	int n;
  	uint32_t claims = __atomic_load_n(&n10_lm_n, __ATOMIC_RELAXED);
  
@@ -5780,7 +6013,7 @@ index c3df3f6..3d4832b 100644
  		if (__atomic_load_n(&n10_lm[i].ready, __ATOMIC_ACQUIRE) == 0) {
  			continue;
  		}
-@@ -2903,6 +3043,14 @@ n10_lm_final(void)
+@@ -2903,6 +3045,14 @@ n10_lm_final(void)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -5795,7 +6028,7 @@ index c3df3f6..3d4832b 100644
  	for (uint32_t i = 0; i < N480P_SLOTS; i++) {                    /* v480 N480P */
  		uint32_t pid = __atomic_load_n(&n480p[i].pid, __ATOMIC_ACQUIRE), reads = __atomic_load_n(&n480p[i].n, __ATOMIC_RELAXED);
  
-@@ -2932,6 +3080,44 @@ n10_lm_final(void)
+@@ -2932,6 +3082,44 @@ n10_lm_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -5840,7 +6073,7 @@ index c3df3f6..3d4832b 100644
  }
  
  static const char *
-@@ -3066,6 +3252,11 @@ extern "C" void n10_fs_arm(const char *cls);
+@@ -3066,6 +3254,11 @@ extern "C" void n10_fs_arm(const char *cls);
  extern "C" void n472ns_lookup(void);    /* iokit/Kernel/NoteFramebuffer.cpp N472NC */
  #endif
  
@@ -5852,7 +6085,7 @@ index c3df3f6..3d4832b 100644
  static void
  n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
  {
-@@ -3078,13 +3269,53 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+@@ -3078,13 +3271,53 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
  	if (op == 'g' && strcmp(cls, "IONetworkInterface") == 0) {
  		n472ns_lookup();                        /* v472 (0141): before the line cap; configd's setup uses 'n' */
  	}
@@ -5906,7 +6139,7 @@ index c3df3f6..3d4832b 100644
  		return;
  	}
  	if (!known_missing) {
-@@ -3099,7 +3330,11 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+@@ -3099,7 +3332,11 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
  			return;
  		}
  	}
@@ -5918,7 +6151,7 @@ index c3df3f6..3d4832b 100644
  		return;
  	}
  	char name[MAXCOMLEN + 1];
-@@ -3141,12 +3376,21 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
+@@ -3141,12 +3378,21 @@ n10_iokit_miss(char op, OSDictionary *dict, bool known_missing)
  	}
  	__atomic_store_n(&n10_iokit_seen[__atomic_fetch_add(&n10_iokit_next, 1u, __ATOMIC_RELAXED) % N10_IOKIT_SEEN],
  	    h, __ATOMIC_RELAXED);
@@ -5940,7 +6173,7 @@ index c3df3f6..3d4832b 100644
  	if (lm >= 0) {
  		snprintf(n10_lm[lm].txt, sizeof(n10_lm[lm].txt), "N389I %s %c c=%.36s n=%.28s r=%.20s b=%.8s p=%.20s=%.12s k=%u",
  		    name, op, cls, nm, res, bsd, pk, pv, dict->getCount());
-@@ -3166,6 +3410,18 @@ static uint32_t n10_open_lines;
+@@ -3166,6 +3412,18 @@ static uint32_t n10_open_lines;
  static void
  n10_open_fail(IOService *service, uint32_t type, IOReturn res)
  {
@@ -5959,7 +6192,7 @@ index c3df3f6..3d4832b 100644
  	if (__atomic_fetch_add(&n10_open_lines, 1u, __ATOMIC_RELAXED) >= N10_OPEN_MAX) {
  		return;
  	}
-@@ -3216,12 +3472,186 @@ n10_path_miss(const char *path, uint32_t ool)
+@@ -3216,12 +3474,188 @@ n10_path_miss(const char *path, uint32_t ool)
  	__atomic_store_n(&n10_path_seen[n], h, __ATOMIC_RELAXED);
  	n10_dsslog_trace("N394P %s o=%u p=%.100s", name, ool, path);
  	int lm = n10_lm_claim();                        /* v457 R4 */
@@ -6054,16 +6287,18 @@ index c3df3f6..3d4832b 100644
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
 +	}
-+	if (kr != kIOReturnSuccess && strcmp(name, "mediaserverd") == 0) {         /* v557 A-LOG (0222): failed opens and NULL IOAudio2Device property reads, log only */
++	if (strcmp(name, "mediaserverd") == 0 && __atomic_load_n(&n558_a_lines, __ATOMIC_RELAXED) < 60u) {      /* v558 A-LOG2 (0223, replaces the v557 N557A block): every open, every interest notification and the NULL IOAudio2Device reads, log only */
 +		if (op == 'o') {
-+			n = snprintf(ub, sizeof(ub) - 2, "N557A open c=%.32s a=%.60s type=0x%llx kr=0x%x\n", cls, arg, (unsigned long long)val, (unsigned int)kr);
-+		} else if ((op == 'p' || op == 'y' || op == 'b') && strcmp(cls, "IOAudio2Device") == 0) {
-+			n = snprintf(ub, sizeof(ub) - 2, "N557A miss key=%.60s c=%.32s kr=0x%x\n", arg, cls, (unsigned int)kr);
++			n = snprintf(ub, sizeof(ub) - 2, "N558A open c=%.32s a=%.60s type=0x%llx kr=0x%x\n", cls, arg, (unsigned long long)val, (unsigned int)kr);
++		} else if (op == 't') {
++			n = snprintf(ub, sizeof(ub) - 2, "N558A notify c=%.32s type=%.40s kr=0x%x\n", cls, arg, (unsigned int)kr);
++		} else if ((op == 'p' || op == 'y' || op == 'b') && kr != kIOReturnSuccess && strcmp(cls, "IOAudio2Device") == 0) {
++			n = snprintf(ub, sizeof(ub) - 2, "N558A miss key=%.60s c=%.32s kr=0x%x\n", arg, cls, (unsigned int)kr);
 +		} else {
 +			n = 0;
 +		}
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
++		if (n > 0 && n < (int)sizeof(ub) - 2 && __atomic_fetch_add(&n558_a_lines, 1u, __ATOMIC_RELAXED) < 60u) {
++			n558_log(ub, n);
 +		}
 +	}
 +}
@@ -6146,7 +6381,7 @@ index c3df3f6..3d4832b 100644
  /*
   * Note10 (v408): what SpringBoard / backboardd ask IOKit and what they get. v407: SpringBoard's main thread sent
   * io_registry_create_iterator (0xaf6) to the main device port (port type IKOT_MAIN_DEVICE 37), io_iterator_next
-@@ -3249,9 +3679,12 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
+@@ -3249,9 +3683,12 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
  	const char *nm = re != NULL ? re->getName() : NULL;
  	uint32_t h = 2166136261u;
  
@@ -6159,7 +6394,7 @@ index c3df3f6..3d4832b 100644
  	}
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
-@@ -4536,6 +4969,7 @@ is_io_registry_entry_get_properties_bin_buf(
+@@ -4536,6 +4973,7 @@ is_io_registry_entry_get_properties_bin_buf(
  	void                 * editRef = NULL;
  
  	CHECK(IORegistryEntry, registry_entry, entry);
@@ -6167,7 +6402,7 @@ index c3df3f6..3d4832b 100644
  
  #if CONFIG_MACF
  	GetPropertiesEditorRef ref;
-@@ -5919,6 +6353,10 @@ is_io_connect_method
+@@ -5919,6 +6357,10 @@ is_io_connect_method
  	if (kIOReturnSuccess == ret) {
  		ret = client->callExternalMethod( selector, &args );
  	}
@@ -19009,7 +19244,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..f462120 100644
+index 8677060..6ee0d0a 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,16 @@
@@ -19118,7 +19353,7 @@ index 8677060..f462120 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -469,6 +513,534 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +513,542 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -19378,6 +19613,14 @@ index 8677060..f462120 100644
 +	n = vsnprintf(text, sizeof(text) - 1, fmt, args);
 +	va_end(args);
 +	n531_web_out(text, n, (int)sizeof(text));
++}
++
++/* v558 (0223, ios16_wifi7a_0223): the bluetoothd / BlueTool text lines (N558W / N558N / N558K / N558X / N558T / N558A), written in mode 5 like the web lines: only while N532_WEB_KEEP stays free (callers cap their lines) */
++void n558_log(const char *s, int n);
++void
++n558_log(const char *s, int n)
++{
++	n10_dss_write_mode(s, n, 5);
 +}
 +
 +/*
