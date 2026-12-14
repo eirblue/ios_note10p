@@ -5,6 +5,7 @@
  * no file writes, nothing else on the system is touched. The Bluetooth address only arrives in the request.
  */
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
@@ -254,9 +255,22 @@ static void handle(xpc_object_t msg)
 	xpc_connection_send_message(xpc_dictionary_get_remote_connection(msg), reply);
 }
 
+/* the iOS SDK header marks xpc_connection_create_mach_service unavailable; libxpc exports it, so it is looked up at run time */
+#ifndef XPC_CONNECTION_MACH_SERVICE_LISTENER
+#define XPC_CONNECTION_MACH_SERVICE_LISTENER (1 << 0)
+#endif
+typedef xpc_connection_t (*n10_create_mach_service_fn)(const char *, dispatch_queue_t, uint64_t);
+
 int main(void)
 {
-	xpc_connection_t l = xpc_connection_create_mach_service("com.apple.BlueTool", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+	n10_create_mach_service_fn create = (n10_create_mach_service_fn)dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
+	xpc_connection_t l;
+
+	if (create == NULL) {
+		say("xpc_connection_create_mach_service missing", 1, NULL);
+		return 1;
+	}
+	l = create("com.apple.BlueTool", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
 
 	if (l == NULL) {
 		say("listener", 1, NULL);
