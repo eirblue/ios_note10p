@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..c8e7671 100644
+index aa9d71a..f16dc9b 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..c8e7671 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +724,537 @@ static struct {
+@@ -556,6 +724,582 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
@@ -360,12 +360,83 @@ index aa9d71a..c8e7671 100644
 +}
 +
 +/*
-+ * v558 (0223) F-LOG2 N558W: the first 160 bytes of what bluetoothd / BlueTool write to fd 1 / 2 (write, writev: the first iovec), printable only; at most 300 lines in all and
-+ * 2 KiB per second per process kind. F-LOG5 N558K: socket() and connect() results of the two processes (60 lines). Log only, written in mode 5 (n558_log).
++ * v558 (0223) F-LOG2 N558W: the first 160 bytes of what bluetoothd / BlueTool write to fd 1 / 2 (write, writev: the first iovec), printable only; F-LOG5 N558K: socket() and connect()
++ * results of the two processes (60 lines). v568 (0232-C): writev iovecs 1..3 follow as N568W continuation lines; per process kind (0 bluetoothd, 1 BlueTool / helper) at most 600 lines
++ * and 4 KiB per second. 0232-E: mediaserverd (kind 2, write / writev only, no other syscall line) keeps only the writes whose text holds one of a few keywords (N568W, i = iovec index), at
++ * most 400 lines and 4 KiB per second. Log only, written in mode 5 (n558_log).
 + */
-+static uint32_t n558_w_lines, n558_k_lines;
-+static uint64_t n558_w_t0[2];
-+static uint32_t n558_w_b[2];
++static uint32_t n558_w_lines[3], n558_k_lines;
++static uint64_t n558_w_t0[3];
++static uint32_t n558_w_b[3];
++
++/* v568 0232-E: the mediaserverd keyword filter (txt is NUL terminated, nt bytes) */
++static int
++n568_ms_keep(const char *txt, uint32_t nt)
++{
++	static const char *const kw[] = { ".cpp:", "Device", "Codec", "Rout", "EXCEPTION", "ASSERTION", "ould not", "HAL", "IOA2", "Aspen" };
++	uint32_t i;
++
++	for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
++		if (strnstr(txt, kw[i], nt) != NULL) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* v568: one bounded text line of a write / writev iovec (slot 0 bluetoothd, 1 helper, 2 mediaserverd; i = iovec index): copyin faults give no line */
++static void
++n568_wline(proc_t p, int pid, int fd, uint32_t slot, uint32_t i, uint64_t base, uint64_t len)
++{
++	uint8_t raw[160];
++	char txt[161];
++	char ub[232];
++	uint64_t now, ns = 0;
++	uint32_t j, cap = slot == 2u ? 400u : 600u;
++	int n;
++
++	if (len > sizeof(raw)) {
++		len = sizeof(raw);
++	}
++	if (len == 0 || __atomic_load_n(&n558_w_lines[slot], __ATOMIC_RELAXED) >= cap) {
++		return;
++	}
++	if (copyin((user_addr_t)base, raw, (size_t)len) != 0) {
++		return;
++	}
++	for (j = 0; j < (uint32_t)len; j++) {
++		txt[j] = (raw[j] >= 0x20 && raw[j] < 0x7f && raw[j] != '[' && raw[j] != ']') ? (char)raw[j] : '.';
++	}
++	txt[len] = '\0';
++	if (slot == 2u && !n568_ms_keep(txt, (uint32_t)len)) {
++		return;
++	}
++	now = mach_absolute_time();
++	absolutetime_to_nanoseconds(now - n558_w_t0[slot], &ns);
++	if (n558_w_t0[slot] == 0 || ns >= NSEC_PER_SEC) {
++		n558_w_t0[slot] = now;
++		n558_w_b[slot] = 0;
++	}
++	if (n558_w_b[slot] + len > 4096u) {
++		return;
++	}
++	n558_w_b[slot] += (uint32_t)len;
++	if (__atomic_fetch_add(&n558_w_lines[slot], 1u, __ATOMIC_RELAXED) >= cap) {
++		return;
++	}
++	if (slot != 2u && i == 0) {
++		n = snprintf(ub, sizeof(ub) - 2, "N558W %.12s %d fd=%d n=%d [%s]", p->p_comm, pid, fd, (int)len, txt);
++	} else {
++		n = snprintf(ub, sizeof(ub) - 2, "N568W %.12s %d i=%u n=%d [%s]", p->p_comm, pid, i, (int)len, txt);
++	}
++	if (n > 0) {
++		if (n > (int)sizeof(ub) - 3) {
++			n = (int)sizeof(ub) - 3;
++		}
++		ub[n++] = '\n';
++		n558_log(ub, n);
++	}
++}
 +
 +static void
 +n558_sys_log(proc_t p, struct uthread *ut, int code, int error)
@@ -373,8 +444,12 @@ index aa9d71a..c8e7671 100644
 +	const uint64_t *a = (const uint64_t *)&ut->uu_arg[0];
 +	char ub[232];
 +	int n, pid;
++	int ms = p->p_comm[0] == 'm' && strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) == 0;
 +
-+	if (!n557_who(p->p_comm)) {
++	if (!ms && !n557_who(p->p_comm)) {
++		return;
++	}
++	if (ms && code != SYS_write && code != SYS_write_nocancel && code != 121 && code != 412) {
 +		return;
 +	}
 +	pid = proc_getpid(p);
@@ -383,58 +458,28 @@ index aa9d71a..c8e7671 100644
 +	case SYS_write_nocancel:
 +	case 121:               /* writev */
 +	case 412: {             /* writev_nocancel */
-+		uint8_t raw[160];
-+		char txt[161];
-+		uint64_t base = a[1], len = a[2], iov[2], now, ns = 0;
++		uint64_t iov[8], rem;
 +		int64_t ret = *(const int64_t *)(const void *)&ut->uu_rval[0];
-+		uint32_t i, slot = p->p_comm[0] != 'b' ? 1u : 0u;
++		uint32_t i, cnt = 1, slot = ms ? 2u : p->p_comm[0] != 'b' ? 1u : 0u;
 +
-+		if (error != 0 || ret <= 0 || (a[0] != 1 && a[0] != 2) || __atomic_load_n(&n558_w_lines, __ATOMIC_RELAXED) >= 300u) {
++		if (error != 0 || ret <= 0 || (a[0] != 1 && a[0] != 2) || __atomic_load_n(&n558_w_lines[slot], __ATOMIC_RELAXED) >= (slot == 2u ? 400u : 600u)) {
 +			return;
 +		}
 +		if (code == 121 || code == 412) {
-+			if (a[2] == 0 || copyin((user_addr_t)a[1], iov, sizeof(iov)) != 0) {
++			cnt = a[2] > 4 ? 4u : (uint32_t)a[2];
++			if (cnt == 0 || copyin((user_addr_t)a[1], iov, (size_t)cnt * 16u) != 0) {
 +				return;
 +			}
-+			base = iov[0];
-+			len = iov[1];
++		} else {
++			iov[0] = a[1];
++			iov[1] = a[2];
 +		}
-+		if (len > (uint64_t)ret) {
-+			len = (uint64_t)ret;
-+		}
-+		if (len > sizeof(raw)) {
-+			len = sizeof(raw);
-+		}
-+		if (len == 0) {
-+			return;
-+		}
-+		now = mach_absolute_time();
-+		absolutetime_to_nanoseconds(now - n558_w_t0[slot], &ns);
-+		if (n558_w_t0[slot] == 0 || ns >= NSEC_PER_SEC) {
-+			n558_w_t0[slot] = now;
-+			n558_w_b[slot] = 0;
-+		}
-+		if (n558_w_b[slot] + len > 2048u) {
-+			return;
-+		}
-+		n558_w_b[slot] += (uint32_t)len;
-+		if (copyin((user_addr_t)base, raw, (size_t)len) != 0) {
-+			return;
-+		}
-+		for (i = 0; i < (uint32_t)len; i++) {
-+			txt[i] = (raw[i] >= 0x20 && raw[i] < 0x7f && raw[i] != '[' && raw[i] != ']') ? (char)raw[i] : '.';
-+		}
-+		txt[len] = '\0';
-+		if (__atomic_fetch_add(&n558_w_lines, 1u, __ATOMIC_RELAXED) >= 300u) {
-+			return;
-+		}
-+		n = snprintf(ub, sizeof(ub) - 2, "N558W %.12s %d fd=%d n=%d [%s]", p->p_comm, pid, (int)a[0], (int)len, txt);
-+		if (n > 0) {
-+			if (n > (int)sizeof(ub) - 3) {
-+				n = (int)sizeof(ub) - 3;
-+			}
-+			ub[n++] = '\n';
-+			n558_log(ub, n);
++		rem = (uint64_t)ret;
++		for (i = 0; i < cnt && rem != 0; i++) {
++			uint64_t l = iov[2u * i + 1u] < rem ? iov[2u * i + 1u] : rem;
++
++			rem -= l;
++			n568_wline(p, pid, (int)a[0], slot, i, iov[2u * i], l);
 +		}
 +		return;
 +	}
@@ -739,7 +784,7 @@ index aa9d71a..c8e7671 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2383,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2428,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -748,7 +793,7 @@ index aa9d71a..c8e7671 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2478,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2523,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -808,7 +853,7 @@ index aa9d71a..c8e7671 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2568,45 @@ n10_swc_final(void)
+@@ -1816,6 +2613,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -854,7 +899,7 @@ index aa9d71a..c8e7671 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +2624,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +2669,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -862,7 +907,7 @@ index aa9d71a..c8e7671 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +2675,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2720,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -870,7 +915,7 @@ index aa9d71a..c8e7671 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -2071,7 +2864,7 @@ n10_sb_leave(int num, int ret)
+@@ -2071,7 +2909,7 @@ n10_sb_leave(int num, int ret)
  {
  	int i;
  
@@ -879,7 +924,7 @@ index aa9d71a..c8e7671 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2913,10 +3706,18 @@ n10_sb_final(void)
+@@ -2913,10 +3751,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -898,7 +943,7 @@ index aa9d71a..c8e7671 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +3899,7 @@ unix_syscall(
+@@ -3098,6 +3944,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -906,7 +951,7 @@ index aa9d71a..c8e7671 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +3916,7 @@ unix_syscall(
+@@ -3114,6 +3961,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -914,7 +959,7 @@ index aa9d71a..c8e7671 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4004,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4049,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -923,7 +968,7 @@ index aa9d71a..c8e7671 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..4513250 100644
+index 2eff1da..e26c7c3 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -971,7 +1016,7 @@ index 2eff1da..4513250 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1092,1357 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1092,1485 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1074,6 +1119,106 @@ index 2eff1da..4513250 100644
 +	return fwd;
 +}
 +
++/*
++ * v568 (0232, ios16_wifi7a_0232) 0232-A: H4 parser of the chip RX stream (caller holds n553_lock; software only, nothing is sent). Every complete event is logged (N568E, 240 lines: event code,
++ * Command Complete opcode / status, the first 20 parameter bytes); the first successful replies to Read Local Supported Features (0x1003, 8 bytes), Read Local Extended Features (0x1004,
++ * 10 bytes) and Read Buffer Size (0x1005, 7 bytes) are cached for the synthesized ACI replies fd25 / fd26 / fd27 (0232-B).
++ * Packet types: 0x04 event (code, plen), 0x02 ACL (handle, len16), 0x03 SCO (handle, len8), 0x05 ISO (handle, len14 = len16 & 0x3fff). Other bytes while idle: ignored (resync).
++ * Only the first N568_B payload bytes of a packet are stored; the rest is skipped.
++ */
++#define N568_B 64u
++static uint32_t n568_st, n568_typ, n568_hneed, n568_hgot, n568_plen, n568_pgot, n568_ev_n;
++static uint8_t n568_h[4];
++static uint8_t n568_b[N568_B];
++static uint8_t n568_f0[8], n568_f1[10], n568_bs[7];
++static uint32_t n568_f0_ok, n568_f1_ok, n568_bs_ok;
++
++/* one complete event: code = event code, plen = parameter length, n568_b[] = its first min(plen, 64) bytes */
++static void
++n568_event(uint32_t code, uint32_t plen)
++{
++	uint32_t op = 0, st = 0, i, k = 0;
++	uint8_t p[20] = { 0 };
++
++	if (code == 0x0eu && plen >= 4u) {
++		op = (uint32_t)n568_b[1] | ((uint32_t)n568_b[2] << 8);
++		st = n568_b[3];
++		if (st == 0u) {
++			if (op == 0x1003u && plen >= 12u && n568_f0_ok == 0u) {
++				memcpy(n568_f0, &n568_b[4], sizeof(n568_f0));
++				n568_f0_ok = 1u;
++			} else if (op == 0x1004u && plen >= 14u && n568_f1_ok == 0u) {
++				memcpy(n568_f1, &n568_b[4], sizeof(n568_f1));
++				n568_f1_ok = 1u;
++			} else if (op == 0x1005u && plen >= 11u && n568_bs_ok == 0u) {
++				memcpy(n568_bs, &n568_b[4], sizeof(n568_bs));
++				n568_bs_ok = 1u;
++			}
++		}
++		k = plen - 4u < sizeof(p) ? plen - 4u : (uint32_t)sizeof(p);
++	} else if (code == 0x0fu && plen >= 4u) {
++		st = n568_b[0];
++		op = (uint32_t)n568_b[2] | ((uint32_t)n568_b[3] << 8);
++	}
++	if (n568_ev_n++ >= 240u) {
++		return;
++	}
++	for (i = 0; i < k; i++) {
++		p[i] = n568_b[4u + i];
++	}
++	n553_log("N568E ev=%02x op=%04x st=%02x n=%u p=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", code, op, st, plen,
++	    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19]);
++}
++
++static void
++n568_rx_byte(uint8_t c)
++{
++	if (n568_st == 0u) {
++		if (c == 0x04u || c == 0x02u || c == 0x03u || c == 0x05u) {
++			n568_typ = c;
++			n568_hneed = c == 0x04u ? 2u : c == 0x03u ? 3u : 4u;
++			n568_hgot = 0;
++			n568_st = 1u;
++		}
++		return;
++	}
++	if (n568_st == 1u) {
++		n568_h[n568_hgot++] = c;
++		if (n568_hgot < n568_hneed) {
++			return;
++		}
++		if (n568_typ == 0x04u) {
++			n568_plen = n568_h[1];
++		} else if (n568_typ == 0x03u) {
++			n568_plen = n568_h[2];
++		} else if (n568_typ == 0x02u) {
++			n568_plen = (uint32_t)n568_h[2] | ((uint32_t)n568_h[3] << 8);
++		} else {
++			n568_plen = ((uint32_t)n568_h[2] | ((uint32_t)n568_h[3] << 8)) & 0x3fffu;
++		}
++		n568_pgot = 0;
++		if (n568_plen != 0u) {
++			n568_st = 2u;
++			return;
++		}
++		n568_st = 0;
++		if (n568_typ == 0x04u) {
++			n568_event(n568_h[0], 0u);
++		}
++		return;
++	}
++	if (n568_pgot < N568_B) {
++		n568_b[n568_pgot] = c;
++	}
++	n568_pgot++;
++	if (n568_pgot >= n568_plen) {
++		n568_st = 0;
++		if (n568_typ == 0x04u) {
++			n568_event(n568_h[0], n568_plen);
++		}
++	}
++}
++
 +/* v556: watch the RX stream for the Command Complete of a forwarded 0xFC18 with status 0 (04 0e 04 01 18 fc 00); caller holds n553_lock */
 +static void
 +n556_rx_scan(const uint8_t *b, uint32_t n)
@@ -1081,6 +1226,7 @@ index 2eff1da..4513250 100644
 +	static const uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x18, 0xfc, 0x00 };
 +
 +	while (n-- != 0) {
++		n568_rx_byte(*b);
 +		memmove(n556_rxw, n556_rxw + 1, sizeof(n556_rxw) - 1u);
 +		n556_rxw[sizeof(n556_rxw) - 1u] = *b++;
 +		if (n556_fc18 != 0 && n556_baud_ok == 0 && memcmp(n556_rxw, cc, sizeof(cc)) == 0) {
@@ -1355,6 +1501,8 @@ index 2eff1da..4513250 100644
 + *   fd3a ACI_CreateMultipleAdvInstance: status 0 + one instance id byte (1 + n % 15); the counter restarts with an HCI Reset (0x0c03).
 + *   fde1 ACI_LEMetaGetZoneCapacity (U8 parser): status 0 + one zero byte.
 + *   fdfc fd31 fd20 fdf6 fdf9 ffa4: their parsers need data of unknown shape: status 1 as before, logged (N566R / N566P).
++ *   v568 (0232-B) fd25 / fd26 / fd27 (ACI Read Local Supported Features / Extended Features / Buffer Size): status 0 + the chip's own cached reply to 0x1003 (8 bytes) / 0x1004 (10) / 0x1005 (7),
++ *   total 15 / 17 / 14 bytes (n568_event caches them); not cached yet: status 1.
 + *   everything else: status 0, no params.
 + * The caller holds n553_lock (n553_log and the counters).
 + */
@@ -1362,7 +1510,7 @@ index 2eff1da..4513250 100644
 +static uint8_t n566_pb[16];
 +
 +static uint32_t
-+n566_reply(uint32_t op, uint8_t ev[8])
++n566_reply(uint32_t op, uint8_t ev[24])
 +{
 +	uint32_t n = 7u;
 +
@@ -1375,6 +1523,27 @@ index 2eff1da..4513250 100644
 +	case 0xfde1u:
 +		ev[2] = 0x05; ev[7] = 0x00; n = 8u;
 +		break;
++	case 0xfd25u:
++		if (n568_f0_ok != 0u) {
++			ev[2] = (uint8_t)(4u + sizeof(n568_f0)); memcpy(&ev[7], n568_f0, sizeof(n568_f0)); n = 7u + (uint32_t)sizeof(n568_f0);
++		} else {
++			ev[6] = 0x01;
++		}
++		break;
++	case 0xfd26u:
++		if (n568_f1_ok != 0u) {
++			ev[2] = (uint8_t)(4u + sizeof(n568_f1)); memcpy(&ev[7], n568_f1, sizeof(n568_f1)); n = 7u + (uint32_t)sizeof(n568_f1);
++		} else {
++			ev[6] = 0x01;
++		}
++		break;
++	case 0xfd27u:
++		if (n568_bs_ok != 0u) {
++			ev[2] = (uint8_t)(4u + sizeof(n568_bs)); memcpy(&ev[7], n568_bs, sizeof(n568_bs)); n = 7u + (uint32_t)sizeof(n568_bs);
++		} else {
++			ev[6] = 0x01;
++		}
++		break;
 +	case 0xfdfcu: case 0xfd31u: case 0xfd20u: case 0xfdf6u: case 0xfdf9u: case 0xffa4u:
 +		ev[6] = 0x01;
 +		break;
@@ -1384,6 +1553,10 @@ index 2eff1da..4513250 100644
 +	if (n566_rep_n++ < 64u) {
 +		n553_log("N566R op=%04x st=%u n=%u ev=%02x%02x%02x%02x%02x%02x%02x%02x\n", op, (uint32_t)ev[6], n,
 +		    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], n == 8u ? ev[7] : 0u);
++		if (n > 8u) {
++			n553_log("N568R op=%04x n=%u d=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", op, n,
++			    ev[7], ev[8], ev[9], ev[10], ev[11], ev[12], ev[13], ev[14], ev[15], ev[16]);
++		}
 +	}
 +	return n;
 +}
@@ -1452,7 +1625,7 @@ index 2eff1da..4513250 100644
 +			n566_adv_id = 0;                            /* HCI Reset (forwarded): the advertising instance ids restart */
 +		}
 +		if ((op >> 10) == 0x3fu && n556_vendor(op, n553_hb[3]) == 0) {
-+			uint8_t ev[8];
++			uint8_t ev[24] = { 0 };
 +			uint32_t evn = n566_reply(op, ev);
 +
 +			n553_pdrop = 1;
@@ -2329,7 +2502,7 @@ index 2eff1da..4513250 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +2480,11 @@ n10_ufs_init(void)
+@@ -1098,6 +2608,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
@@ -2406,7 +2579,7 @@ index a7e3f29..2f9e47a 100644
  			bcopy(&ctl_info, data, sizeof(ctl_info));
  		}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8c5292c..7e322c4 100644
+index 8c5292c..56bd9ed 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -477,7 +477,111 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
@@ -2650,7 +2823,7 @@ index 8c5292c..7e322c4 100644
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -6948,6 +7096,28 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6948,6 +7096,55 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -2673,6 +2846,33 @@ index 8c5292c..7e322c4 100644
 +		N551_FINAL("N556E bt env ok=%d\n", n556_ok);
 +		if (error) {
 +			goto bad;
++		}
++	}
++
++	/*
++	 * v568 (0232-D): libsystem_trace mirrors os_log to stderr when OS_ACTIVITY_DT_MODE is set; bluetoothd and mediaserverd get it (exact paths, diagnostics only: their
++	 * text then reaches N558W / N568W). The string (24 bytes) is added only when the argument space still holds it plus the envv[] pointer, the NULL terminator and the alignment slack,
++	 * so no later check of this function can fail because of it; otherwise it is skipped (ok=0) and the exec is unchanged. Every other process is not touched.
++	 */
++	{
++		static const char n568_env[] = "OS_ACTIVITY_DT_MODE=YES";
++		const char *n568_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++
++		if (strcmp(n568_path, "/usr/sbin/bluetoothd") == 0 || strcmp(n568_path, "/usr/sbin/mediaserverd") == 0) {
++			int n568_ok = 0;
++
++			if (imgp->ip_argspace >= (int)sizeof(n568_env) + 2 * new_ptr_size + 8 && imgp->ip_strspace >= (int)sizeof(n568_env)) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(n568_env), UIO_SYSSPACE, TRUE);
++				if (error == 0) {
++					imgp->ip_argspace -= new_ptr_size;     /* to hold the envv[] entry */
++					imgp->ip_envc++;
++					n568_ok = 1;
++				}
++			}
++			N551_FINAL("N568D env pid=%d %.12s ok=%d\n", proc_getpid(current_proc()), n568_path + 10, n568_ok);
++			if (error) {
++				goto bad;
++			}
 +		}
 +	}
 +
