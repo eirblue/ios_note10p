@@ -923,7 +923,7 @@ index aa9d71a..c8e7671 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..ad9de78 100644
+index 2eff1da..4513250 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -971,7 +971,7 @@ index 2eff1da..ad9de78 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1092,1282 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1092,1357 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1349,6 +1349,62 @@ index 2eff1da..ad9de78 100644
 +	return err;
 +}
 +
++/*
++ * v566 (0231, ios16_wifi7a_0231) 0231-A: synthetic Command Complete for the vendor (OGF 0x3f) ops that are not forwarded; software only, nothing reaches the chip.
++ * Event layout: 04 0e <plen> <num_cmds=1> <op lo> <op hi> <status> [params]; plen = 4 + number of param bytes, total length 3 + plen (7 or 8 bytes).
++ *   fd3a ACI_CreateMultipleAdvInstance: status 0 + one instance id byte (1 + n % 15); the counter restarts with an HCI Reset (0x0c03).
++ *   fde1 ACI_LEMetaGetZoneCapacity (U8 parser): status 0 + one zero byte.
++ *   fdfc fd31 fd20 fdf6 fdf9 ffa4: their parsers need data of unknown shape: status 1 as before, logged (N566R / N566P).
++ *   everything else: status 0, no params.
++ * The caller holds n553_lock (n553_log and the counters).
++ */
++static uint32_t n566_adv_id, n566_rep_n, n566_pl_n, n566_pn, n566_pop;
++static uint8_t n566_pb[16];
++
++static uint32_t
++n566_reply(uint32_t op, uint8_t ev[8])
++{
++	uint32_t n = 7u;
++
++	ev[0] = 0x04; ev[1] = 0x0e; ev[2] = 0x04; ev[3] = 0x01;
++	ev[4] = (uint8_t)op; ev[5] = (uint8_t)(op >> 8); ev[6] = 0x00; ev[7] = 0x00;
++	switch (op) {
++	case 0xfd3au:
++		ev[2] = 0x05; ev[7] = (uint8_t)(1u + (n566_adv_id++ % 15u)); n = 8u;
++		break;
++	case 0xfde1u:
++		ev[2] = 0x05; ev[7] = 0x00; n = 8u;
++		break;
++	case 0xfdfcu: case 0xfd31u: case 0xfd20u: case 0xfdf6u: case 0xfdf9u: case 0xffa4u:
++		ev[6] = 0x01;
++		break;
++	default:
++		break;
++	}
++	if (n566_rep_n++ < 64u) {
++		n553_log("N566R op=%04x st=%u n=%u ev=%02x%02x%02x%02x%02x%02x%02x%02x\n", op, (uint32_t)ev[6], n,
++		    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], n == 8u ? ev[7] : 0u);
++	}
++	return n;
++}
++
++/* 0231-C: the first 16 parameter bytes of the dropped command (caller holds n553_lock) */
++static void
++n566_plog(void)
++{
++	uint8_t p[16] = { 0 };
++	uint32_t i, k = n566_pn < 16u ? n566_pn : 16u;
++
++	if (n566_pl_n++ >= 64u) {
++		return;
++	}
++	for (i = 0; i < k; i++) {
++		p[i] = n566_pb[i];
++	}
++	n553_log("N566P op=%04x len=%u p=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", n566_pop, n566_pn,
++	    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
++}
++
 +/* one HCI byte to the TX FIFO through the packet parser (txlock held); vendor commands are answered here */
 +static void
 +n553_tx_byte(uint8_t b)
@@ -1356,8 +1412,18 @@ index 2eff1da..ad9de78 100644
 +	if (n553_rem != 0u) {
 +		if (n553_pdrop == 0u) {
 +			n553_txb += n553_uart_tx(&b, 1);
++		} else {
++			if (n566_pn < 16u) {
++				n566_pb[n566_pn] = b;
++			}
++			n566_pn++;
 +		}
 +		n553_rem--;
++		if (n553_rem == 0u && n553_pdrop != 0u) {
++			lck_mtx_lock(&n553_lock);
++			n566_plog();
++			lck_mtx_unlock(&n553_lock);
++		}
 +		return;
 +	}
 +	if (n553_hn == 0u) {
@@ -1379,18 +1445,27 @@ index 2eff1da..ad9de78 100644
 +		uint32_t op = n553_hb[1] | (n553_hb[2] << 8);
 +
 +		lck_mtx_lock(&n553_lock);
-+		if (n553_hci_n++ < 96u) {
++		if (n553_hci_n++ < 160u) {
 +			n553_log("N553B hci op=%x len=%u\n", op, n553_hb[3]);
 +		}
++		if (op == 0x0c03u) {
++			n566_adv_id = 0;                            /* HCI Reset (forwarded): the advertising instance ids restart */
++		}
 +		if ((op >> 10) == 0x3fu && n556_vendor(op, n553_hb[3]) == 0) {
-+			uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, n553_hb[1], n553_hb[2], 0x01 };
++			uint8_t ev[8];
++			uint32_t evn = n566_reply(op, ev);
 +
 +			n553_pdrop = 1;
-+			if (n553_blk_n < 48u) {
++			n566_pop = op;
++			n566_pn = 0;
++			if (n553_blk_n < 96u) {
 +				n553_log("N555V op=%x\n", op);
 +			}
 +			n553_blk_n++;
-+			n553_push(ev, sizeof(ev));
++			n553_push(ev, evn);
++			if (n553_rem == 0u) {
++				n566_plog();                            /* 0 parameter bytes: nothing follows */
++			}
 +			wakeup(&n553_rxchan);
 +			selwakeup(&n553_sel);
 +		}
@@ -2254,7 +2329,7 @@ index 2eff1da..ad9de78 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +2405,11 @@ n10_ufs_init(void)
+@@ -1098,6 +2480,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
@@ -6731,10 +6806,10 @@ index 4db51e7..03f4d6b 100644
  	ch->ch_schema_offset = base;
  
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
-index 4967c16..e15d139 100644
+index 4967c16..5605548 100644
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -257,6 +257,168 @@ void n10_setup_final(void);
+@@ -257,6 +257,170 @@ void n10_setup_final(void);
  static const char *volatile n10_hide_cc = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter";
  static const char *volatile n10_hide_bt = "/usr/sbin/bluetoothd";
  
@@ -6844,13 +6919,13 @@ index 4967c16..e15d139 100644
 +}
 +
 +/*
-+ * v565 (0230-E): log only. mediaserverd lookups of audio related paths (any result incl. 0), cap 80, deduped by path+error.
++ * v566 (0231-D): log only. mediaserverd / audio process lookups of audio related paths (any result incl. 0), cap 160, deduped by path+error.
 + */
-+#define N565V_N_MAX 80u
-+static uint32_t n565v_n_lines, n565v_n_seen[N565V_N_MAX];
++#define N566V_N_MAX 160u
++static uint32_t n566v_n_lines, n566v_n_seen[N566V_N_MAX];
 +
 +static bool
-+n565v_has(const char *path, const char *pat)
++n566v_has(const char *path, const char *pat)
 +{
 +	uint32_t i, j;
 +
@@ -6865,36 +6940,38 @@ index 4967c16..e15d139 100644
 +}
 +
 +static void
-+n565v_lookup(const char *path, int error)
++n566v_lookup(const char *path, int error)
 +{
 +	char ub[160];
 +	proc_t p = current_proc();
 +	uint32_t h = 2166136261u, i, n;
 +	int m;
 +
-+	if (path == NULL || strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) != 0) {
++	if (path == NULL || (strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) != 0 && !n566v_has(p->p_comm, "udio"))) {
 +		return;
 +	}
-+	if (!n565v_has(path, "Audio") && !n565v_has(path, "Plug-Ins") && !n565v_has(path, "Tunings") &&
-+	    !n565v_has(path, "MobileGestalt") && !n565v_has(path, "com.apple.coreaudio") && !n565v_has(path, ".plist")) {
++	if (!n566v_has(path, "Audio") && !n566v_has(path, "Plug-Ins") && !n566v_has(path, "Tunings") &&
++	    !n566v_has(path, "MobileGestalt") && !n566v_has(path, "com.apple.coreaudio") && !n566v_has(path, ".plist") &&
++	    !n566v_has(path, "Plug-Ins/HAL") && !n566v_has(path, "VirtualAudio") && !n566v_has(path, ".pdev") && !n566v_has(path, "/product")) {
 +		return;
 +	}
 +	for (i = 0; path[i] != '\0' && i < 120u; i++) {
 +		h = (h ^ (uint8_t)path[i]) * 16777619u;
 +	}
 +	h = (h ^ (uint32_t)error) * 16777619u;
-+	n = __atomic_load_n(&n565v_n_lines, __ATOMIC_RELAXED);
-+	for (i = 0; i < n && i < N565V_N_MAX; i++) {
-+		if (n565v_n_seen[i] == h) {
++	n = __atomic_load_n(&n566v_n_lines, __ATOMIC_RELAXED);
++	for (i = 0; i < n && i < N566V_N_MAX; i++) {
++		if (n566v_n_seen[i] == h) {
 +			return;
 +		}
 +	}
-+	i = __atomic_fetch_add(&n565v_n_lines, 1u, __ATOMIC_RELAXED);
-+	if (i >= N565V_N_MAX) {
++	i = __atomic_fetch_add(&n566v_n_lines, 1u, __ATOMIC_RELAXED);
++	if (i >= N566V_N_MAX) {
 +		return;
 +	}
-+	n565v_n_seen[i] = h;
-+	m = snprintf(ub, sizeof(ub) - 2, "N565V %.12s %.100s err=%d\n", p->p_comm, path, error);
++	n566v_n_seen[i] = h;
++	/* v566: successful lookups are N566V, failed ones keep the v565 marker N565V (same format) */
++	m = snprintf(ub, sizeof(ub) - 2, error == 0 ? "N566V %.12s %.100s err=%d\n" : "N565V %.12s %.100s err=%d\n", p->p_comm, path, error);
 +	if (m > 0 && m < (int)sizeof(ub) - 2) {
 +		n558_log(ub, m);
 +	}
@@ -6903,7 +6980,7 @@ index 4967c16..e15d139 100644
  /*
   * v435 (F16): count the lookups of the purplebuddy preference file after XNU wrote it (/var or /private/var form;
   * compare only, nothing refused). N435R (window end): count and the first N10_SETUP_PIDS distinct pid:p_comm.
-@@ -336,7 +498,8 @@ n10_setup_hidden(const char *path)
+@@ -336,7 +500,8 @@ n10_setup_hidden(const char *path)
  
  	if ((n10_setup_hide_on == 0 || strncmp(path, want, N10_SETUP_LEN) != 0 ||
  	    (path[N10_SETUP_LEN] != '\0' && path[N10_SETUP_LEN] != '/')) &&
@@ -6913,7 +6990,7 @@ index 4967c16..e15d139 100644
  		return false;
  	}
  	p = current_proc();
-@@ -710,6 +873,7 @@ retry_copy:
+@@ -710,6 +875,7 @@ retry_copy:
  		goto error_out;
  	}
  	n10_buddy_lookup(cnp->cn_pnbuf);                /* v435 N435R: compare and count only */
@@ -6921,25 +6998,25 @@ index 4967c16..e15d139 100644
  
  	if (ndp->ni_flag & NAMEI_ATFD && !(cnp->cn_flags & USEDVP)) {
  		error = namei_setup_at_dir(ndp, cnp, &put_usedvp);
-@@ -923,6 +1087,9 @@ retry_copy:
+@@ -923,6 +1089,9 @@ retry_copy:
  				volfs_vp = NULLVP;
  			}
  
-+			if (cnp->cn_flags & HASBUF) {
-+				n565v_lookup(cnp->cn_pnbuf, 0);         /* v565 N565V: log only (success path) */
++			if (cnp->cn_pnbuf != NULL) {
++				n566v_lookup(cnp->cn_pnbuf, 0);         /* v565 N566V: log only (success path) */
 +			}
  			return 0;
  		}
  
-@@ -996,6 +1163,12 @@ error_out:
+@@ -996,6 +1165,12 @@ error_out:
  		volfs_vp = NULLVP;
  	}
  
-+	if ((error == ENOENT || error == EACCES || error == EPERM) && (cnp->cn_flags & HASBUF)) {
++	if ((error == ENOENT || error == EACCES || error == EPERM) && cnp->cn_pnbuf != NULL) {
 +		n558_lookup_err(cnp->cn_pnbuf, error);          /* v558 N558N: log only */
 +	}
-+	if (cnp->cn_flags & HASBUF) {
-+		n565v_lookup(cnp->cn_pnbuf, error);             /* v565 N565V: log only */
++	if (cnp->cn_pnbuf != NULL) {
++		n566v_lookup(cnp->cn_pnbuf, error);             /* v565 N566V: log only */
 +	}
  	if ((cnp->cn_flags & HASBUF)) {
  		cnp->cn_flags &= ~HASBUF;
