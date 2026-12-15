@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..304764e 100644
+index aa9d71a..8843c03 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..304764e 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +724,725 @@ static struct {
+@@ -556,6 +724,731 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
@@ -407,8 +407,9 @@ index aa9d71a..304764e 100644
 +static int
 +n571_ms_keep(const char *txt, uint32_t nt)
 +{
-+	static const char *const kw[] = { "olume", "Mute", "mute", "Route", "Port", "port", "category", "Category", "ringer", "HUD",
-+		                          "creating", "Codec", "PortManager", "Port_", "RoutingHandler", "DeviceListener", "Device_HAL", "AQMEIO", "sub-port", "data source", "Speaker", "Receiver" };
++	static const char *const kw[] = { "VolumeLimit", "SetVolume", "Mute", "mute", "Route", "Port", "port", "category", "Category", "ringer", "HUD",
++		                          "creating", "Codec", "PortManager", "Port_", "RoutingHandler", "DeviceListener", "Device_HAL", "AQMEIO", "sub-port", "data source", "Speaker", "Receiver",
++		                          "Serializ", "Allowing", "CMVAEndpt", "vaem", "Newly", "hog mode", "physical device", "given ID", "ibip", "PlugInForBundle" };
 +	uint32_t i;
 +
 +	for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
@@ -440,6 +441,11 @@ index aa9d71a..304764e 100644
 +}
 +
 +/*
++ * v575 (0239, ios16_wifi7a_0239): capture rules only. A: keyword lines go through the duplicate filter again (before the keep budget is spent); B: keyword list + Serializ / Allowing / CMVAEndpt / vaem /
++ * Newly / hog mode / physical device / given ID / ibip / PlugInForBundle, "olume" replaced by VolumeLimit / SetVolume; C: keep cap 600; D: the CMVAEndptMgr error tag is a loader keyword (3 chunks, no dup filter).
++ */
++
++/*
 + * v574 (0238, ios16_wifi7a_0238): 0238-A OS_ACTIVITY_MODE=debug for mediaserverd only (kern_exec.c, N574D); 0238-B keyword capture rules (n571_ms_keep, keep cap 400, 3 chunks), N569W keep=; logging and capture only.
 + */
 +
@@ -460,7 +466,7 @@ index aa9d71a..304764e 100644
 +static int
 +n570_ms_loader(const char *txt, uint32_t nt)
 +{
-+	static const char *const kw[] = { "dlopen", "Error loading", "Cannot find", "code signature", "Library not loaded", "Symbol not found", "image not found", "EXC_", "IUnknown" };
++	static const char *const kw[] = { "dlopen", "Error loading", "Cannot find", "code signature", "Library not loaded", "Symbol not found", "image not found", "EXC_", "IUnknown", "-CMVAEndptMgr-" };
 +	uint32_t i;
 +
 +	for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
@@ -505,21 +511,21 @@ index aa9d71a..304764e 100644
 +		if (ld == 0 && slot == 2u && n571_ms_keep(txt, (uint32_t)len)) {
 +			ld = 2;                                         /* v574 0238-B: keyword line, tentatively */
 +		}
++		if (slot == 2u && ld != 1 && n569_ms_dup(txt, (uint32_t)len)) {
++			__atomic_fetch_add(&n569_w_dup, 1u, __ATOMIC_RELAXED);      /* v575 0239-A: keyword lines too, before the keep budget is spent */
++			return 0;
++		}
 +	}
 +	if (ld == 2) {
 +		uint32_t kc = __atomic_load_n(&n574_keep_lines, __ATOMIC_RELAXED);
 +
 +		ld = 0;
-+		while (kc < 400u) {
++		while (kc < 600u) {
 +			if (__atomic_compare_exchange_n(&n574_keep_lines, &kc, kc + 1u, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 +				ld = 2;                                 /* within the keep cap: no dup filter, no 4 KiB/s budget, up to 3 chunks */
 +				break;
 +			}
 +		}
-+	}
-+	if (slot == 2u && !ld && !n571_ms_keep(txt, (uint32_t)len) && n569_ms_dup(txt, (uint32_t)len)) {
-+		__atomic_fetch_add(&n569_w_dup, 1u, __ATOMIC_RELAXED);
-+		return 0;
 +	}
 +	now = mach_absolute_time();
 +	absolutetime_to_nanoseconds(now - n558_w_t0[slot], &ns);
@@ -927,7 +933,7 @@ index aa9d71a..304764e 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2571,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2577,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -936,7 +942,7 @@ index aa9d71a..304764e 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2666,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2672,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -996,7 +1002,7 @@ index aa9d71a..304764e 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2756,45 @@ n10_swc_final(void)
+@@ -1816,6 +2762,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -1042,7 +1048,7 @@ index aa9d71a..304764e 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +2812,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +2818,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -1050,7 +1056,7 @@ index aa9d71a..304764e 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +2863,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2869,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -1058,7 +1064,7 @@ index aa9d71a..304764e 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +2893,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +2899,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -1074,7 +1080,7 @@ index aa9d71a..304764e 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +3046,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3052,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -1088,7 +1094,7 @@ index aa9d71a..304764e 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +3063,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +3069,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -1118,7 +1124,7 @@ index aa9d71a..304764e 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2913,10 +3926,18 @@ n10_sb_final(void)
+@@ -2913,10 +3932,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -1137,7 +1143,7 @@ index aa9d71a..304764e 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +4119,7 @@ unix_syscall(
+@@ -3098,6 +4125,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -1145,7 +1151,7 @@ index aa9d71a..304764e 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +4136,7 @@ unix_syscall(
+@@ -3114,6 +4142,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1153,7 +1159,7 @@ index aa9d71a..304764e 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4224,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4230,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
