@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..96c64c0 100644
+index aa9d71a..e5e4127 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..96c64c0 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +724,679 @@ static struct {
+@@ -556,6 +724,684 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
@@ -424,6 +424,11 @@ index aa9d71a..96c64c0 100644
 +{
 +	return __atomic_load_n(&n571_one, __ATOMIC_RELAXED);
 +}
++
++/*
++ * v572 (0236, ios16_wifi7a_0236): 0236-A answers /product product-id for mediaserverd / audiomxd (IOUserClient.cpp, N572I); 0236-B withdraws it after a crash
++ * of a pid that got it (kern_exit.c, n572_exit before n570_va_exit); 0236-C prints N569W / N571U in the 60 s block too (n10_ufs.c).
++ */
 +
 +/*
 + * v570 0234-B: mediaserverd lines holding a loader / dyld error keyword are logged in up to three 160 byte chunks (k = 0..2) as N568W ... i=%u k=%u ..., exempt from the duplicate filter
@@ -881,7 +886,7 @@ index aa9d71a..96c64c0 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2525,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2530,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -890,7 +895,7 @@ index aa9d71a..96c64c0 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2620,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2625,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -950,7 +955,7 @@ index aa9d71a..96c64c0 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2710,45 @@ n10_swc_final(void)
+@@ -1816,6 +2715,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -996,7 +1001,7 @@ index aa9d71a..96c64c0 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +2766,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +2771,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -1004,7 +1009,7 @@ index aa9d71a..96c64c0 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +2817,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2822,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -1012,7 +1017,7 @@ index aa9d71a..96c64c0 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +2847,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +2852,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -1028,7 +1033,7 @@ index aa9d71a..96c64c0 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +3000,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3005,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -1042,7 +1047,7 @@ index aa9d71a..96c64c0 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +3017,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +3022,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -1072,7 +1077,7 @@ index aa9d71a..96c64c0 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2913,10 +3880,18 @@ n10_sb_final(void)
+@@ -2913,10 +3885,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -1091,7 +1096,7 @@ index aa9d71a..96c64c0 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +4073,7 @@ unix_syscall(
+@@ -3098,6 +4078,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -1099,7 +1104,7 @@ index aa9d71a..96c64c0 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +4090,7 @@ unix_syscall(
+@@ -3114,6 +4095,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1107,7 +1112,7 @@ index aa9d71a..96c64c0 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4178,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4183,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1116,7 +1121,7 @@ index aa9d71a..96c64c0 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..15634f7 100644
+index 2eff1da..a77335c 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -1174,7 +1179,7 @@ index 2eff1da..15634f7 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1095,1590 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1095,1605 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1448,6 +1453,33 @@ index 2eff1da..15634f7 100644
 +	    __atomic_load_n(&n569_acl_tx, __ATOMIC_RELAXED), n569_cc, n569_cs, n569_nop);
 +}
 +
++/*
++ * v572 0236-C: N569W / N571U lines, at the window end (all = 1) and in the 60 s block (all = 0: the N571U lines only when the user client call count changed
++ * since the last print). Atomic reads only (n569_ms_get / n571_uc_get).
++ */
++static uint32_t n572_uc_last;
++
++static void
++n572_ms_sum(int all)
++{
++	uint32_t ml, ms, md, us[32], u1, u2, uc, q;
++	int32_t s1, s2;
++
++	n569_ms_get(&ml, &ms, &md);
++	n553_log("N569W ms lines=%u skipped=%u dup=%u one=%u\n", ml, ms, md, n571_one_get());
++	n571_uc_get(us, &s1, &u1, &s2, &u2, &uc);
++	if (!all && uc == n572_uc_last) {
++		return;
++	}
++	n572_uc_last = uc;
++	for (q = 0; q < 32u; q++) {
++		if (us[q] != 0u) {
++			n553_log("N571U sel=%u n=%u\n", q, us[q]);
++		}
++	}
++	n553_log("N571U io s1=%d n1=%u s2=%d n2=%u calls=%u\n", s1, u1, s2, u2, uc);
++}
++
 +/* v556: watch the RX stream for the Command Complete of a forwarded 0xFC18 with status 0 (04 0e 04 01 18 fc 00); caller holds n553_lock */
 +static void
 +n556_rx_scan(const uint8_t *b, uint32_t n)
@@ -1567,6 +1599,7 @@ index 2eff1da..15634f7 100644
 +		if (mach_absolute_time() - t60 > win60) {
 +			t60 = mach_absolute_time();
 +			n569_sum();
++			n572_ms_sum(0);                             /* v572 0236-C */
 +		}
 +		if (mach_absolute_time() - n553_t_open > win) {
 +			n553_state = 2u;
@@ -1597,20 +1630,7 @@ index 2eff1da..15634f7 100644
 +					n553_log("N569L sub=%x n=%u\n", k, n569_le[k]);
 +				}
 +			}
-+			{
-+				uint32_t ml, ms, md, us[32], u1, u2, uc, q;
-+				int32_t s1, s2;
-+
-+				n569_ms_get(&ml, &ms, &md);
-+				n553_log("N569W ms lines=%u skipped=%u dup=%u one=%u\n", ml, ms, md, n571_one_get());
-+				n571_uc_get(us, &s1, &u1, &s2, &u2, &uc);
-+				for (q = 0; q < 32u; q++) {
-+					if (us[q] != 0u) {
-+						n553_log("N571U sel=%u n=%u\n", q, us[q]);
-+					}
-+				}
-+				n553_log("N571U io s1=%d n1=%u s2=%d n2=%u calls=%u\n", s1, u1, s2, u2, uc);
-+			}
++			n572_ms_sum(1);
 +#if N564_SK
 +			n553_log("N564B end tx=%llu rx=%llu txdrop=%u ovf=%u syncs=%u/%u\n", n564_txb, n564_rxb, n564_txdrop, n564_ovf, n564_stx, n564_srx);
 +#endif
@@ -2765,7 +2785,7 @@ index 2eff1da..15634f7 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +2716,11 @@ n10_ufs_init(void)
+@@ -1098,6 +2731,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
@@ -3143,7 +3163,7 @@ index 8c5292c..56bd9ed 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..f2017a9 100644
+index 54cf480..8855cb1 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -3154,7 +3174,7 @@ index 54cf480..f2017a9 100644
  
  #include <vm/vm_protos.h>
  #include <os/log.h>
-@@ -177,6 +178,15 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
+@@ -177,6 +178,16 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
@@ -3167,10 +3187,11 @@ index 54cf480..f2017a9 100644
 +extern void n533_exit(int pid);
 +extern void n551_bt_exit(int pid, int sig, int st);                      /* v551 (bsd/vfs/vfs_lookup.c) */
 +extern void n570_va_exit(int pid, int sig);                              /* v570 (bsd/dev/arm/systemcalls.c) */
++extern int n572_exit(int pid, int sig);                                  /* v572 (iokit/Kernel/IOUserClient.cpp) */
  struct vm_shared_region;
  extern struct vm_shared_region *vm_shared_region_get(struct task *task);
  extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region,
-@@ -225,6 +235,7 @@ static uint32_t n10_abort_uuid_done;
+@@ -225,6 +236,7 @@ static uint32_t n10_abort_uuid_done;
   * SpringBoard abort exit is kept and printed at the window end as up to two N435A lines (nothing if none).
   */
  extern void n10_dsslog_final(const char *s, int n);
@@ -3178,7 +3199,7 @@ index 54cf480..f2017a9 100644
  static char n10_sba_text[241];
  static int n10_sba_pid;
  static uint32_t n10_sba_claim, n10_sba_ready;
-@@ -380,12 +391,112 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
+@@ -380,12 +392,112 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
  	}
  }
  
@@ -3291,7 +3312,7 @@ index 54cf480..f2017a9 100644
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +520,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +521,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -3337,7 +3358,7 @@ index 54cf480..f2017a9 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +573,7 @@ static struct {
+@@ -431,7 +574,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -3346,7 +3367,7 @@ index 54cf480..f2017a9 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +787,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +788,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -3355,7 +3376,7 @@ index 54cf480..f2017a9 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +856,7 @@ n10_xr_final(void)
+@@ -714,7 +857,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -3364,7 +3385,7 @@ index 54cf480..f2017a9 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -746,7 +888,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
+@@ -746,7 +889,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
  	unsigned int n;
  
  	if (sig != SIGABRT && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
@@ -3373,7 +3394,7 @@ index 54cf480..f2017a9 100644
  		return;
  	}
  	n = backtrace_user(bt, 7, NULL, &info);
-@@ -2198,6 +2340,58 @@ os_fault_with_payload(struct proc *cur_proc,
+@@ -2198,6 +2341,58 @@ os_fault_with_payload(struct proc *cur_proc,
  }
  
  
@@ -3432,7 +3453,7 @@ index 54cf480..f2017a9 100644
  /*
   * exit --
   *	Death of process.
-@@ -2207,6 +2401,11 @@ void
+@@ -2207,6 +2402,11 @@ void
  exit(proc_t p, struct exit_args *uap, int *retval)
  {
  	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
@@ -3444,7 +3465,7 @@ index 54cf480..f2017a9 100644
  	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
  
  	thread_exception_return();
-@@ -2646,11 +2845,48 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2846,52 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -3469,8 +3490,12 @@ index 54cf480..f2017a9 100644
 +		if (strncmp(p->p_comm, "bluetoothd", MAXCOMLEN) == 0) {
 +			n551_bt_exit(proc_getpid(p), WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv));       /* v551 N551X */
 +		}
-+		if (strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) == 0) {
-+			n570_va_exit(proc_getpid(p), WIFSIGNALED(rv) ? WTERMSIG(rv) : 0);       /* v570 N570V crash fallback */
++		if (strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) == 0 || strncmp(p->p_comm, "audiomxd", MAXCOMLEN) == 0) {
++			int sg = WIFSIGNALED(rv) ? WTERMSIG(rv) : 0;
++
++			if (n572_exit(proc_getpid(p), sg) == 0 && p->p_comm[0] == 'm') {        /* v572 N572I crash fallback first */
++				n570_va_exit(proc_getpid(p), sg);       /* v570 N570V crash fallback (identity answer not involved) */
++			}
 +		}
  		n10_dsslog_trace("N376X pid=%d %s sig=%d st=%d ns=%u code=0x%llx %.48s",
  		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
@@ -7655,7 +7680,7 @@ index d366769..577ac21 100644
  
  /* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..3705ab8 100644
+index c3df3f6..f18257c 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -857,6 +857,7 @@ class IOServiceMessageUserNotification : public IOUserNotification
@@ -8108,7 +8133,7 @@ index c3df3f6..3705ab8 100644
  	if (__atomic_fetch_add(&n10_open_lines, 1u, __ATOMIC_RELAXED) >= N10_OPEN_MAX) {
  		return;
  	}
-@@ -3216,12 +3512,615 @@ n10_path_miss(const char *path, uint32_t ool)
+@@ -3216,12 +3512,683 @@ n10_path_miss(const char *path, uint32_t ool)
  	__atomic_store_n(&n10_path_seen[n], h, __ATOMIC_RELAXED);
  	n10_dsslog_trace("N394P %s o=%u p=%.100s", name, ool, path);
  	int lm = n10_lm_claim();                        /* v457 R4 */
@@ -8439,6 +8464,74 @@ index c3df3f6..3705ab8 100644
 +	}
 +}
 +
++/* v572 0236-A N572I: B2 (USER-V571-DEVICE-IDENTITY-B2-APPROVAL-20261215): for mediaserverd / audiomxd only, a missing
++ * IODeviceTree /product "product-id" is answered with the d221ap DeviceTree value (iPhone10,6, 20 bytes). No other process,
++ * key or entry; nothing is added to the registry (the OSData is a new object returned to this caller only). */
++static const uint8_t n572_pid[20] = { 0x3d, 0x93, 0x23, 0xfc, 0xab, 0x67, 0x53, 0x67, 0x45, 0xe3,
++	                              0xee, 0x45, 0x72, 0x30, 0x47, 0x47, 0xf0, 0x69, 0xe1, 0x1a };
++static int n572_block;                 /* set once by n572_exit(): crash fallback */
++static int n572_ans_pid[4];            /* pids that received the answer */
++static uint32_t n572_lines;
++
++static OSObject *
++n572_ident(IORegistryEntry *e, const char *key, OSObject *obj, char op)
++{
++	char name[MAXCOMLEN + 1];
++	const char *en;
++	int pid, i;
++
++	if (obj != NULL || e == NULL || key == NULL || strcmp(key, "product-id") != 0) {
++		return obj;
++	}
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "mediaserverd") != 0 && strcmp(name, "audiomxd") != 0) {
++		return obj;
++	}
++	if (!e->inPlane(gIODTPlane) || (en = e->getName(gIODTPlane)) == NULL || strcmp(en, "product") != 0) {
++		return obj;
++	}
++	pid = proc_selfpid();
++	if (__atomic_load_n(&n572_block, __ATOMIC_RELAXED) != 0) {
++		if (__atomic_fetch_add(&n572_lines, 1u, __ATOMIC_RELAXED) < 16u) {
++			n10_dsslog_trace("N572I %s pid=%d op=%c product-id blocked", name, pid, op);
++		}
++		return obj;
++	}
++	for (i = 0; i < 4; i++) {
++		int z = 0;
++		if (__atomic_load_n(&n572_ans_pid[i], __ATOMIC_RELAXED) == pid ||
++		    __atomic_compare_exchange_n(&n572_ans_pid[i], &z, pid, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			break;
++		}
++	}
++	if (__atomic_fetch_add(&n572_lines, 1u, __ATOMIC_RELAXED) < 16u) {
++		n10_dsslog_trace("N572I %s pid=%d op=%c product-id -> d221ap (20)", name, pid, op);
++	}
++	return OSData::withBytes(n572_pid, sizeof(n572_pid));   /* +1, released by the caller like a copied property */
++}
++
++/* v572 0236-B: called from the exit path for mediaserverd / audiomxd (atomics only). If a process that received the answer dies by
++ * SIGILL/SIGTRAP/SIGABRT/SIGBUS/SIGSEGV, the answer is disabled for the rest of the boot (the next instance sees product-id missing, as in v571). */
++extern "C" int n572_exit(int pid, int sig);
++int
++n572_exit(int pid, int sig)
++{
++	int i;
++
++	if (sig != 4 && sig != 5 && sig != 6 && sig != 10 && sig != 11) {
++		return 0;
++	}
++	for (i = 0; i < 4; i++) {
++		if (pid > 0 && __atomic_load_n(&n572_ans_pid[i], __ATOMIC_RELAXED) == pid) {
++			if (__atomic_exchange_n(&n572_block, 1, __ATOMIC_RELAXED) == 0) {
++				n10_dsslog_trace("N572I crash pid=%d sig=%d -> block", pid, sig);
++			}
++			return 1;
++		}
++	}
++	return 0;
++}
++
 +/*
 + * v560 (0225) A-LOG4 N560P: the key and the type / size of every value of the IOAudio2Device property dictionary mediaserverd reads (once, 40 lines, mode 5);
 + * A-LOG5 N560A: mediaserverd's interest registration on IOAudio2Device (notes its pid for the message log) and its IORegistryEntrySetProperties on an IOAudio2* object. Log only.
@@ -8724,7 +8817,7 @@ index c3df3f6..3705ab8 100644
  /*
   * Note10 (v408): what SpringBoard / backboardd ask IOKit and what they get. v407: SpringBoard's main thread sent
   * io_registry_create_iterator (0xaf6) to the main device port (port type IKOT_MAIN_DEVICE 37), io_iterator_next
-@@ -3249,9 +4148,12 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
+@@ -3249,9 +4216,12 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
  	const char *nm = re != NULL ? re->getName() : NULL;
  	uint32_t h = 2166136261u;
  
@@ -8737,7 +8830,7 @@ index c3df3f6..3705ab8 100644
  	}
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
-@@ -3814,6 +4716,9 @@ internal_io_service_add_interest_notification(
+@@ -3814,6 +4784,9 @@ internal_io_service_add_interest_notification(
  			    &userNotify->_handler, userNotify );
  			if (notify) {
  				*notification = userNotify;
@@ -8747,7 +8840,7 @@ index c3df3f6..3705ab8 100644
  				userNotify->setNotification( notify );
  				err = kIOReturnSuccess;
  			} else {
-@@ -3832,6 +4737,7 @@ internal_io_service_add_interest_notification(
+@@ -3832,6 +4805,7 @@ internal_io_service_add_interest_notification(
  	}
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_iok8_note('t', service, type_of_interest, 0, err);  /* v408 N408I */
@@ -8755,9 +8848,11 @@ index c3df3f6..3705ab8 100644
  #endif
  
  	return err;
-@@ -4326,6 +5232,9 @@ is_io_registry_entry_get_property_bytes(
+@@ -4325,7 +5299,11 @@ is_io_registry_entry_get_property_bytes(
+ 
  	obj = IOCopyPropertyCompatible(entry, property_name);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	obj = n572_ident(entry, property_name, obj, 'y');         /* v572 N572I */
  	n10_iok8_note('y', entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNoResources);       /* v408 */
 +	n559a_val(entry, property_name, obj);           /* v559 N559A */
 +	n562g_val(entry, property_name, obj);           /* v562 N562G */
@@ -8765,9 +8860,11 @@ index c3df3f6..3705ab8 100644
  #if N470F_DIAG
  	n470f_ip(entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNoResources);
  #endif
-@@ -4400,6 +5309,9 @@ is_io_registry_entry_get_property(
+@@ -4399,7 +5377,11 @@ is_io_registry_entry_get_property(
+ 
  	obj = IOCopyPropertyCompatible(entry, property_name);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	obj = n572_ident(entry, property_name, obj, 'p');         /* v572 N572I */
  	n10_iok8_note('p', entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNotFound); /* v408 */
 +	n559a_val(entry, property_name, obj);           /* v559 N559A */
 +	n562g_val(entry, property_name, obj);           /* v562 N562G */
@@ -8775,7 +8872,7 @@ index c3df3f6..3705ab8 100644
  #if N470F_DIAG
  	n470f_ip(entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNotFound);
  #endif
-@@ -4536,6 +5448,7 @@ is_io_registry_entry_get_properties_bin_buf(
+@@ -4536,6 +5518,7 @@ is_io_registry_entry_get_properties_bin_buf(
  	void                 * editRef = NULL;
  
  	CHECK(IORegistryEntry, registry_entry, entry);
@@ -8783,9 +8880,11 @@ index c3df3f6..3705ab8 100644
  
  #if CONFIG_MACF
  	GetPropertiesEditorRef ref;
-@@ -4683,6 +5596,9 @@ is_io_registry_entry_get_property_bin_buf(
+@@ -4682,7 +5665,11 @@ is_io_registry_entry_get_property_bin_buf(
+ 
  	sym->release();
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	obj = n572_ident(n10_qentry, property_name, obj, 'b');    /* v572 N572I */
  	n10_iok8_note('b', n10_qentry, property_name, options, obj != NULL ? kIOReturnSuccess : err);      /* v408 */
 +	n559a_val(n10_qentry, property_name, obj);      /* v559 N559A */
 +	n562g_val(n10_qentry, property_name, obj);      /* v562 N562G */
@@ -8793,7 +8892,7 @@ index c3df3f6..3705ab8 100644
  #if N470F_DIAG
  	n470f_ip(n10_qentry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : err);
  #endif
-@@ -4757,6 +5673,7 @@ is_io_registry_entry_set_properties
+@@ -4757,6 +5744,7 @@ is_io_registry_entry_set_properties
  
  	CHECK( IORegistryEntry, registry_entry, entry );
  
@@ -8801,7 +8900,7 @@ index c3df3f6..3705ab8 100644
  	if (propertiesCnt > sizeof(io_struct_inband_t) * 1024) {
  		return kIOReturnMessageTooLarge;
  	}
-@@ -5919,6 +6836,10 @@ is_io_connect_method
+@@ -5919,6 +6907,10 @@ is_io_connect_method
  	if (kIOReturnSuccess == ret) {
  		ret = client->callExternalMethod( selector, &args );
  	}
