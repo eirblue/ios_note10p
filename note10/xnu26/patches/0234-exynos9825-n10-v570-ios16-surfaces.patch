@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..c9fe3c9 100644
+index aa9d71a..6cdccf4 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..c9fe3c9 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +724,610 @@ static struct {
+@@ -556,6 +724,648 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
@@ -398,9 +398,28 @@ index aa9d71a..c9fe3c9 100644
 +	return 0;
 +}
 +
-+/* v568: one bounded text line of a write / writev iovec (slot 0 bluetoothd, 1 helper, 2 mediaserverd; i = iovec index): copyin faults give no line */
-+static void
-+n568_wline(proc_t p, int pid, int fd, uint32_t slot, uint32_t i, uint64_t base, uint64_t len)
++/*
++ * v570 0234-B: mediaserverd lines holding a loader / dyld error keyword are logged in up to three 160 byte chunks (k = 0..2) as N568W ... i=%u k=%u ..., exempt from the duplicate filter
++ * (the 600 line and 4 KiB/s caps still apply to every chunk).
++ */
++static int
++n570_ms_loader(const char *txt, uint32_t nt)
++{
++	static const char *const kw[] = { "dlopen", "Error loading", "Cannot find", "code signature", "Library not loaded", "Symbol not found", "image not found", "EXC_", "IUnknown" };
++	uint32_t i;
++
++	for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
++		if (strnstr(txt, kw[i], nt) != NULL) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* v568: one bounded text chunk of a write / writev iovec (slot 0 bluetoothd, 1 helper, 2 mediaserverd; i = iovec index, k = chunk index): copyin faults give no line.
++ * ld < 0: decide the loader flag from this chunk (k = 0); returns the loader flag (0 when nothing was read). */
++static int
++n570_wchunk(proc_t p, int pid, int fd, uint32_t slot, uint32_t i, uint32_t k, uint64_t base, uint64_t len, int ld)
 +{
 +	uint8_t raw[160];
 +	char txt[161];
@@ -413,18 +432,21 @@ index aa9d71a..c9fe3c9 100644
 +		len = sizeof(raw);
 +	}
 +	if (len == 0 || __atomic_load_n(&n558_w_lines[slot], __ATOMIC_RELAXED) >= cap) {
-+		return;
++		return 0;
 +	}
 +	if (copyin((user_addr_t)base, raw, (size_t)len) != 0) {
-+		return;
++		return 0;
 +	}
 +	for (j = 0; j < (uint32_t)len; j++) {
 +		txt[j] = (raw[j] >= 0x20 && raw[j] < 0x7f && raw[j] != '[' && raw[j] != ']') ? (char)raw[j] : '.';
 +	}
 +	txt[len] = '\0';
-+	if (slot == 2u && n569_ms_dup(txt, (uint32_t)len)) {
++	if (ld < 0) {
++		ld = slot == 2u && n570_ms_loader(txt, (uint32_t)len);
++	}
++	if (slot == 2u && !ld && n569_ms_dup(txt, (uint32_t)len)) {
 +		__atomic_fetch_add(&n569_w_dup, 1u, __ATOMIC_RELAXED);
-+		return;
++		return 0;
 +	}
 +	now = mach_absolute_time();
 +	absolutetime_to_nanoseconds(now - n558_w_t0[slot], &ns);
@@ -436,13 +458,15 @@ index aa9d71a..c9fe3c9 100644
 +		if (slot == 2u) {
 +			__atomic_fetch_add(&n569_w_skip, 1u, __ATOMIC_RELAXED);
 +		}
-+		return;
++		return ld;
 +	}
 +	n558_w_b[slot] += (uint32_t)len;
 +	if (__atomic_fetch_add(&n558_w_lines[slot], 1u, __ATOMIC_RELAXED) >= cap) {
-+		return;
++		return ld;
 +	}
-+	if (slot != 2u && i == 0) {
++	if (ld) {
++		n = snprintf(ub, sizeof(ub) - 2, "N568W %.12s %d i=%u k=%u n=%d [%s]", p->p_comm, pid, i, k, (int)len, txt);
++	} else if (slot != 2u && i == 0) {
 +		n = snprintf(ub, sizeof(ub) - 2, "N558W %.12s %d fd=%d n=%d [%s]", p->p_comm, pid, fd, (int)len, txt);
 +	} else {
 +		n = snprintf(ub, sizeof(ub) - 2, "N568W %.12s %d i=%u n=%d [%s]", p->p_comm, pid, i, (int)len, txt);
@@ -453,6 +477,20 @@ index aa9d71a..c9fe3c9 100644
 +		}
 +		ub[n++] = '\n';
 +		n558_log(ub, n);
++	}
++	return ld;
++}
++
++static void
++n568_wline(proc_t p, int pid, int fd, uint32_t slot, uint32_t i, uint64_t base, uint64_t len)
++{
++	uint64_t olen = len;
++	uint32_t k;
++
++	if (n570_wchunk(p, pid, fd, slot, i, 0, base, len, -1) == 1 && slot == 2u) {
++		for (k = 1; k < 3u && olen > 160u * k; k++) {
++			(void)n570_wchunk(p, pid, fd, slot, i, k, base + 160u * k, olen - 160u * k, 1);
++		}
 +	}
 +}
 +
@@ -812,7 +850,7 @@ index aa9d71a..c9fe3c9 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2456,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2494,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -821,7 +859,7 @@ index aa9d71a..c9fe3c9 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2551,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2589,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -881,7 +919,7 @@ index aa9d71a..c9fe3c9 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2641,45 @@ n10_swc_final(void)
+@@ -1816,6 +2679,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -927,7 +965,7 @@ index aa9d71a..c9fe3c9 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +2697,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +2735,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -935,7 +973,7 @@ index aa9d71a..c9fe3c9 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +2748,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2786,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -943,7 +981,58 @@ index aa9d71a..c9fe3c9 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -2071,7 +2937,7 @@ n10_sb_leave(int num, int ret)
+@@ -1912,6 +2816,15 @@ static uint32_t n10_va_lines;
+ static int n10_va_pid = -1;
+ static int n10_va_last = -1;
+ static uint32_t n10_va_hits;
++/*
++ * v570 (0234, ios16_wifi7a_0234) 0234-A: the v423 deny is off by default (N570_VA_ALLOW 1): mediaserverd may open the plug-in (N570V open, cap 8, the pid is kept in n10_va_ok_pid). If that
++ * mediaserverd later dies by SIGILL / SIGTRAP / SIGABRT / SIGBUS / SIGSEGV, n570_va_exit() (called from the exit path, atomics only) sets n10_va_block and the next mediaserverd
++ * gets the v423 ENOENT again (N570V crash ... -> block): at most one crash per boot. Only mediaserverd and only this path are affected.
++ */
++#define N570_VA_ALLOW           1
++static int n10_va_block = (N570_VA_ALLOW ? 0 : 1);
++static int n10_va_ok_pid = -1;
++static uint32_t n570_va_lines;
+ /*
+  * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
+  * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
+@@ -2056,6 +2969,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+ 	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
+ 		return 0;
+ 	}
++	if (__atomic_load_n(&n10_va_block, __ATOMIC_RELAXED) == 0) {
++		__atomic_store_n(&n10_va_ok_pid, proc_getpid(p), __ATOMIC_RELAXED);
++		if (__atomic_fetch_add(&n570_va_lines, 1u, __ATOMIC_RELAXED) < 8u) {
++			n10_dsslog_trace("N570V open pid=%d sys=%d", proc_getpid(p), code);
++		}
++		return 0;
++	}
+ 	n10_va_hits++;
+ 	n10_va_last = proc_getpid(p);
+ 	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
+@@ -2066,12 +2986,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+ 	return 1;
+ }
+ 
++/* v570 0234-A: called from the exit path for mediaserverd only (kern_exit.c); sig 0 = normal exit; SIGILL 4, SIGTRAP 5, SIGABRT 6, SIGBUS 10, SIGSEGV 11 */
++void n570_va_exit(int pid, int sig);
++void
++n570_va_exit(int pid, int sig)
++{
++	if (sig != 4 && sig != 5 && sig != 6 && sig != 10 && sig != 11) {
++		return;
++	}
++	if (pid <= 0 || pid != __atomic_load_n(&n10_va_ok_pid, __ATOMIC_RELAXED)) {
++		return;
++	}
++	if (__atomic_exchange_n(&n10_va_block, 1, __ATOMIC_RELAXED) == 0) {
++		n10_dsslog_trace("N570V crash pid=%d sig=%d -> block", pid, sig);
++	}
++}
++
+ void
+ n10_sb_leave(int num, int ret)
  {
  	int i;
  
@@ -952,7 +1041,7 @@ index aa9d71a..c9fe3c9 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2913,10 +3779,18 @@ n10_sb_final(void)
+@@ -2913,10 +3849,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -971,7 +1060,7 @@ index aa9d71a..c9fe3c9 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +3972,7 @@ unix_syscall(
+@@ -3098,6 +4042,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -979,7 +1068,7 @@ index aa9d71a..c9fe3c9 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +3989,7 @@ unix_syscall(
+@@ -3114,6 +4059,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -987,7 +1076,7 @@ index aa9d71a..c9fe3c9 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4077,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4147,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -3013,7 +3102,7 @@ index 8c5292c..56bd9ed 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..fce964e 100644
+index 54cf480..f2017a9 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -3024,7 +3113,7 @@ index 54cf480..fce964e 100644
  
  #include <vm/vm_protos.h>
  #include <os/log.h>
-@@ -177,6 +178,14 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
+@@ -177,6 +178,15 @@ void proc_prepareexit(proc_t p, int rv, boolean_t perf_notify);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  /* osfmk/arm64/note10/n10_dsslog.c (v376): one bounded line into the dss log ring. */
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
@@ -3036,10 +3125,11 @@ index 54cf480..fce964e 100644
 +extern void n540_surf_where(uint64_t far);                               /* v540 (NoteFramebuffer.cpp) */
 +extern void n533_exit(int pid);
 +extern void n551_bt_exit(int pid, int sig, int st);                      /* v551 (bsd/vfs/vfs_lookup.c) */
++extern void n570_va_exit(int pid, int sig);                              /* v570 (bsd/dev/arm/systemcalls.c) */
  struct vm_shared_region;
  extern struct vm_shared_region *vm_shared_region_get(struct task *task);
  extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *shared_region,
-@@ -225,6 +234,7 @@ static uint32_t n10_abort_uuid_done;
+@@ -225,6 +235,7 @@ static uint32_t n10_abort_uuid_done;
   * SpringBoard abort exit is kept and printed at the window end as up to two N435A lines (nothing if none).
   */
  extern void n10_dsslog_final(const char *s, int n);
@@ -3047,7 +3137,7 @@ index 54cf480..fce964e 100644
  static char n10_sba_text[241];
  static int n10_sba_pid;
  static uint32_t n10_sba_claim, n10_sba_ready;
-@@ -380,12 +390,112 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
+@@ -380,12 +391,112 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
  	}
  }
  
@@ -3160,7 +3250,7 @@ index 54cf480..fce964e 100644
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +519,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +520,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -3206,7 +3296,7 @@ index 54cf480..fce964e 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +572,7 @@ static struct {
+@@ -431,7 +573,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -3215,7 +3305,7 @@ index 54cf480..fce964e 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +786,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +787,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -3224,7 +3314,7 @@ index 54cf480..fce964e 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +855,7 @@ n10_xr_final(void)
+@@ -714,7 +856,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -3233,7 +3323,7 @@ index 54cf480..fce964e 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -746,7 +887,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
+@@ -746,7 +888,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
  	unsigned int n;
  
  	if (sig != SIGABRT && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
@@ -3242,7 +3332,7 @@ index 54cf480..fce964e 100644
  		return;
  	}
  	n = backtrace_user(bt, 7, NULL, &info);
-@@ -2198,6 +2339,58 @@ os_fault_with_payload(struct proc *cur_proc,
+@@ -2198,6 +2340,58 @@ os_fault_with_payload(struct proc *cur_proc,
  }
  
  
@@ -3301,7 +3391,7 @@ index 54cf480..fce964e 100644
  /*
   * exit --
   *	Death of process.
-@@ -2207,6 +2400,11 @@ void
+@@ -2207,6 +2401,11 @@ void
  exit(proc_t p, struct exit_args *uap, int *retval)
  {
  	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
@@ -3313,7 +3403,7 @@ index 54cf480..fce964e 100644
  	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
  
  	thread_exception_return();
-@@ -2646,11 +2844,45 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2845,48 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -3337,6 +3427,9 @@ index 54cf480..fce964e 100644
 +		}
 +		if (strncmp(p->p_comm, "bluetoothd", MAXCOMLEN) == 0) {
 +			n551_bt_exit(proc_getpid(p), WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv));       /* v551 N551X */
++		}
++		if (strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) == 0) {
++			n570_va_exit(proc_getpid(p), WIFSIGNALED(rv) ? WTERMSIG(rv) : 0);       /* v570 N570V crash fallback */
 +		}
  		n10_dsslog_trace("N376X pid=%d %s sig=%d st=%d ns=%u code=0x%llx %.48s",
  		    proc_getpid(p), p->p_comm, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WEXITSTATUS(rv),
@@ -3406,10 +3499,10 @@ index d7ed6a8..e3a5d6d 100644
  
  	if (retval) {
 diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
-index d3d9993..8ee2194 100644
+index d3d9993..43737f6 100644
 --- a/bsd/kern/kern_mman.c
 +++ b/bsd/kern/kern_mman.c
-@@ -270,6 +270,30 @@ mmap_sanitize(
+@@ -270,6 +270,50 @@ mmap_sanitize(
  	return KERN_SUCCESS;
  }
  
@@ -3435,12 +3528,32 @@ index d3d9993..8ee2194 100644
 +	}
 +}
 +#endif
++/*
++ * v570 (0234-C, log only): a refused mmap (MACF or VNOP_MMAP_CHECK) of a vnode named *VirtualAudio* by mediaserverd: N570S mmap pid err, cap 16. The code signature hooks
++ * (ubc_cs_blob_add / cs_invalid_page) are in ubc_subr.c / vm_fault.c, which this patch does not carry: not hooked.
++ */
++extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
++static uint32_t n570_mmap_lines;
++
++static void
++n570_mmap_note(vnode_t vp, int err)
++{
++	proc_t p = current_proc();
++	const char *nm = vp != NULLVP ? vp->v_name : NULL;
++
++	if (err == 0 || p == PROC_NULL || nm == NULL || strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) != 0 || strnstr(nm, "VirtualAudio", 64) == NULL) {
++		return;
++	}
++	if (__atomic_fetch_add(&n570_mmap_lines, 1u, __ATOMIC_RELAXED) < 16u) {
++		n10_dsslog_trace("N570S %s pid=%d err=%d", "mmap", proc_getpid(p), err);
++	}
++}
 +#endif
 +
  /*
   * XXX Internally, we use VM_PROT_* somewhat interchangeably, but the correct
   * XXX usage is PROT_* from an interface perspective.  Thus the values of
-@@ -475,6 +499,13 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+@@ -475,6 +519,13 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
  		}
  	}
  
@@ -3454,6 +3567,26 @@ index d3d9993..8ee2194 100644
  	/* Entitlement check against code signing monitor */
  	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
  		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));
+@@ -672,6 +723,9 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 			error = mac_file_check_mmap(vfs_context_ucred(ctx),
+ 			    fp->fp_glob, prot, flags, file_pos, &maxprot);
+ 			if (error) {
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++				n570_mmap_note(vp, error);
++#endif
+ 				(void)vnode_put(vp);
+ 				goto bad;
+ 			}
+@@ -687,6 +741,9 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 			error = VNOP_MMAP_CHECK(vp, (flags & MAP_PRIVATE) ?
+ 			    (prot & ~PROT_WRITE) : prot, ctx);
+ 			if (error) {
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++				n570_mmap_note(vp, error);
++#endif
+ 				(void)vnode_put(vp);
+ 				goto bad;
+ 			}
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 index 2998e76..af1fd24 100644
 --- a/bsd/kern/kern_sig.c
