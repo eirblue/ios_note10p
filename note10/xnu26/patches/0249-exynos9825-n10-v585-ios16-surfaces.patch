@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..b370df2 100644
+index aa9d71a..0c98376 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..b370df2 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -556,6 +724,782 @@ static struct {
+@@ -556,6 +724,783 @@ static struct {
  static uint32_t n10_cpu_n, n10_cpu_o;
  extern uint32_t n10_prio_floor_hits;
  extern void n10_dsslog_final(const char *s, int n);
@@ -412,7 +412,8 @@ index aa9d71a..b370df2 100644
 +		                          "Serializ", "Allowing", "CMVAEndpt", "vaem", "Newly", "hog mode", "physical device", "given ID", "ibip", "PlugInForBundle",
 +		                          "PRECONDITION", "EXCEPTION", "ASSERTION", "cmsm", "CMSession", "MXInit", "Timed out", "semaphore", "Have Fig", "FigMediaServer",
 +		                          "took hog", "Created physical", "Created input stream", "Created output stream", "PhysicalDevice", "Device_Codec", "DeviceManager", "DeviceFactory", "Adding port", "Ports:",
-+		                          "SubPortPolicy", "StartIO", "IOProc", "IO thread", "HALS_IOA2", "overload", "Codec", "pspk", "prcv", "pbmi" };      /* v584 (0248) */
++		                          "SubPortPolicy", "StartIO", "IOProc", "IO thread", "HALS_IOA2", "overload", "Codec", "pspk", "prcv", "pbmi",      /* v584 (0248) */
++		                          "hardware volume range", "vdb#", "Built-In Mic", "timestamp", "zero time", "anchor" };      /* v585 (0249) */
 +	uint32_t i;
 +
 +	for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
@@ -984,7 +985,7 @@ index aa9d71a..b370df2 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2628,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2629,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -993,7 +994,7 @@ index aa9d71a..b370df2 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2723,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2724,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -1053,7 +1054,7 @@ index aa9d71a..b370df2 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +2813,45 @@ n10_swc_final(void)
+@@ -1816,6 +2814,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -1099,7 +1100,7 @@ index aa9d71a..b370df2 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +2869,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +2870,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -1107,7 +1108,7 @@ index aa9d71a..b370df2 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +2920,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +2921,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -1115,7 +1116,7 @@ index aa9d71a..b370df2 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +2950,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +2951,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -1131,7 +1132,7 @@ index aa9d71a..b370df2 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +3103,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3104,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -1145,7 +1146,7 @@ index aa9d71a..b370df2 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +3120,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +3121,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -1175,7 +1176,7 @@ index aa9d71a..b370df2 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2913,10 +3983,18 @@ n10_sb_final(void)
+@@ -2913,10 +3984,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -1194,7 +1195,7 @@ index aa9d71a..b370df2 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +4176,7 @@ unix_syscall(
+@@ -3098,6 +4177,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -1202,7 +1203,7 @@ index aa9d71a..b370df2 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +4193,7 @@ unix_syscall(
+@@ -3114,6 +4194,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1210,7 +1211,7 @@ index aa9d71a..b370df2 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4281,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4282,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1219,7 +1220,7 @@ index aa9d71a..b370df2 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..285a600 100644
+index 2eff1da..a798e55 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -1278,7 +1279,7 @@ index 2eff1da..285a600 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1096,1637 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1096,1641 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1678,6 +1679,7 @@ index 2eff1da..285a600 100644
 +
 +extern void thread_terminate_self(void);
 +extern void n576_sample(uint32_t k);            /* v576 0240-C: bsd/dev/arm/systemcalls.c */
++extern void n585_tick(void);                    /* v585 (0249): NoteFramebuffer.cpp */
 +
 +static void
 +n553_thread(void *p, wait_result_t w)
@@ -1719,6 +1721,9 @@ index 2eff1da..285a600 100644
 +			t60 = mach_absolute_time();
 +			n569_sum();
 +			n572_ms_sum(0);                             /* v572 0236-C */
++			lck_mtx_unlock(&n553_lock);
++			n585_tick();                                /* v585 (0249) N585B */
++			lck_mtx_lock(&n553_lock);
 +			n577_room();                                /* v577 0241-D */
 +			n576_tick++;
 +			if (n576_tick == 1u || n576_tick == 2u || n576_tick == 3u || n576_tick == 5u) {      /* v576 0240-C: 60 / 120 / 180 / 300 s */
@@ -2916,7 +2921,7 @@ index 2eff1da..285a600 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +2764,11 @@ n10_ufs_init(void)
+@@ -1098,6 +2768,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
@@ -7833,7 +7838,7 @@ index d366769..577ac21 100644
  
  /* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..f53deab 100644
+index c3df3f6..5c153cf 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -857,6 +857,7 @@ class IOServiceMessageUserNotification : public IOUserNotification
@@ -8286,7 +8291,7 @@ index c3df3f6..f53deab 100644
  	if (__atomic_fetch_add(&n10_open_lines, 1u, __ATOMIC_RELAXED) >= N10_OPEN_MAX) {
  		return;
  	}
-@@ -3216,12 +3512,706 @@ n10_path_miss(const char *path, uint32_t ool)
+@@ -3216,12 +3512,720 @@ n10_path_miss(const char *path, uint32_t ool)
  	__atomic_store_n(&n10_path_seen[n], h, __ATOMIC_RELAXED);
  	n10_dsslog_trace("N394P %s o=%u p=%.100s", name, ool, path);
  	int lm = n10_lm_claim();                        /* v457 R4 */
@@ -8410,8 +8415,21 @@ index c3df3f6..f53deab 100644
 +	uint32_t h = 2166136261u, i, c;
 +	const char *cls;
 +	int n;
++	static uint32_t n585_k_lines;
++	bool src = key != NULL && (strcmp(key, "ssc#") == 0 || strstr(key, "data source") != NULL || strstr(key, "selector") != NULL);
 +
-+	if (e == NULL || obj == NULL || key == NULL || __atomic_load_n(&n559_a_lines, __ATOMIC_RELAXED) >= 40u) {
++	/* v585 (0249, log only): the data source / selector keys are logged also when the property is missing, own cap 8 */
++	if (e != NULL && src && obj == NULL && strcmp(e->getMetaClass()->getClassName(), "IOAudio2Device") == 0) {
++		proc_selfname(name, sizeof(name));
++		if (strcmp(name, "mediaserverd") == 0 && __atomic_fetch_add(&n585_k_lines, 1u, __ATOMIC_RELAXED) < 8u) {
++			n = snprintf(ub, sizeof(ub) - 2, "N559A prop key=%.60s v=none\n", key);
++			if (n > 0 && n < (int)sizeof(ub) - 2) {
++				n558_log(ub, n);
++			}
++		}
++		return;
++	}
++	if (e == NULL || obj == NULL || key == NULL || (__atomic_load_n(&n559_a_lines, __ATOMIC_RELAXED) >= 40u && !src)) {
 +		return;
 +	}
 +	cls = e->getMetaClass()->getClassName();
@@ -8444,10 +8462,11 @@ index c3df3f6..f53deab 100644
 +		}
 +	}
 +	i = __atomic_fetch_add(&n559_a_lines, 1u, __ATOMIC_RELAXED);
-+	if (i >= 40u) {
++	if (i < 40u) {
++		n559_a_seen[i] = h;
++	} else if (!src || __atomic_fetch_add(&n585_k_lines, 1u, __ATOMIC_RELAXED) >= 8u) {
 +		return;
 +	}
-+	n559_a_seen[i] = h;
 +	n = snprintf(ub, sizeof(ub) - 2, "N559A prop key=%.60s v=%s\n", key, vb);
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n558_log(ub, n);
@@ -8993,7 +9012,7 @@ index c3df3f6..f53deab 100644
  /*
   * Note10 (v408): what SpringBoard / backboardd ask IOKit and what they get. v407: SpringBoard's main thread sent
   * io_registry_create_iterator (0xaf6) to the main device port (port type IKOT_MAIN_DEVICE 37), io_iterator_next
-@@ -3249,9 +4239,12 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
+@@ -3249,9 +4253,12 @@ n10_iok8_note(char op, OSObject *obj, const char *arg, uint64_t val, kern_return
  	const char *nm = re != NULL ? re->getName() : NULL;
  	uint32_t h = 2166136261u;
  
@@ -9006,7 +9025,7 @@ index c3df3f6..f53deab 100644
  	}
  	if (__atomic_load_n(&n10_iok8_lines, __ATOMIC_RELAXED) >= N10_IOK8_MAX ||
  	    (op == 'n' && __atomic_load_n(&n10_iok8_names, __ATOMIC_RELAXED) >= N10_IOK8_NAMES)) {
-@@ -3814,6 +4807,9 @@ internal_io_service_add_interest_notification(
+@@ -3814,6 +4821,9 @@ internal_io_service_add_interest_notification(
  			    &userNotify->_handler, userNotify );
  			if (notify) {
  				*notification = userNotify;
@@ -9016,7 +9035,7 @@ index c3df3f6..f53deab 100644
  				userNotify->setNotification( notify );
  				err = kIOReturnSuccess;
  			} else {
-@@ -3832,6 +4828,7 @@ internal_io_service_add_interest_notification(
+@@ -3832,6 +4842,7 @@ internal_io_service_add_interest_notification(
  	}
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_iok8_note('t', service, type_of_interest, 0, err);  /* v408 N408I */
@@ -9024,7 +9043,7 @@ index c3df3f6..f53deab 100644
  #endif
  
  	return err;
-@@ -4325,7 +5322,11 @@ is_io_registry_entry_get_property_bytes(
+@@ -4325,7 +5336,11 @@ is_io_registry_entry_get_property_bytes(
  
  	obj = IOCopyPropertyCompatible(entry, property_name);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
@@ -9036,7 +9055,7 @@ index c3df3f6..f53deab 100644
  #if N470F_DIAG
  	n470f_ip(entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNoResources);
  #endif
-@@ -4399,7 +5400,11 @@ is_io_registry_entry_get_property(
+@@ -4399,7 +5414,11 @@ is_io_registry_entry_get_property(
  
  	obj = IOCopyPropertyCompatible(entry, property_name);
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
@@ -9048,7 +9067,7 @@ index c3df3f6..f53deab 100644
  #if N470F_DIAG
  	n470f_ip(entry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : kIOReturnNotFound);
  #endif
-@@ -4536,6 +5541,7 @@ is_io_registry_entry_get_properties_bin_buf(
+@@ -4536,6 +5555,7 @@ is_io_registry_entry_get_properties_bin_buf(
  	void                 * editRef = NULL;
  
  	CHECK(IORegistryEntry, registry_entry, entry);
@@ -9056,7 +9075,7 @@ index c3df3f6..f53deab 100644
  
  #if CONFIG_MACF
  	GetPropertiesEditorRef ref;
-@@ -4682,7 +5688,11 @@ is_io_registry_entry_get_property_bin_buf(
+@@ -4682,7 +5702,11 @@ is_io_registry_entry_get_property_bin_buf(
  
  	sym->release();
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
@@ -9068,7 +9087,7 @@ index c3df3f6..f53deab 100644
  #if N470F_DIAG
  	n470f_ip(n10_qentry, property_name, obj != NULL, obj != NULL ? kIOReturnSuccess : err);
  #endif
-@@ -4755,8 +5765,12 @@ is_io_registry_entry_set_properties
+@@ -4755,8 +5779,12 @@ is_io_registry_entry_set_properties
  	vm_offset_t         data;
  	vm_map_offset_t     map_data;
  
@@ -9081,7 +9100,7 @@ index c3df3f6..f53deab 100644
  	if (propertiesCnt > sizeof(io_struct_inband_t) * 1024) {
  		return kIOReturnMessageTooLarge;
  	}
-@@ -4841,6 +5855,7 @@ is_io_registry_entry_set_properties
+@@ -4841,6 +5869,7 @@ is_io_registry_entry_set_properties
  			}
  			OSSafeReleaseNULL(allowable);
  		}
@@ -9089,7 +9108,7 @@ index c3df3f6..f53deab 100644
  		if (obj) {
  			obj->release();
  		}
-@@ -5495,6 +6510,82 @@ is_io_connect_map_shared_memory
+@@ -5495,6 +6524,82 @@ is_io_connect_map_shared_memory
  
  	return err;
  }
@@ -9172,7 +9191,7 @@ index c3df3f6..f53deab 100644
  /* Routine io_connect_map_memory_into_task */
  kern_return_t
  is_io_connect_map_memory_into_task
-@@ -5510,22 +6601,70 @@ is_io_connect_map_memory_into_task
+@@ -5510,22 +6615,70 @@ is_io_connect_map_memory_into_task
  	IOReturn            err;
  	IOMemoryMap *       map;
  
@@ -9246,7 +9265,7 @@ index c3df3f6..f53deab 100644
  
  		if (client->sharedInstance
  		    || (into_task != current_task())) {
-@@ -5919,6 +7058,10 @@ is_io_connect_method
+@@ -5919,6 +7072,10 @@ is_io_connect_method
  	if (kIOReturnSuccess == ret) {
  		ret = client->callExternalMethod( selector, &args );
  	}
@@ -9258,7 +9277,7 @@ index c3df3f6..f53deab 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..7393c10 100644
+index 499bbd6..77a4538 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -13352,108 +13371,45 @@ index 499bbd6..7393c10 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,2213 +8047,8192 @@ n472ns_lookup(void)
+@@ -5159,2213 +8047,8317 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
 -/* window end (n10_tr_final): plain loads */
-+/*
+-extern "C" void
+-n472ns_final(void)
+-{
+-	char ub[80];
+-
+-	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS end opens=%u sets=%u exts=%u closes=%u\n",
+-	    __atomic_load_n(&n472ns_opens, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_sets, __ATOMIC_RELAXED),
+-	    __atomic_load_n(&n472ns_exts, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_closes, __ATOMIC_RELAXED)),
+-	    (int)sizeof(ub) - 2);
+-}
+-#endif /* N472F_NETSTACK */
+-
+ /*
+- * v464 (0132, W5b-1): one plain IOService named en0 under the wlan nub with the properties iOS matches an 802.11
+- * interface by; registered. No driver, no user client class (an open fails), no hardware. mac: 6 bytes, the placeholder
+- * link address of bsd/net/n10_wlan_if.c. Thread context. 1 registered, 0 not.
 + * v547 (0212, ios16_wifi6s_0212) N547F_NULLAUDIO (design v547, F16): mediaserverd waits for the class IOAudio2Device (v546 N389I). A service of that
 + * class is published under the resource service; its user client (any open type) answers every external method with success and zeroed
 + * outputs of the requested sizes (the output buffer is capped at 64 KB by the IOKit message sizes), accepts notification ports, and
 + * clientMemoryForType returns one zeroed 64 KB buffer. No hardware. The /product/audio ADT node already exists (two properties, see
 + * the ADT above), so no node is added. Logs N547A pub / open / mmap (the per-call lines are N547A in IOUserClient.cpp).
 + * Rollback in v548: every selector kIOReturnUnsupported.
-+ */
-+#ifndef N547F_NULLAUDIO
-+#define N547F_NULLAUDIO 1
-+#endif
-+#ifndef N547W_HW
-+#define N547W_HW        1               /* v547: W1 (AUD / ISPPRE power domain on) and W6a (BT_REG_ON); user-approved (USER-V547-W1-W6-S1-APPROVAL-20261213) */
-+#endif
-+#if N547F_NULLAUDIO
-+#define N547_MAP        0x10000u
-+#define N547_LINES      16u
-+static uint32_t n547_opens, n547_calls, n547_mmaps, n547_open_lines, n547_mmap_lines;
-+
-+/*
-+ * v571 (0235-C) N571U: per selector call counts of the stub user client (selector >= 31 in bucket 31), the first two distinct one-scalar selectors after an mmap (the IO start / stop candidates)
-+ * with their counts, and the total; printed at the window end by n10_ufs.c. Atomics only, log only.
-+ */
-+static uint32_t n571_sel[32], n571_calls, n571_n1, n571_n2, n571_mapped;
-+static int32_t n571_s1 = -1, n571_s2 = -1;
-+
-+extern "C" void n571_uc_get(uint32_t *sel, int32_t *s1, uint32_t *n1, int32_t *s2, uint32_t *n2, uint32_t *calls);
- extern "C" void
--n472ns_final(void)
-+n571_uc_get(uint32_t *sel, int32_t *s1, uint32_t *n1, int32_t *s2, uint32_t *n2, uint32_t *calls)
- {
--	char ub[80];
-+	for (uint32_t i = 0; i < 32u; i++) {
-+		sel[i] = __atomic_load_n(&n571_sel[i], __ATOMIC_RELAXED);
-+	}
-+	*s1 = __atomic_load_n(&n571_s1, __ATOMIC_RELAXED);
-+	*n1 = __atomic_load_n(&n571_n1, __ATOMIC_RELAXED);
-+	*s2 = __atomic_load_n(&n571_s2, __ATOMIC_RELAXED);
-+	*n2 = __atomic_load_n(&n571_n2, __ATOMIC_RELAXED);
-+	*calls = __atomic_load_n(&n571_calls, __ATOMIC_RELAXED);
-+}
- 
--	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS end opens=%u sets=%u exts=%u closes=%u\n",
--	    __atomic_load_n(&n472ns_opens, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_sets, __ATOMIC_RELAXED),
--	    __atomic_load_n(&n472ns_exts, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_closes, __ATOMIC_RELAXED)),
--	    (int)sizeof(ub) - 2);
-+static void
-+n571_note(uint32_t selector, uint32_t nscalar)
-+{
-+	int32_t want = (int32_t)selector, none = -1;
-+
-+	(void)__atomic_fetch_add(&n571_calls, 1u, __ATOMIC_RELAXED);
-+	(void)__atomic_fetch_add(&n571_sel[selector < 31u ? selector : 31u], 1u, __ATOMIC_RELAXED);
-+	if (nscalar != 1u || __atomic_load_n(&n571_mapped, __ATOMIC_RELAXED) == 0u) {
-+		return;
-+	}
-+	if (!__atomic_compare_exchange_n(&n571_s1, &none, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && none != want) {
-+		none = -1;
-+		if (!__atomic_compare_exchange_n(&n571_s2, &none, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && none != want) {
-+			return;
-+		}
-+		(void)__atomic_fetch_add(&n571_n2, 1u, __ATOMIC_RELAXED);
-+		return;
-+	}
-+	(void)__atomic_fetch_add(&n571_n1, 1u, __ATOMIC_RELAXED);
- }
--#endif /* N472F_NETSTACK */
- 
- /*
-- * v464 (0132, W5b-1): one plain IOService named en0 under the wlan nub with the properties iOS matches an 802.11
-- * interface by; registered. No driver, no user client class (an open fails), no hardware. mac: 6 bytes, the placeholder
-- * link address of bsd/net/n10_wlan_if.c. Thread context. 1 registered, 0 not.
-+ * v549 (0214, ios16_wifi6u_0214) N549A: log tag N548A -> N549A; more stub properties (supports prewarming, data exchange blocks, headset info, supports client
-+ * description, output channel layout, left / right channel); one kIOMessageServicePropertyChange to the clients of the stub 1 s after mediaserverd registers a
-+ * general interest notification on it (registerInterest override; N549A interest / propchange lines); whole-dictionary reads of the stub are N549A d lines.
   */
 -extern "C" int n464f_iface_publish(const uint8_t *mac);
 -#ifndef N471F_EARLY_EN0
 -#define N471F_EARLY_EN0         1       /* v471 (0140, ios16_wifi5b_0140): en0 before launchd; 0 = v470 */
-+/*
-+ * v548 (0213, ios16_wifi6t_0213) N548A: v547 r1 showed mediaserverd reading "device UID" and "is private" on the stub (NotFound) and never opening it.
-+ * The stub now carries the property set of an output-only IOAudio2 device (one stereo 48 kHz 32-bit stream, one volume control, see design v548
-+ * F16b). The user client accepts any open type, answers every external method with success and zeroed outputs, maps one zeroed 64 KB buffer per
-+ * memory type (at most 4 types), stores the notification port (nothing is ever sent), answers every trap with 0. Logs N548A pub / open / mmap /
-+ * notify / trap; the per-call lines (selector, 4 scalars, 32 bytes of struct input) and every property read on the stub are N548A in IOUserClient.cpp.
-+ * N548_AUDPRIV 1 publishes "is private" = true (the v546 behaviour: the device is hidden from the audio clients). Doubles are stored as 64-bit
-+ * IEEE patterns in an OSNumber (start db value, db per step); the volume-set selector is not known yet, so "value" is never changed.
-+ */
-+#ifndef N548_AUDPRIV
-+#define N548_AUDPRIV    0
++#ifndef N547F_NULLAUDIO
++#define N547F_NULLAUDIO 1
  #endif
 -#if N471F_EARLY_EN0
 -static int n471f_ctl;                           /* 1: the wlanctl controller of the last publish is registered */
 -extern "C" int n471f_wlan_ready(void);
 -extern "C" int n471f_ctl_ok(void);
-+#define N548_NMEM       4u
- 
+-
 -/* v471 (0140, ios16_wifi5b_0140): is the wlan nub there (en0 can be published)? */
 -extern "C" int
 -n471f_wlan_ready(void)
@@ -13462,83 +13418,43 @@ index 499bbd6..7393c10 100644
 -	return n464f_wlan != NULL ? 1 : 0;
 -#else
 -	return 0;
-+static IOExternalTrap n548_trap;
-+static uint64_t n551_vals[16];                  /* v551: value stored per selector (low 4 bits) */
-+static uint32_t n551_set_ntf, n551_open_ntf;
-+static uint32_t n548_ntf_lines, n548_trap_lines, n548_trapi_lines;
-+
-+/*
-+ * v564 (0229, ios16_wifi7a_0229) N564A: the device UID of the stub is "Codec" (VirtualAudio.plugin of CoreAudio classifies a HAL device by an exact device
-+ * UID compare, "NoteNullAudio:Speaker" matched none, so mediaserverd never opened the stub). N564A uc logs the user-client methods called (40 lines),
-+ * N564A sp the setProperties calls on the stub (8 lines, key names only; the call stays unsupported), N564A rm (IOUserClient.cpp) the release of a
-+ * user interest notification on the stub. Everything stays software-only; no new stub key.
-+ */
-+#ifndef N564_AUDUID
-+#define N564_AUDUID     "Codec"
++#ifndef N547W_HW
++#define N547W_HW        1               /* v547: W1 (AUD / ISPPRE power domain on) and W6a (BT_REG_ON); user-approved (USER-V547-W1-W6-S1-APPROVAL-20261213) */
  #endif
-+static uint32_t n564_uc_lines, n564_sp_lines;
-+extern "C" uint32_t n580_arm;           /* v580 (0244): osfmk/kern/ipc_kobject.c */
-+static uint32_t n573_c_lines;           /* v573 0237-B N573C cap 24 (own, separate from N564A) */
-+static uint32_t n584_c_lines;           /* v584 (0248) N573C of one-scalar calls, cap 32 (own) */
-+
-+class N549AudioUserClient : public IOUserClient {
-+	OSDeclareDefaultStructors(N549AudioUserClient);
-+
-+	IOBufferMemoryDescriptor *mem[N548_NMEM];
-+	UInt32 mtype[N548_NMEM];
-+	uint32_t nmem;
-+
-+public:
-+	using IOUserClient::registerNotificationPort;
-+	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
-+	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
-+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-+	    IOExternalMethodDispatch *dispatch, OSObject *target,
-+	    void *reference) APPLE_KEXT_OVERRIDE;
-+	using IOUserClient::clientMemoryForType;
-+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
-+	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
-+	IOReturn n548Trap(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
-+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
-+};
-+
-+OSDefineMetaClassAndStructors(N549AudioUserClient, IOUserClient);
-+
-+IOReturn
-+N549AudioUserClient::clientClose(void)
-+{
-+	for (uint32_t i = 0; i < N548_NMEM; i++) {
-+		OSSafeReleaseNULL(mem[i]);
-+	}
-+	terminate();
-+	return kIOReturnSuccess;
- }
+-}
++#if N547F_NULLAUDIO
++#define N547_MAP        0x10000u
++#define N547_LINES      16u
++static uint32_t n547_opens, n547_calls, n547_mmaps, n547_open_lines, n547_mmap_lines;
  
 -extern "C" int
 -n471f_ctl_ok(void)
-+IOReturn
-+N549AudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
- {
+-{
 -	return n471f_ctl;
-+	char ub[64];
-+
-+	(void)port;
-+	if (__atomic_fetch_add(&n548_ntf_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
-+		int n = snprintf(ub, sizeof(ub) - 2, "N549A notify pid=%d type=%u ref=%u\n", proc_selfpid(), (uint32_t)type, (uint32_t)refCon);
-+
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
-+		}
-+	}
-+	return kIOReturnSuccess;
- }
+-}
 -#endif
++/*
++ * v571 (0235-C) N571U: per selector call counts of the stub user client (selector >= 31 in bucket 31), the first two distinct one-scalar selectors after an mmap (the IO start / stop candidates)
++ * with their counts, and the total; printed at the window end by n10_ufs.c. Atomics only, log only.
++ */
++static uint32_t n571_sel[32], n571_calls, n571_n1, n571_n2, n571_mapped;
++static int32_t n571_s1 = -1, n571_s2 = -1;
  
 -extern "C" int
 -n464f_iface_publish(const uint8_t *mac)
-+IOReturn
-+N549AudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-+    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++/*
++ * v585 (0249, ios16_wifi7a_0249), software only: B per-control values (IDs <= 7, published values 100 / 0 / 0 for 1..3) and stream states (sel 6, N585S);
++ * D N585B: 64 bytes of the type-0 status buffer as hex at each selector not seen before, at a stream start and in the 60 s block while a stream is on; 6 lines.
++ */
++static uint64_t n585_val[8] = { 0, 100, 0, 0 };
++static uint64_t n585_str[8];
++static uint32_t n585_s_lines, n585_b_lines;
++static uint64_t n585_seen;                              /* selectors seen (bit 63 = 63 and above) */
++static IOLock *n585_lock;                               /* allocated before the stub is registered */
++static IOBufferMemoryDescriptor *n585_s0md;             /* the last type-0 buffer, own reference, under n585_lock */
++
++static void
++n585_dump(void)
  {
 -	int ok = 0;
 -#if N463F_NUB
@@ -13547,7 +13463,12 @@ index 499bbd6..7393c10 100644
 -#if N470F_CTL
 -	IOService *ctl = OSTypeAlloc(IO80211Controller);
 -	int cok = 0;
-+	bool set = false;
++	static const char hd[] = "0123456789abcdef";
++	uint8_t raw[64];
++	char hx[129], ub[160];
++	bool have = false;
++	uint32_t i;
++	int n;
  
 -	if (ctl != NULL && parent != NULL && ctl->init() && ctl->attach(parent)) {
 -		ctl->setName("wlanctl");
@@ -13558,31 +13479,12 @@ index 499bbd6..7393c10 100644
 -			cok = 1;
 -		} else {
 -			ctl->detach(parent);
-+	(void)dispatch;
-+	(void)target;
-+	(void)reference;
-+	(void)__atomic_fetch_add(&n547_calls, 1u, __ATOMIC_RELAXED);
-+	n571_note(selector, args != NULL ? (uint32_t)args->scalarInputCount : 0u);              /* v571 N571U */
-+	if (args != NULL) {
-+		/* v551: a call with a scalar input stores its first scalar for that selector; a scalar output returns the stored value (volume) */
-+		if (args->scalarInputCount > 0) {
-+			__atomic_store_n(&n551_vals[selector & 15u], args->scalarInput[0], __ATOMIC_RELAXED);
-+			set = true;
- 		}
-+		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
-+			args->scalarOutput[i] = i == 0 ? __atomic_load_n(&n551_vals[selector & 15u], __ATOMIC_RELAXED) : 0;
-+		}
-+		n10_fb_zero_struct_out(args);
+-		}
++	if (n585_lock == NULL || __atomic_load_n(&n585_b_lines, __ATOMIC_RELAXED) >= 6u) {
++		return;
  	}
 -#endif
-+	if (set && __atomic_fetch_add(&n551_set_ntf, 1u, __ATOMIC_RELAXED) < 8u && getProvider() != NULL) {
-+		(void)getProvider()->messageClients(kIOMessageServicePropertyChange);          /* v551: config-change message after a set */
-+	}
-+	if (args != NULL && args->scalarInputCount >= 2 && __atomic_fetch_add(&n573_c_lines, 1u, __ATOMIC_RELAXED) < 24u) {
-+		char cb[96];
-+		int cn = snprintf(cb, sizeof(cb) - 2, "N573C sel=%u s0=%llu s1=%llu pid=%d\n", selector, (unsigned long long)args->scalarInput[0],
-+		    (unsigned long long)args->scalarInput[1], proc_selfpid());
- 
+-
 -	if (svc != NULL && parent != NULL && svc->init() && svc->attach(parent)) {
 -		svc->setName("en0");
 -		svc->setProperty("IO80211InterfaceRole", "Infrastructure");
@@ -13596,9 +13498,11 @@ index 499bbd6..7393c10 100644
 -			ok = 1;
 -		} else {
 -			svc->detach(parent);
-+		if (cn > 0 && cn < (int)sizeof(cb) - 2) {
-+			n10_dsslog_final(cb, cn);                                       /* v573 N573C: control ID and value of a mute / volume set */
- 		}
+-		}
++	IOLockLock(n585_lock);
++	if (n585_s0md != NULL) {
++		memcpy(raw, n585_s0md->getBytesNoCopy(), sizeof(raw));
++		have = true;
  	}
 -	OSSafeReleaseNULL(svc);
 -#if N470F_CTL
@@ -13609,115 +13513,81 @@ index 499bbd6..7393c10 100644
 -	{
 -		char line[64];
 -		int n = snprintf(line, sizeof(line), "N470FC ctl=%d svc=%d", cok, ok);
-+	if (args != NULL && args->scalarInputCount == 1 && __atomic_fetch_add(&n584_c_lines, 1u, __ATOMIC_RELAXED) < 32u) {
-+		char cb[96];
-+		int cn = snprintf(cb, sizeof(cb) - 2, "N573C sel=%u s0=%llu pid=%d\n", selector, (unsigned long long)args->scalarInput[0], proc_selfpid());
- 
+-
 -		n10_wifi_note(line, n);
-+		if (cn > 0 && cn < (int)sizeof(cb) - 2) {
-+			n10_dsslog_final(cb, cn);                                       /* v584 N573C: one-scalar calls (I/O start candidates) */
-+		}
++	IOLockUnlock(n585_lock);
++	if (!have || __atomic_fetch_add(&n585_b_lines, 1u, __ATOMIC_RELAXED) >= 6u) {
++		return;
++	}
++	for (i = 0; i < sizeof(raw); i++) {
++		hx[2u * i] = hd[raw[i] >> 4];
++		hx[2u * i + 1u] = hd[raw[i] & 15u];
++	}
++	hx[128] = 0;
++	n = snprintf(ub, sizeof(ub) - 2, "N585B s0=%s\n", hx);
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
  	}
 -#endif
 -#else
 -	(void)mac;
 -#endif
 -	return ok;
-+	if (__atomic_fetch_add(&n564_uc_lines, 1u, __ATOMIC_RELAXED) < 80u) {
-+		char ub[128];
-+		int n = snprintf(ub, sizeof(ub) - 2, "N564A uc sel=%u in=%u/%u out=%u/%u rc=0x%x pid=%d\n", selector,
-+		    args != NULL ? (uint32_t)args->scalarInputCount : 0u, args != NULL ? (uint32_t)args->structureInputSize : 0u,
-+		    args != NULL ? (uint32_t)args->scalarOutputCount : 0u, args != NULL ? (uint32_t)args->structureOutputSize : 0u,
-+		    (unsigned int)kIOReturnSuccess, proc_selfpid());
-+
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
-+		}
-+	}
-+	return kIOReturnSuccess;
  }
  
--static void
+ static void
 -n10_dt8_publish(IORegistryEntry *armio)
-+IOReturn
-+N549AudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++n585_set_s0(IOBufferMemoryDescriptor *md)
  {
 -	unsigned int props = 0;
 -	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
 -	int buttons = n10_dt8_node(root, "buttons", "buttons", n10_dt8_buttons, &props);
 -	int pearl = n10_dt8_node(armio, "pearl-sep", "pearl-sep", n10_dt8_pearl, &props);
-+	char ub[88];
-+	uint32_t slot = N548_NMEM;
- 
+-
 -	OSSafeReleaseNULL(root);
 -	n10_dsslog_trace("N408D publish buttons=%d pearl-sep=%d props=%u", buttons, pearl, props);
 -#if N462W_DT
 -	{
 -		unsigned int wp = 0;
 -		int w = n10_dt8_node(armio, "wlan", "wlan", n462w_wlan, &wp);
-+	__atomic_store_n(&n571_mapped, 1u, __ATOMIC_RELAXED);                /* v571 N571U */
++	IOBufferMemoryDescriptor *old;
  
 -		n10_dsslog_trace("N462WD wlan=%d props=%u", w, wp);
-+	for (uint32_t i = 0; i < nmem; i++) {
-+		if (mtype[i] == type && mem[i] != NULL) {
-+			slot = i;
-+			break;
-+		}
++	if (n585_lock == NULL) {
++		return;
  	}
 -#endif
 -#if N463F_NUB
 -	n463f_nub_publish(armio);
 -#endif
-+	if (slot == N548_NMEM && nmem < N548_NMEM) {
-+		slot = nmem;
-+		mem[slot] = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, N547_MAP, page_size);
-+		if (mem[slot] != NULL) {
-+			bzero(mem[slot]->getBytesNoCopy(), N547_MAP);
-+			mtype[slot] = type;
-+			nmem++;
-+		}
-+	}
-+	(void)__atomic_fetch_add(&n547_mmaps, 1u, __ATOMIC_RELAXED);
-+	if (__atomic_fetch_add(&n547_mmap_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
-+		int n = snprintf(ub, sizeof(ub) - 2, "N549A mmap pid=%d type=%u size=%u slot=%u ok=%u\n", proc_selfpid(), (uint32_t)type, N547_MAP,
-+		    slot, (slot < N548_NMEM && mem[slot] != NULL) ? 1u : 0u);
-+
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
-+		}
-+	}
-+	if (slot >= N548_NMEM || mem[slot] == NULL) {
-+		return kIOReturnNoMemory;
-+	}
-+	mem[slot]->retain();                            /* the caller releases what it gets */
-+	*memory = mem[slot];
-+	*options = 0;
-+	return kIOReturnSuccess;
++	md->retain();
++	IOLockLock(n585_lock);
++	old = n585_s0md;
++	n585_s0md = md;
++	IOLockUnlock(n585_lock);
++	OSSafeReleaseNULL(old);
  }
  
 -/* Existing u32 value of a property of e, -1 when absent or not 4 bytes. */
 -static int64_t
 -n10_dt_u32(IORegistryEntry *e, const char *key)
-+IOExternalTrap *
-+N549AudioUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++extern "C" void n585_tick(void);
++extern "C" void
++n585_tick(void)
  {
 -	OSData *d = OSDynamicCast(OSData, e->getProperty(key));
 -	uint32_t v = 0;
-+	char ub[64];
- 
+-
 -	if (d == NULL || d->getLength() != sizeof(v)) {
 -		return -1;
-+	if (__atomic_fetch_add(&n548_trapi_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
-+		int n = snprintf(ub, sizeof(ub) - 2, "N549A trapidx pid=%d idx=%u\n", proc_selfpid(), (uint32_t)index);
-+
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
++	for (uint32_t i = 0; i < 8u; i++) {
++		if (__atomic_load_n(&n585_str[i], __ATOMIC_RELAXED) != 0u) {
++			n585_dump();
++			return;
 +		}
  	}
 -	memcpy(&v, d->getBytesNoCopy(), sizeof(v));
 -	return v;
-+	*targetP = this;
-+	return &n548_trap;
  }
  
 -/*
@@ -13728,65 +13598,84 @@ index 499bbd6..7393c10 100644
 - */
 -static int
 -n10_uuid_publish(void)
-+IOReturn
-+N549AudioUserClient::n548Trap(void *p1, void *p2, void *p3, __unused void *p4, __unused void *p5, __unused void *p6)
++extern "C" void n571_uc_get(uint32_t *sel, int32_t *s1, uint32_t *n1, int32_t *s2, uint32_t *n2, uint32_t *calls);
++extern "C" void
++n571_uc_get(uint32_t *sel, int32_t *s1, uint32_t *n1, int32_t *s2, uint32_t *n2, uint32_t *calls)
  {
 -	IOService *platform = IOService::getPlatform();
 -	IOService *device = platform != NULL ? platform->getProvider() : NULL;
 -	int state = 2;
-+	char ub[96];
++	for (uint32_t i = 0; i < 32u; i++) {
++		sel[i] = __atomic_load_n(&n571_sel[i], __ATOMIC_RELAXED);
++	}
++	*s1 = __atomic_load_n(&n571_s1, __ATOMIC_RELAXED);
++	*n1 = __atomic_load_n(&n571_n1, __ATOMIC_RELAXED);
++	*s2 = __atomic_load_n(&n571_s2, __ATOMIC_RELAXED);
++	*n2 = __atomic_load_n(&n571_n2, __ATOMIC_RELAXED);
++	*calls = __atomic_load_n(&n571_calls, __ATOMIC_RELAXED);
++}
  
 -	if (device == NULL) {
 -		return state;
 -	}
 -	if (device->getProperty(kIOPlatformUUIDKey) != NULL) {
 -		return 1;
--	}
++static void
++n571_note(uint32_t selector, uint32_t nscalar)
++{
++	int32_t want = (int32_t)selector, none = -1;
++
++	(void)__atomic_fetch_add(&n571_calls, 1u, __ATOMIC_RELAXED);
++	(void)__atomic_fetch_add(&n571_sel[selector < 31u ? selector : 31u], 1u, __ATOMIC_RELAXED);
++	if (nscalar != 1u || __atomic_load_n(&n571_mapped, __ATOMIC_RELAXED) == 0u) {
++		return;
+ 	}
 -	OSString *s = OSString::withCString("4E313041-0000-5000-8000-000000009825");
 -	if (s != NULL) {
 -		if (device->setProperty(kIOPlatformUUIDKey, s)) {
 -			IOService::publishResource(kIOPlatformUUIDKey, s);
 -			state = 0;
-+	if (__atomic_fetch_add(&n548_trap_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
-+		int n = snprintf(ub, sizeof(ub) - 2, "N549A trap pid=%d a=%llx/%llx/%llx\n", proc_selfpid(), (unsigned long long)(uintptr_t)p1,
-+		    (unsigned long long)(uintptr_t)p2, (unsigned long long)(uintptr_t)p3);
-+
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
++	if (!__atomic_compare_exchange_n(&n571_s1, &none, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && none != want) {
++		none = -1;
++		if (!__atomic_compare_exchange_n(&n571_s2, &none, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && none != want) {
++			return;
  		}
 -		s->release();
++		(void)__atomic_fetch_add(&n571_n2, 1u, __ATOMIC_RELAXED);
++		return;
  	}
 -	return state;
-+	return kIOReturnSuccess;
++	(void)__atomic_fetch_add(&n571_n1, 1u, __ATOMIC_RELAXED);
  }
  
  /*
 - * v397: /chosen display-scale 3 when absent or 0, display-rotation 0 when
 - * absent (MobileGestalt main-screen-scale / orientation; see the header).
-+ * v579 (0243, ios16_wifi7a_0243): CoreAudio takes hog mode by writing "exclusive access owner" (a CFNumber pid) on the device; only that key is
-+ * accepted (stored as a 32-bit property on the given entries), every other key stays unsupported. N579P: see n579_conn_is_audio.
++ * v549 (0214, ios16_wifi6u_0214) N549A: log tag N548A -> N549A; more stub properties (supports prewarming, data exchange blocks, headset info, supports client
++ * description, output channel layout, left / right channel); one kIOMessageServicePropertyChange to the clients of the stub 1 s after mediaserverd registers a
++ * general interest notification on it (registerInterest override; N549A interest / propchange lines); whole-dictionary reads of the stub are N549A d lines.
   */
-+#define N579_OWNER      "exclusive access owner"
-+static uint32_t n579_h_lines, n579_conn_lines;
-+
-+static OSNumber *
-+n579_owner(OSObject *properties)
-+{
-+	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
-+
-+	return d != NULL ? OSDynamicCast(OSNumber, d->getObject(N579_OWNER)) : NULL;
-+}
-+
- static void
+-static void
 -n10_chosen_publish(void)
-+n579_h(const char *who, uint32_t owner)
- {
+-{
 -	static const uint32_t scale = 3u, rotation = 0u;
 -	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 -	int64_t was_scale = -1, was_rotation = -1;
 -	unsigned int added = 0;
 -	int found = chosen != NULL ? 1 : 0, chm = 0;
-+	char ub[80];
++/*
++ * v548 (0213, ios16_wifi6t_0213) N548A: v547 r1 showed mediaserverd reading "device UID" and "is private" on the stub (NotFound) and never opening it.
++ * The stub now carries the property set of an output-only IOAudio2 device (one stereo 48 kHz 32-bit stream, one volume control, see design v548
++ * F16b). The user client accepts any open type, answers every external method with success and zeroed outputs, maps one zeroed 64 KB buffer per
++ * memory type (at most 4 types), stores the notification port (nothing is ever sent), answers every trap with 0. Logs N548A pub / open / mmap /
++ * notify / trap; the per-call lines (selector, 4 scalars, 32 bytes of struct input) and every property read on the stub are N548A in IOUserClient.cpp.
++ * N548_AUDPRIV 1 publishes "is private" = true (the v546 behaviour: the device is hidden from the audio clients). Doubles are stored as 64-bit
++ * IEEE patterns in an OSNumber (start db value, db per step); the volume-set selector is not known yet, so "value" is never changed.
++ */
++#ifndef N548_AUDPRIV
++#define N548_AUDPRIV    0
++#endif
++#define N548_NMEM       4u
  
 -	if (chosen != NULL) {
 -		/* v453 (F62): libimg4 (cryptexd) panics without /chosen crypto-hash-method; A11 value. */
@@ -13813,22 +13702,25 @@ index 499bbd6..7393c10 100644
 -				added |= chosen->setProperty("display-rotation", d) ? 2u : 0u;
 -				d->release();
 -			}
-+	if (__atomic_fetch_add(&n579_h_lines, 1u, __ATOMIC_RELAXED) < 16u) {
-+		int n = snprintf(ub, sizeof(ub) - 2, "N579H %s owner=%d pid=%d\n", who, (int)owner, proc_selfpid());
-+
-+		if (n > 0 && n < (int)sizeof(ub) - 2) {
-+			n10_dsslog_final(ub, n);
- 		}
+-		}
 -		chosen->release();
- 	}
+-	}
 -	n10_dsslog_trace("N397D chosen=%d scale_was=%lld rotation_was=%lld added=0x%x uuid=%d chm=%d", found,
 -	    (long long)was_scale, (long long)was_rotation, added, n10_uuid_publish(), chm);
- }
+-}
++static IOExternalTrap n548_trap;
++static uint64_t n551_vals[16];                  /* v551: value stored per selector (low 4 bits) */
++static uint32_t n551_set_ntf, n551_open_ntf;
++static uint32_t n548_ntf_lines, n548_trap_lines, n548_trapi_lines;
  
--/*
+ /*
 - * v398 display probe and scanout (see the header). Public SoC addresses
 - * (exynos9820 device tree, dpu20 cal_9820, pmucal, exynos-iommu sources).
-- */
++ * v564 (0229, ios16_wifi7a_0229) N564A: the device UID of the stub is "Codec" (VirtualAudio.plugin of CoreAudio classifies a HAL device by an exact device
++ * UID compare, "NoteNullAudio:Speaker" matched none, so mediaserverd never opened the stub). N564A uc logs the user-client methods called (40 lines),
++ * N564A sp the setProperties calls on the stub (8 lines, key names only; the call stays unsupported), N564A rm (IOUserClient.cpp) the release of a
++ * user interest notification on the stub. Everything stays software-only; no new stub key.
+  */
 -#define N10_DISP_PMU_PD         0x15861e00u     /* DPU_CONFIGURATION, +4 DPU_STATUS */
 -#define N10_DISP_PMU            0x15860000u     /* v399: PMU_ALIVE base (calibration reads) */
 -#define N10_DISP_PMU_SIZE       0x2000u
@@ -13846,7 +13738,9 @@ index 499bbd6..7393c10 100644
 -#define N10_DISP_MIN_GAP_NS     0ull            /* v479: no time cap, the TE wait paces to the panel (60 Hz) */
 -#else
 -#define N10_DISP_MIN_GAP_NS     100000000ull    /* at most one frame per 100 ms */
--#endif
++#ifndef N564_AUDUID
++#define N564_AUDUID     "Codec"
+ #endif
 -#define N10_DISP_POLL_US        100u
 -#define N10_DISP_POLLS          500u            /* 50 ms */
 -#define N10_DISP_FRAME_LINES    24u             /* v403: was 8 */
@@ -13858,15 +13752,16 @@ index 499bbd6..7393c10 100644
 -#define N10_DISP_PSTORE_SIZE    0x1f08000ull
 -#define N10_DISP_DSS            0xfd900000ull   /* debug-snapshot header + log rings (dss ring) .. 4 GiB */
 -#define N10_DISP_DSS_SIZE       0x2700000ull
--
++static uint32_t n564_uc_lines, n564_sp_lines;
++extern "C" uint32_t n580_arm;           /* v580 (0244): osfmk/kern/ipc_kobject.c */
++static uint32_t n573_c_lines;           /* v573 0237-B N573C cap 24 (own, separate from N564A) */
++static uint32_t n584_c_lines;           /* v584 (0248) N573C of one-scalar calls, cap 32 (own) */
+ 
 -enum { N10_DISP_MAP_PMU, N10_DISP_MAP_DECON, N10_DISP_MAP_IDMA, N10_DISP_MAP_MMU, N10_DISP_MAP_PMUCAL = N10_DISP_MAP_MMU + 3,
 -       N10_DISP_MAPS };
 -static vm_offset_t n10_disp_va[N10_DISP_MAPS];  /* ml_io_map is permanent: map once, reuse */
-+IOReturn
-+N549AudioUserClient::setProperties(OSObject *properties)
-+{
-+	OSNumber *num = n579_owner(properties);
-+	IOService *p = getProvider();
++class N549AudioUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(N549AudioUserClient);
  
 -/* Last probe values (written by the probe, read by n10_disp_arm on the same thread). */
 -static struct {
@@ -13874,10 +13769,9 @@ index 499bbd6..7393c10 100644
 -	uint32_t con[6], src[6], off[6], img[6], base[6];
 -	uint32_t mctrl[3], mpt[3];
 -} n10_disp;
-+	if (num == NULL || p == NULL) {
-+		return kIOReturnUnsupported;
-+	}
-+	uint32_t owner = num->unsigned32BitValue();
++	IOBufferMemoryDescriptor *mem[N548_NMEM];
++	UInt32 mtype[N548_NMEM];
++	uint32_t nmem;
  
 -/* Armed state: set once by n10_disp_arm, frames by n10_disp_swap. */
 -static uint32_t n10_disp_armed, n10_disp_busy, n10_disp_swap_rb, n10_disp_trig0;
@@ -13893,11 +13787,19 @@ index 499bbd6..7393c10 100644
 -static uint64_t n10_disp_pt, n10_disp_iova, n10_disp_len;   /* SysMMU table, scanned IOVA, scanned bytes */
 -static uint32_t n10_disp_stride;                /* destination bytes per row */
 -static uint64_t n10_disp_last;                  /* mach_absolute_time of the last frame */
-+	(void)p->setProperty(N579_OWNER, owner, 32);
-+	(void)setProperty(N579_OWNER, owner, 32);      /* the HAL reads back through the same connect port */
-+	n579_h("uc", owner);
-+	return kIOReturnSuccess;
-+}
++public:
++	using IOUserClient::registerNotificationPort;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	using IOUserClient::clientMemoryForType;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++	IOReturn n548Trap(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
  
 -/* machine_routines.h declares these for PEXPERT/MACH_KERNEL_PRIVATE only */
 -extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -13907,55 +13809,52 @@ index 499bbd6..7393c10 100644
 -extern "C" uint64_t gDramBase, gDramSize;
 -extern "C" unsigned long gPhysBase;             /* osfmk/mach/arm/vm_param.h (MACH_KERNEL_PRIVATE only) */
 -extern "C" boolean_t pmap_valid_address(uint64_t addr);
-+/* called by iokit_lookup_object_port (osfmk/device/iokit_rpc.c) with no port lock held; the caller keeps or drops the reference */
-+extern "C" int n579_conn_is_audio(void *obj);
++OSDefineMetaClassAndStructors(N549AudioUserClient, IOUserClient);
  
 -static vm_offset_t
 -n10_disp_map(int i, uint32_t pa, uint32_t size)
-+extern "C" int
-+n579_conn_is_audio(void *obj)
++IOReturn
++N549AudioUserClient::clientClose(void)
  {
 -	if (n10_disp_va[i] == 0) {
 -		n10_disp_va[i] = ml_io_map(pa, size);
-+	char ub[80];
-+
-+	if (OSDynamicCast(N549AudioUserClient, (OSObject *)obj) == NULL) {
-+		return 0;
++	for (uint32_t i = 0; i < N548_NMEM; i++) {
++		OSSafeReleaseNULL(mem[i]);
  	}
 -	return n10_disp_va[i];
-+	if (__atomic_fetch_add(&n579_conn_lines, 1u, __ATOMIC_RELAXED) < 8u) {
-+		int n = snprintf(ub, sizeof(ub) - 2, "N579P conn-as-object c=%s\n", "N549AudioUserClient");
++	terminate();
++	return kIOReturnSuccess;
+ }
+ 
+-static inline uint32_t
+-n10_disp_rd(vm_offset_t base, uint32_t off)
++IOReturn
++N549AudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
+ {
+-	return *(volatile uint32_t *)(base + off);
++	char ub[64];
++
++	(void)port;
++	if (__atomic_fetch_add(&n548_ntf_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N549A notify pid=%d type=%u ref=%u\n", proc_selfpid(), (uint32_t)type, (uint32_t)refCon);
 +
 +		if (n > 0 && n < (int)sizeof(ub) - 2) {
 +			n10_dsslog_final(ub, n);
 +		}
 +	}
-+	return 1;
++	return kIOReturnSuccess;
  }
  
--static inline uint32_t
--n10_disp_rd(vm_offset_t base, uint32_t off)
-+/* v581 (0245): 1 for the audio stub user client (is_io_connect_map_memory_into_task, IOUserClient.cpp) */
-+extern "C" int n581_is_audio_uc(void *obj);
-+
-+extern "C" int
-+n581_is_audio_uc(void *obj)
- {
--	return *(volatile uint32_t *)(base + off);
-+	return OSDynamicCast(N549AudioUserClient, (OSObject *)obj) != NULL ? 1 : 0;
- }
- 
-+static uint32_t n549_ntf_once, n549_int_lines;
-+
- static void
+-static void
 -n10_disp_probe(const char *tag)
-+n549_ntf_thread(void *arg, wait_result_t w)
++IOReturn
++N549AudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
  {
 -	vm_offset_t pmu = n10_disp_map(N10_DISP_MAP_PMU, N10_DISP_PMU_PD, 8);
 -	vm_offset_t pc = n10_disp_map(N10_DISP_MAP_PMUCAL, N10_DISP_PMU, N10_DISP_PMU_SIZE);
 -	uint32_t cfg, reads = 2, cal = 0;
-+	IOService *s = (IOService *)arg;
-+	char ub[64];
++	bool set = false, start = false;
  
 -	n10_disp.valid = 0;
 -	if (pc != 0) {
@@ -13969,6 +13868,373 @@ index 499bbd6..7393c10 100644
 -		/* hex without 0x: <= 157 chars even with every value 8 digits (n10_dsslog_trace keeps 158) */
 -		n10_dsslog_trace("N399C %s cal=%u c0=%x/%x n0=%x dpu=%x/%x iso=%x/%x c1=%x k1=%x k2=%x n2=%x", tag, cal,
 -		    c0c, c0s, n0s, dc, ds, iso0, iso1, c1s, k1s, k2s, n2s);
+-	}
+-	if (pmu == 0) {
+-		n10_dsslog_trace("N398P %s pd=unknown map=0 skip", tag);
+-		return;
+-	}
+-	cfg = n10_disp_rd(pmu, 0);
+-	n10_disp.pd_st = n10_disp_rd(pmu, 4);
+-	n10_dsslog_trace("N398P %s pd_cfg=0x%x pd_st=0x%x on=%u", tag, cfg, n10_disp.pd_st, n10_disp.pd_st & 1u);
+-	if (cal == 0) {
+-		n10_dsslog_trace("N398E %s skip pmu_uncal reads=%u", tag, reads);
+-		return;
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++	(void)__atomic_fetch_add(&n547_calls, 1u, __ATOMIC_RELAXED);
++	n571_note(selector, args != NULL ? (uint32_t)args->scalarInputCount : 0u);              /* v571 N571U */
++	if (args != NULL) {
++		/* v551: a call with a scalar input stores its first scalar for that selector; a scalar output returns the stored value (volume) */
++		if (args->scalarInputCount > 0) {
++			__atomic_store_n(&n551_vals[selector & 15u], args->scalarInput[0], __ATOMIC_RELAXED);
++			/* v585 (0249): a get (sel 2) and a stream state (sel 6) change no value, so no config-change message for them */
++			set = selector != 6u && !(selector == 2u && args->scalarOutputCount > 0);
++		}
++		if (selector == 6u && args->scalarInputCount >= 2) {
++			uint64_t id = args->scalarInput[0], v = args->scalarInput[1];
++
++			if (id < 8u) {
++				start = __atomic_exchange_n(&n585_str[id], v, __ATOMIC_RELAXED) == 0u && v != 0u;
++			}
++			if (__atomic_fetch_add(&n585_s_lines, 1u, __ATOMIC_RELAXED) < 16u) {
++				char sb[96];
++				int sn = snprintf(sb, sizeof(sb) - 2, "N585S id=%llu v=%llu\n", (unsigned long long)id, (unsigned long long)v);
++
++				if (sn > 0 && sn < (int)sizeof(sb) - 2) {
++					n10_dsslog_final(sb, sn);
++				}
++			}
++		} else if (selector != 2u && args->scalarInputCount == 2 && args->scalarOutputCount == 0 && args->scalarInput[0] < 8u) {
++			__atomic_store_n(&n585_val[args->scalarInput[0]], args->scalarInput[1], __ATOMIC_RELAXED);
++		}
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = i == 0 ? __atomic_load_n(&n551_vals[selector & 15u], __ATOMIC_RELAXED) : 0;
++		}
++		if (selector == 2u && args->scalarInputCount >= 1 && args->scalarOutputCount >= 1 && args->scalarInput[0] < 8u) {
++			args->scalarOutput[0] = __atomic_load_n(&n585_val[args->scalarInput[0]], __ATOMIC_RELAXED);      /* v585: per control */
++		}
++		n10_fb_zero_struct_out(args);
+ 	}
+-	if ((n10_disp.pd_st & 1u) == 0) {
+-		n10_dsslog_trace("N398E %s skip pd_off reads=%u", tag, reads);
+-		return;
++	if (set && __atomic_fetch_add(&n551_set_ntf, 1u, __ATOMIC_RELAXED) < 8u && getProvider() != NULL) {
++		(void)getProvider()->messageClients(kIOMessageServicePropertyChange);          /* v551: config-change message after a set */
+ 	}
++	if (args != NULL && args->scalarInputCount >= 2 && __atomic_fetch_add(&n573_c_lines, 1u, __ATOMIC_RELAXED) < 24u) {
++		char cb[96];
++		int cn = snprintf(cb, sizeof(cb) - 2, "N573C sel=%u s0=%llu s1=%llu pid=%d\n", selector, (unsigned long long)args->scalarInput[0],
++		    (unsigned long long)args->scalarInput[1], proc_selfpid());
+ 
+-	vm_offset_t d = n10_disp_map(N10_DISP_MAP_DECON, N10_DISP_DECON, N10_DISP_DECON_SIZE);
+-	if (d == 0) {
+-		n10_dsslog_trace("N398E %s skip decon_map reads=%u", tag, reads);
+-		return;
+-	}
+-	n10_disp.gc = n10_disp_rd(d, 0x0000);
+-	uint32_t ip = n10_disp_rd(d, 0x004c);
+-	n10_disp.sur = n10_disp_rd(d, N10_DECON_SHADOW_REQ);
+-	n10_disp.trig = n10_disp_rd(d, N10_DECON_TRIG);
+-	uint32_t te = n10_disp_rd(d, 0x0078), clk = n10_disp_rd(d, 0x00f0);
+-	n10_disp.dp0 = n10_disp_rd(d, 0x0214);
+-	n10_disp.dp1 = n10_disp_rd(d, 0x0218);
+-	uint32_t dp2 = n10_disp_rd(d, 0x0230), sdp0 = n10_disp_rd(d, 0x7214);
+-	uint32_t wc[6];
+-	for (uint32_t w = 0; w < 6; w++) {
+-		wc[w] = n10_disp_rd(d, 0x1000 + w * 0x30);
++		if (cn > 0 && cn < (int)sizeof(cb) - 2) {
++			n10_dsslog_final(cb, cn);                                       /* v573 N573C: control ID and value of a mute / volume set */
++		}
+ 	}
+-	n10_disp.ws0 = n10_disp_rd(d, 0x1008);
+-	n10_disp.we0 = n10_disp_rd(d, 0x100c);
+-	reads += 18;
+-	/* masked: HW_TRIG_MASK_DECON (bit 4) set and HW_TRIG_EN (bit 0) clear = Linux "trigger disabled" */
+-	n10_dsslog_trace("N398D %s gc=0x%x ip=0x%x sur=0x%x trig=0x%x masked=%u te=0x%x clk=0x%x dp0=0x%x dp1=0x%x "
+-	    "dp2=0x%x sdp0=0x%x", tag, n10_disp.gc, ip, n10_disp.sur, n10_disp.trig,
+-	    (n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) == N10_TRIG_MASK_DECON ? 1u : 0u, te, clk,
+-	    n10_disp.dp0, n10_disp.dp1, dp2, sdp0);
+-	n10_dsslog_trace("N398W %s w0=0x%x w1=0x%x w2=0x%x w3=0x%x w4=0x%x w5=0x%x ws0=0x%x we0=0x%x", tag,
+-	    wc[0], wc[1], wc[2], wc[3], wc[4], wc[5], n10_disp.ws0, n10_disp.we0);
++	if (args != NULL && args->scalarInputCount == 1 && __atomic_fetch_add(&n584_c_lines, 1u, __ATOMIC_RELAXED) < 32u) {
++		char cb[96];
++		int cn = snprintf(cb, sizeof(cb) - 2, "N573C sel=%u s0=%llu pid=%d\n", selector, (unsigned long long)args->scalarInput[0], proc_selfpid());
+ 
+-	vm_offset_t m = n10_disp_map(N10_DISP_MAP_IDMA, N10_DISP_IDMA, N10_DISP_IDMA_SIZE);
+-	if (m == 0) {
+-		n10_dsslog_trace("N398E %s skip idma_map reads=%u", tag, reads);
+-		return;
++		if (cn > 0 && cn < (int)sizeof(cb) - 2) {
++			n10_dsslog_final(cb, cn);                                       /* v584 N573C: one-scalar calls (I/O start candidates) */
++		}
+ 	}
+-	for (uint32_t ch = 0; ch < 6; ch++) {
+-		uint32_t o = 0x1000u * (ch + 1), en = n10_disp_rd(m, o + 0x00);
+-		n10_disp.con[ch] = n10_disp_rd(m, o + 0x08);
+-		n10_disp.src[ch] = n10_disp_rd(m, o + 0x10);
+-		n10_disp.off[ch] = n10_disp_rd(m, o + 0x14);
+-		n10_disp.img[ch] = n10_disp_rd(m, o + 0x18);
+-		n10_disp.base[ch] = n10_disp_rd(m, o + 0x40);
+-		n10_dsslog_trace("N398I %s ch=%u en=0x%x con=0x%x src=0x%x off=0x%x img=0x%x base=0x%x", tag, ch, en,
+-		    n10_disp.con[ch], n10_disp.src[ch], n10_disp.off[ch], n10_disp.img[ch], n10_disp.base[ch]);
+-		reads += 6;
++	if (__atomic_fetch_add(&n564_uc_lines, 1u, __ATOMIC_RELAXED) < 80u) {
++		char ub[128];
++		int n = snprintf(ub, sizeof(ub) - 2, "N564A uc sel=%u in=%u/%u out=%u/%u rc=0x%x pid=%d\n", selector,
++		    args != NULL ? (uint32_t)args->scalarInputCount : 0u, args != NULL ? (uint32_t)args->structureInputSize : 0u,
++		    args != NULL ? (uint32_t)args->scalarOutputCount : 0u, args != NULL ? (uint32_t)args->structureOutputSize : 0u,
++		    (unsigned int)kIOReturnSuccess, proc_selfpid());
++
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
+ 	}
++	{
++		uint64_t bit = 1ull << (selector < 63u ? selector : 63u);
+ 
+-	for (uint32_t k = 0; k < 3; k++) {
+-		vm_offset_t s = n10_disp_map(N10_DISP_MAP_MMU + (int)k, N10_DISP_MMU0 + 0x10000u * k, 0x100);
+-		if (s == 0) {
+-			n10_dsslog_trace("N398E %s skip mmu%u_map reads=%u", tag, k, reads);
+-			return;
++		if ((__atomic_fetch_or(&n585_seen, bit, __ATOMIC_RELAXED) & bit) == 0u || start) {
++			n585_dump();                                                    /* v585 N585B */
+ 		}
+-		n10_disp.mctrl[k] = n10_disp_rd(s, 0x00);
+-		n10_disp.mpt[k] = n10_disp_rd(s, 0x0c);
+-		n10_dsslog_trace("N398S %s mmu=%u ctrl=0x%x cfg=0x%x st=0x%x pt=0x%x ver=0x%x int=0x%x", tag, k,
+-		    n10_disp.mctrl[k], n10_disp_rd(s, 0x04), n10_disp_rd(s, 0x08), n10_disp.mpt[k],
+-		    n10_disp_rd(s, 0x34), n10_disp_rd(s, 0x60));
+-		reads += 6;
+ 	}
+-	n10_disp.valid = 1;
+-	n10_dsslog_trace("N398E %s done reads=%u", tag, reads);
++	return kIOReturnSuccess;
+ }
+ 
+-/* Exynos SysMMU v7 IOVA -> PA through the Linux page table at pt (4-byte entries, PA >> 4); 0 = fault. */
+-static uint64_t
+-n10_disp_xlate(uint64_t pt, uint32_t iova)
++IOReturn
++N549AudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+-	uint32_t e1 = ml_phys_read_word_64(pt + 4ull * (iova >> 20));
++	char ub[88];
++	uint32_t slot = N548_NMEM;
+ 
+-	if ((e1 & 7u) == 2u) {                          /* 1 MiB section */
+-		return ((uint64_t)(e1 & ~0xffffu) << 4) | (iova & 0xfffffu);
+-	}
+-	if ((e1 & 7u) != 1u) {
+-		return 0;
++	__atomic_store_n(&n571_mapped, 1u, __ATOMIC_RELAXED);                /* v571 N571U */
++
++	for (uint32_t i = 0; i < nmem; i++) {
++		if (mtype[i] == type && mem[i] != NULL) {
++			slot = i;
++			break;
++		}
+ 	}
+-	uint64_t l2 = (uint64_t)(e1 & ~0x3fu) << 4;
+-	if (l2 < gDramBase || l2 - gDramBase >= gDramSize) {
+-		return 0;
++	if (slot == N548_NMEM && nmem < N548_NMEM) {
++		slot = nmem;
++		mem[slot] = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, N547_MAP, page_size);
++		if (mem[slot] != NULL) {
++			bzero(mem[slot]->getBytesNoCopy(), N547_MAP);
++			mtype[slot] = type;
++			nmem++;
++			if (type == 0u) {
++				n585_set_s0(mem[slot]);                 /* v585 N585B */
++			}
++		}
+ 	}
+-	uint32_t e2 = ml_phys_read_word_64(l2 + 4ull * ((iova >> 12) & 0xffu));
+-	if ((e2 & 3u) == 2u) {                          /* 4 KiB page */
+-		return ((uint64_t)(e2 & ~0xffu) << 4) | (iova & 0xfffu);
++	(void)__atomic_fetch_add(&n547_mmaps, 1u, __ATOMIC_RELAXED);
++	if (__atomic_fetch_add(&n547_mmap_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N549A mmap pid=%d type=%u size=%u slot=%u ok=%u\n", proc_selfpid(), (uint32_t)type, N547_MAP,
++		    slot, (slot < N548_NMEM && mem[slot] != NULL) ? 1u : 0u);
++
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
+ 	}
+-	if ((e2 & 3u) == 1u) {                          /* 64 KiB page */
+-		return ((uint64_t)(e2 & ~0xfffu) << 4) | (iova & 0xffffu);
++	if (slot >= N548_NMEM || mem[slot] == NULL) {
++		return kIOReturnNoMemory;
+ 	}
+-	return 0;
++	mem[slot]->retain();                            /* the caller releases what it gets */
++	*memory = mem[slot];
++	*options = 0;
++	return kIOReturnSuccess;
+ }
+ 
+-static bool
+-n10_disp_outside(uint64_t pa, uint64_t len, uint64_t base, uint64_t size)
++IOExternalTrap *
++N549AudioUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
+ {
+-	return pa + len <= base || base + size <= pa;
+-}
++	char ub[64];
+ 
+-static bool
+-n10_disp_in_dram(uint64_t pa, uint64_t len)
+-{
+-	return pa >= gDramBase && len <= gDramSize && pa - gDramBase <= gDramSize - len;
+-}
++	if (__atomic_fetch_add(&n548_trapi_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N549A trapidx pid=%d idx=%u\n", proc_selfpid(), (uint32_t)index);
+ 
+-/* v400: 0 when the XNU page holding PA p may be written, else 1 fault, 2 dram, 3 xnu_ram, 4 reserved. */
+-static uint32_t
+-n10_disp_page_bad(uint64_t p)
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	*targetP = this;
++	return &n548_trap;
++}
++
++IOReturn
++N549AudioUserClient::n548Trap(void *p1, void *p2, void *p3, __unused void *p4, __unused void *p5, __unused void *p6)
+ {
+-	if (p == 0) {
+-		return 1;
++	char ub[96];
++
++	if (__atomic_fetch_add(&n548_trap_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N549A trap pid=%d a=%llx/%llx/%llx\n", proc_selfpid(), (unsigned long long)(uintptr_t)p1,
++		    (unsigned long long)(uintptr_t)p2, (unsigned long long)(uintptr_t)p3);
++
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
+ 	}
+-	p &= ~(uint64_t)(PAGE_SIZE - 1);
+-	if (!n10_disp_in_dram(p, PAGE_SIZE)) {
+-		return 2;
++	return kIOReturnSuccess;
++}
++
++/*
++ * v579 (0243, ios16_wifi7a_0243): CoreAudio takes hog mode by writing "exclusive access owner" (a CFNumber pid) on the device; only that key is
++ * accepted (stored as a 32-bit property on the given entries), every other key stays unsupported. N579P: see n579_conn_is_audio.
++ */
++#define N579_OWNER      "exclusive access owner"
++static uint32_t n579_h_lines, n579_conn_lines;
++
++static OSNumber *
++n579_owner(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++
++	return d != NULL ? OSDynamicCast(OSNumber, d->getObject(N579_OWNER)) : NULL;
++}
++
++static void
++n579_h(const char *who, uint32_t owner)
++{
++	char ub[80];
++
++	if (__atomic_fetch_add(&n579_h_lines, 1u, __ATOMIC_RELAXED) < 16u) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N579H %s owner=%d pid=%d\n", who, (int)owner, proc_selfpid());
++
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
+ 	}
+-	if (pmap_valid_address(p) || pmap_valid_address(p + PAGE_SIZE - 1)) {
+-		return 3;
++}
++
++IOReturn
++N549AudioUserClient::setProperties(OSObject *properties)
++{
++	OSNumber *num = n579_owner(properties);
++	IOService *p = getProvider();
++
++	if (num == NULL || p == NULL) {
++		return kIOReturnUnsupported;
+ 	}
+-	if (!n10_disp_outside(p, PAGE_SIZE, gPhysBase, N10_DISP_XNU_WINDOW) ||
+-	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_UFS_DMA, N10_DISP_UFS_DMA_SIZE) ||
+-	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_PSTORE, N10_DISP_PSTORE_SIZE) ||
+-	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_DSS, N10_DISP_DSS_SIZE)) {
+-		return 4;
++	uint32_t owner = num->unsigned32BitValue();
++
++	(void)p->setProperty(N579_OWNER, owner, 32);
++	(void)setProperty(N579_OWNER, owner, 32);      /* the HAL reads back through the same connect port */
++	n579_h("uc", owner);
++	return kIOReturnSuccess;
++}
++
++/* called by iokit_lookup_object_port (osfmk/device/iokit_rpc.c) with no port lock held; the caller keeps or drops the reference */
++extern "C" int n579_conn_is_audio(void *obj);
++
++extern "C" int
++n579_conn_is_audio(void *obj)
++{
++	char ub[80];
++
++	if (OSDynamicCast(N549AudioUserClient, (OSObject *)obj) == NULL) {
++		return 0;
+ 	}
+-	return 0;
++	if (__atomic_fetch_add(&n579_conn_lines, 1u, __ATOMIC_RELAXED) < 8u) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N579P conn-as-object c=%s\n", "N549AudioUserClient");
++
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++	return 1;
+ }
+ 
+-/* v400: PA of scanned-row byte offset o (walker or bypass). */
+-static uint64_t
+-n10_disp_pa(uint64_t o)
++/* v581 (0245): 1 for the audio stub user client (is_io_connect_map_memory_into_task, IOUserClient.cpp) */
++extern "C" int n581_is_audio_uc(void *obj);
++
++extern "C" int
++n581_is_audio_uc(void *obj)
+ {
+-	return n10_disp_pt != 0 ? n10_disp_xlate(n10_disp_pt, (uint32_t)(n10_disp_iova + o)) : n10_disp_iova + o;
++	return OSDynamicCast(N549AudioUserClient, (OSObject *)obj) != NULL ? 1 : 0;
+ }
+ 
+-/* Decide once (first SwapEnd, after the "se1" probe) whether frames may be written. */
++static uint32_t n549_ntf_once, n549_int_lines;
++
+ static void
+-n10_disp_arm(void)
++n549_ntf_thread(void *arg, wait_result_t w)
+ {
+-	const char *why = "ok";
+-	uint32_t win = 6, ch = 6, nwin = 0, fmt = 0, sw = 0, sh = 0, mmus = 0, yoff = 0, r = 0, bad = 0;
+-	uint64_t pt = 0, pa = 0, len = 0, last = 0;
++	IOService *s = (IOService *)arg;
++	char ub[64];
+ 
+-	n10_disp_retry = 0;                             /* v402 r2: set only for the state-not-ready refusals below */
+-	if (!n10_disp.valid) {
+-		why = "probe";
+-		n10_disp_retry = 1;
+-		goto out;
+-	}
+-	if ((n10_disp.gc & 0x100u) == 0 || (n10_disp.gc & 0x3u) == 0) {
+-		why = "gc";                             /* command mode + DECON enabled expected */
+-		n10_disp_retry = 1;
+-		goto out;
 +	(void)w;
 +	IOSleep(1000);
 +	IOReturn rc = s->messageClients(kIOMessageServicePropertyChange);
@@ -13977,9 +14243,10 @@ index 499bbd6..7393c10 100644
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
  	}
--	if (pmu == 0) {
--		n10_dsslog_trace("N398P %s pd=unknown map=0 skip", tag);
--		return;
+-	if ((n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) != N10_TRIG_MASK_DECON || n10_disp.sur != 0) {
+-		why = "trig";                           /* masked trigger, no pending update expected */
+-		n10_disp_retry = 1;
+-		goto out;
 +	s->release();
 +}
 +
@@ -14009,12 +14276,10 @@ index 499bbd6..7393c10 100644
 +		n579_h("dev", owner);
 +		return kIOReturnSuccess;
  	}
--	cfg = n10_disp_rd(pmu, 0);
--	n10_disp.pd_st = n10_disp_rd(pmu, 4);
--	n10_dsslog_trace("N398P %s pd_cfg=0x%x pd_st=0x%x on=%u", tag, cfg, n10_disp.pd_st, n10_disp.pd_st & 1u);
--	if (cal == 0) {
--		n10_dsslog_trace("N398E %s skip pmu_uncal reads=%u", tag, reads);
--		return;
+-	for (uint32_t w = 0; w < 6; w++) {
+-		if (n10_disp.dp0 & (1u << (4 * w))) {
+-			nwin++;
+-			win = w;
 +	if (__atomic_fetch_add(&n564_sp_lines, 1u, __ATOMIC_RELAXED) < 8u) {
 +		OSDictionary *d = OSDynamicCast(OSDictionary, properties);
 +		OSCollectionIterator *it = d != NULL ? OSCollectionIterator::withCollection(d) : NULL;
@@ -14039,11 +14304,12 @@ index 499bbd6..7393c10 100644
 +
 +		if (n > 0 && n < (int)sizeof(ub) - 2) {
 +			n10_dsslog_final(ub, n);
-+		}
+ 		}
  	}
--	if ((n10_disp.pd_st & 1u) == 0) {
--		n10_dsslog_trace("N398E %s skip pd_off reads=%u", tag, reads);
--		return;
+-	if (nwin != 1) {
+-		why = "win";
+-		n10_disp_retry = 1;
+-		goto out;
 +	return kIOReturnUnsupported;
 +}
 +
@@ -14062,13 +14328,13 @@ index 499bbd6..7393c10 100644
 +			n10_dsslog_final(ub, n);
 +		}
  	}
+-	ch = (n10_disp.dp1 >> (4 * win)) & 7u;
+-	if (ch >= 6) {
+-		why = "chmap";
+-		goto out;
 +	if (r != NULL && general && strcmp(name, "mediaserverd") == 0 && __atomic_exchange_n(&n549_ntf_once, 1u, __ATOMIC_RELAXED) == 0) {
 +		thread_t th = THREAD_NULL;
- 
--	vm_offset_t d = n10_disp_map(N10_DISP_MAP_DECON, N10_DISP_DECON, N10_DISP_DECON_SIZE);
--	if (d == 0) {
--		n10_dsslog_trace("N398E %s skip decon_map reads=%u", tag, reads);
--		return;
++
 +		retain();
 +		if (kernel_thread_start(n549_ntf_thread, this, &th) == KERN_SUCCESS) {
 +			thread_deallocate(th);
@@ -14076,17 +14342,12 @@ index 499bbd6..7393c10 100644
 +			release();
 +		}
  	}
--	n10_disp.gc = n10_disp_rd(d, 0x0000);
--	uint32_t ip = n10_disp_rd(d, 0x004c);
--	n10_disp.sur = n10_disp_rd(d, N10_DECON_SHADOW_REQ);
--	n10_disp.trig = n10_disp_rd(d, N10_DECON_TRIG);
--	uint32_t te = n10_disp_rd(d, 0x0078), clk = n10_disp_rd(d, 0x00f0);
--	n10_disp.dp0 = n10_disp_rd(d, 0x0214);
--	n10_disp.dp1 = n10_disp_rd(d, 0x0218);
--	uint32_t dp2 = n10_disp_rd(d, 0x0230), sdp0 = n10_disp_rd(d, 0x7214);
--	uint32_t wc[6];
--	for (uint32_t w = 0; w < 6; w++) {
--		wc[w] = n10_disp_rd(d, 0x1000 + w * 0x30);
+-	fmt = (n10_disp.con[ch] >> 11) & 0x3fu;
+-	sw = n10_disp.src[ch] & 0xffffu;
+-	sh = (n10_disp.src[ch] >> 16) & 0x3fffu;
+-	if ((n10_disp.con[ch] & 0x7c8u) != 0 || !(fmt == 1 || fmt == 2 || fmt == 3 || fmt == 6 || fmt == 7)) {
+-		why = "format";                         /* rotation/flip, AFBC, block mode; 8888 orders only (v399: + ABGR) */
+-		goto out;
 +	return r;
 +}
 +
@@ -14106,122 +14367,121 @@ index 499bbd6..7393c10 100644
 +			c->detach(this);
 +		}
  	}
--	n10_disp.ws0 = n10_disp_rd(d, 0x1008);
--	n10_disp.we0 = n10_disp_rd(d, 0x100c);
--	reads += 18;
--	/* masked: HW_TRIG_MASK_DECON (bit 4) set and HW_TRIG_EN (bit 0) clear = Linux "trigger disabled" */
--	n10_dsslog_trace("N398D %s gc=0x%x ip=0x%x sur=0x%x trig=0x%x masked=%u te=0x%x clk=0x%x dp0=0x%x dp1=0x%x "
--	    "dp2=0x%x sdp0=0x%x", tag, n10_disp.gc, ip, n10_disp.sur, n10_disp.trig,
--	    (n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) == N10_TRIG_MASK_DECON ? 1u : 0u, te, clk,
--	    n10_disp.dp0, n10_disp.dp1, dp2, sdp0);
--	n10_dsslog_trace("N398W %s w0=0x%x w1=0x%x w2=0x%x w3=0x%x w4=0x%x w5=0x%x ws0=0x%x we0=0x%x", tag,
--	    wc[0], wc[1], wc[2], wc[3], wc[4], wc[5], n10_disp.ws0, n10_disp.we0);
+-	yoff = (n10_disp.off[ch] >> 16) & 0x1fffu;      /* v400: IDMA_SRC_OFFSET y = pan yoffset (scanned half) */
+-	if (n10_disp.img[ch] != (N10_FB_WIDTH | (N10_FB_HEIGHT << 16)) || (n10_disp.off[ch] & 0x1fffu) != 0 ||
+-	    sw < N10_FB_WIDTH || sh < N10_FB_HEIGHT + yoff || sw > 4096u || (n10_disp.base[ch] & 0xfffu) != 0 ||
+-	    ((yoff * sw * 4u) & 0xfffu) != 0) {
+-		why = "geometry";
+-		goto out;
 +	if (rc != kIOReturnSuccess) {
 +		OSSafeReleaseNULL(c);
-+	}
+ 	}
+-	for (uint32_t k = 0; k < 3; k++) {
+-		if (n10_disp.mctrl[k] & 1u) {
+-			uint64_t p = (uint64_t)n10_disp.mpt[k] << 12;
+-			if (p == 0 || (mmus != 0 && p != pt)) {
+-				why = "iommu";
+-				goto out;
+-			}
+-			pt = p;
+-			mmus++;
 +	*handler = c;
 +	if (rc == kIOReturnSuccess && __atomic_exchange_n(&n551_open_ntf, 1u, __ATOMIC_RELAXED) == 0) {      /* v551: one config-change message once a client has opened */
 +		thread_t th = THREAD_NULL;
- 
--	vm_offset_t m = n10_disp_map(N10_DISP_MAP_IDMA, N10_DISP_IDMA, N10_DISP_IDMA_SIZE);
--	if (m == 0) {
--		n10_dsslog_trace("N398E %s skip idma_map reads=%u", tag, reads);
--		return;
++
 +		retain();
 +		if (kernel_thread_start(n549_ntf_thread, this, &th) == KERN_SUCCESS) {
 +			thread_deallocate(th);
 +		} else {
 +			release();
-+		}
+ 		}
  	}
--	for (uint32_t ch = 0; ch < 6; ch++) {
--		uint32_t o = 0x1000u * (ch + 1), en = n10_disp_rd(m, o + 0x00);
--		n10_disp.con[ch] = n10_disp_rd(m, o + 0x08);
--		n10_disp.src[ch] = n10_disp_rd(m, o + 0x10);
--		n10_disp.off[ch] = n10_disp_rd(m, o + 0x14);
--		n10_disp.img[ch] = n10_disp_rd(m, o + 0x18);
--		n10_disp.base[ch] = n10_disp_rd(m, o + 0x40);
--		n10_dsslog_trace("N398I %s ch=%u en=0x%x con=0x%x src=0x%x off=0x%x img=0x%x base=0x%x", tag, ch, en,
--		    n10_disp.con[ch], n10_disp.src[ch], n10_disp.off[ch], n10_disp.img[ch], n10_disp.base[ch]);
--		reads += 6;
+-	if (mmus != 0 && mmus != 3) {
+-		why = "iommu_mix";                      /* all three bypassed or all three on one table */
+-		goto out;
 +	if (rc == kIOReturnSuccess) {
 +		__atomic_store_n(&n580_arm, 1u, __ATOMIC_RELAXED);     /* v582 (0246) N580K: armed at the open, so the successful maps appear too */
  	}
+-	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
+-		why = "pt";
+-		goto out;
 +	(void)__atomic_fetch_add(&n547_opens, 1u, __ATOMIC_RELAXED);
 +	if (__atomic_fetch_add(&n547_open_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
 +		int n;
- 
--	for (uint32_t k = 0; k < 3; k++) {
--		vm_offset_t s = n10_disp_map(N10_DISP_MAP_MMU + (int)k, N10_DISP_MMU0 + 0x10000u * k, 0x100);
--		if (s == 0) {
--			n10_dsslog_trace("N398E %s skip mmu%u_map reads=%u", tag, k, reads);
--			return;
++
 +		proc_selfname(name, sizeof(name));
 +		n = snprintf(ub, sizeof(ub) - 2, "N549A open pid=%d %.16s type=%u rc=0x%x\n", proc_selfpid(), name, (uint32_t)type, rc);
 +		if (n > 0 && n < (int)sizeof(ub) - 2) {
 +			n10_dsslog_final(ub, n);
- 		}
--		n10_disp.mctrl[k] = n10_disp_rd(s, 0x00);
--		n10_disp.mpt[k] = n10_disp_rd(s, 0x0c);
--		n10_dsslog_trace("N398S %s mmu=%u ctrl=0x%x cfg=0x%x st=0x%x pt=0x%x ver=0x%x int=0x%x", tag, k,
--		    n10_disp.mctrl[k], n10_disp_rd(s, 0x04), n10_disp_rd(s, 0x08), n10_disp.mpt[k],
--		    n10_disp_rd(s, 0x34), n10_disp_rd(s, 0x60));
--		reads += 6;
++		}
  	}
--	n10_disp.valid = 1;
--	n10_dsslog_trace("N398E %s done reads=%u", tag, reads);
+-	len = (uint64_t)sw * 4u * N10_FB_HEIGHT;         /* v400: the scanned rows only */
+-	n10_disp_pt = pt;
+-	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
+-	n10_disp_len = len;
+-	if (n10_disp_iova + len > 0x100000000ull) {
+-		why = "geometry";
+-		goto out;
 +	return rc;
- }
- 
--/* Exynos SysMMU v7 IOVA -> PA through the Linux page table at pt (4-byte entries, PA >> 4); 0 = fault. */
--static uint64_t
--n10_disp_xlate(uint64_t pt, uint32_t iova)
++}
++
 +static void
 +n548_num(OSDictionary *d, const char *k, uint64_t v)
- {
--	uint32_t e1 = ml_phys_read_word_64(pt + 4ull * (iova >> 20));
++{
 +	OSNumber *o = OSNumber::withNumber(v, 64);
- 
--	if ((e1 & 7u) == 2u) {                          /* 1 MiB section */
--		return ((uint64_t)(e1 & ~0xffffu) << 4) | (iova & 0xfffffu);
--	}
--	if ((e1 & 7u) != 1u) {
--		return 0;
--	}
--	uint64_t l2 = (uint64_t)(e1 & ~0x3fu) << 4;
--	if (l2 < gDramBase || l2 - gDramBase >= gDramSize) {
--		return 0;
--	}
--	uint32_t e2 = ml_phys_read_word_64(l2 + 4ull * ((iova >> 12) & 0xffu));
--	if ((e2 & 3u) == 2u) {                          /* 4 KiB page */
--		return ((uint64_t)(e2 & ~0xffu) << 4) | (iova & 0xfffu);
++
 +	if (o != NULL) {
 +		d->setObject(k, o);
 +		o->release();
  	}
--	if ((e2 & 3u) == 1u) {                          /* 64 KiB page */
--		return ((uint64_t)(e2 & ~0xfffu) << 4) | (iova & 0xffffu);
--	}
--	return 0;
- }
- 
--static bool
--n10_disp_outside(uint64_t pa, uint64_t len, uint64_t base, uint64_t size)
+-	for (uint64_t o = 0; o < len; o += 0x1000) {   /* v400: every 4 KiB page; contiguous pages form runs */
+-		uint64_t p = n10_disp_pa(o);
+-		if (o == 0) {
+-			pa = p;
+-		}
+-		bad = n10_disp_page_bad(p);
+-		if (bad != 0) {
+-			why = "page";                   /* fault, DRAM, XNU RAM, XNU window, UFS DMA, pstore..arraydump, dss */
+-			goto out;
+-		}
+-		if (o == 0 || p != last + 0x1000) {
+-			if (r < N10_DISP_RUNS) {
+-				n10_disp_run[r].off = (uint32_t)o;
+-				n10_disp_run[r].va = (vm_offset_t)p;
+-			}
+-			r++;
++}
++
 +static void
 +n548_bool(OSDictionary *d, const char *k, bool v)
- {
--	return pa + len <= base || base + size <= pa;
++{
 +	d->setObject(k, v ? kOSBooleanTrue : kOSBooleanFalse);
- }
- 
--static bool
--n10_disp_in_dram(uint64_t pa, uint64_t len)
++}
++
 +/* v573 0237-A: built-in port controls. VirtualAudio Device_Codec_Aspen (0x23f8d0) creates the speaker port when the codec
 + * device has {'mute','outp',4} and the receiver port for {'mute','outp',3}; the HAL publishes a device property for every control. */
++/* v585 (0249): CoreAudio reads the range of a level control from "range map" (dB as signed 32.32) */
++static void
++n585_range(OSDictionary *ct)
++{
++	OSDictionary *r = OSDictionary::withCapacity(4);
++	OSArray *a = OSArray::withCapacity(1);
++
++	if (r != NULL && a != NULL) {
++		n548_num(r, "start int value", 0ull);
++		n548_num(r, "start db value", 0xFFFFFFC000000000ull);
++		n548_num(r, "integer steps", 100ull);
++		n548_num(r, "db per step", 0x00000000A3D70A3Dull);
++		a->setObject(r);
++		ct->setObject("range map", a);
++	}
++	OSSafeReleaseNULL(r);
++	OSSafeReleaseNULL(a);
++}
++
 +static void
 +n573_mute(OSArray *cts, uint64_t id, uint64_t elem)
- {
--	return pa >= gDramBase && len <= gDramSize && pa - gDramBase <= gDramSize - len;
++{
 +	OSDictionary *m = OSDictionary::withCapacity(8);
 +	OSArray *ps = OSArray::withCapacity(1);
 +
@@ -14238,23 +14498,12 @@ index 499bbd6..7393c10 100644
 +	}
 +	OSSafeReleaseNULL(m);
 +	OSSafeReleaseNULL(ps);
- }
- 
--/* v400: 0 when the XNU page holding PA p may be written, else 1 fault, 2 dram, 3 xnu_ram, 4 reserved. */
++}
++
 +/* the property set of the stub; returns the number of top-level properties set */
- static uint32_t
--n10_disp_page_bad(uint64_t p)
++static uint32_t
 +n548_props(IOService *s)
- {
--	if (p == 0) {
--		return 1;
--	}
--	p &= ~(uint64_t)(PAGE_SIZE - 1);
--	if (!n10_disp_in_dram(p, PAGE_SIZE)) {
--		return 2;
--	}
--	if (pmap_valid_address(p) || pmap_valid_address(p + PAGE_SIZE - 1)) {
--		return 3;
++{
 +	OSDictionary *fmt = OSDictionary::withCapacity(12), *st = OSDictionary::withCapacity(8), *ct = OSDictionary::withCapacity(16);
 +	OSArray *avail = OSArray::withCapacity(1), *outs = OSArray::withCapacity(1), *ins = OSArray::withCapacity(1), *cts = OSArray::withCapacity(1);
 +	OSArray *deb = OSArray::withCapacity(1), *psel = OSArray::withCapacity(1), *cpi = OSArray::withCapacity(1);        /* v562 (0227): empty arrays of the none / default keys */
@@ -14334,8 +14583,9 @@ index 499bbd6..7393c10 100644
 +		n548_num(ct, "value", 100ull);
 +		n548_num(ct, "minimum value", 0ull);
 +		n548_num(ct, "maximum value", 100ull);
-+		n548_num(ct, "start db value", 0xC050000000000000ull);          /* -64.0 as a double */
-+		n548_num(ct, "db per step", 0x3FE47AE147AE147Bull);             /* 0.64 as a double */
++		n548_num(ct, "start db value", 0xFFFFFFC000000000ull);          /* v585 (0249): -64.0 in signed 32.32 */
++		n548_num(ct, "db per step", 0x00000000A3D70A3Dull);             /* v585: 0.64 in 32.32 */
++		n585_range(ct);
 +		n548_num(ct, "integer steps", 100ull);
 +		n548_num(ct, "transfer function", 0ull);                        /* v562: 0 = linear (default) */
 +		ct->setObject("property selectors", psel);                      /* v562: none */
@@ -14381,6 +14631,8 @@ index 499bbd6..7393c10 100644
 +	IOService *s = OSTypeAlloc(IOAudio2Device);
 +	int ok = 0;
 +	uint32_t props = 0;
++
++	n585_lock = IOLockAlloc();                              /* v585 (0249) */
 +	char ub[64];
 +
 +	n548_trap.object = NULL;
@@ -14392,43 +14644,32 @@ index 499bbd6..7393c10 100644
 +			ok = 1;
 +		} else {
 +			s->detach(resources);
-+		}
- 	}
--	if (!n10_disp_outside(p, PAGE_SIZE, gPhysBase, N10_DISP_XNU_WINDOW) ||
--	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_UFS_DMA, N10_DISP_UFS_DMA_SIZE) ||
--	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_PSTORE, N10_DISP_PSTORE_SIZE) ||
--	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_DSS, N10_DISP_DSS_SIZE)) {
--		return 4;
+ 		}
+-		if (r <= N10_DISP_RUNS) {
+-			n10_disp_run[r - 1].len += 0x1000u;
++	}
 +	OSSafeReleaseNULL(s);                           /* the registry keeps an attached service */
 +	int n = snprintf(ub, sizeof(ub) - 2, "N549A pub=%d props=%u priv=%u\n", ok, props, (uint32_t)(N548_AUDPRIV != 0));
 +
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
- 	}
--	return 0;
- }
++	}
++}
 +#endif /* N547F_NULLAUDIO */
- 
--/* v400: PA of scanned-row byte offset o (walker or bypass). */
--static uint64_t
--n10_disp_pa(uint64_t o)
++
 +/* window end (n10_tr_final): plain loads */
 +extern "C" void
 +n472ns_final(void)
- {
--	return n10_disp_pt != 0 ? n10_disp_xlate(n10_disp_pt, (uint32_t)(n10_disp_iova + o)) : n10_disp_iova + o;
++{
 +	char ub[80];
 +
 +	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS end opens=%u sets=%u exts=%u closes=%u\n",
 +	    __atomic_load_n(&n472ns_opens, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_sets, __ATOMIC_RELAXED),
 +	    __atomic_load_n(&n472ns_exts, __ATOMIC_RELAXED), __atomic_load_n(&n472ns_closes, __ATOMIC_RELAXED)),
 +	    (int)sizeof(ub) - 2);
- }
++}
 +#endif /* N472F_NETSTACK */
- 
--/* Decide once (first SwapEnd, after the "se1" probe) whether frames may be written. */
--static void
--n10_disp_arm(void)
++
 +/*
 + * v464 (0132, W5b-1): one plain IOService named en0 under the wlan nub with the properties iOS matches an 802.11
 + * interface by; registered. No driver, no user client class (an open fails), no hardware. mac: 6 bytes, the placeholder
@@ -14446,32 +14687,14 @@ index 499bbd6..7393c10 100644
 +/* v471 (0140, ios16_wifi5b_0140): is the wlan nub there (en0 can be published)? */
 +extern "C" int
 +n471f_wlan_ready(void)
- {
--	const char *why = "ok";
--	uint32_t win = 6, ch = 6, nwin = 0, fmt = 0, sw = 0, sh = 0, mmus = 0, yoff = 0, r = 0, bad = 0;
--	uint64_t pt = 0, pa = 0, len = 0, last = 0;
++{
 +#if N463F_NUB
 +	return n464f_wlan != NULL ? 1 : 0;
 +#else
 +	return 0;
 +#endif
 +}
- 
--	n10_disp_retry = 0;                             /* v402 r2: set only for the state-not-ready refusals below */
--	if (!n10_disp.valid) {
--		why = "probe";
--		n10_disp_retry = 1;
--		goto out;
--	}
--	if ((n10_disp.gc & 0x100u) == 0 || (n10_disp.gc & 0x3u) == 0) {
--		why = "gc";                             /* command mode + DECON enabled expected */
--		n10_disp_retry = 1;
--		goto out;
--	}
--	if ((n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) != N10_TRIG_MASK_DECON || n10_disp.sur != 0) {
--		why = "trig";                           /* masked trigger, no pending update expected */
--		n10_disp_retry = 1;
--		goto out;
++
 +extern "C" int
 +n471f_ctl_ok(void)
 +{
@@ -14495,11 +14718,7 @@ index 499bbd6..7393c10 100644
 +#if N497F_WMAC
 +	if (n464f_wlan != NULL) {
 +		n464f_wlan->setProperty("local-mac-address", const_cast<uint8_t *>(mac), 6);
- 	}
--	for (uint32_t w = 0; w < 6; w++) {
--		if (n10_disp.dp0 & (1u << (4 * w))) {
--			nwin++;
--			win = w;
++	}
 +#endif
 +	IOService *parent = n464f_wlan;
 +#if N501F_NIF
@@ -14521,41 +14740,8 @@ index 499bbd6..7393c10 100644
 +			cok = 1;
 +		} else {
 +			ctl->detach(parent);
- 		}
- 	}
--	if (nwin != 1) {
--		why = "win";
--		n10_disp_retry = 1;
--		goto out;
--	}
--	ch = (n10_disp.dp1 >> (4 * win)) & 7u;
--	if (ch >= 6) {
--		why = "chmap";
--		goto out;
--	}
--	fmt = (n10_disp.con[ch] >> 11) & 0x3fu;
--	sw = n10_disp.src[ch] & 0xffffu;
--	sh = (n10_disp.src[ch] >> 16) & 0x3fffu;
--	if ((n10_disp.con[ch] & 0x7c8u) != 0 || !(fmt == 1 || fmt == 2 || fmt == 3 || fmt == 6 || fmt == 7)) {
--		why = "format";                         /* rotation/flip, AFBC, block mode; 8888 orders only (v399: + ABGR) */
--		goto out;
--	}
--	yoff = (n10_disp.off[ch] >> 16) & 0x1fffu;      /* v400: IDMA_SRC_OFFSET y = pan yoffset (scanned half) */
--	if (n10_disp.img[ch] != (N10_FB_WIDTH | (N10_FB_HEIGHT << 16)) || (n10_disp.off[ch] & 0x1fffu) != 0 ||
--	    sw < N10_FB_WIDTH || sh < N10_FB_HEIGHT + yoff || sw > 4096u || (n10_disp.base[ch] & 0xfffu) != 0 ||
--	    ((yoff * sw * 4u) & 0xfffu) != 0) {
--		why = "geometry";
--		goto out;
--	}
--	for (uint32_t k = 0; k < 3; k++) {
--		if (n10_disp.mctrl[k] & 1u) {
--			uint64_t p = (uint64_t)n10_disp.mpt[k] << 12;
--			if (p == 0 || (mmus != 0 && p != pt)) {
--				why = "iommu";
--				goto out;
--			}
--			pt = p;
--			mmus++;
++		}
++	}
 +#endif
 +
 +	if (svc != NULL && parent != NULL && svc->init() && svc->attach(parent)) {
@@ -14580,9 +14766,8 @@ index 499bbd6..7393c10 100644
 +#endif
 +		} else {
 +			svc->detach(parent);
- 		}
- 	}
--	if (mmus != 0 && mmus != 3) {
++		}
++	}
 +	OSSafeReleaseNULL(svc);
 +#if N470F_CTL
 +	OSSafeReleaseNULL(ctl);                                 /* the registry keeps an attached controller */
@@ -15038,12 +15223,9 @@ index 499bbd6..7393c10 100644
 +		}
 +	}
 +	if (mmus != 0 && mmus != 3) {
- 		why = "iommu_mix";                      /* all three bypassed or all three on one table */
- 		goto out;
- 	}
--	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
--		why = "pt";
--		goto out;
++		why = "iommu_mix";                      /* all three bypassed or all three on one table */
++		goto out;
++	}
 +	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
 +		why = "pt";
 +		goto out;
@@ -18330,22 +18512,11 @@ index 499bbd6..7393c10 100644
 +
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
- 	}
--	len = (uint64_t)sw * 4u * N10_FB_HEIGHT;         /* v400: the scanned rows only */
--	n10_disp_pt = pt;
--	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
--	n10_disp_len = len;
--	if (n10_disp_iova + len > 0x100000000ull) {
--		why = "geometry";
--		goto out;
++	}
 +	n = snprintf(ub, sizeof(ub) - 2, "N547X bb2sb=%u sb2ms=%u ms2sb=%u\n", x[0], x[1], x[2]);
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
- 	}
--	for (uint64_t o = 0; o < len; o += 0x1000) {   /* v400: every 4 KiB page; contiguous pages form runs */
--		uint64_t p = n10_disp_pa(o);
--		if (o == 0) {
--			pa = p;
++	}
 +}
 +
 +static void
@@ -18365,11 +18536,7 @@ index 499bbd6..7393c10 100644
 +		if (want == n524_aor_sent) {
 +			sets_done = sets;
 +			want = 0;
- 		}
--		bad = n10_disp_page_bad(p);
--		if (bad != 0) {
--			why = "page";                   /* fault, DRAM, XNU RAM, XNU window, UFS DMA, pstore..arraydump, dss */
--			goto out;
++		}
 +	}
 +#endif
 +#if N524F_DPPSCALE
@@ -18381,11 +18548,7 @@ index 499bbd6..7393c10 100644
 +		if (n525_tick() != 0 && req == 0 && n524_asleep == 0 && mach_absolute_time() - rp_at >= rp_gap) {
 +			rp_at = mach_absolute_time();   /* the screen may be static: present the last surface in the new mode */
 +			repaint = 1;
- 		}
--		if (o == 0 || p != last + 0x1000) {
--			if (r < N10_DISP_RUNS) {
--				n10_disp_run[r].off = (uint32_t)o;
--				n10_disp_run[r].va = (vm_offset_t)p;
++		}
 +	}
 +#endif
 +	if (req == n524_asleep && want == 0 && repaint == 0) {
@@ -18411,8 +18574,7 @@ index 499bbd6..7393c10 100644
 +				}
 +				__builtin_arm_dsb(0xf);
 +				n523_flip(0, 1, 3, 0, 0);
- 			}
--			r++;
++			}
 +			n482_valid = 0;                 /* the next frame is a full copy */
 +			absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
 +			n524_sl_t = n524_sl_off++ == 0 ? (uint32_t)(ns / NSEC_PER_SEC) : n524_sl_t;
@@ -18427,9 +18589,7 @@ index 499bbd6..7393c10 100644
 +			n482_valid = 0;
 +			n524_sl_on++;
 +			repaint = 1;
- 		}
--		if (r <= N10_DISP_RUNS) {
--			n10_disp_run[r - 1].len += 0x1000u;
++		}
 +		n524_asleep = req;
 +	}
 +#if N524F_AOR
@@ -23279,7 +23439,7 @@ index 499bbd6..7393c10 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +16322,17 @@ n10_disp_final(void)
+@@ -7455,6 +16447,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -23297,7 +23457,7 @@ index 499bbd6..7393c10 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +16476,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +16601,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -23315,7 +23475,7 @@ index 499bbd6..7393c10 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +16521,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +16646,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -23329,7 +23489,7 @@ index 499bbd6..7393c10 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +16540,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +16665,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -23338,7 +23498,7 @@ index 499bbd6..7393c10 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +16583,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +16708,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -23371,7 +23531,7 @@ index 499bbd6..7393c10 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +16617,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +16742,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -23379,7 +23539,7 @@ index 499bbd6..7393c10 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +16635,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +16760,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -23404,7 +23564,7 @@ index 499bbd6..7393c10 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +16689,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +16814,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
