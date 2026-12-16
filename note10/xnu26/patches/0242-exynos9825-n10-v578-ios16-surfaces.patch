@@ -1218,7 +1218,7 @@ index aa9d71a..3f9b6cf 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..1c52706 100644
+index 2eff1da..285a600 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -1277,7 +1277,7 @@ index 2eff1da..1c52706 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1096,1635 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1096,1637 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1692,6 +1692,8 @@ index 2eff1da..1c52706 100644
 +	nanoseconds_to_absolutetime((uint64_t)60u * NSEC_PER_SEC, &win60);
 +	t60 = mach_absolute_time();
 +	lck_mtx_lock(&n553_lock);
++	/* v578 (0242, ios16_wifi7a_0242): the 0241 changes unchanged, rebuilt because the v577 log was lost; this one log line tells the two kernels apart */
++	n553_log("N578V rebuild of 0241\n");
 +	while (n553_state == 1u) {
 +		uint32_t n = n553_uart_rx(b, sizeof(b));
 +
@@ -2913,7 +2915,7 @@ index 2eff1da..1c52706 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +2762,11 @@ n10_ufs_init(void)
+@@ -1098,6 +2764,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
