@@ -9100,7 +9100,7 @@ index c3df3f6..f1a035d 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..4b125c7 100644
+index 499bbd6..743979b 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -13194,7 +13194,7 @@ index 499bbd6..4b125c7 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,347 +8047,1024 @@ n472ns_lookup(void)
+@@ -5159,345 +8047,1026 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -13319,6 +13319,7 @@ index 499bbd6..4b125c7 100644
 +#define N564_AUDUID     "Codec"
  #endif
 +static uint32_t n564_uc_lines, n564_sp_lines;
++extern "C" uint32_t n580_arm;           /* v580 (0244): osfmk/kern/ipc_kobject.c */
 +static uint32_t n573_c_lines;           /* v573 0237-B N573C cap 24 (own, separate from N564A) */
 +
 +class N549AudioUserClient : public IOUserClient {
@@ -13524,6 +13525,9 @@ index 499bbd6..4b125c7 100644
 +	mem[slot]->retain();                            /* the caller releases what it gets */
 +	*memory = mem[slot];
 +	*options = 0;
++	if (slot == 1u) {
++		__atomic_store_n(&n580_arm, 1u, __ATOMIC_RELAXED);     /* v580 N580K: the last kernel event before the hog exception */
++	}
 +	return kIOReturnSuccess;
  }
  
@@ -13952,8 +13956,7 @@ index 499bbd6..4b125c7 100644
 +	if (o != NULL) {
 +		d->setObject(k, o);
 +		o->release();
- 	}
--	n10_disp.gc = n10_disp_rd(d, 0x0000);
++	}
 +}
 +
 +static void
@@ -14482,12 +14485,10 @@ index 499bbd6..4b125c7 100644
 +	if (d == 0) {
 +		n10_dsslog_trace("N398E %s skip decon_map reads=%u", tag, reads);
 +		return;
-+	}
-+	n10_disp.gc = n10_disp_rd(d, 0x0000);
+ 	}
+ 	n10_disp.gc = n10_disp_rd(d, 0x0000);
  	uint32_t ip = n10_disp_rd(d, 0x004c);
- 	n10_disp.sur = n10_disp_rd(d, N10_DECON_SHADOW_REQ);
- 	n10_disp.trig = n10_disp_rd(d, N10_DECON_TRIG);
-@@ -5509,1863 +9074,7114 @@ n10_disp_probe(const char *tag)
+@@ -5509,1863 +9078,7114 @@ n10_disp_probe(const char *tag)
  	uint32_t dp2 = n10_disp_rd(d, 0x0230), sdp0 = n10_disp_rd(d, 0x7214);
  	uint32_t wc[6];
  	for (uint32_t w = 0; w < 6; w++) {
@@ -23069,7 +23070,7 @@ index 499bbd6..4b125c7 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +16271,17 @@ n10_disp_final(void)
+@@ -7455,6 +16275,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -23087,7 +23088,7 @@ index 499bbd6..4b125c7 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +16425,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +16429,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -23105,7 +23106,7 @@ index 499bbd6..4b125c7 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +16470,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +16474,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -23119,7 +23120,7 @@ index 499bbd6..4b125c7 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +16489,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +16493,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -23128,7 +23129,7 @@ index 499bbd6..4b125c7 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +16532,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +16536,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -23161,7 +23162,7 @@ index 499bbd6..4b125c7 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +16566,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +16570,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -23169,7 +23170,7 @@ index 499bbd6..4b125c7 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +16584,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +16588,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -23194,7 +23195,7 @@ index 499bbd6..4b125c7 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +16638,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +16642,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -26355,6 +26356,81 @@ index fd3e49e..8926925 100644
  }
  
  MIGEXTERN io_object_t
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+index d4272a1..8139dce 100644
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -445,6 +445,48 @@ ipc_kobject_alloc_mig_error(void)
+ 	return ipc_kmsg_alloc(sizeof(mig_reply_error_t), 0, 0, flags);
+ }
+ 
++/*
++ * v580 (0244, ios16_wifi7a_0244) N580K (log only): the kernel requests of mediaserverd after the audio stub mapped slot 1 (n580_arm,
++ * NoteFramebuffer.cpp), 48 lines; before that only the ones answered kIOReturnBadArgument, 8 lines. kt = io type of the destination port.
++ */
++extern uint32_t n580_arm;
++uint32_t n580_arm;
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++#include <string.h>     /* snprintf: kern/misc_protos.h, already included */
++extern void proc_selfname(char *buf, int size);
++extern void n10_dsslog_final(const char *s, int n);
++
++static void
++n580_note(int id, kern_return_t st, uint32_t kt)
++{
++	static uint32_t n580_lines, n580_pre_lines;
++	uint32_t armed = __atomic_load_n(&n580_arm, __ATOMIC_RELAXED);
++	char name[32] = { 0 }, ub[96];
++	uint32_t n;
++	int len;
++
++	if (armed == 0 && (uint32_t)st != 0xE00002C2u) {
++		return;
++	}
++	proc_selfname(name, (int)sizeof(name));
++	if (strcmp(name, "mediaserverd") != 0) {
++		return;
++	}
++	n = __atomic_fetch_add(armed != 0 ? &n580_lines : &n580_pre_lines, 1u, __ATOMIC_RELAXED);
++	if (n >= (armed != 0 ? 48u : 8u)) {
++		return;
++	}
++	if (armed != 0) {
++		len = snprintf(ub, sizeof(ub) - 2, "N580K id=%d st=0x%x kt=%u n=%u\n", id, (uint32_t)st, kt, n);
++	} else {
++		len = snprintf(ub, sizeof(ub) - 2, "N580K pre id=%d st=0x%x kt=%u n=%u\n", id, (uint32_t)st, kt, n);
++	}
++	if (len > 0 && len < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, len);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_EXYNOS9825 */
++
+ /*
+  *	Routine:	ipc_kobject_server_internal
+  *	Purpose:
+@@ -472,6 +514,10 @@ ipc_kobject_server_internal(
+ 	task_t curtask = tro->tro_task;
+ 	struct proc *curproc = tro->tro_proc;
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	uint32_t n580_kt = (uint32_t)ip_type(port);     /* v580: read before the routine runs */
++#endif
++
+ 	req_hdr = ikm_header(request);
+ 	req_data = ikm_udata_from_header(request);
+ 	req_trailer = ipc_kmsg_get_trailer(request);
+@@ -588,6 +634,10 @@ skip_kobjcall:
+ 
+ 	kern_return_t reply_status = ipc_kobject_reply_status(reply);
+ 
++#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
++	n580_note(request_msgh_id, reply_status, n580_kt);      /* v580 N580K */
++#endif
++
+ 	if (reply_status == MIG_NO_REPLY) {
+ 		/*
+ 		 *	The server function will send a reply message
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 index 215808b..96561f0 100644
 --- a/osfmk/kern/task.c
