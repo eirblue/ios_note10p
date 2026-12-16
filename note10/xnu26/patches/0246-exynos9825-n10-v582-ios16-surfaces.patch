@@ -7832,7 +7832,7 @@ index d366769..577ac21 100644
  
  /* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..9a963b4 100644
+index c3df3f6..7f6a923 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -857,6 +857,7 @@ class IOServiceMessageUserNotification : public IOUserNotification
@@ -9088,7 +9088,7 @@ index c3df3f6..9a963b4 100644
  		if (obj) {
  			obj->release();
  		}
-@@ -5495,6 +6510,25 @@ is_io_connect_map_shared_memory
+@@ -5495,6 +6510,60 @@ is_io_connect_map_shared_memory
  
  	return err;
  }
@@ -9111,15 +9111,59 @@ index c3df3f6..9a963b4 100644
 +	}
 +}
 +
++/*
++ * v582 (0246, ios16_wifi7a_0246) N582R (log only): every exit of is_io_connect_map_memory_into_task for mediaserverd, 24 lines.
++ * s=C not a user client, T no task, E clientMemoryForType error, N no memory / sharing context, X createMappingInTask NULL, OK mapped.
++ */
++static uint32_t n582_lines;
++
++static bool
++n582_take(void)
++{
++	char name[MAXCOMLEN + 1] = { 0 };
++
++	proc_selfname(name, sizeof(name));
++	return strcmp(name, "mediaserverd") == 0 && __atomic_fetch_add(&n582_lines, 1u, __ATOMIC_RELAXED) < 24u;
++}
++
++#define N582R(...)                                                              \
++	do {                                                                    \
++		if (n582_take()) {                                              \
++			char n582_ub[128];                                      \
++			int n582_n = snprintf(n582_ub, sizeof(n582_ub) - 2, __VA_ARGS__); \
++			if (n582_n > 0 && n582_n < (int)sizeof(n582_ub) - 2) {  \
++				n10_dsslog_final(n582_ub, n582_n);              \
++			}                                                       \
++		}                                                               \
++	} while (0)
++
++/* class name of a looked up IOKit object, for the N580K request trace (osfmk/kern/ipc_kobject.c) */
++extern "C" const char *n582_cls(void *obj);
++
++extern "C" const char *
++n582_cls(void *obj)
++{
++	return ((OSObject *)obj)->getMetaClass()->getClassName();
++}
++
  /* Routine io_connect_map_memory_into_task */
  kern_return_t
  is_io_connect_map_memory_into_task
-@@ -5513,7 +6547,12 @@ is_io_connect_map_memory_into_task
- 	CHECK( IOUserClient, connection, client );
+@@ -5510,22 +6579,61 @@ is_io_connect_map_memory_into_task
+ 	IOReturn            err;
+ 	IOMemoryMap *       map;
+ 
+-	CHECK( IOUserClient, connection, client );
++	IOUserClient * client = OSDynamicCast(IOUserClient, connection);
++	if (!client) {
++		N582R("N582R s=C cls=%.40s type=%u\n", connection ? connection->getMetaClass()->getClassName() : "-", memory_type);
++		return kIOReturnBadArgument;
++	}
  
  	if (!into_task) {
 -		return kIOReturnBadArgument;
 +		if (!n581_is_audio_uc(client)) {
++			N582R("N582R s=T cls=%.40s\n", client->getMetaClass()->getClassName());
 +			return kIOReturnBadArgument;
 +		}
 +		/* v581 (0245): audio stub only; no reference taken, the MIG destructor acts on its own (NULL) variable */
@@ -9128,7 +9172,49 @@ index c3df3f6..9a963b4 100644
  	}
  
  	IOStatisticsClientCall();
-@@ -5919,6 +6958,10 @@ is_io_connect_method
+ 
+ 	client->ipcEnter(client->defaultLocking ? kIPCLockWrite : kIPCLockNone);
+-	map = client->mapClientMemory64( memory_type, into_task, flags, *address );
++	/* v582 (0246): the body of IOUserClient::mapClientMemory64 (the same steps), so that each way of getting no map is logged */
++	map = NULL;
++	{
++		IOOptionBits options = 0;
++		IOMemoryDescriptor * memory = NULL;
++
++		err = client->clientMemoryForType((UInt32) memory_type, &options, &memory );
++
++		if ((kIOReturnSuccess == err) && memory && !memory->hasSharingContext()) {
++			FAKE_STACK_FRAME(client->getMetaClass());
++
++			options = (options & ~kIOMapUserOptionsMask)
++			    | (flags & kIOMapUserOptionsMask);
++			map = memory->createMappingInTask( into_task, *address, options );
++			memory->release();
++
++			FAKE_STACK_FRAME_END();
++
++			if (!map) {
++				N582R("N582R s=X cls=%.40s\n", client->getMetaClass()->getClassName());
++			}
++		} else if (kIOReturnSuccess != err) {
++			N582R("N582R s=E cls=%.40s err=0x%x\n", client->getMetaClass()->getClassName(), (unsigned int)err);
++		} else {
++			N582R("N582R s=N cls=%.40s mem=%d share=%d\n", client->getMetaClass()->getClassName(), memory != NULL ? 1 : 0,
++			    (memory != NULL && memory->hasSharingContext()) ? 1 : 0);
++		}
++	}
+ 
+ 	if (map) {
+ 		*address = map->getAddress();
+ 		if (size) {
+ 			*size = map->getSize();
+ 		}
++		N582R("N582R s=OK cls=%.40s type=%u addr=0x%llx size=0x%llx flags=0x%x\n", client->getMetaClass()->getClassName(), memory_type,
++		    (unsigned long long)map->getAddress(), (unsigned long long)map->getSize(), flags);
+ 
+ 		if (client->sharedInstance
+ 		    || (into_task != current_task())) {
+@@ -5919,6 +7027,10 @@ is_io_connect_method
  	if (kIOReturnSuccess == ret) {
  		ret = client->callExternalMethod( selector, &args );
  	}
@@ -9140,7 +9226,7 @@ index c3df3f6..9a963b4 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..3e38288 100644
+index 499bbd6..9098b39 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -13565,9 +13651,6 @@ index 499bbd6..3e38288 100644
 +	mem[slot]->retain();                            /* the caller releases what it gets */
 +	*memory = mem[slot];
 +	*options = 0;
-+	if (slot == 1u) {
-+		__atomic_store_n(&n580_arm, 1u, __ATOMIC_RELAXED);     /* v580 N580K: the last kernel event before the hog exception */
-+	}
 +	return kIOReturnSuccess;
  }
  
@@ -14034,6 +14117,9 @@ index 499bbd6..3e38288 100644
  	}
 -	n10_disp.valid = 1;
 -	n10_dsslog_trace("N398E %s done reads=%u", tag, reads);
++	if (rc == kIOReturnSuccess) {
++		__atomic_store_n(&n580_arm, 1u, __ATOMIC_RELAXED);     /* v582 (0246) N580K: armed at the open, so the successful maps appear too */
++	}
 +	(void)__atomic_fetch_add(&n547_opens, 1u, __ATOMIC_RELAXED);
 +	if (__atomic_fetch_add(&n547_open_lines, 1u, __ATOMIC_RELAXED) < N547_LINES) {
 +		int n;
@@ -14429,7 +14515,6 @@ index 499bbd6..3e38288 100644
  	}
 -	if (mmus != 0 && mmus != 3) {
 -		why = "iommu_mix";                      /* all three bypassed or all three on one table */
--		goto out;
 +	OSSafeReleaseNULL(svc);
 +#if N470F_CTL
 +	OSSafeReleaseNULL(ctl);                                 /* the registry keeps an attached controller */
@@ -15359,8 +15444,11 @@ index 499bbd6..3e38288 100644
 +	    n10_disp_rd(n525_dpp, 0x48) != N525_VRATIO || n10_disp_rd(n525_dpp, 0x2c) != ((N10_PANEL_H << 16) | N10_PANEL_W) ||
 +	    n10_disp_rd(vg, 0x870) != 0 || n10_disp_rd(n525_dpp, 0xd08) != 0) {
 +		why = "reg";
-+		goto out;
-+	}
+ 		goto out;
+ 	}
+-	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
+-		why = "pt";
+-		goto out;
 +	for (uint32_t k = 0; k < 3u; k++) {
 +		vm_offset_t s = n10_disp_va[N10_DISP_MAP_MMU + k];
 +
@@ -18142,10 +18230,7 @@ index 499bbd6..3e38288 100644
 +	n = snprintf(ub, sizeof(ub) - 2, "N545V up=%u dn=%u deq=%u\n", n545_up, n545_dn, n545_deq);
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
- 	}
--	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
--		why = "pt";
--		goto out;
++	}
 +}
 +
 +/*
@@ -26413,10 +26498,10 @@ index fd3e49e..8926925 100644
  
  MIGEXTERN io_object_t
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
-index d4272a1..8139dce 100644
+index d4272a1..4b28337 100644
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -445,6 +445,48 @@ ipc_kobject_alloc_mig_error(void)
+@@ -445,6 +445,83 @@ ipc_kobject_alloc_mig_error(void)
  	return ipc_kmsg_alloc(sizeof(mig_reply_error_t), 0, 0, flags);
  }
  
@@ -26431,12 +26516,45 @@ index d4272a1..8139dce 100644
 +extern void proc_selfname(char *buf, int size);
 +extern void n10_dsslog_final(const char *s, int n);
 +
-+static void
-+n580_note(int id, kern_return_t st, uint32_t kt)
++static uint32_t n580_lines, n580_pre_lines;
++
++/*
++ * v582 (0246): class of the IOKit object behind the destination of an iokit request (ids 2862..2887, connect / object port) of
++ * mediaserverd while armed. Looked up before the routine runs with the routine's own lookup; the reference is dropped at once
++ * (the class name is static).
++ */
++extern io_object_t iokit_lookup_io_object(ipc_port_t port, ipc_kobject_type_t type);
++extern const char *n582_cls(void *obj);        /* IOUserClient.cpp */
++
++static const char *
++n582_target(ipc_port_t port, int id)
 +{
-+	static uint32_t n580_lines, n580_pre_lines;
++	ipc_kobject_type_t type = ip_type(port);
++	const char *cls = NULL;
++	char name[32] = { 0 };
++	io_object_t obj;
++
++	if (__atomic_load_n(&n580_arm, __ATOMIC_RELAXED) == 0 || id < 2862 || id > 2887 ||
++	    (type != IKOT_IOKIT_CONNECT && type != IKOT_IOKIT_OBJECT) || __atomic_load_n(&n580_lines, __ATOMIC_RELAXED) >= 48u) {
++		return NULL;
++	}
++	proc_selfname(name, (int)sizeof(name));
++	if (strcmp(name, "mediaserverd") != 0) {
++		return NULL;
++	}
++	obj = iokit_lookup_io_object(port, type);
++	if (obj != NULL) {
++		cls = n582_cls(obj);
++		iokit_remove_reference(obj);
++	}
++	return cls;
++}
++
++static void
++n580_note(int id, kern_return_t st, uint32_t kt, const char *cls)
++{
 +	uint32_t armed = __atomic_load_n(&n580_arm, __ATOMIC_RELAXED);
-+	char name[32] = { 0 }, ub[96];
++	char name[32] = { 0 }, ub[128];
 +	uint32_t n;
 +	int len;
 +
@@ -26451,7 +26569,9 @@ index d4272a1..8139dce 100644
 +	if (n >= (armed != 0 ? 48u : 8u)) {
 +		return;
 +	}
-+	if (armed != 0) {
++	if (armed != 0 && cls != NULL) {
++		len = snprintf(ub, sizeof(ub) - 2, "N580K id=%d st=0x%x kt=%u n=%u c=%.40s\n", id, (uint32_t)st, kt, n, cls);
++	} else if (armed != 0) {
 +		len = snprintf(ub, sizeof(ub) - 2, "N580K id=%d st=0x%x kt=%u n=%u\n", id, (uint32_t)st, kt, n);
 +	} else {
 +		len = snprintf(ub, sizeof(ub) - 2, "N580K pre id=%d st=0x%x kt=%u n=%u\n", id, (uint32_t)st, kt, n);
@@ -26465,23 +26585,24 @@ index d4272a1..8139dce 100644
  /*
   *	Routine:	ipc_kobject_server_internal
   *	Purpose:
-@@ -472,6 +514,10 @@ ipc_kobject_server_internal(
+@@ -472,6 +549,11 @@ ipc_kobject_server_internal(
  	task_t curtask = tro->tro_task;
  	struct proc *curproc = tro->tro_proc;
  
 +#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
 +	uint32_t n580_kt = (uint32_t)ip_type(port);     /* v580: read before the routine runs */
++	const char *n582_c = n582_target(port, ikm_header(request)->msgh_id);
 +#endif
 +
  	req_hdr = ikm_header(request);
  	req_data = ikm_udata_from_header(request);
  	req_trailer = ipc_kmsg_get_trailer(request);
-@@ -588,6 +634,10 @@ skip_kobjcall:
+@@ -588,6 +670,10 @@ skip_kobjcall:
  
  	kern_return_t reply_status = ipc_kobject_reply_status(reply);
  
 +#if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
-+	n580_note(request_msgh_id, reply_status, n580_kt);      /* v580 N580K */
++	n580_note(request_msgh_id, reply_status, n580_kt, n582_c);      /* v580 N580K, v582 c= */
 +#endif
 +
  	if (reply_status == MIG_NO_REPLY) {
