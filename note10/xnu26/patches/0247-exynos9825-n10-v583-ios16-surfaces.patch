@@ -7832,7 +7832,7 @@ index d366769..577ac21 100644
  
  /* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..7f6a923 100644
+index c3df3f6..f53deab 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -857,6 +857,7 @@ class IOServiceMessageUserNotification : public IOUserNotification
@@ -9088,7 +9088,7 @@ index c3df3f6..7f6a923 100644
  		if (obj) {
  			obj->release();
  		}
-@@ -5495,6 +6510,60 @@ is_io_connect_map_shared_memory
+@@ -5495,6 +6510,82 @@ is_io_connect_map_shared_memory
  
  	return err;
  }
@@ -9137,6 +9137,28 @@ index c3df3f6..7f6a923 100644
 +		}                                                               \
 +	} while (0)
 +
++/*
++ * v583 (0247, ios16_wifi7a_0247) N583M: the second mapping try of the audio stub after createMappingInTask gave NULL
++ * (anywhere, default cache, read-only kept); 8 lines.
++ */
++static uint32_t n583_m_lines;
++
++static void
++n583_m(IOMemoryMap *map, IOOptionBits opts)
++{
++	char ub[128];
++
++	if (__atomic_fetch_add(&n583_m_lines, 1u, __ATOMIC_RELAXED) < 8u) {
++		int n = snprintf(ub, sizeof(ub) - 2, "N583M retry=%s addr=0x%llx size=0x%llx opts=0x%x\n", map != NULL ? "OK" : "X",
++		    map != NULL ? (unsigned long long)map->getAddress() : 0ull, map != NULL ? (unsigned long long)map->getSize() : 0ull,
++		    (unsigned int)opts);
++
++		if (n > 0 && n < (int)sizeof(ub) - 2) {
++			n10_dsslog_final(ub, n);
++		}
++	}
++}
++
 +/* class name of a looked up IOKit object, for the N580K request trace (osfmk/kern/ipc_kobject.c) */
 +extern "C" const char *n582_cls(void *obj);
 +
@@ -9149,7 +9171,7 @@ index c3df3f6..7f6a923 100644
  /* Routine io_connect_map_memory_into_task */
  kern_return_t
  is_io_connect_map_memory_into_task
-@@ -5510,22 +6579,61 @@ is_io_connect_map_memory_into_task
+@@ -5510,22 +6601,70 @@ is_io_connect_map_memory_into_task
  	IOReturn            err;
  	IOMemoryMap *       map;
  
@@ -9189,13 +9211,22 @@ index c3df3f6..7f6a923 100644
 +			options = (options & ~kIOMapUserOptionsMask)
 +			    | (flags & kIOMapUserOptionsMask);
 +			map = memory->createMappingInTask( into_task, *address, options );
-+			memory->release();
-+
-+			FAKE_STACK_FRAME_END();
 +
 +			if (!map) {
 +				N582R("N582R s=X cls=%.40s\n", client->getMetaClass()->getClassName());
++				N582R("N582R s=X cls=%.40s type=0x%x flags=0x%x addr=0x%llx opts=0x%x\n", client->getMetaClass()->getClassName(),
++				    memory_type, flags, (unsigned long long)*address, (unsigned int)options);
++				/* v583 (0247): audio stub only; its buffer has no device DMA, so the default cache mode anywhere is enough */
++				if (n581_is_audio_uc(client)) {
++					IOOptionBits opts2 = kIOMapAnywhere | (options & kIOMapReadOnly);
++
++					map = memory->createMappingInTask( into_task, 0, opts2 );
++					n583_m(map, opts2);
++				}
 +			}
++			memory->release();
++
++			FAKE_STACK_FRAME_END();
 +		} else if (kIOReturnSuccess != err) {
 +			N582R("N582R s=E cls=%.40s err=0x%x\n", client->getMetaClass()->getClassName(), (unsigned int)err);
 +		} else {
@@ -9214,7 +9245,7 @@ index c3df3f6..7f6a923 100644
  
  		if (client->sharedInstance
  		    || (into_task != current_task())) {
-@@ -5919,6 +7027,10 @@ is_io_connect_method
+@@ -5919,6 +7058,10 @@ is_io_connect_method
  	if (kIOReturnSuccess == ret) {
  		ret = client->callExternalMethod( selector, &args );
  	}
