@@ -7838,7 +7838,7 @@ index d366769..577ac21 100644
  
  /* v435: window-end N435B line (n10_sb_final, timer interrupt): plain loads. */
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index c3df3f6..5c153cf 100644
+index c3df3f6..914dcbd 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -857,6 +857,7 @@ class IOServiceMessageUserNotification : public IOUserNotification
@@ -8416,7 +8416,7 @@ index c3df3f6..5c153cf 100644
 +	const char *cls;
 +	int n;
 +	static uint32_t n585_k_lines;
-+	bool src = key != NULL && (strcmp(key, "ssc#") == 0 || strstr(key, "data source") != NULL || strstr(key, "selector") != NULL);
++	bool src = key != NULL && (strcmp(key, "ssc#") == 0 || strnstr(key, "data source", 128) != NULL || strnstr(key, "selector", 128) != NULL);
 +
 +	/* v585 (0249, log only): the data source / selector keys are logged also when the property is missing, own cap 8 */
 +	if (e != NULL && src && obj == NULL && strcmp(e->getMetaClass()->getClassName(), "IOAudio2Device") == 0) {
