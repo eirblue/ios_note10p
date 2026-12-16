@@ -481,8 +481,8 @@ OVERLAY = (
      '079d66708ba18ff9bd668b3cb476f72017e607584872f75a0ba4434089511b90',
      ('iokit/Kernel/IOUserClient.cpp',
       'iokit/Kernel/NoteFramebuffer.cpp')),
-    ('0244-exynos9825-n10-v580-ios16-surfaces.patch',
-     'c14d8e1b4cbd633441ac15d6c80a247cee7e36d3b044ee86019ede713af56f2f',
+    ('0245-exynos9825-n10-v581-ios16-surfaces.patch',
+     '83aeae7f38eadb702b8c360179a2d49610af6298f99b9c404059609e08191127',
      ('bsd/dev/arm/systemcalls.c',
       'bsd/dev/n10_ufs.c',
       'bsd/kern/kern_control.c',
@@ -517,6 +517,7 @@ OVERLAY = (
       'osfmk/arm64/start.s',
       'osfmk/device/iokit_rpc.c',
       'osfmk/kern/ipc_kobject.c',
+      'osfmk/kern/ipc_tt.c',
       'osfmk/kern/task.c',
       'security/mac_base.c')),
 )
