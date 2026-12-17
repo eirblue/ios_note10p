@@ -10032,7 +10032,7 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..bd01058 100644
+index 499bbd6..cac0453 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -23688,7 +23688,7 @@ index 499bbd6..bd01058 100644
 +#define N604_P1024      N604_P256, N604_P256, N604_P256, N604_P256
 +#define N604_P4096      N604_P1024, N604_P1024, N604_P1024, N604_P1024
 +/* magic, version 1, len 0, filled 0, crc 0, then the pattern: 24 + 7 * 4096 + 3 * 1024 + 3 * 256 + 3 * 64 + 2 * 16 + 2 * 4 = 32768 */
-+__attribute__((used, section("__DATA,__n10cam"))) static volatile uint8_t n604_blob[N604_BLOB] = {
++__attribute__((used)) static volatile uint8_t n604_blob[N604_BLOB] = {
 +	'N', '1', '0', 'C', 'A', 'M', 'B', 'L', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 +	N604_P4096, N604_P4096, N604_P4096, N604_P4096, N604_P4096, N604_P4096, N604_P4096,
 +	N604_P1024, N604_P1024, N604_P1024, N604_P256, N604_P256, N604_P256, N604_P64, N604_P64, N604_P64, N604_P16, N604_P16, N604_P4, N604_P4
