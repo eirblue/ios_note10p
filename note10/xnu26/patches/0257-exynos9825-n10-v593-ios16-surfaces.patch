@@ -1244,7 +1244,7 @@ index aa9d71a..c2438d4 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..cc90a58 100644
+index 2eff1da..cd60309 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -1303,7 +1303,7 @@ index 2eff1da..cc90a58 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1096,1652 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1096,1687 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -1447,6 +1447,26 @@ index 2eff1da..cc90a58 100644
 +/* v592 (0256, ios16_wifi7a_0256) log only: inquiry / connection / pairing event counters, HCI event codes of n592_code[] (N592B, under n553_lock) */
 +static const uint8_t n592_code[9] = { 0x02, 0x22, 0x2f, 0x03, 0x05, 0x17, 0x18, 0x31, 0x33 };
 +static uint32_t n592_ev[9];
++/*
++ * v593 (0257, ios16_wifi7a_0257) log only, inquiry diagnosis (under n553_lock): distinct (opcode, status) pairs of Command Status (N593S) and of
++ * Command Complete with a nonzero status (N593C), 16 each with a count; Inquiry Complete count and last status (N593B). No addresses, names or keys.
++ */
++#define N593_PAIRS 16u
++static uint32_t n593_sk[N593_PAIRS], n593_sn[N593_PAIRS], n593_ck[N593_PAIRS], n593_cn[N593_PAIRS], n593_ev01, n593_st01;
++
++static void
++n593_note(uint32_t *key, uint32_t *num, uint32_t op, uint32_t st)
++{
++	uint32_t i, v = 0x80000000u | (op << 8) | (st & 0xffu);
++
++	for (i = 0; i < N593_PAIRS; i++) {
++		if (key[i] == v || key[i] == 0u) {
++			key[i] = v;
++			num[i]++;
++			return;
++		}
++	}
++}
 +
 +/* one complete event: code = event code, plen = parameter length, n568_b[] = its first min(plen, 64) bytes */
 +static void
@@ -1472,10 +1492,14 @@ index 2eff1da..cc90a58 100644
 +		}
 +		k = plen - 4u < sizeof(p) ? plen - 4u : (uint32_t)sizeof(p);
 +		n569_cc++;
++		if (st != 0u) {
++			n593_note(n593_ck, n593_cn, op, st);    /* v593 N593C */
++		}
 +	} else if (code == 0x0fu && plen >= 4u) {
 +		st = n568_b[0];
 +		op = (uint32_t)n568_b[2] | ((uint32_t)n568_b[3] << 8);
 +		n569_cs++;
++		n593_note(n593_sk, n593_sn, op, st);            /* v593 N593S */
 +	}
 +	if (code == 0x0eu || code == 0x0fu) {
 +		if (n568_ev_n++ >= 240u) {
@@ -1489,6 +1513,10 @@ index 2eff1da..cc90a58 100644
 +
 +		for (i = 0; i < 9u; i++) {
 +			n592_ev[i] += code == n592_code[i] ? 1u : 0u;   /* v592 N592B */
++		}
++		if (code == 0x01u && plen >= 1u) {              /* v593 N593B: Inquiry Complete */
++			n593_ev01++;
++			n593_st01 = n568_b[0];
 +		}
 +
 +		if (code == 0x3eu) {
@@ -1600,6 +1628,13 @@ index 2eff1da..cc90a58 100644
 +	    __atomic_load_n(&n569_acl_tx, __ATOMIC_RELAXED), n569_cc, n569_cs, n569_nop);
 +	n553_log("N592B sum ev02=%u ev22=%u ev2f=%u ev03=%u ev05=%u ev17=%u ev18=%u ev31=%u ev33=%u\n", n592_ev[0], n592_ev[1], n592_ev[2], n592_ev[3],
 +	    n592_ev[4], n592_ev[5], n592_ev[6], n592_ev[7], n592_ev[8]);
++	n553_log("N593B sum ev01=%u st01=%02x ev0f=%u\n", n593_ev01, n593_st01, n569_cs);
++	for (uint32_t i = 0; i < N593_PAIRS && n593_sk[i] != 0u; i++) {
++		n553_log("N593S op=%04x st=%02x n=%u\n", (n593_sk[i] >> 8) & 0xffffu, n593_sk[i] & 0xffu, n593_sn[i]);
++	}
++	for (uint32_t i = 0; i < N593_PAIRS && n593_ck[i] != 0u; i++) {
++		n553_log("N593C op=%04x st=%02x n=%u\n", (n593_ck[i] >> 8) & 0xffffu, n593_ck[i] & 0xffu, n593_cn[i]);
++	}
 +}
 +
 +/*
@@ -2956,7 +2991,7 @@ index 2eff1da..cc90a58 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +2779,11 @@ n10_ufs_init(void)
+@@ -1098,6 +2814,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
