@@ -3599,7 +3599,7 @@ index 8c5292c..bb6a92a 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..7b1783f 100644
+index 54cf480..df74abe 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -3636,7 +3636,7 @@ index 54cf480..7b1783f 100644
  static char n10_sba_text[241];
  static int n10_sba_pid;
  static uint32_t n10_sba_claim, n10_sba_ready;
-@@ -380,12 +393,154 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
+@@ -380,12 +393,192 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
  	}
  }
  
@@ -3704,8 +3704,30 @@ index 54cf480..7b1783f 100644
 + * fault, 6 faults: N594A the row registers, N594D the 64 bytes of the encoder's source descriptor at x20-0x40, N594S / N594V the surface mapping
 + * (n594_surf_where) and the VM region of the source base x10. Exiting thread context.
 + */
++/*
++ * v605 (0269, ios16_wifi7a_0269), section 170 C, log only: the VM region holding addr in the faulting task, or the next one above it (region start >
++ * addr: addr itself is unmapped). The region info has no VM object size; offset, resident pages, share mode, ref count and object id are logged.
++ */
 +static void
-+n594_ate_note(proc_t p, struct arm_saved_state *rs)
++n605_region_note(const char *who, uint64_t addr)
++{
++	mach_vm_address_t at = addr;
++	mach_vm_size_t len = 0;
++	vm_region_submap_info_data_64_t info;
++	mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++	natural_t depth = 1024;
++
++	if (mach_vm_region_recurse(get_task_map(current_task()), &at, &len, &depth, (vm_region_recurse_info_t)&info, &count) == KERN_SUCCESS) {
++		n533_crash_trace("N605R %s addr=%llx region=%llx-%llx tag=%u prot=%x off=%llx res=%u share=%u ref=%u obj=%x", who,
++		    (unsigned long long)addr, (unsigned long long)at, (unsigned long long)(at + len), info.user_tag, (uint32_t)info.protection,
++		    (unsigned long long)info.offset, info.pages_resident, (uint32_t)info.share_mode, info.ref_count, (uint32_t)info.object_id);
++	} else {
++		n533_crash_trace("N605R %s addr=%llx none", who, (unsigned long long)addr);
++	}
++}
++
++static void
++n594_ate_note(proc_t p, struct arm_saved_state *rs, uint64_t far)
 +{
 +	static uint32_t faults;
 +	uint64_t x10 = get_saved_state_reg(rs, 10), x20 = get_saved_state_reg(rs, 20), d[8] = { 0 };
@@ -3728,6 +3750,22 @@ index 54cf480..7b1783f 100644
 +		    (unsigned long long)d[5], (unsigned long long)d[6], (unsigned long long)d[7]);
 +	} else {
 +		n533_crash_trace("N594D unreadable");
++	}
++	{
++		/* v605 section 170 C: the descriptor words x20 .. x20+0x20 (row stride at x20+0x10), then the src (x20-0x38) and far mappings */
++		uint64_t e[4] = { 0 }, src = d[1];
++
++		if (copyin((user_addr_t)x20, e, sizeof(e)) == 0) {
++			n533_crash_trace("N605D stride=%llx d8=%016llx %016llx %016llx %016llx", (unsigned long long)e[2], (unsigned long long)e[0],
++			    (unsigned long long)e[1], (unsigned long long)e[2], (unsigned long long)e[3]);
++		} else {
++			n533_crash_trace("N605D unreadable");
++		}
++		n533_crash_trace("N605S src=%llx far=%llx", (unsigned long long)src, (unsigned long long)far);
++		n605_region_note("src", src);
++		n605_region_note("far", far);
++		n594_surf_where(src);
++		n594_surf_where(far);
 +	}
 +	n594_surf_where(x10);
 +	if (mach_vm_region_recurse(get_task_map(current_task()), &at, &len, &depth, (vm_region_recurse_info_t)&info, &count) == KERN_SUCCESS) {
@@ -3781,7 +3819,7 @@ index 54cf480..7b1783f 100644
 +		n533_crash_trace("N539F2 pid=%d f0=%s f1=%s", proc_getpid(p), wf0, wf1);
 +	}
 +	if ((sig == SIGSEGV || sig == SIGBUS) && sc != 0 && (uint64_t)pc - sc - 0x53c3d000ULL < 0x1000ULL) {
-+		n594_ate_note(p, get_user_regs(current_thread()));      /* v594 N594: log only */
++		n594_ate_note(p, get_user_regs(current_thread()), (uint64_t)ut->uu_subcode);      /* v594 N594: log only */
 +	}
 +	if ((sig == SIGSEGV || sig == SIGBUS) && (n539_ui(p->p_comm) || n531_web(p->p_comm))) {
 +		/* v540 (0206, ios16_wifi6m_0206) N540M: the surface mapping at / near the fault address. Log only. */
@@ -3791,7 +3829,7 @@ index 54cf480..7b1783f 100644
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +564,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +602,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -3837,7 +3875,7 @@ index 54cf480..7b1783f 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +617,7 @@ static struct {
+@@ -431,7 +655,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -3846,7 +3884,7 @@ index 54cf480..7b1783f 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +831,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +869,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -3855,7 +3893,7 @@ index 54cf480..7b1783f 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +900,7 @@ n10_xr_final(void)
+@@ -714,7 +938,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -3864,7 +3902,7 @@ index 54cf480..7b1783f 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -746,7 +932,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
+@@ -746,7 +970,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
  	unsigned int n;
  
  	if (sig != SIGABRT && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
@@ -3873,7 +3911,7 @@ index 54cf480..7b1783f 100644
  		return;
  	}
  	n = backtrace_user(bt, 7, NULL, &info);
-@@ -2198,6 +2384,58 @@ os_fault_with_payload(struct proc *cur_proc,
+@@ -2198,6 +2422,58 @@ os_fault_with_payload(struct proc *cur_proc,
  }
  
  
@@ -3932,7 +3970,7 @@ index 54cf480..7b1783f 100644
  /*
   * exit --
   *	Death of process.
-@@ -2207,6 +2445,11 @@ void
+@@ -2207,6 +2483,11 @@ void
  exit(proc_t p, struct exit_args *uap, int *retval)
  {
  	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
@@ -3944,7 +3982,7 @@ index 54cf480..7b1783f 100644
  	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
  
  	thread_exception_return();
-@@ -2646,11 +2889,52 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +2927,52 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
