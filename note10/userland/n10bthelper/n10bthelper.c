@@ -6,7 +6,7 @@
  *
  * v606, user approved: (P) if the private blob in __DATA,__n10bt was filled at packaging, a volatile patchram download into chip RAM
  * (FC2E, FC4C records, FC4E), then HCI Reset, version check, and the device's own address (FC01). This repository holds no patch bytes
- * and no address. (S) a child process runs two bluetoothd inquiry scans and reports hashes and classes only.
+ * and no address. (S) a child process runs four bluetoothd inquiry scans and reports hashes and classes only.
  */
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
@@ -427,7 +427,7 @@ static int n606_scan(void)
 {
 	static const struct n606_session_cbs scbs = { n606_on_session };
 	static const struct n606_agent_cbs acbs = { n606_on_status, n606_on_device };
-	static const uint32_t at[2] = { 150, 330 };
+	static const uint32_t at[4] = { 150, 330, 450, 540 };    /* v607: two late scans (DESIGN 177 A) */
 	void *lib = dlopen("/System/Library/PrivateFrameworks/MobileBluetooth.framework/MobileBluetooth", RTLD_NOW);
 	dispatch_queue_t q = dispatch_queue_create("n10bthelper.scan", DISPATCH_QUEUE_SERIAL);
 	__block void *agent = NULL;
@@ -466,7 +466,7 @@ static int n606_scan(void)
 		n606("N606S agent failed rc=%d", rc);
 		return 1;
 	}
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < 4; i++) {
 		n606_until(at[i]);
 		dispatch_sync(q, ^{
 			rc = n606_start(agent, 0, N606_SERVICES);
