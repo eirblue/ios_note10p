@@ -10641,7 +10641,7 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..7c16f3e 100644
+index 499bbd6..7e5f9a6 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -25251,8 +25251,7 @@ index 499bbd6..7c16f3e 100644
 +		N548_LOG("N609B stop pa=%llx len=%llx\n", (unsigned long long)pa, (unsigned long long)N609_BUF);
 +		return false;
 +	}
-+	if ((uint64_t)n618_off + (uint64_t)N609_STRIDE * N609_ROWS > N609_BUF) {   /* v618: the frame at the offset must end inside the approved 4 MiB */
-+		N548_LOG("N618P skip off=%x\n", n618_off);
++	if ((uint64_t)n618_off + (uint64_t)N609_STRIDE * N609_ROWS > N609_BUF) {   /* v618: the frame at the offset must end inside the approved 4 MiB; v619 (0283, ios16_wifi7a_0283): no log, the guard is constant for the two phase offsets (the static_assert above holds) */
 +		return false;
 +	}
 +	if (n609_va == NULL) {                                  /* v616: the mapping of phase A is reused */
@@ -25406,6 +25405,7 @@ index 499bbd6..7c16f3e 100644
 +			(void)n613_tpw(h, 0u);
 +			n609_dma_off();
 +			n617_z("camA");
++			N548_LOG("N619P a2 off=%x a3 off=%x\n", 0x3000u, 0x40000u);
 +			for (i = 1; i <= 2u; i++) {                     /* v618 A2 / A3: the same five frames with the DMA address pa + 0x3000 / pa + 0x40000 (no PIXEL_MODE 2, no shadow bit) */
 +				n616_ph = i;
 +				n618_off = i == 1u ? 0x3000u : 0x40000u;
