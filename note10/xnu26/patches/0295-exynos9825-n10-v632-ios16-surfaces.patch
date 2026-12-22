@@ -9153,10 +9153,10 @@ index 93cf638..3d199c6 100644
  
  #if SK_LOG
 diff --git a/bsd/skywalk/channel/channel_ring.c b/bsd/skywalk/channel/channel_ring.c
-index 5b9ea07..067e0aa 100644
+index 5b9ea07..c3d667a 100644
 --- a/bsd/skywalk/channel/channel_ring.c
 +++ b/bsd/skywalk/channel/channel_ring.c
-@@ -36,6 +36,80 @@ static void kr_update_user_stats(struct __kern_channel_ring *,
+@@ -36,6 +36,86 @@ static void kr_update_user_stats(struct __kern_channel_ring *,
  static void kr_externalize_metadata_internal(struct __kern_channel_ring *,
      const uint32_t, struct __kern_quantum *, struct proc *);
  
@@ -9174,6 +9174,12 @@ index 5b9ea07..067e0aa 100644
 +
 +#if N565_SK_V15
 +static uint32_t n565_me_n, n565_mi_n;
++static uint32_t n632_ue_n, n632_ui_n;                   /* v632 (0295): the user pipe rings have their own 12 lines per direction */
++#if CONFIG_NEXUS_USER_PIPE
++#define N632_UP(_kr)    (KRNA(_kr)->na_type == NA_USER_PIPE)
++#else
++#define N632_UP(_kr)    false
++#endif
 +
 +static inline uint16_t
 +n565_r16(const void *base, uintptr_t off)
@@ -9201,12 +9207,12 @@ index 5b9ea07..067e0aa 100644
 +
 +__attribute__((noinline))
 +static void
-+n565_log_ext(uint32_t bcnt, uint32_t bmax, const struct __kern_buflet *kb, uint32_t len)
++n565_log_ext(bool up, uint32_t bcnt, uint32_t bmax, const struct __kern_buflet *kb, uint32_t len)
 +{
 +	char ub[112];
 +	int m;
 +
-+	if (n565_me_n++ >= 12u) {
++	if ((up ? n632_ue_n++ : n565_me_n++) >= 12u) {
 +		return;
 +	}
 +	m = snprintf(ub, sizeof(ub) - 2, "N565M ext bc=%u/%u dl=%u do=%u dlim=%u len=%u\n",
@@ -9218,12 +9224,12 @@ index 5b9ea07..067e0aa 100644
 +
 +__attribute__((noinline))
 +static void
-+n565_log_int(uint32_t bcnt, const struct __kern_buflet *kb, uint32_t len, int err)
++n565_log_int(bool up, uint32_t bcnt, const struct __kern_buflet *kb, uint32_t len, int err)
 +{
 +	char ub[112];
 +	int m;
 +
-+	if (n565_mi_n++ >= 12u) {
++	if ((up ? n632_ui_n++ : n565_mi_n++) >= 12u) {
 +		return;
 +	}
 +	m = snprintf(ub, sizeof(ub) - 2, "N565M int bc=%u dl=%u do=%u len=%u err=%d\n",
@@ -9237,7 +9243,7 @@ index 5b9ea07..067e0aa 100644
  #define KR_TRANSFER_DECAY       2       /* ilog2 of EWMA decay rate (4) */
  static uint32_t kr_transfer_decay = 0;
  
-@@ -1694,6 +1768,16 @@ kr_internalize_metadata(struct kern_channel *ch,
+@@ -1694,6 +1774,16 @@ kr_internalize_metadata(struct kern_channel *ch,
  		    ch->ch_info->cinfo_ch_id);
  	}
  
@@ -9254,7 +9260,7 @@ index 5b9ea07..067e0aa 100644
  	bcnt = upkt->pkt_bufs_cnt;
  	bmax = kpkt->pkt_bufs_max;
  	ASSERT(bmax == maxfrags);
-@@ -1702,6 +1786,7 @@ kr_internalize_metadata(struct kern_channel *ch,
+@@ -1702,6 +1792,7 @@ kr_internalize_metadata(struct kern_channel *ch,
  		SK_ERR("%s(%d) kring %p bad bufcnt %d, %d, %d",
  		    sk_proc_name(p), sk_proc_pid(p),
  		    SK_KVA(kring), bcnt, bmax, upkt->pkt_bufs_max);
@@ -9262,7 +9268,7 @@ index 5b9ea07..067e0aa 100644
  		err = ERANGE;
  		goto done;
  	}
-@@ -1742,8 +1827,13 @@ kr_internalize_metadata(struct kern_channel *ch,
+@@ -1742,8 +1833,13 @@ kr_internalize_metadata(struct kern_channel *ch,
  		 */
  		ASSERT(kbuf->buf_addr == (mach_vm_address_t)kbuf->buf_objaddr);
  
@@ -9276,17 +9282,17 @@ index 5b9ea07..067e0aa 100644
  
  		/*
  		 * Check:
-@@ -1842,6 +1932,9 @@ done:
+@@ -1842,6 +1938,9 @@ done:
  		kqum->qum_len = 0;
  		kqum->qum_qflags |= (QUM_F_INTERNALIZED | QUM_F_DROPPED);
  	}
 +#if N565_SK_V15
-+	n565_log_int(bcnt, &kpkt->pkt_qum.qum_buf[0], len, err);
++	n565_log_int(N632_UP(kring), bcnt, &kpkt->pkt_qum.qum_buf[0], len, err);
 +#endif /* N565_SK_V15 */
  	return err;
  }
  
-@@ -1899,6 +1992,10 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+@@ -1899,6 +1998,10 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
  	static_assert(sizeof(upkt->pkt_bufs_cnt) == sizeof(uint16_t));
  	*(uint16_t *)(uintptr_t)&upkt->pkt_bufs_max = bmax;
  	*(uint16_t *)(uintptr_t)&upkt->pkt_bufs_cnt = bcnt;
@@ -9297,7 +9303,7 @@ index 5b9ea07..067e0aa 100644
  
  	ASSERT(bcnt != 0);
  	/*
-@@ -1909,6 +2006,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+@@ -1909,6 +2012,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
  		ubuf = __DECONST(struct __user_buflet *,
  		    &kpkt->pkt_qum.qum_user->qum_buf[0]);
  		UBUF_INIT(kbuf, ubuf);
@@ -9307,7 +9313,7 @@ index 5b9ea07..067e0aa 100644
  	}
  
  	kbuf = pkbuf = NULL;
-@@ -1938,6 +2038,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+@@ -1938,6 +2044,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
  		ASSERT((kbuf != pkbuf) && (ubuf != pubuf));
  		ASSERT(BUF_IN_RANGE(kbuf));
  		KBUF_EXTERNALIZE(kbuf, ubuf, kqum->qum_pp);
@@ -9317,16 +9323,163 @@ index 5b9ea07..067e0aa 100644
  
  		/* all good to go */
  		len += kbuf->buf_dlen;
-@@ -1947,6 +2050,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
+@@ -1947,6 +2056,9 @@ kr_externalize_metadata_internal(struct __kern_channel_ring *kring,
  
  	uqum->qum_len = len;
  	uqum->qum_qflags |= QUM_F_FINALIZED;
 +#if N565_SK_V15
-+	n565_log_ext(bcnt, bmax, &kpkt->pkt_qum.qum_buf[0], len);
++	n565_log_ext(N632_UP(kring), bcnt, bmax, &kpkt->pkt_qum.qum_buf[0], len);
 +#endif /* N565_SK_V15 */
  
  	/*
  	 * XXX: adi@apple.com -- do this during reclaim instead?
+diff --git a/bsd/skywalk/channel/channel_syscalls.c b/bsd/skywalk/channel/channel_syscalls.c
+index 32e8f3f..256e4a2 100644
+--- a/bsd/skywalk/channel/channel_syscalls.c
++++ b/bsd/skywalk/channel/channel_syscalls.c
+@@ -39,6 +39,8 @@
+ 
+ #include <kern/uipc_domain.h>
+ 
++extern void n632_p(struct proc *p, int op, int err, uint32_t mode, uint32_t port);       /* v632, nexus.c: op 0 register, 1 create, 2 bind, 3 unbind, 4 channel_open */
++
+ static int chop_select(struct fileproc *, int, void *, vfs_context_t);
+ static int chop_close(struct fileglob *, vfs_context_t);
+ static int chop_kqfilter(struct fileproc *, struct knote *, struct kevent_qos_s *);
+@@ -133,8 +135,8 @@ chop_kqfilter(struct fileproc *fp, struct knote *kn, struct kevent_qos_s *kev)
+ 	return ch_kqfilter(ch, kn, kev);
+ }
+ 
+-int
+-__channel_open(struct proc *p, struct __channel_open_args *uap, int *retval)
++static int
++n632_channel_open(struct proc *p, struct __channel_open_args *uap, int *retval)
+ {
+ 	struct fileproc *__single fp = NULL;
+ 	struct kern_channel *ch = NULL;
+@@ -282,6 +284,23 @@ done:
+ 	return err;
+ }
+ 
++int
++__channel_open(struct proc *p, struct __channel_open_args *uap, int *retval)
++{
++	struct ch_init init;
++	uint32_t mode = 0, port = 0;
++	int err;
++
++	/* v632: mode and port as asked, read before the call (the call writes the structure back) */
++	if (uap->init != USER_ADDR_NULL && uap->init_len >= sizeof(init) && copyin(uap->init, (caddr_t)&init, sizeof(init)) == 0) {
++		mode = init.ci_ch_mode;
++		port = init.ci_nx_port;
++	}
++	err = n632_channel_open(p, uap, retval);
++	n632_p(p, 4, err, mode, port);
++	return err;
++}
++
+ int
+ __channel_get_info(struct proc *p, struct __channel_get_info_args *uap,
+     int *retval)
+diff --git a/bsd/skywalk/nexus/nexus.c b/bsd/skywalk/nexus/nexus.c
+index e2b9af0..c55555c 100644
+--- a/bsd/skywalk/nexus/nexus.c
++++ b/bsd/skywalk/nexus/nexus.c
+@@ -32,6 +32,70 @@
+ #include <sys/sdt.h>
+ 
+ #include <kern/uipc_domain.h>
++#include <sys/proc_internal.h>
++#include <sys/vnode.h>
++
++/*
++ * v632 (0295, ios16_wifi7a_0295), DESIGN section 210, user approved (USER-V632-BLUETOOTHD-SKYWALK-APPROVAL-20261222): the user pipe registration privilege for /usr/sbin/bluetoothd only
++ * (by the path of the executable vnode, never by name or pid). No other process, privilege or nexus type. N632S / N632P go to the memory log.
++ */
++extern void n558_log(const char *s, int n);             /* osfmk/arm64/note10/n10_dsslog.c */
++extern void n632_p(struct proc *p, int op, int err, uint32_t mode, uint32_t port);
++
++static bool
++n632_is_bluetoothd(struct proc *p)
++{
++	struct vnode *vp;
++	char path[64];
++	int len = sizeof(path);
++	bool yes = false;
++
++	if (p != current_proc()) {
++		return false;
++	}
++	vp = proc_getexecutablevnode(p);
++	if (vp == NULL) {
++		return false;
++	}
++	bzero(path, sizeof(path));
++	if (vn_getpath(vp, path, &len) == 0) {
++		path[sizeof(path) - 1] = '\0';
++		yes = memcmp(path, "/usr/sbin/bluetoothd", sizeof("/usr/sbin/bluetoothd")) == 0;   /* with the NUL: exact */
++	}
++	vnode_put(vp);
++	return yes;
++}
++
++/* the exit of a nexus / channel call of bluetoothd or mediaserverd (the name only selects what is logged); cap 40; no UUID, key or address */
++void
++n632_p(struct proc *p, int op, int err, uint32_t mode, uint32_t port)
++{
++	static int n632_pn = 0;
++	char ub[112];
++	int m, pid;
++
++	if (memcmp(p->p_comm, "bluetoothd", sizeof("bluetoothd")) != 0 && memcmp(p->p_comm, "mediaserverd", sizeof("mediaserverd")) != 0) {
++		return;
++	}
++	if (__atomic_fetch_add(&n632_pn, 1, __ATOMIC_RELAXED) >= 40) {
++		return;
++	}
++	pid = proc_getpid(p);
++	if (op == 0) {
++		m = snprintf(ub, sizeof(ub) - 2, "N632P op=register pid=%d err=%d\n", pid, err);
++	} else if (op == 1) {
++		m = snprintf(ub, sizeof(ub) - 2, "N632P op=create pid=%d err=%d\n", pid, err);
++	} else if (op == 2) {
++		m = snprintf(ub, sizeof(ub) - 2, "N632P op=bind pid=%d err=%d\n", pid, err);
++	} else if (op == 3) {
++		m = snprintf(ub, sizeof(ub) - 2, "N632P op=unbind pid=%d err=%d\n", pid, err);
++	} else {
++		m = snprintf(ub, sizeof(ub) - 2, "N632P op=channel_open pid=%d err=%d mode=%x port=%u\n", pid, err, mode, port);
++	}
++	if (m > 0 && m < (int)sizeof(ub) - 2) {
++		n558_log(ub, m);
++	}
++}
+ 
+ static uint32_t disable_nxctl_check = 0;
+ #if (DEVELOPMENT || DEBUG)
+@@ -1510,6 +1574,23 @@ nxprov_create(struct proc *p, struct nxctl *nxctl, struct nxprov_reg *reg,
+ 	case NEXUS_TYPE_USER_PIPE:      /* only for userland */
+ 		*err = skywalk_priv_check_cred(p, nxctl->nxctl_cred,
+ 		    PRIV_SKYWALK_REGISTER_USER_PIPE);
++		{                                               /* v632 */
++			static int n632_sn = 0;
++			int chk = *err;
++			bool bt = n632_is_bluetoothd(p);
++			char ub[80];
++			int m;
++
++			if (chk == EPERM && bt) {
++				*err = 0;
++			}
++			if (__atomic_fetch_add(&n632_sn, 1, __ATOMIC_RELAXED) < 8) {
++				m = snprintf(ub, sizeof(ub) - 2, "N632S pid=%d chk=%d bt=%d ret=%d\n", proc_getpid(p), chk, bt ? 1 : 0, *err);
++				if (m > 0 && m < (int)sizeof(ub) - 2) {
++					n558_log(ub, m);
++				}
++			}
++		}
+ 		break;
+ 
+ 	case NEXUS_TYPE_FLOW_SWITCH:    /* allowed for userland */
 diff --git a/bsd/skywalk/nexus/nexus_adapter.c b/bsd/skywalk/nexus/nexus_adapter.c
 index 4db51e7..03f4d6b 100644
 --- a/bsd/skywalk/nexus/nexus_adapter.c
@@ -9458,6 +9611,99 @@ index 4db51e7..03f4d6b 100644
  	ch->ch_schema = csm;
  	ch->ch_schema_offset = base;
  
+diff --git a/bsd/skywalk/nexus/nexus_syscalls.c b/bsd/skywalk/nexus/nexus_syscalls.c
+index 564b384..dc3185a 100644
+--- a/bsd/skywalk/nexus/nexus_syscalls.c
++++ b/bsd/skywalk/nexus/nexus_syscalls.c
+@@ -36,6 +36,8 @@
+ #include <security/audit/audit.h>
+ #include <skywalk/os_skywalk_private.h>
+ 
++extern void n632_p(struct proc *p, int op, int err, uint32_t mode, uint32_t port);       /* v632, nexus.c: op 0 register, 1 create, 2 bind, 3 unbind, 4 channel_open */
++
+ static int nxop_ioctl(struct fileproc *, u_long, caddr_t, vfs_context_t);
+ static int nxop_close(struct fileglob *, vfs_context_t);
+ 
+@@ -167,8 +169,8 @@ done:
+ 	return err;
+ }
+ 
+-int
+-__nexus_register(struct proc *p, struct __nexus_register_args *uap, int *retval)
++static int
++n632_register(struct proc *p, struct __nexus_register_args *uap, int *retval)
+ {
+ #pragma unused(retval)
+ 	struct fileproc *__single fp;
+@@ -244,6 +246,15 @@ done:
+ 	return err;
+ }
+ 
++int
++__nexus_register(struct proc *p, struct __nexus_register_args *uap, int *retval)
++{
++	int err = n632_register(p, uap, retval);
++
++	n632_p(p, 0, err, 0u, 0u);                     /* v632 */
++	return err;
++}
++
+ int
+ __nexus_deregister(struct proc *p, struct __nexus_deregister_args *uap,
+     int *retval)
+@@ -290,8 +301,8 @@ __nexus_deregister(struct proc *p, struct __nexus_deregister_args *uap,
+ 	return err;
+ }
+ 
+-int
+-__nexus_create(struct proc *p, struct __nexus_create_args *uap, int *retval)
++static int
++n632_create(struct proc *p, struct __nexus_create_args *uap, int *retval)
+ {
+ #pragma unused(retval)
+ 	struct fileproc *__single fp;
+@@ -357,6 +368,15 @@ done:
+ 	return err;
+ }
+ 
++int
++__nexus_create(struct proc *p, struct __nexus_create_args *uap, int *retval)
++{
++	int err = n632_create(p, uap, retval);
++
++	n632_p(p, 1, err, 0u, 0u);                     /* v632 */
++	return err;
++}
++
+ int
+ __nexus_destroy(struct proc *p, struct __nexus_destroy_args *uap, int *retval)
+ {
+@@ -466,8 +486,8 @@ done:
+ 	return err;
+ }
+ 
+-int
+-__nexus_set_opt(struct proc *p, struct __nexus_set_opt_args *uap, int *retval)
++static int
++n632_set_opt(struct proc *p, struct __nexus_set_opt_args *uap, int *retval)
+ {
+ #pragma unused(retval)
+ 	struct fileproc *__single fp;
+@@ -507,3 +527,14 @@ __nexus_set_opt(struct proc *p, struct __nexus_set_opt_args *uap, int *retval)
+ 	}
+ 	return err;
+ }
++
++int
++__nexus_set_opt(struct proc *p, struct __nexus_set_opt_args *uap, int *retval)
++{
++	int err = n632_set_opt(p, uap, retval);
++
++	if (uap->opt == NXOPT_NEXUS_BIND || uap->opt == NXOPT_NEXUS_UNBIND) {          /* v632 */
++		n632_p(p, uap->opt == NXOPT_NEXUS_BIND ? 2 : 3, err, 0u, 0u);
++	}
++	return err;
++}
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 index 4967c16..6b8f9f9 100644
 --- a/bsd/vfs/vfs_lookup.c
