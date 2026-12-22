@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..a50497c 100644
+index aa9d71a..0759eb0 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..a50497c 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -385,177 +553,1240 @@ n10_sb_who(proc_t p)
+@@ -385,177 +553,1256 @@ n10_sb_who(proc_t p)
  	if (p == PROC_NULL) {
  		return 0;
  	}
@@ -962,6 +962,22 @@ index aa9d71a..a50497c 100644
 +			__atomic_store_n(&n631_kpid, pid, __ATOMIC_RELAXED);
 +			__atomic_store_n(&n630_kn, 0u, __ATOMIC_RELAXED);
 +		}
++		if (n631_conn != 0u && n630_kw(txt)) {                  /* v636 (0299): an identical text again is only counted (diagnostics: no lock) */
++			static char n636_last[161];
++			static uint32_t n636_rep;
++			if (strncmp(n636_last, txt, sizeof(n636_last)) == 0) {
++				(void)__atomic_fetch_add(&n636_rep, 1u, __ATOMIC_RELAXED);
++				return 0;
++			}
++			(void)strlcpy(n636_last, txt, sizeof(n636_last));
++			uint32_t rep = __atomic_exchange_n(&n636_rep, 0u, __ATOMIC_RELAXED);
++			if (rep != 0u) {
++				n = snprintf(ub, sizeof(ub), "N630W rep=%u\n", rep);
++				if (n > 0 && n < (int)sizeof(ub)) {
++					n10_dsslog_final(ub, n);
++				}
++			}
++		}
 +		if (n631_conn != 0u && n630_kw(txt) && __atomic_fetch_add(&n630_kn, 1u, __ATOMIC_RELAXED) < N630_KW_MAX) {     /* v630: past every bluetoothd cap, own cap; v631: from the first connection */
 +			n630_mask(txt, sizeof(txt));
 +			n = snprintf(ub, sizeof(ub) - 2, "N630W %d n=%d [%s]", pid, (int)len, txt);
@@ -1605,7 +1621,7 @@ index aa9d71a..a50497c 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2915,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2931,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -1614,7 +1630,7 @@ index aa9d71a..a50497c 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +3010,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +3026,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -1674,7 +1690,7 @@ index aa9d71a..a50497c 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +3100,45 @@ n10_swc_final(void)
+@@ -1816,6 +3116,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -1720,7 +1736,7 @@ index aa9d71a..a50497c 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +3156,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +3172,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -1728,7 +1744,7 @@ index aa9d71a..a50497c 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +3207,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +3223,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -1736,7 +1752,7 @@ index aa9d71a..a50497c 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +3237,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +3253,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -1752,7 +1768,7 @@ index aa9d71a..a50497c 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +3390,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3406,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -1766,7 +1782,7 @@ index aa9d71a..a50497c 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +3407,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +3423,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -1796,7 +1812,7 @@ index aa9d71a..a50497c 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2730,6 +4087,27 @@ n471s_visit(proc_t p, void *arg)
+@@ -2730,6 +4103,27 @@ n471s_visit(proc_t p, void *arg)
  	return PROC_RETURNED;
  }
  
@@ -1824,7 +1840,7 @@ index aa9d71a..a50497c 100644
  static void
  n471s_snap(uint32_t t, char why)
  {
-@@ -2913,10 +4291,18 @@ n10_sb_final(void)
+@@ -2913,10 +4307,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -1843,7 +1859,7 @@ index aa9d71a..a50497c 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +4484,7 @@ unix_syscall(
+@@ -3098,6 +4500,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -1851,7 +1867,7 @@ index aa9d71a..a50497c 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +4501,7 @@ unix_syscall(
+@@ -3114,6 +4517,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1859,7 +1875,7 @@ index aa9d71a..a50497c 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4589,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4605,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -11879,10 +11895,18 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..31ffb32 100644
+index 499bbd6..86fa7ba 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
-@@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
+@@ -361,6 +361,7 @@ extern "C" void n471s_start(void);           /* v471 (0139): bsd/dev/arm/systemc
+  * the N421H heartbeat, n10_disp_final writes the window-end N432D line. Reads and log text only; no register change.
+  */
+ extern "C" void n10_dsslog_final(const char *s, int n);
++extern "C" void n636_key_start(void);                     /* v636: osfmk/arm64/note10/n10_dsslog.c */
+ extern "C" uint64_t n10_wdt_start_abs;          /* osfmk/arm64/note10/n10_wdt.c: the N421H clock */
+ extern "C" int darkboot;                        /* v438 F27: bsd/kern/bsd_init.c (CONFIG_DARKBOOT), read only */
+ extern "C" uint32_t n10_ui_floor_hits;          /* osfmk/kern/thread_policy.c (v432 F8) */
+@@ -371,8 +372,18 @@ extern "C" void n10_tr_final(void);
  extern "C" void n10_disp_contrast_final(void);   /* v448 */
  extern "C" void n10_dsslog_grid(const char *s, int n);  /* v448: osfmk/arm64/note10/n10_dsslog.c */
  
@@ -11903,7 +11927,7 @@ index 499bbd6..31ffb32 100644
  #define N10_FB_DOT_PITCH        498u            /* pixels per inch, 6.8" 1440x3040 */
  #define N10_FB_DISPLAY_ID       1u
  #define N10_FB_LINES            96u
-@@ -421,6 +431,172 @@ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
+@@ -421,6 +432,172 @@ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
  #ifndef N481F_ASYNC
  #define N481F_ASYNC             1       /* v481 (0148): D1 SwapEnd stores the id, the thread n481d presents; D2 64 bit conversion; 0 = v480 */
  #endif
@@ -12076,7 +12100,7 @@ index 499bbd6..31ffb32 100644
  #if N479F_SUBTYPE
  #define N479_SUBTYPE_BYTES      "\xda\x0a\x00\x00"      /* v483 (0150, ios16_wifi5n_0150) G1: 2778 = 0x0ada (v479 .. v482: 2688 = 0x0a80, the 414 pt class) */
  #else
-@@ -451,11 +627,75 @@ extern "C" uint32_t n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols);
+@@ -451,11 +628,75 @@ extern "C" uint32_t n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols);
  static uint32_t *n10_con_fb;
  static char n10_con_txt[N10_CON_ROWS * N10_CON_COLS];
  static uint32_t n10_con_frames, n10_disp_ui;
@@ -12152,7 +12176,7 @@ index 499bbd6..31ffb32 100644
  
  static void
  n10_fb_count(uint32_t selector)
-@@ -472,6 +712,9 @@ n10_fb_count(uint32_t selector)
+@@ -472,6 +713,9 @@ n10_fb_count(uint32_t selector)
  	}
  	__atomic_fetch_add(&n10_fb_calls[k], 1u, __ATOMIC_RELAXED);
  	proc_selfname(n10_fb_last, sizeof(n10_fb_last));
@@ -12162,7 +12186,7 @@ index 499bbd6..31ffb32 100644
  }
  
  /*
-@@ -543,6 +786,12 @@ n10_disp_pwr_note(uint64_t in0)
+@@ -543,6 +787,12 @@ n10_disp_pwr_note(uint64_t in0)
  	}
  	__atomic_store_n(&n10_disp_pwr, in0, __ATOMIC_RELAXED);
  	__atomic_store_n(&n10_disp_pwr_seen, 1u, __ATOMIC_RELEASE);
@@ -12175,7 +12199,7 @@ index 499bbd6..31ffb32 100644
  	if (in0 == 0 && __atomic_load_n(&n10_disp_on_t, __ATOMIC_ACQUIRE) != 0) {      /* v452 F59: re-arm */
  		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
  		__atomic_store_n(&n10_bt_rearm_t, (uint32_t)(ns / NSEC_PER_SEC), __ATOMIC_RELAXED);
-@@ -668,6 +917,7 @@ IOMobileFramebuffer::start(IOService *provider)
+@@ -668,6 +918,7 @@ IOMobileFramebuffer::start(IOService *provider)
  	setProperty("external", false);
  	setProperty("DisplayWidth", N10_FB_WIDTH, 32);
  	setProperty("DisplayHeight", N10_FB_HEIGHT, 32);
@@ -12183,7 +12207,7 @@ index 499bbd6..31ffb32 100644
  	registerService();
  	return true;
  }
-@@ -689,6 +939,7 @@ public:
+@@ -689,6 +940,7 @@ public:
  	using IOUserClient::clientMemoryForType;
  	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
  	IOReturn n10SurfLock(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
@@ -12191,7 +12215,7 @@ index 499bbd6..31ffb32 100644
  	IOReturn n10SurfRelease(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
  };
  
-@@ -717,29 +968,79 @@ static void n10_fb_zero_struct_out(IOExternalMethodArguments *args);
+@@ -717,29 +969,79 @@ static void n10_fb_zero_struct_out(IOExternalMethodArguments *args);
   * width, +0x04 height, +0x0c offset, +0x10 bytes per row, +0x14 size, +0x18
   * bytes per element (16 bit), +0x1a/+0x1b element width/height.
   */
@@ -12273,7 +12297,7 @@ index 499bbd6..31ffb32 100644
  static IOService *n10_surf_root;
  static IOLock *n10_surf_lock;
  static struct n10_surf *n10_surfs;
-@@ -778,12 +1079,21 @@ n10_surf_num1(OSDictionary *d, const char *key)
+@@ -778,12 +1080,21 @@ n10_surf_num1(OSDictionary *d, const char *key)
  	return v != 0 ? v : 1;
  }
  
@@ -12297,7 +12321,7 @@ index 499bbd6..31ffb32 100644
  	return bpr > row ? bpr : row;
  }
  
-@@ -796,6 +1106,7 @@ n10_put32(uint8_t *o, uint32_t off, uint32_t v)
+@@ -796,6 +1107,7 @@ n10_put32(uint8_t *o, uint32_t off, uint32_t v)
  static void
  n10_surf_fill(uint8_t *o, const struct n10_surf *s, uint64_t base)
  {
@@ -12305,7 +12329,7 @@ index 499bbd6..31ffb32 100644
  	uint64_t shared = base + s->alloc;
  	uint16_t bpe = (uint16_t)s->bpe;
  
-@@ -827,6 +1138,292 @@ n10_surf_fill(uint8_t *o, const struct n10_surf *s, uint64_t base)
+@@ -827,6 +1139,292 @@ n10_surf_fill(uint8_t *o, const struct n10_surf *s, uint64_t base)
  	}
  }
  
@@ -12598,7 +12622,7 @@ index 499bbd6..31ffb32 100644
  /* Slot of a live surface id, N10_SURF_MAX when none (lock held). */
  static uint32_t
  n10_surf_find(uint32_t id)
-@@ -839,6 +1436,24 @@ n10_surf_find(uint32_t id)
+@@ -839,6 +1437,24 @@ n10_surf_find(uint32_t id)
  	return N10_SURF_MAX;
  }
  
@@ -12623,7 +12647,7 @@ index 499bbd6..31ffb32 100644
  /* The client's mapping of slot k in the calling task, one reference more (lock held). */
  static IOMemoryMap *
  n10_surf_map_get(void *client, uint32_t k)
-@@ -848,6 +1463,7 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -848,6 +1464,7 @@ n10_surf_map_get(void *client, uint32_t k)
  	for (uint32_t i = 0; i < N10_SURF_MAPS; i++) {
  		struct n10_surf_map *m = &n10_surf_maps[i];
  		if (m->map != NULL && m->client == client && m->slot == k) {
@@ -12631,7 +12655,7 @@ index 499bbd6..31ffb32 100644
  			m->refs++;
  			return m->map;
  		}
-@@ -855,6 +1471,20 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -855,6 +1472,20 @@ n10_surf_map_get(void *client, uint32_t k)
  			f = m;
  		}
  	}
@@ -12652,7 +12676,7 @@ index 499bbd6..31ffb32 100644
  	if (f == NULL) {
  		return NULL;
  	}
-@@ -862,6 +1492,7 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -862,6 +1493,7 @@ n10_surf_map_get(void *client, uint32_t k)
  	if (map != NULL) {
  		f->map = map;
  		f->client = client;
@@ -12660,7 +12684,7 @@ index 499bbd6..31ffb32 100644
  		f->slot = k;
  		f->refs = 1;
  	}
-@@ -870,37 +1501,147 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -870,37 +1502,147 @@ n10_surf_map_get(void *client, uint32_t k)
  
  /*
   * Drop one reference of the client's mapping of slot k (every reference when
@@ -12820,7 +12844,7 @@ index 499bbd6..31ffb32 100644
  {
  	OSArray *pi = OSDynamicCast(OSArray, d->getObject("IOSurfacePlaneInfo"));
  	uint32_t req = n10_surf_num(d, "IOSurfaceAllocSize");
-@@ -912,6 +1653,16 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -912,6 +1654,16 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	s->ew = n10_surf_num1(d, "IOSurfaceElementWidth");
  	s->eh = n10_surf_num1(d, "IOSurfaceElementHeight");
  	s->bpr = n10_surf_num(d, "IOSurfaceBytesPerRow");
@@ -12837,7 +12861,7 @@ index 499bbd6..31ffb32 100644
  	s->pf = n10_surf_num(d, "IOSurfacePixelFormat");
  	s->cache = n10_surf_num(d, "IOSurfaceCacheMode");
  	s->planes = pi != NULL ? pi->getCount() : 0;
-@@ -966,6 +1717,25 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -966,6 +1718,25 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	}
  	s->alloc = (uint32_t)end;
  	s->bytes = end + page_size;
@@ -12863,7 +12887,7 @@ index 499bbd6..31ffb32 100644
  
  	IOReturn ret = kIOReturnNoResources;
  	uint32_t k = 0;
-@@ -973,6 +1743,10 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -973,6 +1744,10 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	while (k < N10_SURF_MAX && n10_surfs[k].md != NULL) {
  		k++;
  	}
@@ -12874,7 +12898,7 @@ index 499bbd6..31ffb32 100644
  	if (k < N10_SURF_MAX && n10_surf_bytes + s->bytes <= N10_SURF_ALL) {
  		s->md = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared,
  		    (vm_size_t)s->bytes, page_size);
-@@ -983,18 +1757,42 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -983,18 +1758,42 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  				n10_surf_next_id = 1;
  			}
  			s->id = n10_surf_next_id;
@@ -12917,7 +12941,7 @@ index 499bbd6..31ffb32 100644
  	IOLockUnlock(n10_surf_lock);
  	return ret;
  }
-@@ -1047,6 +1845,151 @@ n10_surf_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+@@ -1047,6 +1846,151 @@ n10_surf_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
  	return true;
  }
  
@@ -13069,7 +13093,7 @@ index 499bbd6..31ffb32 100644
  /* The IOSurface user-client selectors (provider = n10_surf_root). */
  static IOReturn
  n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args)
-@@ -1104,8 +2047,20 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
+@@ -1104,8 +2048,20 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
  			n10_dsslog_trace("N396C %s id=%u %ux%u bpe=%u bpr=%u pf=0x%x pl=%u alloc=%u live=%u ret=0x%x", name, s.id,
  			    s.w, s.h, s.bpe, s.bpr, s.pf, s.planes, s.alloc, __atomic_load_n(&n10_surf_live, __ATOMIC_RELAXED), ret);
  		}
@@ -13090,7 +13114,7 @@ index 499bbd6..31ffb32 100644
  	} else if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL &&
  	    args->structureOutputSize != 0) {
  		bzero(args->structureOutput, args->structureOutputSize);
-@@ -1118,6 +2073,9 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
+@@ -1118,6 +2074,9 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
  		n10_dsslog_trace("N396S %s sel=%u in=%u/%u out=%u/%u ret=0x%x", name, selector, args->scalarInputCount,
  		    in_len, args->scalarOutputCount, out_struct, ret);
  	}
@@ -13100,7 +13124,7 @@ index 499bbd6..31ffb32 100644
  	return ret;
  }
  
-@@ -1131,13 +2089,92 @@ IOMobileFramebufferUserClient::getTargetAndTrapForIndex(IOService **targetP, UIn
+@@ -1131,13 +2090,92 @@ IOMobileFramebufferUserClient::getTargetAndTrapForIndex(IOService **targetP, UIn
  	return &n10_surf_traps[index - 2];
  }
  
@@ -13197,7 +13221,7 @@ index 499bbd6..31ffb32 100644
  	IOLockUnlock(n10_surf_lock);
  	if (n10_surf_trace_ok(62, ret != kIOReturnSuccess)) {
  		char name[32];
-@@ -1147,6 +2184,20 @@ IOMobileFramebufferUserClient::n10SurfLock(void *p1, __unused void *p2, __unused
+@@ -1147,6 +2185,20 @@ IOMobileFramebufferUserClient::n10SurfLock(void *p1, __unused void *p2, __unused
  	return ret;
  }
  
@@ -13218,7 +13242,7 @@ index 499bbd6..31ffb32 100644
  /* Traps 4 / 5 (release: id): drops this client's mapping reference. */
  IOReturn
  IOMobileFramebufferUserClient::n10SurfRelease(void *p1, __unused void *p2, __unused void *p3, __unused void *p4,
-@@ -1242,8 +2293,18 @@ struct n10_ts_slot {
+@@ -1242,8 +2294,18 @@ struct n10_ts_slot {
  	uint16_t x, y;
  	uint8_t down, chg;                      /* chg 0 none, 1 press, 2 move, 3 release (this batch) */
  	uint16_t sx, sy;                        /* v479: last position sent in a record of this slot */
@@ -13237,7 +13261,7 @@ index 499bbd6..31ffb32 100644
  
  static vm_offset_t n10_ts_va, n10_ts_gpa;
  static uint32_t n10_ts_sv_ctl, n10_ts_sv_conf, n10_ts_sv_addr;
-@@ -1582,6 +2643,7 @@ n10_ts_emit1(void)
+@@ -1582,6 +2644,7 @@ n10_ts_emit1(void)
  			continue;
  		}
  		uint32_t m = sl->chg == 1 ? 0x23u : sl->chg == 2 ? 0x4u : sl->chg == 3 ? 0x3u : 0u;
@@ -13245,7 +13269,7 @@ index 499bbd6..31ffb32 100644
  		uint32_t x = n10_ts_norm(sl->x, n10_ts_max_x), y = n10_ts_norm(sl->y, n10_ts_max_y);
  		n10_ts_rec(r, 0x80001u | (sl->down ? 0x30000u : 0u), 1, x, y, s + 1u, 2u, m, 0);
  		if (n == 0) {
-@@ -1633,13 +2695,17 @@ n10_ts_emit1(void)
+@@ -1633,13 +2696,17 @@ n10_ts_emit1(void)
   * IOHIDEventGetIntegerValue (emulated): +0 size, +4 type 3, +8 options (bit0 absolute), +0xc depth, +0x10 u16 usage
   * page, +0x12 u16 usage, +0x14 u32 down, +0x1c byte 1 (set by the creator).
   */
@@ -13265,7 +13289,7 @@ index 499bbd6..31ffb32 100644
  
  	bzero(e, sizeof(e));
  	memcpy(e, &now, sizeof(now));
-@@ -1652,7 +2718,23 @@ n10_bt_key(uint32_t down)
+@@ -1652,7 +2719,23 @@ n10_bt_key(uint32_t down)
  	memcpy(r + 0x12, &usage, sizeof(usage));
  	n10_ts_put32(r, 0x14, down);
  	r[0x1c] = 1;
@@ -13290,7 +13314,7 @@ index 499bbd6..31ffb32 100644
  }
  
  /*
-@@ -1853,7 +2935,12 @@ n10_pb_sample(void)
+@@ -1853,7 +2936,12 @@ n10_pb_sample(void)
   * basenames under /System/Library/ or /usr/share/ (n479kx_rec from bsd/dev/arm/systemcalls.c). Counts, codes and system
   * resource names only. Grid slot K: the newest contrast scan taken with no finger down until the first band press.
   */
@@ -13304,7 +13328,7 @@ index 499bbd6..31ffb32 100644
  #define N479_CORNER_Y           2750u
  #define N479_CORNER_XL          360u
  #define N479_CORNER_XR          1080u
-@@ -1877,12 +2964,12 @@ n479_px(uint32_t raw, uint32_t max, uint32_t size)
+@@ -1877,12 +2965,12 @@ n479_px(uint32_t raw, uint32_t max, uint32_t size)
  static bool
  n479_red(uint32_t x, uint32_t y)
  {
@@ -13319,7 +13343,7 @@ index 499bbd6..31ffb32 100644
  	return !(py >= N479_CORNER_Y && (px < N479_CORNER_XL || px >= N479_CORNER_XR));
  }
  
-@@ -2021,7 +3108,7 @@ n479_eval(bool fin)
+@@ -2021,7 +3109,7 @@ n479_eval(bool fin)
  static void
  n479_tap(char act, uint32_t slot, uint32_t x, uint32_t y)
  {
@@ -13328,7 +13352,7 @@ index 499bbd6..31ffb32 100644
  	bool corner;
  
  	if (act == 'R') {                               /* v480: the lift time of the taps of this slot (time only) */
-@@ -2214,6 +3301,49 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2214,6 +3302,49 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * release), N481S stop= once, N481S end at the window end. Coordinates are raw 0..4095.
   */
  #define N481_STOP_MS            600000u
@@ -13378,7 +13402,7 @@ index 499bbd6..31ffb32 100644
  /*
   * v484 (0151, ios16_wifi5o_0151) stop fix: v483 stopped at S1 (N481S stop=8 h=03c93fc0, 1.56 s after the language tap): the one frame
   * 1.5 s after the release was still a transition frame. No step stops on the hash of one frame any more (the S1 stop 8 is gone, as
-@@ -2284,10 +3414,82 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2284,10 +3415,82 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * top half, (c123, kb + 44) and (c123, kb + 164) dock; a point is skipped (N485L c = 9) unless c123 + 30 < lb, kb is 2600 .. 2900 and y <= 3030.
   * N486V at K1b and K2, column = c123 of that scan. Never a letter, space, return or Join.
   */
@@ -13465,7 +13489,7 @@ index 499bbd6..31ffb32 100644
  /*
   * v483 (0150, ios16_wifi5n_0150) P1: the password page program counter pc is K1, S6 shift, S7 shift, S8 delete, K2, ten
   * probes P0..P9 (pc 5..14) and K3 (pc 15). v482: the keyboard at first show was the 480 pt layout moved right by (480 - 414) / 2 pt
-@@ -2301,11 +3503,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2301,11 +3504,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * x >= lb - 30 (space row), letters, space, return, Join or the password field. S0 priming: one tap at the screen centre (step 5,
   * the unused S5 slot) N483_PRIME_MS before the Hello drag (the first injected gesture of each boot was swallowed in v481 / v482).
   */
@@ -13478,7 +13502,7 @@ index 499bbd6..31ffb32 100644
  #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
  #define N481_GAP_MS             2000u
  #define N481_S1_AGAIN_MS        3000u
-@@ -2351,20 +3549,33 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2351,20 +3550,33 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
  #define N472AT_DRAG_MS          300u
  #define N472AT_TAP_TICKS        3u              /* press, two ticks without a change, release on the third (~48 ms) */
  #define N472AT_POST_MS          1500u
@@ -13513,7 +13537,7 @@ index 499bbd6..31ffb32 100644
  	{ 0, 0, 0, 0, 150 },                            /* S9 E1 points: point from n483_rx / n483_ry (run time, n483_probe, N481KB K1b) */
  };
  static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
-@@ -2373,18 +3584,132 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
+@@ -2373,18 +3585,132 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
  #endif
  static uint32_t n477at_real_ms;                 /* v477: time of the first hardware contact (0 = none) */
  static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
@@ -13650,7 +13674,7 @@ index 499bbd6..31ffb32 100644
  #if N474F_TOUCH3
  extern "C" uint32_t n474_relaunch_ms(void);             /* bsd/kern/kern_exit.c: last SpringBoard / Setup exit */
  extern "C" void n474wl_counts(uint32_t *o);             /* bsd/net/n10_wlan_if.c: req, r86, served, end marks */
-@@ -2488,9 +3813,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+@@ -2488,9 +3814,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  	n481_x = n472at_p[step].x0;
  	n481_y = n472at_p[step].y0;
  	n481_hold = n472at_p[step].hold;
@@ -13665,7 +13689,7 @@ index 499bbd6..31ffb32 100644
  	} else if (step == 4u && hash == N481_F_ROW1) {
  		n481_x = 2550;
  		n481_y = 1220;
-@@ -2499,7 +3828,42 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+@@ -2499,7 +3829,42 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  		n481_y = n483_ry;
  		n481_hold = 150u;
  	}
@@ -13709,7 +13733,7 @@ index 499bbd6..31ffb32 100644
  	if (step == 2u) {
  		n474at_s2_ms = n472at_ms(n472at_t0 - n10_wdt_start_abs);
  	} else if (step == 3u && n474at_s3_ms == 0) {
-@@ -2546,7 +3910,28 @@ n472at_move(void)
+@@ -2546,7 +3911,28 @@ n472at_move(void)
  	n10_ts_emit();
  }
  
@@ -13739,7 +13763,7 @@ index 499bbd6..31ffb32 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,42 +3952,587 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,42 +3953,587 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -14346,7 +14370,7 @@ index 499bbd6..31ffb32 100644
  /* v481: the gesture is 1500 ms past its release: its N481S line, then the checks of the step that follow it */
  static void
  n481_log(uint32_t hash, uint32_t hchg)
-@@ -2632,7 +4562,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2632,7 +4563,7 @@ n481_log(uint32_t hash, uint32_t hchg)
  	}
  	n481_lastc = (uint32_t)c;
  	if (p == 9u) {                                  /* v487: E1 points (i = 11 .. 14); + 10 = its tap back; the points are in the design table */
@@ -14355,7 +14379,7 @@ index 499bbd6..31ffb32 100644
  		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
  	} else {
  		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
-@@ -2643,8 +4573,32 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2643,8 +4574,32 @@ n481_log(uint32_t hash, uint32_t hchg)
  		n472at_lines++;
  		n10_dsslog_final(ub, n);
  	}
@@ -14389,7 +14413,7 @@ index 499bbd6..31ffb32 100644
  		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
  		if (n > 0 && n < (int)sizeof(ub) - 2) {
  			n472at_lines++;
-@@ -2657,116 +4611,323 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2657,116 +4612,323 @@ n481_log(uint32_t hash, uint32_t hchg)
  	(void)hchg;                                     /* v482 (0149) S3, v484 (0151) S1: no unexpected hash stop on the one frame 1.5 s after the release (it can be an animation frame) */
  }
  
@@ -14780,7 +14804,7 @@ index 499bbd6..31ffb32 100644
  		if (lst && stable >= N481_S4_STABLE_MS) {
  			n472at_start(4u, hash, hchg);
  		} else if (man && stable >= N472AT_LIST_STABLE_MS && n472at_tries[3] < N472AT_TAP_TRIES && n472at_step == 3u &&
-@@ -2777,8 +4938,38 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2777,8 +4939,38 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  		} else if (!lst && !man && since >= N482_S3_LOST_MS) {
  			n481_stopit(4u, hash);          /* v482 (0149): lost 20 s after the S3 release (S4 needs lst, so a self switch of the pages is no stop) */
  		}
@@ -14819,7 +14843,7 @@ index 499bbd6..31ffb32 100644
  	if (n474at_armed != 0 && man && stable >= N472AT_LIST_STABLE_MS && ms <= n474at_s2_ms + N474AT_WINDOW_MS) {
  		n472at_start(3u, hash, hchg);
  		return;
-@@ -2788,12 +4979,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2788,12 +4980,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  		n481_stopit(4u, hash);                  /* v484 (0151): the only unexpected-state stop: settled frame, no known page of the step, window over */
  		return;
  	}
@@ -14841,7 +14865,7 @@ index 499bbd6..31ffb32 100644
  		    since >= N472AT_TAP_AGAIN_MS) {
  			n481_stopit(3u, hash);
  		}
-@@ -2802,22 +5000,34 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2802,22 +5001,34 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  	if (n472at_tries[2] != 0) {
  		return;                                 /* no earlier step after the third one */
  	}
@@ -14880,7 +14904,7 @@ index 499bbd6..31ffb32 100644
  
  		if (n472at_tries[0] == 0 ? (settled || n472at_ms(now - n472at_on_at) >= N482_S0_ANY_MS) :
  		    ((settled && since >= N482_S0_AGAIN_MS) || since >= N472AT_DRAG_AGAIN_MS)) {
-@@ -2830,6 +5040,9 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2830,6 +5041,9 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  	}
  }
  
@@ -14890,7 +14914,7 @@ index 499bbd6..31ffb32 100644
  static void
  n471at_tick(void)
  {
-@@ -2876,13 +5089,27 @@ n471at_tick(void)
+@@ -2876,13 +5090,27 @@ n471at_tick(void)
  		if (n472at_on_at == 0) {
  			n472at_on_at = now;
  		}
@@ -14918,7 +14942,7 @@ index 499bbd6..31ffb32 100644
  	if (n472at_active != 0) {
  		n472at_move();
  		return;
-@@ -2917,8 +5144,29 @@ n471at_tick(void)
+@@ -2917,8 +5145,29 @@ n471at_tick(void)
  		}
  	}
  	stable = n472at_ms(now - n472at_hc_at);
@@ -14948,7 +14972,7 @@ index 499bbd6..31ffb32 100644
  
  /* bsd/net/n10_wlan_if.c (N481AG): 1 once a hardware contact has happened this boot */
  extern "C" uint32_t n481_real(void);
-@@ -2950,6 +5198,22 @@ n471at_final(void)
+@@ -2950,6 +5199,22 @@ n471at_final(void)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -14971,7 +14995,7 @@ index 499bbd6..31ffb32 100644
  #endif
  #if N474F_TOUCH3
  	{
-@@ -3164,6 +5428,99 @@ n471at_final(void)
+@@ -3164,6 +5429,99 @@ n471at_final(void)
  }
  #endif /* N471F_AUTOTOUCH */
  
@@ -15071,7 +15095,7 @@ index 499bbd6..31ffb32 100644
  /* One 16-byte event (Linux sec_ts_read_event semantics; coordinates as the reviewed note10_y771d_decode). */
  static void
  n10_ts_contact(const uint8_t *p, uint32_t left)
-@@ -3200,9 +5557,23 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3200,9 +5558,23 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  	uint32_t x = ((uint32_t)p[1] << 4) | (p[3] >> 4), y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
  	struct n10_ts_slot *sl = &n10_ts_slots[tid - 1u];
  #if N471F_AUTOTOUCH
@@ -15096,7 +15120,7 @@ index 499bbd6..31ffb32 100644
  #endif
  	if (a == 1u || (a == 2u && !sl->down)) {        /* press; Linux non-strict: move on an idle slot opens it */
  		if (sl->chg == 3u) {
-@@ -3212,6 +5583,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3212,6 +5584,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  		sl->chg = 1;
  		sl->x = (uint16_t)x;
  		sl->y = (uint16_t)y;
@@ -15107,7 +15131,7 @@ index 499bbd6..31ffb32 100644
  		act = 'P';
  		n10_ts_press++;                         /* v432 F7 */
  		n10_ts_wake(0);                         /* v436 F19 */
-@@ -3221,6 +5596,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3221,6 +5597,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  		if (sl->chg == 0) {
  			sl->chg = 2;
  		}
@@ -15118,7 +15142,7 @@ index 499bbd6..31ffb32 100644
  		act = 'M';
  	} else {
  		if (!sl->down) {
-@@ -3231,6 +5610,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3231,6 +5611,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  		}
  		sl->down = 0;
  		sl->chg = 3;                            /* release keeps the last accepted position */
@@ -15129,7 +15153,7 @@ index 499bbd6..31ffb32 100644
  		act = 'R';
  	}
  	n10_ts_events++;
-@@ -3400,74 +5783,354 @@ n10_ts_poll(void)
+@@ -3400,74 +5784,354 @@ n10_ts_poll(void)
  	n10_ts_emit();
  }
  
@@ -15537,7 +15561,7 @@ index 499bbd6..31ffb32 100644
  	}
  }
  
-@@ -3557,6 +6220,200 @@ n10_touch_conforms(OSObject *object, const char *name)
+@@ -3557,6 +6221,200 @@ n10_touch_conforms(OSObject *object, const char *name)
  	       strncmp(name, "IOHIDEventService", sizeof("IOHIDEventService")) == 0;
  }
  
@@ -15738,7 +15762,7 @@ index 499bbd6..31ffb32 100644
  /*
   * v437 (F21): the side-button HID service: a plain IOService like the touch service, with its own queue, lock and owner
   * and the same user client class. Usage values of the iOS 16.7.16 iPhone10,3 button sender (kernelcache AppleM68Buttons
-@@ -3692,6 +6549,9 @@ n10_bt_publish(IOService *resources)
+@@ -3692,6 +6550,9 @@ n10_bt_publish(IOService *resources)
  #ifndef N474F_BATTPROBE
  #define N474F_BATTPROBE         1       /* v474: with N474F_BATT 0, the read-only controller probe at 585 s */
  #endif
@@ -15748,7 +15772,7 @@ index 499bbd6..31ffb32 100644
  #if N474F_BATT || N474F_BATTPROBE
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  
-@@ -3719,9 +6579,14 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -3719,9 +6580,14 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  #define N474B_FIRST_MS          345000u         /* after grid A (341 s) */
  #define N474B_NO_S3_MS          400000u
  #define N474B_AFTER_S3_MS       5000u
@@ -15765,7 +15789,7 @@ index 499bbd6..31ffb32 100644
  #define N474B_LINES             10u     /* v477 (0144): about 8 passes with the earlier start */
  
  static vm_offset_t n474b_cmu, n474b_sr, n474b_i2c;
-@@ -3844,6 +6709,13 @@ class N474Battery : public IOPMPowerSource
+@@ -3844,6 +6710,13 @@ class N474Battery : public IOPMPowerSource
  
  public:
  	void n474Update(const struct n474b_val *v);
@@ -15779,7 +15803,7 @@ index 499bbd6..31ffb32 100644
  
  private:
  	void n474Number(const char *key, int64_t value);
-@@ -3851,24 +6723,87 @@ private:
+@@ -3851,24 +6724,87 @@ private:
  
  OSDefineMetaClassAndStructors(N474Battery, IOPMPowerSource)
  
@@ -15879,7 +15903,7 @@ index 499bbd6..31ffb32 100644
  
  	setBatteryInstalled(true);
  	setMaxCapacity(100);
-@@ -3876,6 +6811,9 @@ N474Battery::n474Update(const struct n474b_val *v)
+@@ -3876,6 +6812,9 @@ N474Battery::n474Update(const struct n474b_val *v)
  	setVoltage(v->mv);
  	setAmperage(v->ma);
  	setExternalConnected(v->ext != 0);
@@ -15889,7 +15913,7 @@ index 499bbd6..31ffb32 100644
  	setIsCharging(v->chg != 0);
  	setAtCriticalLevel(false);
  	n474Number("InstantAmperage", v->ma);
-@@ -4077,6 +7015,11 @@ n474b_pass(struct n474b_val *out)
+@@ -4077,6 +7016,11 @@ n474b_pass(struct n474b_val *out)
  }
  #endif /* N474F_BATT */
  
@@ -15901,7 +15925,7 @@ index 499bbd6..31ffb32 100644
  #if N474F_BATT || N474F_BATTPROBE
  static thread_call_t n474b_tmr;
  static IOService *n474b_parent;
-@@ -4103,6 +7046,16 @@ n474b_refresh(void)
+@@ -4103,6 +7047,16 @@ n474b_refresh(void)
  	} else {
  		n = snprintf(ub, sizeof(ub) - 2, "N474B t=%u err=%u.%02x.%02x\n", t, err >> 16, (err >> 8) & 0xffu, err & 0xffu);
  	}
@@ -15918,7 +15942,7 @@ index 499bbd6..31ffb32 100644
  	if (n474b_lines < N474B_LINES && n > 0 && n < (int)sizeof(ub) - 2) {
  		n474b_lines++;
  		n10_dsslog_final(ub, n);
-@@ -4119,6 +7072,10 @@ n474b_refresh(void)
+@@ -4119,6 +7073,10 @@ n474b_refresh(void)
  		}
  		return false;
  	}
@@ -15929,7 +15953,7 @@ index 499bbd6..31ffb32 100644
  	if (n474b_svc != NULL) {
  		n474b_svc->n474Update(&v);
  		return true;
-@@ -4156,6 +7113,9 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -4156,6 +7114,9 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
  	(void)p1;
  #if N474F_BATT
  	if (!n474b_probed) {
@@ -15939,7 +15963,7 @@ index 499bbd6..31ffb32 100644
  		bool due = ms >= N474B_NO_S3_MS;
  
  #if N471F_AUTOTOUCH && N472F_AUTOTOUCH && N474F_TOUCH3
-@@ -4176,6 +7136,7 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -4176,6 +7137,7 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
  #else
  		if (ms >= N474B_FIRST_MS && due) {
  #endif
@@ -15947,7 +15971,7 @@ index 499bbd6..31ffb32 100644
  			n474b_probed = 1;
  			if (!n474b_probe()) {
  				char ub[48];
-@@ -4430,6 +7391,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4430,6 +7392,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	uint32_t out_struct = args->structureOutputDescriptor != NULL ?
  	    (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
  
@@ -15963,7 +15987,7 @@ index 499bbd6..31ffb32 100644
  	if (n10_surf_root != NULL && getProvider() == n10_surf_root) {
  		return n10_surf_method(this, selector, args);
  	}
-@@ -4462,6 +7432,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4462,6 +7433,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (out_scalars >= 2) {
  			args->scalarOutput[0] = N10_FB_WIDTH;
  			args->scalarOutput[1] = N10_FB_HEIGHT;
@@ -15972,7 +15996,7 @@ index 499bbd6..31ffb32 100644
  		} else {
  			ret = kIOReturnBadArgument;
  		}
-@@ -4551,7 +7523,6 @@ static const char n10_dt_blob[] =
+@@ -4551,7 +7524,6 @@ static const char n10_dt_blob[] =
  	"\x05" "builtin-mics" "\0" "\x04\x00\x00\x00"
  	"\x05" "has-boot-chime" "\0" "\x00\x00\x00\x00"
  	"\x05" "supports-burnin-mitigation" "\0" "\x01\x00\x00\x00"
@@ -15980,7 +16004,7 @@ index 499bbd6..31ffb32 100644
  	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
  	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
  	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
-@@ -4582,7 +7553,11 @@ static const char n10_dt_blob[] =
+@@ -4582,7 +7554,11 @@ static const char n10_dt_blob[] =
  	"\x27" "graphics-featureset-fallbacks" "\0" "\x41\x50\x50\x4c\x45\x33\x3a\x41\x50\x50\x4c\x45\x33\x76\x31\x3a\x41\x50\x50\x4c\x45\x32\x3a\x41\x50\x50\x4c\x45\x31\x3a\x47\x4c\x45\x53\x32\x2c\x30\x00"
  	"\x05" "dictation" "\0" "\x01\x00\x00\x00"
  	"\x05" "itunes-min-ver" "\0" "\x03\x07\x0c\x00"
@@ -15992,7 +16016,7 @@ index 499bbd6..31ffb32 100644
  	"\x11" "front-cam-offset-from-center" "\0" "\xd0\x01\x01\x00\x9e\x1d\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
  	"\x05" "ui-reachability" "\0" "\x01\x00\x00\x00"
  	"\x15" "volume-down-button-location" "\0" "\x78\xb0\x09\x00\xff\x96\x14\x00\x48\xd0\x05\x00\xca\x9d\x01\x00\x10\x27\x00\x00"
-@@ -4961,6 +7936,28 @@ class IO80211Controller : public IOEthernetController {
+@@ -4961,6 +7937,28 @@ class IO80211Controller : public IOEthernetController {
  OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
  #endif
  
@@ -16021,7 +16045,7 @@ index 499bbd6..31ffb32 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,2213 +8156,11044 @@ n472ns_lookup(void)
+@@ -5159,2213 +8157,11048 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -22348,6 +22372,9 @@ index 499bbd6..31ffb32 100644
 +	if (__atomic_load_n(&n529_job.state, __ATOMIC_ACQUIRE) != 0) {
 +		return snprintf(out, N526_INMAX, "busy\nERR\n");
 +	}
++	if (kind == 1u && v[0] == 951u && v[1] == 435u) {
++		n636_key_start();                                       /* v636: the Bluetooth switch tap (switchtap) */
++	}
 +	n529_job.kind = kind;
 +	n529_job.usage = usage;
 +	n529_job.x0 = v[0], n529_job.y0 = v[1], n529_job.x1 = v[2], n529_job.y1 = v[3];
@@ -28183,6 +28210,7 @@ index 499bbd6..31ffb32 100644
 +	N548_LOG("N599V rebuild of 0262\n");                   /* v599 (0263, ios16_wifi7a_0263): 0262 unchanged; the v598 run never started the actor */
 +	N548_LOG("N633V rebuild of 0295\n");                   /* v633 (0296, ios16_wifi7a_0296): 0295 unchanged; the v632 run never started the actor */
 +	N548_LOG("N634V 0297\n");                              /* v634 (0297): tells this kernel from the installed v633 one */
++	N548_LOG("N636V 0299\n");                              /* v636 (0299, ios16_wifi7a_0299) */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 0;             /* v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -28779,7 +28807,7 @@ index 499bbd6..31ffb32 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +19283,17 @@ n10_disp_final(void)
+@@ -7455,6 +19288,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -28797,7 +28825,7 @@ index 499bbd6..31ffb32 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +19437,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +19442,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -28815,7 +28843,7 @@ index 499bbd6..31ffb32 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +19482,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +19487,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -28829,7 +28857,7 @@ index 499bbd6..31ffb32 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +19501,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +19506,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -28838,7 +28866,7 @@ index 499bbd6..31ffb32 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +19544,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +19549,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -28871,7 +28899,7 @@ index 499bbd6..31ffb32 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +19578,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +19583,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -28879,7 +28907,7 @@ index 499bbd6..31ffb32 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +19596,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +19601,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -28904,7 +28932,7 @@ index 499bbd6..31ffb32 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +19650,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +19655,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -29030,7 +29058,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..a541b71 100644
+index 8677060..957af5c 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,16 @@
@@ -29060,7 +29088,7 @@ index 8677060..a541b71 100644
  /*
   * v407: 300 s window in the same 256 KiB area. n10_wdt calls n10_dsslog_quiet at 120 s: from then on console text
   * (n10_dsslog_console) is dropped, n10_dsslog_trace keeps only the frame lines N402T / N406B / N406W (own cap
-@@ -98,7 +104,7 @@ static uint32_t n10_dss_dropped;
+@@ -98,9 +104,21 @@ static uint32_t n10_dss_dropped;
   * N10_DSS_RESERVE; only n10_dsslog_final (N407G, N407W window-end lines, N376W) may use it. Panic notes
   * (n10_dsslog_putc) and the N347X/N347R capture are unchanged.
   */
@@ -29068,8 +29096,22 @@ index 8677060..a541b71 100644
 +#define N10_DSS_LATE_RESERVE    69632u          /* v523: +12288 from the grid room (N523 window-end lines) */          /* v408: 6144 -> 28672 (N407W + N408W + N408U window-end lines); v409: 45056 (+ N409W / N409L / N409U); v420: 57344 (+ N420L launchd lines) */
  uint32_t n10_dss_quiet;
  static uint32_t n10_dss_final;
++/*
++ * v636 (0299), DESIGN section 214 F2: every line but the stop lines keeps N636_KEY_ROOM more free; after the first Bluetooth switch tap of the USB console
++ * (n636_key_start) the N630 / N627 / N551X / N632 / N636 / N564B lines may use it. The area does not grow.
++ */
++#define N636_KEY_ROOM           12288u
++static uint32_t n636_key_on;
++void n636_key_start(void);
++void
++n636_key_start(void)
++{
++	__atomic_store_n(&n636_key_on, 1u, __ATOMIC_RELAXED);
++}
  /*
-@@ -110,12 +116,21 @@ static uint32_t n10_dss_final;
+  * v421: v420 r1 ran to ~600 s (window-end lines aged 458 s) but its dss area was only 200079 bytes (the Linux ring
+  * cursor sat later than in v419: 262144) and before the quiet phase lines kept only N10_DSS_RESERVE, so at 120 s
+@@ -110,12 +128,21 @@ static uint32_t n10_dss_final;
   * (final 2, n10_dsslog_stop) may use it.
   */
  #define N10_DSS_STOP_RESERVE    3072u
@@ -29092,25 +29134,32 @@ index 8677060..a541b71 100644
  void n10_dsslog_grid(const char *s, int n);
  void n10_dsslog_stop(const char *s, int n);
  extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
-@@ -274,9 +289,14 @@ n10_dss_emit(void)
+@@ -274,9 +301,21 @@ n10_dss_emit(void)
  		return;                                 /* v424: quiet-phase console text: panel only */
  	}
  	if (n10_dss_state == N10_DSS_ON) {
 -		(void)n10_dss_append(n10_dss_line, len, N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
 -		    N10_DSS_STOP_RESERVE + (n10_dss_final == 4 ? 0u : N10_DSS_GRID_RESERVE +       /* v448 */
 -		    (n10_dss_final == 1 ? 0u : N10_DSS_LATE_RESERVE))));                           /* v421 */
-+		bool n577_ok = n10_dss_append(n10_dss_line, len, N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
++		const char *n636_t = n10_dss_line + 6;
++		bool n636_key = __atomic_load_n(&n636_key_on, __ATOMIC_RELAXED) != 0u && len >= 12u && (memcmp(n636_t, "N630", 4) == 0 || memcmp(n636_t, "N627", 4) == 0 ||
++		    memcmp(n636_t, "N632", 4) == 0 || memcmp(n636_t, "N636", 4) == 0 || memcmp(n636_t, "N551X", 5) == 0 || memcmp(n636_t, "N564B", 5) == 0);
++		uint32_t n636_res = N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
 +		    N10_DSS_STOP_RESERVE + (n10_dss_final == 6 ? 0u : N533_CRASH_ROOM +            /* v533 */
 +		    (n10_dss_final == 4 ? 0u : N10_DSS_GRID_RESERVE +                               /* v448 */
 +		    (n10_dss_final == 1 ? 0u : (n10_dss_final == 5 ? N532_WEB_KEEP :
-+		    N10_DSS_LATE_RESERVE + N533_WEB_ROOM))))));                                    /* v421 */
++		    N10_DSS_LATE_RESERVE + N533_WEB_ROOM)))));                                      /* v421 */
++		if (n10_dss_final != 2) {                                                       /* v636 */
++			n636_res = n636_key ? N10_DSS_RESERVE + N10_DSS_STOP_RESERVE + N533_CRASH_ROOM + N10_DSS_GRID_RESERVE : n636_res + N636_KEY_ROOM;
++		}
++		bool n577_ok = n10_dss_append(n10_dss_line, len, n636_res);
 +		if (!n577_ok && n10_dss_final == 5) {
 +			n10_m5drop++;
 +		}
  	} else if (n10_dss_state == N10_DSS_EARLY_STATE) {
  		if (len <= N10_DSS_EARLY - n10_dss_early_len) {
  			for (uint32_t i = 0; i < len; i++) {
-@@ -391,6 +411,42 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
+@@ -391,6 +430,42 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
  	return n;
  }
  
@@ -29153,7 +29202,7 @@ index 8677060..a541b71 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -469,6 +525,542 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +544,542 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -29696,7 +29745,7 @@ index 8677060..a541b71 100644
  static uint32_t
  n10_hex(char *out, uint32_t at, uint64_t value, uint32_t digits)
  {
-@@ -785,11 +1377,16 @@ n10_sleh_fiq(arm_saved_state_t *state)
+@@ -785,11 +1396,16 @@ n10_sleh_fiq(arm_saved_state_t *state)
  	n10_sync_capture(0, state, 0xfc000000ull, isr);
  }
  
@@ -32014,6 +32063,49 @@ index 1a81801..4c6c185 100644
  	}
  #endif
  #endif
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 3562136..d3d02e5 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -208,6 +208,13 @@ static void handle_abort(arm_saved_state_t *, uint64_t, vm_offset_t, abort_inspe
+  */
+ #define N10_NULLCALL_LINES      16u
+ static uint32_t n10_nullcalls;
++/* v636 (0299, ios16_wifi7a_0299), DESIGN section 214 F1: bluetoothd's call before +0xf3b50 (bl 0xe6aac) tail-calls an optional hook of the HCI transport that
++ * the H4 table does not have (+0x60 = NULL), so every Bluetooth stack stop jumps to 0. */
++#define N636_LR_OFF             0xf3b50ull
++#define N636_BL_WORD            0x97ffcbd8u
++#define N636_SKIPS_MAX          16u
++static uint32_t n636_skips;
++extern void n10_dsslog_final(const char *s, int n);
+ extern const char *proc_name_address(void *p);
+ extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
+ #endif
+@@ -2042,6 +2049,24 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 				set_saved_state_pc(state, lr);    /* v425: return from the NULL call with 0 */
+ 				return;
+ 			}
++			/* v636: bluetoothd only, only that call (image base = lr - 0xf3b50: Mach-O executable header there, the bl word before lr): return to lr, as with
++			 * no hook; the caller ignores the value. The file, its code pages and signature are unchanged; every other fault goes on as before. */
++			if (nm != NULL && strncmp(nm, "bluetoothd", 11) == 0 && (uint64_t)lr > N636_LR_OFF && ((uint64_t)lr & 0x3fffull) == (N636_LR_OFF & 0x3fffull)) {
++				uint32_t mh[4] = { 0 }, bl = 0;
++				if (copyin((user_addr_t)((uint64_t)lr - N636_LR_OFF), (char *)mh, sizeof(mh)) == 0 && mh[0] == 0xfeedfacfu && mh[3] == 2u &&
++				    copyin((user_addr_t)((uint64_t)lr - 4u), (char *)&bl, sizeof(bl)) == 0 && bl == N636_BL_WORD) {
++					uint32_t n = __atomic_add_fetch(&n636_skips, 1u, __ATOMIC_RELAXED);
++					if (n <= N636_SKIPS_MAX) {
++						char ub[48];
++						int len = snprintf(ub, sizeof(ub), "N636H n=%u\n", n);
++						if (len > 0 && len < (int)sizeof(ub)) {
++							n10_dsslog_final(ub, len);
++						}
++						set_saved_state_pc(state, lr);
++						return;
++					}
++				}
++			}
+ 		}
+ #endif
+ 		codes[0] = result;
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index eb2462f..b3255f9 100644
 --- a/osfmk/arm64/start.s
