@@ -11895,7 +11895,7 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..86fa7ba 100644
+index 499bbd6..c2bda4e 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -361,6 +361,7 @@ extern "C" void n471s_start(void);           /* v471 (0139): bsd/dev/arm/systemc
@@ -16045,7 +16045,7 @@ index 499bbd6..86fa7ba 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,2213 +8157,11048 @@ n472ns_lookup(void)
+@@ -5159,2213 +8157,11049 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -28211,6 +28211,7 @@ index 499bbd6..86fa7ba 100644
 +	N548_LOG("N633V rebuild of 0295\n");                   /* v633 (0296, ios16_wifi7a_0296): 0295 unchanged; the v632 run never started the actor */
 +	N548_LOG("N634V 0297\n");                              /* v634 (0297): tells this kernel from the installed v633 one */
 +	N548_LOG("N636V 0299\n");                              /* v636 (0299, ios16_wifi7a_0299) */
++	N548_LOG("N637V 0300\n");                              /* v637 (0300, ios16_wifi7a_0300) */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 0;             /* v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -28807,7 +28808,7 @@ index 499bbd6..86fa7ba 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +19288,17 @@ n10_disp_final(void)
+@@ -7455,6 +19289,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -28825,7 +28826,7 @@ index 499bbd6..86fa7ba 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +19442,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +19443,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -28843,7 +28844,7 @@ index 499bbd6..86fa7ba 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +19487,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +19488,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -28857,7 +28858,7 @@ index 499bbd6..86fa7ba 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +19506,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +19507,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -28866,7 +28867,7 @@ index 499bbd6..86fa7ba 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +19549,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +19550,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -28899,7 +28900,7 @@ index 499bbd6..86fa7ba 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +19583,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +19584,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -28907,7 +28908,7 @@ index 499bbd6..86fa7ba 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +19601,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +19602,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -28932,7 +28933,7 @@ index 499bbd6..86fa7ba 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +19655,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +19656,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -32064,10 +32065,10 @@ index 1a81801..4c6c185 100644
  #endif
  #endif
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 3562136..d3d02e5 100644
+index 3562136..4b75c34 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -208,6 +208,13 @@ static void handle_abort(arm_saved_state_t *, uint64_t, vm_offset_t, abort_inspe
+@@ -208,6 +208,16 @@ static void handle_abort(arm_saved_state_t *, uint64_t, vm_offset_t, abort_inspe
   */
  #define N10_NULLCALL_LINES      16u
  static uint32_t n10_nullcalls;
@@ -32076,25 +32077,33 @@ index 3562136..d3d02e5 100644
 +#define N636_LR_OFF             0xf3b50ull
 +#define N636_BL_WORD            0x97ffcbd8u
 +#define N636_SKIPS_MAX          16u
++/* v637 (0300, ios16_wifi7a_0300), DESIGN section 215 C / D1: the same call on the "Halting core stack" path (bl at +0x3ca25c), its own check word */
++#define N637_LR_OFF             0x3ca260ull
++#define N637_BL_WORD            0x97f47214u
 +static uint32_t n636_skips;
 +extern void n10_dsslog_final(const char *s, int n);
  extern const char *proc_name_address(void *p);
  extern void n10_dsslog_trace(const char *fmt, ...) __printflike(1, 2);
  #endif
-@@ -2042,6 +2049,24 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+@@ -2042,6 +2052,29 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
  				set_saved_state_pc(state, lr);    /* v425: return from the NULL call with 0 */
  				return;
  			}
 +			/* v636: bluetoothd only, only that call (image base = lr - 0xf3b50: Mach-O executable header there, the bl word before lr): return to lr, as with
 +			 * no hook; the caller ignores the value. The file, its code pages and signature are unchanged; every other fault goes on as before. */
-+			if (nm != NULL && strncmp(nm, "bluetoothd", 11) == 0 && (uint64_t)lr > N636_LR_OFF && ((uint64_t)lr & 0x3fffull) == (N636_LR_OFF & 0x3fffull)) {
++			uint64_t n637_off = ((uint64_t)lr & 0x3fffull) == (N637_LR_OFF & 0x3fffull) ? N637_LR_OFF : N636_LR_OFF;      /* v637: the two differ in these bits */
++			if (nm != NULL && strncmp(nm, "bluetoothd", 11) == 0 && (uint64_t)lr > n637_off && ((uint64_t)lr & 0x3fffull) == (n637_off & 0x3fffull)) {
 +				uint32_t mh[4] = { 0 }, bl = 0;
-+				if (copyin((user_addr_t)((uint64_t)lr - N636_LR_OFF), (char *)mh, sizeof(mh)) == 0 && mh[0] == 0xfeedfacfu && mh[3] == 2u &&
-+				    copyin((user_addr_t)((uint64_t)lr - 4u), (char *)&bl, sizeof(bl)) == 0 && bl == N636_BL_WORD) {
++				if (copyin((user_addr_t)((uint64_t)lr - n637_off), (char *)mh, sizeof(mh)) == 0 && mh[0] == 0xfeedfacfu && mh[3] == 2u &&
++				    copyin((user_addr_t)((uint64_t)lr - 4u), (char *)&bl, sizeof(bl)) == 0 && bl == (n637_off == N637_LR_OFF ? N637_BL_WORD : N636_BL_WORD)) {
 +					uint32_t n = __atomic_add_fetch(&n636_skips, 1u, __ATOMIC_RELAXED);
 +					if (n <= N636_SKIPS_MAX) {
 +						char ub[48];
 +						int len = snprintf(ub, sizeof(ub), "N636H n=%u\n", n);
++						if (len > 0 && len < (int)sizeof(ub)) {
++							n10_dsslog_final(ub, len);
++						}
++						len = snprintf(ub, sizeof(ub), "N636H at=%x\n", (uint32_t)n637_off);               /* v637: which call */
 +						if (len > 0 && len < (int)sizeof(ub)) {
 +							n10_dsslog_final(ub, len);
 +						}
