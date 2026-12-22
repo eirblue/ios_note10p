@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..f9cf9e8 100644
+index aa9d71a..13a0021 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..f9cf9e8 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -385,177 +553,1153 @@ n10_sb_who(proc_t p)
+@@ -385,177 +553,1218 @@ n10_sb_who(proc_t p)
  	if (p == PROC_NULL) {
  		return 0;
  	}
@@ -699,23 +699,16 @@ index aa9d71a..f9cf9e8 100644
 +	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 +}
 +
++/*
++ * v630 (0293, ios16_wifi7a_0293), DESIGN section 207 C1: the v627 / v628 masking of the N622L ring, now also on the N558W / N568W / N559M / N630W capture paths of bluetoothd / BlueTool.
++ * d is a string of at most cap bytes; BT addresses and possible key hex are overwritten in place.
++ */
 +static void
-+n622_note(const char *txt, uint32_t len)
++n630_mask(char *d, uint32_t cap)
 +{
-+	uint32_t k, i, j, run, mrun, end;
-+	char *d;
++	uint32_t i, j, run, mrun, end, len = (uint32_t)strnlen(d, cap);
 +
-+	if (len <= 1u) {                                        /* v627: the newline writes do not take ring entries */
-+		return;
-+	}
-+	k = __atomic_fetch_add(&n622_rn, 1u, __ATOMIC_RELAXED) % N622_RN;
-+	d = n622_ring[k];
-+
-+	for (i = 0; i < N622_RL - 1u && i < len && txt[i] != '\0'; i++) {
-+		d[i] = txt[i];
-+	}
-+	d[i] = '\0';
-+	for (i = 0; i + 17u <= N622_RL - 1u && d[i + 16u] != '\0'; i++) {
++	for (i = 0; i + 17u <= len; i++) {
 +		for (j = 0; j < 17u; j++) {
 +			bool c = (j % 3u) == 2u ? (d[i + j] == ':' || d[i + j] == '-' || d[i + j] == '_') : ((d[i + j] >= '0' && d[i + j] <= '9') || (d[i + j] >= 'a' && d[i + j] <= 'f') || (d[i + j] >= 'A' && d[i + j] <= 'F'));
 +			if (!c) {
@@ -733,11 +726,11 @@ index aa9d71a..f9cf9e8 100644
 +	 * hex runs of 12 digits or more always, of 4 or more in a line with key / pin / irk / ltk / link or data printed as <...>
 +	 */
 +	mrun = 12u;
-+	for (i = 0; i < N622_RL && d[i] != '\0'; i++) {
++	for (i = 0; i < cap && d[i] != '\0'; i++) {
 +		char a[4];
 +
 +		for (j = 0; j < 4u; j++) {
-+			char c = i + j < N622_RL ? d[i + j] : '\0';
++			char c = i + j < cap ? d[i + j] : '\0';
 +
 +			a[j] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
 +		}
@@ -746,16 +739,24 @@ index aa9d71a..f9cf9e8 100644
 +			break;
 +		}
 +	}
-+	for (i = 0; i < N622_RL && d[i] != '\0';) {
++	for (i = 0; i < cap && d[i] != '\0';) {
 +		if (!n628_hex(d[i])) {
 +			i++;
 +			continue;
 +		}
-+		for (j = i, run = 0, end = i; j < N622_RL;) {
++		if (i >= 2u && d[i - 1u] == '-' && d[i - 2u] == ' ') {          /* v630: a signed decimal error code (" -25300") of at most 6 digits is no key: kept */
++			for (j = i; j < cap && d[j] >= '0' && d[j] <= '9'; j++) {
++			}
++			if (j - i <= 6u && (j >= cap || (!n628_hex(d[j]) && !(d[j] >= 'g' && d[j] <= 'z') && !(d[j] >= 'G' && d[j] <= 'Z')))) {
++				i = j;
++				continue;
++			}
++		}
++		for (j = i, run = 0, end = i; j < cap;) {
 +			if (n628_hex(d[j])) {
 +				run++;
 +				end = ++j;
-+			} else if (j + 1u < N622_RL && (d[j] == ' ' || d[j] == ':' || d[j] == '-' || d[j] == '_' || d[j] == '.') && n628_hex(d[j + 1u])) {
++			} else if (j + 1u < cap && (d[j] == ' ' || d[j] == ':' || d[j] == '-' || d[j] == '_' || d[j] == '.') && n628_hex(d[j + 1u])) {
 +				j++;
 +			} else {
 +				break;
@@ -768,6 +769,25 @@ index aa9d71a..f9cf9e8 100644
 +		}
 +		i = end;
 +	}
++}
++
++static void
++n622_note(const char *txt, uint32_t len)
++{
++	uint32_t k, i;
++	char *d;
++
++	if (len <= 1u) {                                        /* v627: the newline writes do not take ring entries */
++		return;
++	}
++	k = __atomic_fetch_add(&n622_rn, 1u, __ATOMIC_RELAXED) % N622_RN;
++	d = n622_ring[k];
++
++	for (i = 0; i < N622_RL - 1u && i < len && txt[i] != '\0'; i++) {
++		d[i] = txt[i];
++	}
++	d[i] = '\0';
++	n630_mask(d, N622_RL);
 +}
 +
 +void
@@ -858,6 +878,33 @@ index aa9d71a..f9cf9e8 100644
 + * after it, non-keyword mediaserverd lines are only counted. */
 +static uint32_t n589_dev, n589_kp_after;
 +
++#define N630_KW_MAX     120u
++static uint32_t n630_kn;
++
++/* v630, DESIGN 207 C2: a bluetoothd line that names the keychain or the pairing state, in any case */
++static bool
++n630_kw(const char *t)
++{
++	static const char *const kw[6] = { "keychain", "_btkc", "paired", "link key", "pairing", "unavailable" };
++	uint32_t i, j, k;
++
++	for (i = 0; t[i] != '\0'; i++) {
++		for (k = 0; k < 6u; k++) {
++			for (j = 0; kw[k][j] != '\0'; j++) {
++				char c = t[i + j];
++
++				if ((c >= 'A' && c <= 'Z' ? (char)(c + 32) : c) != kw[k][j]) {
++					break;
++				}
++			}
++			if (kw[k][j] == '\0') {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
 +static int
 +n570_wchunk(proc_t p, int pid, int fd, uint32_t slot, uint32_t i, uint32_t k, uint64_t base, uint64_t len, int ld)
 +{
@@ -890,10 +937,24 @@ index aa9d71a..f9cf9e8 100644
 +	txt[len] = '\0';
 +	if (slot == 0u) {
 +		n622_note(txt, (uint32_t)len);                          /* v622 */
++		if (__atomic_load_n(&n558_w_lines[0], __ATOMIC_RELAXED) < cap) {
++			n625_note(txt, (uint32_t)len);                  /* v625 */
++		}
++		if (n630_kw(txt) && __atomic_fetch_add(&n630_kn, 1u, __ATOMIC_RELAXED) < N630_KW_MAX) {     /* v630: past every bluetoothd cap, own cap */
++			n630_mask(txt, sizeof(txt));
++			n = snprintf(ub, sizeof(ub) - 2, "N630W %d n=%d [%s]", pid, (int)len, txt);
++			if (n > 0) {
++				if (n > (int)sizeof(ub) - 3) {
++					n = (int)sizeof(ub) - 3;
++				}
++				ub[n++] = '\n';
++				n10_dsslog_final(ub, n);
++			}
++			return 0;
++		}
 +		if (__atomic_load_n(&n558_w_lines[0], __ATOMIC_RELAXED) >= cap) {
 +			return 0;                                       /* v627: past the line cap only the N622L ring goes on */
 +		}
-+		n625_note(txt, (uint32_t)len);                          /* v625 */
 +	}
 +	if (slot == 2u && strnstr(txt, "Creating Device ID: 33", (size_t)len) != NULL) {
 +		__atomic_store_n(&n589_dev, 1u, __ATOMIC_RELAXED);
@@ -943,6 +1004,9 @@ index aa9d71a..f9cf9e8 100644
 +	}
 +	if (__atomic_fetch_add(&n558_w_lines[slot], 1u, __ATOMIC_RELAXED) >= cap) {
 +		return ld;
++	}
++	if (slot < 2u) {
++		n630_mask(txt, sizeof(txt));                            /* v630 */
 +	}
 +	if (ld) {
 +		n = snprintf(ub, sizeof(ub) - 2, "N568W %.12s %d i=%u k=%u n=%d [%s]", p->p_comm, pid, i, k, (int)len, txt);
@@ -1193,6 +1257,7 @@ index aa9d71a..f9cf9e8 100644
 +		}
 +	}
 +	id = (uint32_t)(a[4] >> 32);
++	n630_mask(txt, sizeof(txt));                                    /* v630: after the classification */
 +	m = snprintf(ub, sizeof(ub) - 2, "N559M %.12s %d id=0x%x sz=%u [%s]", p->p_comm, proc_getpid(p), id, ssz, txt);
 +	if (m > 0 && m < (int)sizeof(ub) - 40 && rf) {
 +		m += snprintf(ub + m, sizeof(ub) - 2 - (size_t)m, " result=%x:%llx", rt, (unsigned long long)rv);
@@ -1518,7 +1583,7 @@ index aa9d71a..f9cf9e8 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +2828,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +2893,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -1527,7 +1592,7 @@ index aa9d71a..f9cf9e8 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +2923,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +2988,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -1587,7 +1652,7 @@ index aa9d71a..f9cf9e8 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +3013,45 @@ n10_swc_final(void)
+@@ -1816,6 +3078,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -1633,7 +1698,7 @@ index aa9d71a..f9cf9e8 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +3069,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +3134,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -1641,7 +1706,7 @@ index aa9d71a..f9cf9e8 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +3120,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +3185,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -1649,7 +1714,7 @@ index aa9d71a..f9cf9e8 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +3150,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +3215,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -1665,7 +1730,7 @@ index aa9d71a..f9cf9e8 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +3303,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3368,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -1679,7 +1744,7 @@ index aa9d71a..f9cf9e8 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +3320,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +3385,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -1709,7 +1774,7 @@ index aa9d71a..f9cf9e8 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2730,6 +4000,27 @@ n471s_visit(proc_t p, void *arg)
+@@ -2730,6 +4065,27 @@ n471s_visit(proc_t p, void *arg)
  	return PROC_RETURNED;
  }
  
@@ -1737,7 +1802,7 @@ index aa9d71a..f9cf9e8 100644
  static void
  n471s_snap(uint32_t t, char why)
  {
-@@ -2913,10 +4204,18 @@ n10_sb_final(void)
+@@ -2913,10 +4269,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -1756,7 +1821,7 @@ index aa9d71a..f9cf9e8 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +4397,7 @@ unix_syscall(
+@@ -3098,6 +4462,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -1764,7 +1829,7 @@ index aa9d71a..f9cf9e8 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +4414,7 @@ unix_syscall(
+@@ -3114,6 +4479,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1772,7 +1837,7 @@ index aa9d71a..f9cf9e8 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4502,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +4567,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -1781,7 +1846,7 @@ index aa9d71a..f9cf9e8 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..8a09559 100644
+index 2eff1da..d4f7f71 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -1840,7 +1905,7 @@ index 2eff1da..8a09559 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1096,2755 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1096,2776 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -2191,6 +2256,19 @@ index 2eff1da..8a09559 100644
 +	}
 +	nanoseconds_to_absolutetime((uint64_t)N621_WIN_S * NSEC_PER_SEC, &w);
 +	return mach_absolute_time() - n621_t0 < w ? 1u : 0u;
++}
++
++/* v630 (0293), DESIGN section 207 C3: Link Key Request (event 0x17, c=17), the host reply (c=01, op 040b = a key supplied, 040c = none) and its Command
++ * Complete (c=0e). Opcode and status only, never the address or key bytes; cap 32. n553_lock held */
++static uint32_t n630_kc;
++
++static void
++n630_k(uint32_t c, uint32_t op, uint32_t st)
++{
++	if (n630_kc < 32u) {
++		n630_kc++;
++		n553_log("N630K c=%02x op=%04x st=%02x t=%u\n", c, op, st, n615_ms());
++	}
 +}
 +
 +/* n553_lock held */
@@ -2610,6 +2688,11 @@ index 2eff1da..8a09559 100644
 +	uint8_t p[20] = { 0 };
 +
 +	n621_ev(code, plen);                                    /* v621 */
++	if (code == 0x17u) {
++		n630_k(0x17u, 0u, 0u);                                  /* v630 */
++	} else if (code == 0x0eu && plen >= 4u && n568_b[2] == 0x04u && (n568_b[1] == 0x0bu || n568_b[1] == 0x0cu)) {
++		n630_k(0x0eu, 0x0400u | n568_b[1], n568_b[3]);
++	}
 +	if (((code == 0x0eu && plen >= 4u && n568_b[1] == 0xffu && n568_b[2] == 0xfeu) || (code == 0x0fu && plen >= 4u && n568_b[2] == 0xffu && n568_b[3] == 0xfeu)) && n627_fe < 64u) {
 +		n627_fe++;                                              /* v627: every completion of the vendor command 0xFEFF */
 +		n553_log("N627E c=%02x st=%02x len=%u t=%u\n", code, n568_b[code == 0x0eu ? 3u : 0u], plen, n615_ms());
@@ -3701,6 +3784,9 @@ index 2eff1da..8a09559 100644
 +		}
 +		lck_mtx_lock(&n553_lock);
 +		n621_op(op, n553_hb[3]);                                /* v621 */
++		if (op == 0x040bu || op == 0x040cu) {
++			n630_k(0x01u, op, 0u);                          /* v630 */
++		}
 +		if (n623_rw == 1u) {
 +			n623_rw = 2u;
 +			n553_log("N623B cf pos h=%08x t=%u\n", n623_peer, n615_ms());
@@ -4596,7 +4682,7 @@ index 2eff1da..8a09559 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +3882,11 @@ n10_ufs_init(void)
+@@ -1098,6 +3903,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
