@@ -10925,7 +10925,7 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..59d6c6a 100644
+index 499bbd6..de85cfe 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -371,8 +371,18 @@ extern "C" void n10_tr_final(void);
@@ -15067,7 +15067,7 @@ index 499bbd6..59d6c6a 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,2213 +8156,10885 @@ n472ns_lookup(void)
+@@ -5159,2213 +8156,10888 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -24888,7 +24888,7 @@ index 499bbd6..59d6c6a 100644
 +	n608_rmw(n608_csis, 0x40u, 2u, 6u, 0x2bu);
 +	n608_rmw(n608_csis, 0x40u, 8u, 1u, 0u);
 +	n608_rmw(n608_csis, 0x40u, 9u, 1u, 0u);
-+	n608_rmw(n608_csis, 0x40u, 11u, 1u, 0u);
++	n608_rmw(n608_csis, 0x40u, 11u, 1u, 1u);                /* v624 (0288, ios16_wifi7a_0288), DESIGN 201 L1: POTF_ONLY = 1 (0x18ac), before CSI_EN; no OTF consumer under XNU */
 +	n608_rmw(n608_csis, 0x40u, 12u, 2u, 1u);
 +	n608_rmw(n608_csis, 0x44u, 16u, 16u, 1368u);
 +	n608_rmw(n608_csis, 0x44u, 0u, 16u, 1824u);
@@ -24918,6 +24918,8 @@ index 499bbd6..59d6c6a 100644
 +	n608_rmw(n608_csis, 0x704u, 1u, 4u, 0u);
 +	n608_rmw(n608_csis, 0x04u, 0u, 1u, 0u);
 +	n608_rmw(n608_csis, 0x04u, 20u, 1u, 1u);
++	n608_rmw(n608_csis, 0x40u, 11u, 1u, 0u);                /* v624: ISP_CONFIG_CH0 back to 0x10ac */
++	N548_LOG("N624C off cfg %x\n", N550_R(n608_csis, 0x40u));
 +	N548_LOG("N608C off reset=%u cmn=%x phy=%x\n", n608_reset() ? 1u : 0u, N550_R(n608_csis, 0x04u), N550_R(n608_csis, 0x704u));
 +	if (n618_cmn_ok != 0u) {                                /* v618: CMN_CTRL back to the value read at the stage start */
 +		uint32_t c = N550_R(n608_csis, 0x04u);
@@ -25310,7 +25312,8 @@ index 499bbd6..59d6c6a 100644
 +#define N623_INT0       0x14u
 +#define N623_INT1       0x1cu
 +#define N623_ERR        (1u << 4)
-+#define N623_FE0        (1u << 24)
++#define N623_FE0        (1u << 20)                      /* v624: FRAMEEND ch0 (b24 is FRAMESTART ch0, the v623 value) */
++#define N623_FS0        (1u << 24)
 +static const uint16_t n623_sc[6] = { 0x414, 0x424, 0x434, 0x430, 0x404, 0x408 };
 +static_assert(N623_INT1 + 4u <= 0x1000u && (N623_INT0 & 3u) == 0 && (N623_INT1 & 3u) == 0 && sizeof(n623_sc) / sizeof(n623_sc[0]) == 6u, "n623 CSIS words inside the mapped page");
  
@@ -25355,7 +25358,7 @@ index 499bbd6..59d6c6a 100644
  		}
 +		s1 = N550_R(n608_csis, N623_INT1);
 +		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-+		N548_LOG("N623I %s f=%u pre=%x/%x s0=%x s1=%x err=%u fe=%u us=%u\n", tag, f, p0, p1, s0, s1, (s0 & N623_ERR) != 0 ? 1u : 0u, (s0 & N623_FE0) != 0 ? 1u : 0u, (uint32_t)(ns / 1000u));
++		N548_LOG("N624I %s f=%u pre=%x/%x s0=%x s1=%x err=%u fs=%u fe=%u us=%u\n", tag, f, p0, p1, s0, s1, (s0 & N623_ERR) != 0 ? 1u : 0u, (s0 & N623_FS0) != 0 ? 1u : 0u, (s0 & N623_FE0) != 0 ? 1u : 0u, (uint32_t)(ns / 1000u));
  	}
 -	n486_nr[k >= 1u && k <= 4u ? k - 1u : 0u] = nr;
 -	if (k >= 1u) {
@@ -27686,7 +27689,7 @@ index 499bbd6..59d6c6a 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +19124,17 @@ n10_disp_final(void)
+@@ -7455,6 +19127,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -27704,7 +27707,7 @@ index 499bbd6..59d6c6a 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +19278,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +19281,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -27722,7 +27725,7 @@ index 499bbd6..59d6c6a 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +19323,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +19326,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -27736,7 +27739,7 @@ index 499bbd6..59d6c6a 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +19342,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +19345,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -27745,7 +27748,7 @@ index 499bbd6..59d6c6a 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +19385,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +19388,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -27778,7 +27781,7 @@ index 499bbd6..59d6c6a 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +19419,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +19422,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -27786,7 +27789,7 @@ index 499bbd6..59d6c6a 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +19437,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +19440,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -27811,7 +27814,7 @@ index 499bbd6..59d6c6a 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +19491,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +19494,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
