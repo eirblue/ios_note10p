@@ -12053,7 +12053,7 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..bcd6a02 100644
+index 499bbd6..e4d1b72 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -361,6 +361,7 @@ extern "C" void n471s_start(void);           /* v471 (0139): bsd/dev/arm/systemc
@@ -16203,7 +16203,7 @@ index 499bbd6..bcd6a02 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,2213 +8157,12189 @@ n472ns_lookup(void)
+@@ -5159,2213 +8157,12190 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -29536,6 +29536,7 @@ index 499bbd6..bcd6a02 100644
 +	N548_LOG("N647V 0310\n");                             /* v647 (ios16_wifi7a_0310), DESIGN 225 C */
 +	N548_LOG("N648V 0311\n");                             /* v648 (ios16_wifi7a_0311), DESIGN 226 C */
 +	N548_LOG("N649V 0312\n");                             /* v649 (ios16_wifi7a_0312), DESIGN 227 E */
++	N548_LOG("N650V 0313\n");                             /* v650 (ios16_wifi7a_0313), DESIGN 228 */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 1;             /* v638 (0301): on again, DESIGN 216 A; v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -30133,7 +30134,7 @@ index 499bbd6..bcd6a02 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +20429,17 @@ n10_disp_final(void)
+@@ -7455,6 +20430,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -30151,7 +30152,7 @@ index 499bbd6..bcd6a02 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +20583,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +20584,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -30169,7 +30170,7 @@ index 499bbd6..bcd6a02 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +20628,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +20629,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -30183,7 +30184,7 @@ index 499bbd6..bcd6a02 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +20647,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +20648,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -30192,7 +30193,7 @@ index 499bbd6..bcd6a02 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +20690,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +20691,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -30225,7 +30226,7 @@ index 499bbd6..bcd6a02 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +20724,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +20725,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -30233,7 +30234,7 @@ index 499bbd6..bcd6a02 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +20742,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +20743,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -30258,7 +30259,7 @@ index 499bbd6..bcd6a02 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +20796,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +20797,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -30384,7 +30385,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..cbee1ea 100644
+index 8677060..0dfe024 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,16 @@
@@ -30440,7 +30441,7 @@ index 8677060..cbee1ea 100644
 +n649_line(const char *t, uint32_t len)
 +{
 +	static const char *const p[] = { "N649", "N648", "N647E", "N647B", "N645B", "N644Q", "N644B", "N643Q", "N631R", "N628R", "N618C", "N640P off",
-+		"N608D restored", "N595P save", "N596R do", "N597S do" };
++		"N608D restored", "N595P", "N613U", "N596R do", "N597S do" };
 +
 +	for (uint32_t i = 0; i < sizeof(p) / sizeof(p[0]); i++) {
 +		uint32_t n = (uint32_t)strlen(p[i]);
