@@ -222,18 +222,52 @@ static uint32_t n606_check(const uint8_t *hcd, uint32_t len)
 	return at == len ? n : 0;
 }
 
-/* section 172: run once per process, after the normal boot init, on the same connection. Failures stop at that step; no retry. */
+/* v639, DESIGN 217 D1: the device's own address from the blob (0xFC01), read back (0x1009) and compared. The log has a hash and the match flag only.
+ * boot() writes bluetoothd's address first on every bluetoothd start, so this runs after every one of them. 0 = done or not wanted */
+static int n606_set_addr(int fd, uint32_t addr_ok, const char *what)
+{
+	uint8_t h[CC_SHA256_DIGEST_LENGTH], addr[6], ret[64];
+	size_t rl = 0;
+	uint32_t i;
+	int rc, match;
+
+	if (addr_ok != 1u) {
+		return 0;
+	}
+	for (i = 0; i < 6; i++) {
+		addr[i] = n606_bt[52 + i];
+	}
+	rc = n606_cc(fd, 0xfc01, addr, 6, ret, sizeof(ret), &rl);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = n606_cc(fd, 0x1009, NULL, 0, ret, sizeof(ret), &rl);
+	if (rc != 0 || rl < 7) {
+		return rc != 0 ? rc : -5;
+	}
+	match = memcmp(&ret[1], addr, 6) == 0;
+	CC_SHA256(addr, 6, h);
+	n606("N606P addr %s h=%02x%02x%02x%02x match=%d", what, h[0], h[1], h[2], h[3], match);
+	return 0;
+}
+
+/* section 172: the patch is loaded once per process, after the normal boot init, on the same connection. Failures stop at that step; no retry.
+ * v639: a later call runs the address step only (no second download). */
 static void n606_patch(int fd)
 {
 	static int done;
 	static uint8_t hcd[N606_BT_SIZE - N606_BT_HDR];
-	uint8_t sum[CC_SHA256_DIGEST_LENGTH], addr[6], ret[64], cmd[260];
+	uint8_t sum[CC_SHA256_DIGEST_LENGTH], ret[64], cmd[260];
 	uint32_t len, i, n, at, addr_ok, step = 0;
 	size_t rl = 0;
 	uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	int rc;
 
 	if (done != 0) {
+		rc = n606_set_addr(fd, n606_bt[58], "again");
+		if (rc != 0) {
+			n606("N606P addr again rc=%d", rc);
+		}
 		return;
 	}
 	done = 1;
@@ -260,9 +294,6 @@ static void n606_patch(int fd)
 	if (n == 0) {
 		n606("N606P skip records");
 		return;
-	}
-	for (i = 0; i < 6; i++) {
-		addr[i] = n606_bt[52 + i];
 	}
 	addr_ok = n606_bt[58];
 	n606("N606P start len=%u records=%u addr_ok=%u", len, n, addr_ok);
@@ -311,22 +342,10 @@ static void n606_patch(int fd)
 		goto fail;
 	}
 	n606("N606P version hci%02x rev%04x lmp%04x", ret[1], ret[2] | (ret[3] << 8), ret[7] | (ret[8] << 8));
-	if (addr_ok == 1u) {
-		uint8_t h[CC_SHA256_DIGEST_LENGTH];
-		int match;
-
-		step = 6;
-		rc = n606_cc(fd, 0xfc01, addr, 6, ret, sizeof(ret), &rl);
-		if (rc != 0) {
-			goto fail;
-		}
-		rc = n606_cc(fd, 0x1009, NULL, 0, ret, sizeof(ret), &rl);
-		if (rc != 0 || rl < 7) {
-			goto fail;
-		}
-		match = memcmp(&ret[1], addr, 6) == 0;
-		CC_SHA256(addr, 6, h);
-		n606("N606P addr set h=%02x%02x%02x%02x match=%d", h[0], h[1], h[2], h[3], match);
+	step = 6;
+	rc = n606_set_addr(fd, addr_ok, "set");
+	if (rc != 0) {
+		goto fail;
 	}
 	n606("N606P done st=0 ms=%llu", (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000u));
 	return;
