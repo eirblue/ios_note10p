@@ -6,5 +6,9 @@
 	<true/>
 	<key>com.apple.BluetoothServices</key>
 	<true/>
+	<key>com.apple.security.iokit-user-client-class</key>
+	<array>
+		<string>N668GPUUserClient</string>
+	</array>
 </dict>
 </plist>

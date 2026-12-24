@@ -1,0 +1,701 @@
+/*
+ * v668 (GPU design 25.7): the test of the GPU user client, built into n10bthelper (the only file of the system volume that is replaced) and run as
+ * "n10bthelper gpu": ladder T (three rounds: polling, interrupts, interrupts + clock) and ladder P (the system LLVM, in a child "n10bthelper gpup").
+ * Result lines start with "N668T" and go to fd 2 (the kernel copies them to its log) and, while a connection is open, to the result text (LOG).
+ * With -DN10T_HOST the transport functions come from the host test.
+ */
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "n10_gpu_abi.h"
+#include "n10_gpu_job.h"
+#include "n10gputest.h"
+
+#define VA_JOB          0x10000000ull
+#define VA_DATA         0x10001000ull
+#define VA_HOLE         0x10002000ull
+#define VA_LARGE        0x10200000ull
+#define LARGE_BYTES     0x200000u
+#define FILL            0x5a5a5a5au
+#define IMM64           0x0123456789abcdefull
+#define IMM32           0xcafef00du
+#define WV_CYCLE        1u
+#define WV_ZERO         3u
+#define WV_IMM32        6u
+#define WV_IMM64        7u
+#define POST_MANDATORY  0x806Fu
+#define POST_IRQ        ((1u << 14) | (1u << 17))
+#define POST_CLOCK      (1u << 16)
+#define POST_SLOT0      (1u << 19)
+
+/* the step bits of a round's masks, in the order of the design's table */
+enum { T1, T2, T3, T4, T5, T5B, T6, T7, T7B, T8, T9, T10 };
+
+struct tbuf {
+	uint64_t h, va;
+	uint8_t *p;
+};
+struct tctx {
+	uint32_t conn, pass, fail, jobs;
+	struct tbuf job, data, large;
+};
+
+static void
+say(uint32_t conn, const char *fmt, ...)
+{
+	char b[N10_LOG_MAX + 2];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(b, N10_LOG_MAX, fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if (n > (int)N10_LOG_MAX - 1) {
+		n = (int)N10_LOG_MAX - 1;
+	}
+	if (conn != 0) {
+		(void)n10t_call(conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)n);
+	}
+	b[n] = '\n';
+	n10t_print(b, (size_t)n + 1u);
+}
+
+static int
+param(uint32_t conn, uint64_t id, uint64_t *v)
+{
+	*v = 0;
+	return n10t_call(conn, N10_SEL_PARAM, &id, 1, v, 1, NULL, 0);
+}
+
+static int
+stats(uint32_t conn, uint64_t s[N10_STATS])
+{
+	memset(s, 0, N10_STATS * sizeof(s[0]));
+	return n10t_call(conn, N10_SEL_STATS, NULL, 0, s, N10_STATS, NULL, 0);
+}
+
+static int
+mode(uint32_t conn, uint64_t want)
+{
+	uint64_t got = 0;
+
+	return n10t_call(conn, N10_SEL_MODE, &want, 1, &got, 1, NULL, 0);
+}
+
+static int
+buf_new(uint32_t conn, uint32_t bytes, uint64_t hint, struct tbuf *b)
+{
+	uint64_t in[3] = { bytes, 0, hint }, out[2] = { 0, 0 };
+
+	b->p = NULL;
+	if (n10t_call(conn, N10_SEL_BO_CREATE, in, 3, out, 2, NULL, 0) != 0) {
+		return 0;
+	}
+	b->h = out[0];
+	b->va = out[1];
+	b->p = n10t_map(conn, (uint32_t)out[0], bytes);
+	return b->p != NULL && b->va == hint;
+}
+
+/* 1 = the job finished with a status; r = status, slot or fault status, fault address low, high */
+static int
+run(struct tctx *t, uint32_t conn, uint64_t jc, uint32_t slot, uint64_t r[4])
+{
+	uint64_t in[2] = { jc, slot }, id = 0, w[2];
+
+	memset(r, 0, 4 * sizeof(r[0]));
+	r[0] = N10_ST_PENDING;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (n10t_call(conn, N10_SEL_SUBMIT, in, 2, &id, 1, NULL, 0) != 0) {
+		return 0;
+	}
+	t->jobs++;
+	w[0] = id;
+	w[1] = 5000;
+	if (n10t_call(conn, N10_SEL_WAIT, w, 2, r, 4, NULL, 0) != 0) {
+		return 0;
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return r[0] != N10_ST_PENDING;
+}
+
+static uint32_t *
+job_at(const struct tbuf *job, uint32_t off)
+{
+	return (uint32_t *)(void *)(job->p + off);
+}
+
+static uint64_t
+r64(const uint8_t *p)
+{
+	return *(const volatile uint64_t *)(const void *)p;
+}
+
+static uint32_t
+r32(const uint8_t *p)
+{
+	return *(const volatile uint32_t *)(const void *)p;
+}
+
+static void
+fill(uint8_t *p, uint32_t bytes, uint32_t v)
+{
+	for (uint32_t i = 0; i < bytes / 4u; i++) {
+		((volatile uint32_t *)(void *)p)[i] = v + i;
+	}
+}
+
+static int
+check(const uint8_t *p, uint32_t bytes, uint32_t v)
+{
+	for (uint32_t i = 0; i < bytes / 4u; i++) {
+		if (((const volatile uint32_t *)(const void *)p)[i] != v + i) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* a null job on slot 1 at job+off: status 0 and the header's exception word 1 */
+static int
+null_job(struct tctx *t, uint32_t conn, const struct tbuf *job, uint32_t off)
+{
+	uint64_t r[4];
+
+	n10_job_null(job_at(job, off), 1u, 0u);
+	return run(t, conn, job->va + off, 1u, r) && r[0] == N10_ST_DONE && job_at(job, off)[0] == 1u;
+}
+
+static void
+step(struct tctx *t, uint32_t n, int ok)
+{
+	if (ok) {
+		t->pass |= 1u << n;
+	} else {
+		t->fail |= 1u << n;
+	}
+}
+
+static int
+write_chain(struct tctx *t)
+{
+	const struct tbuf *j = &t->job;
+	uint64_t va = t->data.va, r[4];
+	uint8_t *d = t->data.p;
+
+	fill(d, 0x200u, FILL);
+	n10_job_write(job_at(j, 0x040u), 1u, j->va + 0x080u, va + 0x00u, WV_ZERO, 0u);
+	n10_job_write(job_at(j, 0x080u), 2u, j->va + 0x0c0u, va + 0x40u, WV_IMM64, IMM64);
+	n10_job_write(job_at(j, 0x0c0u), 3u, j->va + 0x100u, va + 0x80u, WV_IMM32, IMM32);
+	n10_job_write(job_at(j, 0x100u), 4u, 0u, va + 0xc0u, WV_CYCLE, 0u);
+	return run(t, t->conn, j->va + 0x040u, 1u, r) && r[0] == N10_ST_DONE && r64(d) == 0u && r64(d + 0x40u) == IMM64 && r32(d + 0x80u) == IMM32 &&
+	       r32(d + 0xc0u) != FILL + 0xc0u / 4u;
+}
+
+/* two connections, the same addresses, different contents */
+static int
+two_clients(struct tctx *t, uint32_t c2)
+{
+	struct tbuf job2, data2;
+	uint64_t r[4];
+
+	if (c2 == 0 || !buf_new(c2, 0x1000u, VA_JOB, &job2) || !buf_new(c2, 0x1000u, VA_DATA, &data2)) {
+		return 0;
+	}
+	fill(t->data.p, 0x200u, FILL);
+	fill(data2.p, 0x200u, FILL);
+	n10_job_write(job_at(&t->job, 0x040u), 1u, 0u, VA_DATA, WV_IMM32, 0x11u);
+	n10_job_write(job_at(&job2, 0x040u), 1u, 0u, VA_DATA, WV_IMM32, 0x22u);
+	if (!run(t, t->conn, VA_JOB + 0x040u, 1u, r) || r[0] != N10_ST_DONE || !run(t, c2, VA_JOB + 0x040u, 1u, r) || r[0] != N10_ST_DONE) {
+		return 0;
+	}
+	return r32(t->data.p) == 0x11u && r32(data2.p) == 0x22u;
+}
+
+static void
+round_t(uint32_t round, uint64_t want)
+{
+	struct tctx t;
+	uint64_t t0 = n10t_now_ms(), s0[N10_STATS], s1[N10_STATS], v, p1, p3, r[4], got = 0, khz = 0;
+	uint32_t c2, slot0;
+	int ok;
+
+	memset(&t, 0, sizeof(t));
+	t.conn = n10t_open();
+	step(&t, T1, t.conn != 0);
+	if (t.conn == 0) {
+		say(0, "N668T r=%u m=0 t=%x/%x jobs=0 ms=%u", round, t.pass, t.fail, (uint32_t)(n10t_now_ms() - t0));
+		return;
+	}
+	(void)mode(t.conn, want);
+	(void)stats(t.conn, s0);
+	ok = param(t.conn, 0x000u, &v) == 0 && v == 0x72110000u;
+	ok &= param(t.conn, 0x100u, &v) == 0 && v == 0x770077u;
+	ok &= param(t.conn, N10_PARAM_ABI, &v) == 0 && v == N10_GPU_ABI_VERSION;
+	ok &= param(t.conn, N10_PARAM_POST1, &p1) == 0 && (p1 & POST_MANDATORY) == POST_MANDATORY;
+	ok &= param(t.conn, N10_PARAM_POST3, &p3) == 0 && (p3 & POST_MANDATORY) == POST_MANDATORY;
+	step(&t, T2, ok);
+
+	ok = buf_new(t.conn, 0x1000u, VA_JOB, &t.job);
+	ok &= buf_new(t.conn, 0x1000u, VA_DATA, &t.data);
+	ok &= buf_new(t.conn, LARGE_BYTES, VA_LARGE, &t.large);
+	if (ok) {
+		fill(t.data.p, 0x1000u, 0x11000000u);
+		fill(t.large.p, LARGE_BYTES, 0x22000000u);
+		ok = check(t.data.p, 0x1000u, 0x11000000u) && check(t.large.p, LARGE_BYTES, 0x22000000u);
+	}
+	step(&t, T3, ok);
+	if (ok) {
+		step(&t, T4, null_job(&t, t.conn, &t.job, 0x000u));
+		(void)param(t.conn, N10_PARAM_MODE, &got);              /* read while powered */
+		(void)param(t.conn, N10_PARAM_CLOCK_KHZ, &khz);
+		step(&t, T5, write_chain(&t));
+		slot0 = (p1 & POST_SLOT0) != 0 ? 1u : 0u;
+		if (slot0) {
+			fill(t.data.p, 0x200u, FILL);
+			n10_job_null(job_at(&t.job, 0x2c0u), 1u, 0u);
+			n10_job_write(job_at(&t.job, 0x300u), 1u, 0u, VA_DATA + 0x180u, WV_IMM64, IMM64);
+			ok = run(&t, t.conn, VA_JOB + 0x2c0u, 0u, r) && r[0] == N10_ST_DONE;
+			ok &= run(&t, t.conn, VA_JOB + 0x300u, 0u, r) && r[0] == N10_ST_DONE && r64(t.data.p + 0x180u) == IMM64;
+			step(&t, T5B, ok);
+		}
+		n10_job_write(job_at(&t.job, 0x1c0u), 1u, 0u, VA_HOLE, WV_IMM32, IMM32);
+		ok = run(&t, t.conn, VA_JOB + 0x1c0u, 1u, r) && r[0] == N10_ST_MMU_FAULT && (r[2] | r[3] << 32) == VA_HOLE;
+		if (!ok) {
+			say(t.conn, "N668T t7 st=%u fs=%x fa=%x", (uint32_t)r[0], (uint32_t)r[1], (uint32_t)r[2]);
+		}
+		ok &= null_job(&t, t.conn, &t.job, 0x200u);
+		step(&t, T7, ok);
+		n10_job_header(job_at(&t.job, 0x240u), 0x7fu, 1u, 0u);
+		ok = run(&t, t.conn, VA_JOB + 0x240u, 1u, r) && (r[0] == N10_ST_JOB_FAULT || r[0] == N10_ST_MMU_FAULT || r[0] == N10_ST_TIMEOUT);
+		say(t.conn, "N668T t7b st=%u code=%x", (uint32_t)r[0], (uint32_t)r[1]);
+		ok &= null_job(&t, t.conn, &t.job, 0x200u);
+		step(&t, T7B, ok);
+		c2 = n10t_open();
+		step(&t, T8, two_clients(&t, c2));
+		if (c2 != 0) {
+			n10t_close(c2);
+		}
+	}
+	/* T9: the last close powers off; a new connection powers on again */
+	n10t_close(t.conn);
+	t.conn = n10t_open();
+	ok = t.conn != 0 && buf_new(t.conn, 0x1000u, VA_JOB, &t.job) && null_job(&t, t.conn, &t.job, 0x000u);
+	if (t.conn != 0) {
+		n10t_close(t.conn);
+	}
+	step(&t, T9, ok);
+	t.conn = n10t_open();
+	ok = t.conn != 0 && stats(t.conn, s1) == 0 && s1[N10_STAT_POWER] - s0[N10_STAT_POWER] == 2u;
+	if (ok) {
+		uint64_t dj = s1[N10_STAT_IRQ_JOB] - s0[N10_STAT_IRQ_JOB], done = s1[N10_STAT_DONE] - s0[N10_STAT_DONE];
+		uint64_t di = dj + s1[N10_STAT_IRQ_MMU] - s0[N10_STAT_IRQ_MMU] + s1[N10_STAT_IRQ_GPU] - s0[N10_STAT_IRQ_GPU];
+
+		if (want == 0u) {
+			ok = di == 0u;
+		} else {
+			ok = dj >= done && s1[N10_STAT_SPURIOUS] == s0[N10_STAT_SPURIOUS] && s1[N10_STAT_STORM] == 0u &&
+			    s1[N10_STAT_LATE] - s0[N10_STAT_LATE] <= 1u && got == want;
+		}
+		if ((want & N10_MODE_CLOCK) != 0u) {
+			ok &= khz >= 140000u && khz <= 172000u;
+		}
+	}
+	step(&t, T10, ok);
+	say(t.conn, "N668T r=%u m=%x t=%x/%x jobs=%u ms=%u", round, (uint32_t)got, t.pass, t.fail, t.jobs, (uint32_t)(n10t_now_ms() - t0));
+	if (t.conn != 0) {
+		n10t_close(t.conn);
+	}
+}
+
+/* "n10bthelper gpu": waits for the service, takes the run token of this boot, runs the rounds */
+int
+n10gpu_test(void)
+{
+	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0;
+	uint32_t conn;
+
+	for (;;) {
+		conn = n10t_open();
+		if (conn != 0) {
+			break;
+		}
+		if (n10t_now_ms() - t0 >= 420000u) {
+			say(0, "N668T t=0/1 nosvc");
+			return 1;
+		}
+		n10t_sleep_ms(2000);
+	}
+	if (param(conn, N10_PARAM_TOKEN, &token) != 0 || token != 1u) {
+		n10t_close(conn);
+		return 0;
+	}
+	(void)param(conn, N10_PARAM_POST3, &p3);
+	n10t_close(conn);
+	round_t(1, 0);
+	n10t_child_p();
+	n10t_child_l();                         /* ladder L: the loader, in its own process */
+	if ((p3 & POST_IRQ) == POST_IRQ) {
+		round_t(2, N10_MODE_IRQ);
+	} else {
+		say(0, "N668T r=2 skip");
+	}
+	if ((p3 & POST_IRQ) == POST_IRQ && (p3 & POST_CLOCK) != 0) {
+		round_t(3, N10_MODE_IRQ | N10_MODE_CLOCK);
+	} else {
+		say(0, "N668T r=3 skip");
+	}
+	conn = n10t_open();
+	if (conn != 0) {
+		(void)mode(conn, 0);
+		say(conn, "N668T end");
+		n10t_close(conn);
+	} else {
+		say(0, "N668T end");
+	}
+	return 0;
+}
+
+#ifndef N10T_HOST
+/* ---- the device transport (IOKit: the SDK has the library, not the headers) and ladder P ---- */
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern CFMutableDictionaryRef IOServiceMatching(const char *name);
+extern mach_port_t IOServiceGetMatchingService(mach_port_t port, CFDictionaryRef matching);
+extern kern_return_t IOServiceOpen(mach_port_t service, task_port_t task, uint32_t type, mach_port_t *connect);
+extern kern_return_t IOServiceClose(mach_port_t connect);
+extern kern_return_t IOObjectRelease(mach_port_t object);
+extern kern_return_t IOConnectCallMethod(mach_port_t connect, uint32_t selector, const uint64_t *in, uint32_t nin, const void *st, size_t stn,
+    uint64_t *out, uint32_t *nout, void *ost, size_t *ostn);
+extern kern_return_t IOConnectMapMemory64(mach_port_t connect, uint32_t type, task_port_t task, mach_vm_address_t *at, mach_vm_size_t *size, uint32_t options);
+
+uint32_t
+n10t_open(void)
+{
+	mach_port_t s = IOServiceGetMatchingService(0, IOServiceMatching(N10_GPU_SERVICE)), c = 0;
+
+	if (s == 0) {
+		return 0;
+	}
+	kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0, &c);
+
+	if (kr != 0) {
+		static int said;
+
+		c = 0;
+		if (said == 0) {                        /* one line: a refusal (sandbox or gate) is told apart from "no service" */
+			said = 1;
+			say(0, "N668T open kr=0x%x", (uint32_t)kr);
+		}
+	}
+	(void)IOObjectRelease(s);
+	return c;
+}
+
+void
+n10t_close(uint32_t conn)
+{
+	(void)IOServiceClose(conn);
+}
+
+int
+n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout, const void *st, size_t stn)
+{
+	uint32_t n = nout;
+
+	return IOConnectCallMethod(conn, sel, in, nin, st, stn, out, nout != 0 ? &n : NULL, NULL, NULL) == 0 ? 0 : -1;
+}
+
+void *
+n10t_map(uint32_t conn, uint32_t handle, uint32_t bytes)
+{
+	mach_vm_address_t at = 0;
+	mach_vm_size_t size = 0;
+
+	if (IOConnectMapMemory64(conn, handle, mach_task_self(), &at, &size, 1u /* kIOMapAnywhere */) != 0 || size < bytes) {
+		return NULL;
+	}
+	return (void *)(uintptr_t)at;
+}
+
+uint64_t
+n10t_now_ms(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull;
+}
+
+void
+n10t_sleep_ms(uint32_t ms)
+{
+	(void)usleep(ms * 1000u);
+}
+
+void
+n10t_print(const char *line, size_t n)
+{
+	(void)write(2, line, n);                /* one write per line: the kernel copies "N668" lines to its log */
+}
+
+/* a ladder in a child, so a crash inside a system library does not end the test */
+static void
+child(const char *mode_arg, const char *tag, uint32_t all, uint32_t limit_ms)
+{
+	char *const argv[] = { "n10bthelper", (char *)mode_arg, NULL };
+	char *const envp[] = { NULL };
+	pid_t pid = 0;
+	int st = 0;
+
+	if (posix_spawn(&pid, "/usr/libexec/n10bthelper", NULL, NULL, argv, envp) != 0) {
+		say(0, "N668T %s=0/%x spawn", tag, all);
+		return;
+	}
+	for (uint32_t i = 0; i < limit_ms / 100u; i++) {
+		pid_t w = waitpid(pid, &st, WNOHANG);
+
+		if (w == pid) {
+			if (!WIFEXITED(st)) {
+				say(0, "N668T %s=0/%x signal=%d", tag, all, WTERMSIG(st));
+			}
+			return;
+		}
+		n10t_sleep_ms(100);
+	}
+	(void)kill(pid, SIGKILL);
+	(void)waitpid(pid, &st, 0);
+	say(0, "N668T %s=0/%x timeout", tag, all);
+}
+
+void
+n10t_child_p(void)
+{
+	child("gpup", "p", 7u, 30000u);
+}
+
+void
+n10t_child_l(void)
+{
+	child("gpul", "l", 0x1fu, 20000u);
+}
+
+/* ---- ladder L (design 25.7): the loader. L1 dlopen, L2 class, L3 NSBundle, L4 init, L5 Metal's own path, L6 queue (logged only) ---- */
+#define N10_BUNDLE      "/System/Library/Extensions/N10Metal.bundle"
+#define N10_DEVNAME     "N10 Mali-G76"
+
+static id
+msg0(id o, const char *sel)
+{
+	return ((id (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel));
+}
+
+static id
+msg1(id o, const char *sel, id a)
+{
+	return ((id (*)(id, SEL, id))objc_msgSend)(o, sel_registerName(sel), a);
+}
+
+static int
+named(id dev)
+{
+	id s = dev != NULL ? msg0(dev, "name") : NULL;
+	const char *c = s != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(s, sel_registerName("UTF8String")) : NULL;
+
+	return c != NULL && strcmp(c, N10_DEVNAME) == 0;
+}
+
+int
+n10gpu_load(void)
+{
+	uint32_t pass = 0, fail = 0;
+	Class cls = NULL;
+	void *h, *metal;
+
+#define L(bit, ok) do { if (ok) { pass |= 1u << (bit); } else { fail |= 1u << (bit); } } while (0)
+	metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+	h = dlopen(N10_BUNDLE "/N10Metal", RTLD_NOW);
+	L(0, h != NULL);
+	if (h == NULL) {
+		const char *e = dlerror();
+
+		say(0, "N668T l1 %.100s", e != NULL ? e : "?");
+	}
+	cls = (Class)objc_getClass("N10MTLDevice");
+	{
+		Class c = cls;
+
+		while (c != NULL && strcmp(class_getName(c), "_MTLDevice") != 0) {
+			c = class_getSuperclass(c);
+		}
+		L(1, c != NULL);
+	}
+	{
+		id b = msg1((id)objc_getClass("NSBundle"), "bundleWithPath:", (id)CFSTR(N10_BUNDLE));
+		int ok = b != NULL && ((signed char (*)(id, SEL))objc_msgSend)(b, sel_registerName("load")) != 0 &&
+		    msg1(b, "classNamed:", (id)CFSTR("N10MTLDevice")) == (id)cls && cls != NULL;
+
+		L(2, ok);
+	}
+	{
+		mach_port_t s = IOServiceGetMatchingService(0, IOServiceMatching(N10_GPU_SERVICE));
+		id dev = NULL;
+
+		if (cls != NULL && s != 0) {
+			dev = msg0((id)cls, "alloc");
+			dev = ((id (*)(id, SEL, mach_port_t))objc_msgSend)(dev, sel_registerName("initWithAcceleratorPort:"), s);
+		}
+		L(3, named(dev));
+		if (dev != NULL) {
+			(void)msg0(dev, "release");
+		}
+		if (s != 0) {
+			(void)IOObjectRelease(s);
+		}
+	}
+	say(0, "N668T l=%x/%x", pass, fail);
+	{
+		id (*create)(void) = metal != NULL ? (id (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+		id (*all)(void) = metal != NULL ? (id (*)(void))dlsym(metal, "MTLCopyAllDevices") : NULL;
+		id dev = create != NULL ? create() : NULL;
+		id list = all != NULL ? all() : NULL;
+
+		L(4, named(dev));
+		say(0, "N668T l=%x/%x n=%lu", pass, fail,
+		    list != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(list, sel_registerName("count")) : 0ul);
+		if (dev != NULL) {                      /* L6: logged only; a throw or a crash is reported by the parent */
+			id q = msg0(dev, "newCommandQueue");
+
+			say(0, "N668T l6 q=%u", q != NULL ? 1u : 0u);
+		}
+	}
+#undef L
+	return 0;
+}
+
+static uint64_t
+g64le(const uint8_t *p)
+{
+	uint64_t v;
+
+	memcpy(&v, p, 8);
+	return v;
+}
+
+static uint32_t
+g32le(const uint8_t *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, 4);
+	return v;
+}
+
+/* "n10bthelper gpup": P1 the LLVM C functions, P2 QuartzCore's metallib, P3 parse the first function's bitcode. Bits 0..2 = P1..P3. */
+int
+n10gpu_probe_llvm(void)
+{
+	typedef void *(*ctx_fn)(void);
+	typedef void *(*buf_fn)(const char *, size_t, const char *);
+	typedef int (*parse_fn)(void *, void *, void **);
+	typedef void *(*first_fn)(void *);
+	typedef void *(*next_fn)(void *);
+	typedef unsigned (*md_fn)(void *, const char *);
+	void *lib = dlopen("/usr/lib/libLLVM.dylib", RTLD_NOW);
+	ctx_fn mkctx = NULL;
+	buf_fn mkbuf = NULL;
+	parse_fn parse = NULL;
+	first_fn first = NULL;
+	next_fn next = NULL;
+	md_fn md = NULL;
+	const uint8_t *d = MAP_FAILED;
+	uint32_t pass = 0, fail = 0, count = 0, funcs = 0, vmd = 0, fmd = 0;
+	uint64_t fl = 0, bc = 0, size = 0, off = 0, len = 0;
+	struct stat sb;
+	int fd;
+
+	if (lib != NULL) {
+		mkctx = (ctx_fn)dlsym(lib, "LLVMContextCreate");
+		mkbuf = (buf_fn)dlsym(lib, "LLVMCreateMemoryBufferWithMemoryRangeCopy");
+		parse = (parse_fn)dlsym(lib, "LLVMParseBitcodeInContext2");
+		first = (first_fn)dlsym(lib, "LLVMGetFirstFunction");
+		next = (next_fn)dlsym(lib, "LLVMGetNextFunction");
+		md = (md_fn)dlsym(lib, "LLVMGetNamedMetadataNumOperands");
+	}
+	if (mkctx != NULL && mkbuf != NULL && parse != NULL && first != NULL && next != NULL && md != NULL) {
+		pass |= 1u;
+	} else {
+		fail |= 1u;
+		say(0, "N668T p1 lib=%u", lib != NULL);
+	}
+	fd = open("/System/Library/Frameworks/QuartzCore.framework/default.metallib", O_RDONLY);
+	if (fd >= 0 && fstat(fd, &sb) == 0 && sb.st_size > 0x100) {
+		size = (uint64_t)sb.st_size;
+		d = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
+	}
+	if (d != MAP_FAILED && memcmp(d, "MTLB", 4) == 0) {
+		fl = g64le(d + 0x18);
+		bc = g64le(d + 0x48);
+		if (fl + 8u <= size) {
+			uint64_t at = fl + 4u, sz, e, end;
+
+			count = g32le(d + fl);
+			/* the first entry: tags of 4 characters, a 16 bit length, the data */
+			sz = g32le(d + at);
+			e = at + 4u;
+			end = at + sz <= size ? at + sz : size;
+			while (e + 6u <= end && memcmp(d + e, "ENDT", 4) != 0) {
+				uint32_t tl = (uint32_t)d[e + 4] | (uint32_t)d[e + 5] << 8;
+
+				if (e + 6u + tl > end) {
+					break;
+				}
+				if (memcmp(d + e, "OFFT", 4) == 0 && tl >= 24u) {
+					off = g64le(d + e + 6u + 16u);
+				} else if (memcmp(d + e, "MDSZ", 4) == 0 && tl >= 8u) {
+					len = g64le(d + e + 6u);
+				}
+				e += 6u + tl;
+			}
+		}
+	}
+	if (count == 141u) {
+		pass |= 2u;
+	} else {
+		fail |= 2u;
+		say(0, "N668T p2 n=%u size=%u", count, (uint32_t)size);
+	}
+	if ((pass & 1u) != 0 && len != 0 && bc < size && off < size - bc && len <= size - bc - off) {
+		void *ctx = mkctx(), *buf = mkbuf((const char *)d + bc + off, (size_t)len, "f0"), *mod = NULL;
+
+		if (ctx != NULL && buf != NULL && parse(ctx, buf, &mod) == 0 && mod != NULL) {
+			for (void *f = first(mod); f != NULL && funcs < 1000u; f = next(f)) {
+				funcs++;
+			}
+			vmd = md(mod, "air.vertex");
+			fmd = md(mod, "air.fragment");
+			pass |= 4u;
+		}
+	}
+	if ((pass & 4u) == 0) {
+		fail |= 4u;
+	}
+	say(0, "N668T p3 len=%u funcs=%u vmd=%u fmd=%u", (uint32_t)len, funcs, vmd, fmd);
+	say(0, "N668T p=%x/%x", pass, fail);
+	return 0;
+}
+#endif /* N10T_HOST */

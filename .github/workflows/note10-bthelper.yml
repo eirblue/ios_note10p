@@ -14,7 +14,14 @@ jobs:
       - name: Build, ad-hoc sign, hash
         working-directory: note10/userland/n10bthelper
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -o n10bthelper n10bthelper.c
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -o n10bthelper n10bthelper.c n10gputest.c -framework IOKit -framework CoreFoundation -framework Foundation -lobjc
+          mkdir -p n10metal-out          # sign the bare file: no bundle seal directory is installed
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -fno-objc-arc -bundle -o n10metal-out/N10Metal ../n10metal/N10Metal.m -framework Foundation -framework IOKit -framework Metal -Wl,-U,'_OBJC_CLASS_$__MTLDevice' -Wl,-U,'_OBJC_METACLASS_$__MTLDevice'
+          cp ../n10metal/Info.plist n10metal-out/Info.plist
+          codesign -s - n10metal-out/N10Metal
+          file n10metal-out/N10Metal
+          shasum -a 256 n10metal-out/N10Metal n10metal-out/Info.plist | tee n10metal.sha256
+          stat -f '%z %N' n10metal-out/N10Metal n10metal-out/Info.plist
           codesign -s - --entitlements ent.plist n10bthelper
           codesign -dv n10bthelper
           file n10bthelper
@@ -28,3 +35,6 @@ jobs:
           path: |
             note10/userland/n10bthelper/n10bthelper
             note10/userland/n10bthelper/n10bthelper.sha256
+            note10/userland/n10bthelper/n10metal-out/N10Metal
+            note10/userland/n10bthelper/n10metal-out/Info.plist
+            note10/userland/n10bthelper/n10metal.sha256

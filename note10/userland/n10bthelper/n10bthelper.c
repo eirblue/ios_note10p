@@ -29,6 +29,8 @@
 #include <unistd.h>
 #include <xpc/xpc.h>
 
+#include "n10gputest.h"
+
 /* sys/kern_control.h and sys/sys_domain.h are private (not in the iOS SDK): the layouts below are copied from xnu bsd/sys/kern_control.h and
  * bsd/sys/sys_domain.h (struct names are prefixed so they cannot clash with an SDK definition; the kernel checks sa_len == sizeof(struct sockaddr_ctl) == 32) */
 #ifndef AF_SYSTEM
@@ -642,6 +644,24 @@ static void handle(xpc_object_t msg)
 	xpc_connection_send_message(xpc_dictionary_get_remote_connection(msg), reply);
 }
 
+/* v668: the GPU test once per start of the helper, in its own session (the kernel's run token allows one run per boot) */
+static void n668_spawn_gpu(void)
+{
+	char *const argv[] = { "n10bthelper", "gpu", NULL };
+	char *const envp[] = { NULL };
+	posix_spawnattr_t attr;
+	pid_t pid = 0;
+	int rc;
+
+	if (posix_spawnattr_init(&attr) != 0) {
+		return;
+	}
+	(void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+	rc = posix_spawn(&pid, "/usr/libexec/n10bthelper", NULL, &attr, argv, envp);
+	posix_spawnattr_destroy(&attr);
+	say("gpu spawn", rc, NULL);
+}
+
 /* the iOS SDK header marks xpc_connection_create_mach_service unavailable; libxpc exports it, so it is looked up at run time */
 #ifndef XPC_CONNECTION_MACH_SERVICE_LISTENER
 #define XPC_CONNECTION_MACH_SERVICE_LISTENER (1 << 0)
@@ -663,6 +683,15 @@ int main(int argc, char **argv)
 	}
 	if (argc > 1 && strcmp(argv[1], "scan") == 0) {
 		return n606_scan();
+	}
+	if (argc > 1 && strcmp(argv[1], "gpu") == 0) {
+		return n10gpu_test();
+	}
+	if (argc > 1 && strcmp(argv[1], "gpup") == 0) {
+		return n10gpu_probe_llvm();
+	}
+	if (argc > 1 && strcmp(argv[1], "gpul") == 0) {
+		return n10gpu_load();
 	}
 	if (create == NULL) {
 		say("xpc_connection_create_mach_service missing", 1, NULL);
@@ -686,5 +715,6 @@ int main(int argc, char **argv)
 		xpc_connection_resume((xpc_connection_t)peer);
 	});
 	xpc_connection_resume(l);
+	n668_spawn_gpu();
 	dispatch_main();
 }
