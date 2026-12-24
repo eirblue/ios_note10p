@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..af26272 100644
+index aa9d71a..f37bffd 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -201,7 +201,7 @@ index aa9d71a..af26272 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -385,177 +553,1524 @@ n10_sb_who(proc_t p)
+@@ -385,177 +553,1754 @@ n10_sb_who(proc_t p)
  	if (p == PROC_NULL) {
  		return 0;
  	}
@@ -898,7 +898,7 @@ index aa9d71a..af26272 100644
 + * after it, non-keyword mediaserverd lines are only counted. */
 +static uint32_t n589_dev, n589_kp_after;
 +
-+#define N630_KW_MAX     120u
++#define N630_KW_MAX     20u             /* v662 DESIGN 241 E 3: the link-key texts are settled */
 +static uint32_t n630_kn;
 +static int n631_kpid;                                   /* v631: the cap is per bluetoothd pid */
 +extern volatile uint32_t n631_conn;
@@ -939,18 +939,23 @@ index aa9d71a..af26272 100644
 +
 +/*
 + * v660 (0323, ios16_wifi7a_0323), DESIGN 239 D 3, log only: what mediaserverd says about the Bluetooth route, past its 60 line cap, for 90 s after each successful
-+ * channel_open by mediaserverd (v661, DESIGN 240 E: 180 s, 40 lines per opening, 120 in the run, noise lines dropped). Keyword lines only, identical repeats dropped, 160 characters. Privacy: n630_mask (addresses, key hex) and
-+ * n660_quote_mask (device names and UIDs stand in quotation marks or after "name").
++ * channel_open by mediaserverd (v662, DESIGN 241 E 4: 180 s; route lines and the plug-in's start texts, repeats as =n, a byte budget per opening, 176 characters).
++ * Privacy (241 F): in route lines only the values of known keys are printed inside brackets; then n630_mask, n660_quote_mask and n660_arg_mask as before.
 + */
-+#define N660_WIN_S      180u            /* v661 (0324, ios16_wifi7a_0324) */
-+#define N660_PER_OPEN   40u
-+#define N660_LINES      120u
-+_Static_assert(N660_WIN_S == 180u && N660_PER_OPEN == 40u && N660_LINES == 3u * N660_PER_OPEN, "n660: DESIGN 240 E 7 limits");
-+_Static_assert(N660_LINES * 200u <= 24000u, "n660: ring room, worst case");
++#define N660_WIN_S      180u
++#define N662_RAW        768u            /* bytes read of one piece */
++#define N662_TXT        176u            /* text of one line */
++#define N662_LINES      150u            /* different lines in the run */
++#define N662_REP        100u            /* repeat lines in the run */
++#define N662_ROOM1      7000u           /* bytes (line + 6), summed over the run, until the second opening */
++#define N662_ROOM2      10000u          /* until the third opening */
++#define N662_ROOM3      17000u          /* from the third opening on */
++_Static_assert(N660_WIN_S == 180u && N662_RAW == 768u && N662_TXT == 176u, "n662: DESIGN 241 E 4 sizes");
++_Static_assert(N662_LINES == 150u && N662_REP == 100u, "n662: DESIGN 241 E 4 counts");
++_Static_assert(N662_ROOM1 == 7000u && N662_ROOM2 == 10000u && N662_ROOM3 == 17000u && N662_ROOM1 < N662_ROOM2 && N662_ROOM2 < N662_ROOM3, "n662: DESIGN 241 E 4 room");
 +static uint64_t n660m_end;                      /* mach time; 0 = no window */
-+static uint32_t n660m_n;
-+static uint32_t n660m_k;                        /* v661: lines since the newest opening */
-+static uint32_t n660m_seen[N660_LINES];
++static uint32_t n662_opens, n662_used, n662_n, n662_reps, n662_lrep;
++static uint32_t n662_seen[N662_LINES];          /* hash of the printed text of line i + 1 */
 +
 +void n660m_open(void);
 +void
@@ -959,7 +964,7 @@ index aa9d71a..af26272 100644
 +	uint64_t d;
 +
 +	nanoseconds_to_absolutetime((uint64_t)N660_WIN_S * NSEC_PER_SEC, &d);
-+	__atomic_store_n(&n660m_k, 0u, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&n662_opens, 1u, __ATOMIC_RELAXED);
 +	__atomic_store_n(&n660m_end, mach_absolute_time() + d, __ATOMIC_RELAXED);
 +}
 +
@@ -1055,6 +1060,13 @@ index aa9d71a..af26272 100644
 +		{ "Starting IO ", " to ", " mAudioObjectID" },
 +		{ "current Device ", NULL, NULL },
 +		{ "channel to ", NULL, NULL },
++		{ "between ports ", NULL, " not allowed" },     /* v662 (DESIGN 241 F): bare arguments of route lines */
++		{ "- Device: ", NULL, " ports are not" },
++		{ "UID: ", NULL, ". Reason" },
++		{ "current port (", NULL, NULL },
++		{ "on VAD ", NULL, NULL },
++		{ "VirtualAudio_Port: ", NULL, " is added" },
++		{ "VirtualAudio_Device ", NULL, NULL },
 +	};
 +
 +	for (uint32_t i = 0; i < sizeof(a) / sizeof(a[0]); i++) {
@@ -1105,77 +1117,295 @@ index aa9d71a..af26272 100644
 +	}
 +	txt[o] = '\0';
 +}
-+/* v661 (DESIGN 240 E 6): noise: the "no profile" text, and a BTAudio line that ends at its header (brackets are dots here) */
++/* v662 (0325), DESIGN 241 E 4 / F.
++ * true: the first word is a source position, File.cpp:123 / File.mm:123 / File.h:123 (VirtualAudio, AudioToolbox, CoreAudio); s starts at the first non-space */
 +static bool
-+n661_drop(const char *s, uint32_t n)
++n662_src(const char *s)
 +{
-+	if (n660_find(s, "No active Bluetooth profile") != NULL) {
-+		return true;
++	uint32_t i, dot = 0;
++
++	for (i = 0; n660_word(s[i]) || s[i] == '_' || s[i] == '+' || s[i] == '-' || s[i] == '.'; i++) {
++		if (s[i] == '.') {
++			dot = i;
++		}
 +	}
-+	while (n > 0u && (s[n - 1u] == ' ' || s[n - 1u] == '.')) {
++	return dot != 0u && s[i] == ':' && s[i + 1u] >= '0' && s[i + 1u] <= '9' &&
++	       (strncmp(s + dot, ".cpp:", 5) == 0 || strncmp(s + dot, ".mm:", 4) == 0 || strncmp(s + dot, ".h:", 3) == 0);
++}
++
++struct n662_out {
++	char *d;
++	uint32_t o, cap;
++};
++
++static void
++n662_put(struct n662_out *w, const char *s, uint32_t n)
++{
++	for (uint32_t i = 0; i < n && w->o + 1u < w->cap; i++) {
++		w->d[w->o++] = s[i] >= 0x20 && s[i] < 0x7f ? s[i] : '.';
++	}
++	w->d[w->o] = '\0';
++}
++
++/* 'cccc': exactly four characters between single quotation marks, a Core Audio code, never a name in the kept texts */
++static bool
++n662_code(const char *s, uint32_t n)
++{
++	if (n != 6u || s[0] != '\'' || s[5] != '\'') {
++		return false;
++	}
++	for (uint32_t i = 1u; i < 5u; i++) {
++		if (s[i] == '\'' || s[i] < 0x20 || s[i] >= 0x7f) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* one field inside brackets, s[0..n): only the value of a known key is written, everything else (names, UIDs, unknown keys) is left out */
++static void
++n662_field(struct n662_out *w, const char *s, uint32_t n)
++{
++	static const struct {
++		const char *key, *pre;
++		uint8_t kind;           /* 1: 'cccc' or cccc, 2: one digit, 3: letters, 4: the key alone (its value is a nested bracket) */
++	} k[] = {
++		{ "Category: ", "", 1 }, { "Mode: ", "", 1 }, { "OutputMode: ", "", 1 }, { "type: ", "", 1 }, { "source: ", "", 1 }, { "destination: ", ">", 1 },
++		{ "Initiation Trigger: ", "trig=", 1 }, { "conn: ", "c", 2 }, { "rout: ", "r", 2 }, { "Reconfig Context: ", "", 3 },
++		{ "Override Ports:", "Override", 4 }, { "Disallowed Ports:", "Disallowed", 4 }, { "Disallowed Port Types:", "DisTypes", 4 },
++		{ "ncru:", "ncru", 4 }, { "fcru:", "fcru", 4 }, { "dcru:", "dcru", 4 }, { "'ncru':", "ncru", 4 }, { "'fcru':", "fcru", 4 }, { "'dcru':", "dcru", 4 },
++		{ "client request", "client request", 4 }, { "internal update", "internal update", 4 },
++	};
++	uint32_t i, j, kn;
++	const char *v;
++
++	while (n > 0u && s[0] == ' ') {
++		s++;
 +		n--;
 +	}
-+	return n >= 7u && strncmp(s + n - 7u, "BTAudio", 7) == 0;
++	while (n > 0u && s[n - 1u] == ' ') {
++		n--;
++	}
++	if (n662_code(s, n)) {                                  /* a list of codes */
++		n662_put(w, s + 1, 4);
++		n662_put(w, " ", 1);
++		return;
++	}
++	for (j = 0; j < n && s[j] >= '0' && s[j] <= '9'; j++) {
++	}
++	if (n > 0u && n <= 5u && j == n) {                      /* a list of port numbers */
++		n662_put(w, s, n);
++		n662_put(w, " ", 1);
++		return;
++	}
++	for (i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
++		kn = (uint32_t)strlen(k[i].key);
++		if (n < kn || strncmp(s, k[i].key, kn) != 0 || (k[i].kind == 4u) != (n == kn)) {
++			continue;
++		}
++		v = s + kn;
++		n -= kn;
++		if (k[i].kind == 1u && n662_code(v, n)) {
++			v++;
++			n = 4u;
++		} else if (k[i].kind == 1u) {
++			if (n != 4u && !(n == 3u && k[i].key[0] == 't')) {     /* type: pap (its fourth character is a space) */
++				return;
++			}
++		} else if (k[i].kind == 2u) {
++			if (n != 1u || v[0] < '0' || v[0] > '9') {
++				return;
++			}
++		} else if (k[i].kind == 3u) {
++			for (j = 0; j < n && ((v[j] >= 'a' && v[j] <= 'z') || (v[j] >= 'A' && v[j] <= 'Z')); j++) {
++			}
++			if (j != n || n > 12u) {
++				return;
++			}
++		}
++		n662_put(w, k[i].pre, (uint32_t)strlen(k[i].pre));
++		n662_put(w, v, n);
++		n662_put(w, " ", 1);
++		return;
++	}
++}
++
++/* a route line: outside brackets the text stays (codes lose their marks, "..." becomes "X"), inside brackets see n662_field */
++static void
++n662_route(const char *s, char *d, uint32_t cap)
++{
++	static const char *const ok[2] = { "Route change failed: ", "Initial route change failed: " };
++	struct n662_out w = { d, 0u, cap };
++	uint32_t i, depth = 0, f = 0;
++
++	d[0] = '\0';
++	for (i = 0; s[i] != '\0'; i++) {
++		char c = s[i];
++
++		if (c == '[' || c == '{') {
++			if (depth++ == 0u) {
++				n662_put(&w, "{", 1);
++			} else {
++				n662_field(&w, s + f, i - f);
++			}
++			f = i + 1u;
++		} else if (depth != 0u) {
++			if (c == ']' || c == '}' || c == ';' || c == ',' || c == '/') {
++				n662_field(&w, s + f, i - f);
++				f = i + 1u;
++				if ((c == ']' || c == '}') && --depth == 0u) {
++					if (w.o > 0u && d[w.o - 1u] == ' ') {
++						w.o--;
++					}
++					n662_put(&w, "}", 1);
++				}
++			}
++		} else if (c == '\'' && n662_code(s + i, (uint32_t)strnlen(s + i, 6))) {
++			n662_put(&w, s + i + 1, 4);
++			i += 5u;
++		} else if (c == '"') {
++			const char *e = n660_find(s + i + 1, "\"");
++
++			while (e != NULL && e[-1] == '\\') {            /* \" inside a quoted text does not close it */
++				e = n660_find(e + 1, "\"");
++			}
++			if (e != NULL && (strncmp(s + i + 1, ok[0], strlen(ok[0])) == 0 || strncmp(s + i + 1, ok[1], strlen(ok[1])) == 0)) {
++				n662_put(&w, s + i + 1, (uint32_t)(e - (s + i + 1)));
++			} else {
++				n662_put(&w, "\"X\"", 3);
++			}
++			if (e == NULL) {
++				return;
++			}
++			i = (uint32_t)(e - s);
++		} else {
++			n662_put(&w, &c, 1);
++		}
++	}
++}
++
++/* which lines are printed; s as read (before masking), route = n662_src(s). Lines without a source position come from the Bluetooth plug-in, which prints names bare: only its start texts */
++static bool
++n662_keep(const char *s, bool route)
++{
++	static const char *const kw[] = { "EXCEPTIO", "FAILURE", "failed with result", "oute configuration", "outable Ports", "outable list", "routability",
++		"ort update", "port properties updated", "PortStack", "llowed Port", "isallow", "verridden Ports", "ports from input list", "Port not available",
++		"Could not get port", "but not connected", "oute change", "oute did not change", "concrete route", "replacement route", "route list", "no longer able",
++		"between ports", "Incompatible connections", "dding port", "updating Ports", "Could not add PhysicalDevice", "ersistent route info", "Culling route",
++		"Reconfig Context", "(rdis)", "(raud)", "Profile added", "Profile removed", "A2DP", "Starting IO", "StartIO", "start IO", "running state", "output port ID" };
++	static const char *const no[] = { "oute change dictionary", "otifying device", "- category:", "sub-port preferences", "Parsed RouteConfiguration" };
++	static const char *const pl[] = { "Starting IO", "StartIO", "start condition", "XPC START" };
++	uint32_t i;
++
++	if (!route) {
++		for (i = 0; i < sizeof(pl) / sizeof(pl[0]); i++) {
++			if (n660_find(s, pl[i]) != NULL) {
++				return true;
++			}
++		}
++		return false;
++	}
++	for (i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
++		if (n660_find(s, no[i]) != NULL) {
++			return false;
++		}
++	}
++	for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) {
++		if (n660_find(s, kw[i]) != NULL) {
++			return true;
++		}
++	}
++	return false;
 +}
 +/* N660_MASK_END */
 +
++__attribute__((noinline))
 +static void
 +n660m_line(int pid, uint64_t base, uint64_t len)
 +{
-+	static const char *const kw[13] = { "A2DP", "luetooth", "BTAudio", "Starting IO", "StartIO", "start condition", "XPC START", "SBC", "AAC", "skywalk",
-+		"running state", "Route description", "output port ID" };
 +	uint64_t end = __atomic_load_n(&n660m_end, __ATOMIC_RELAXED);
-+	uint8_t raw[160];
-+	char txt[161];
-+	char ub[200];
-+	uint32_t i, h = 2166136261u, slot, n;
-+	bool hit;
++	char raw[N662_RAW + 1u];
++	char txt[N662_TXT + 1u];
++	char ub[N662_TXT + 40u];
++	const char *s;
++	uint32_t i, h = 2166136261u, slot, opens, room, cost;
++	bool route;
 +	int m;
 +
-+	if (end == 0u || mach_absolute_time() >= end || len == 0u || __atomic_load_n(&n660m_n, __ATOMIC_RELAXED) >= N660_LINES ||
-+	    __atomic_load_n(&n660m_k, __ATOMIC_RELAXED) >= N660_PER_OPEN) {
++	if (end == 0u || mach_absolute_time() >= end || len == 0u) {
 +		return;
 +	}
-+	if (len > sizeof(raw)) {
-+		len = sizeof(raw);
++	if (len > N662_RAW) {
++		len = N662_RAW;
 +	}
 +	if (copyin((user_addr_t)base, raw, (size_t)len) != 0) {
 +		return;
 +	}
-+	n660_clean(raw, (uint32_t)len, txt, sizeof(txt));
-+	n = (uint32_t)strnlen(txt, sizeof(txt));
-+	hit = strnstr(txt, "EXCEPTIO", n) != NULL;       /* matches the exception lines; the whole word stays one literal in the patch (0240 key list, case N3) */
-+	for (i = 0; i < sizeof(kw) / sizeof(kw[0]) && !hit; i++) {
-+		hit = strnstr(txt, kw[i], n) != NULL;
++	raw[len] = '\0';
++	for (s = raw; *s == ' '; s++) {
 +	}
-+	if (!hit || n661_drop(txt, n)) {
++	route = n662_src(s);
++	if (!n662_keep(s, route)) {
 +		return;
 +	}
-+	for (i = 0; i < n; i++) {
-+		h = (h ^ (uint8_t)txt[i]) * 16777619u;          /* FNV-1a of the line before masking */
++	if (route) {
++		n662_route(s, txt, sizeof(txt));
++	} else {
++		n660_clean((const uint8_t *)s, (uint32_t)strlen(s), txt, sizeof(txt));
 +	}
-+	slot = __atomic_load_n(&n660m_n, __ATOMIC_RELAXED);
-+	for (i = 0; i < slot && i < N660_LINES; i++) {
-+		if (__atomic_load_n(&n660m_seen[i], __ATOMIC_RELAXED) == h) {
-+			return;
-+		}
-+	}
-+	if (__atomic_fetch_add(&n660m_k, 1u, __ATOMIC_RELAXED) >= N660_PER_OPEN) {
-+		return;
-+	}
-+	slot = __atomic_fetch_add(&n660m_n, 1u, __ATOMIC_RELAXED);
-+	if (slot >= N660_LINES) {
-+		return;
-+	}
-+	__atomic_store_n(&n660m_seen[slot], h, __ATOMIC_RELAXED);
 +	n630_mask(txt, sizeof(txt));
 +	n660_quote_mask(txt);
 +	n660_arg_mask(txt);
-+	m = snprintf(ub, sizeof(ub) - 2, "N660M %d [%s]", pid, txt);
-+	if (m > 0 && m < (int)sizeof(ub) - 2) {
-+		ub[m++] = '\n';
-+		n10_dsslog_final(ub, m);
++	for (i = 0; txt[i] != '\0'; i++) {
++		h = (h ^ (uint8_t)txt[i]) * 16777619u;          /* FNV-1a of the printed text */
 +	}
++	opens = __atomic_load_n(&n662_opens, __ATOMIC_RELAXED);
++	room = opens <= 1u ? N662_ROOM1 : opens == 2u ? N662_ROOM2 : N662_ROOM3;
++	slot = __atomic_load_n(&n662_n, __ATOMIC_RELAXED);
++	for (i = 0; i < slot && i < N662_LINES; i++) {
++		if (__atomic_load_n(&n662_seen[i], __ATOMIC_RELAXED) == h) {
++			break;
++		}
++	}
++	if (i < slot && i < N662_LINES) {                       /* a repeat: "=n" keeps the order visible */
++		if (__atomic_load_n(&n662_lrep, __ATOMIC_RELAXED) == i + 1u || __atomic_load_n(&n662_reps, __ATOMIC_RELAXED) >= N662_REP) {
++			return;
++		}
++		m = snprintf(ub, sizeof(ub) - 2, "N660M %d =%u", pid, i + 1u);
++		if (m <= 0 || m >= (int)sizeof(ub) - 2) {
++			return;
++		}
++		cost = (uint32_t)m + 1u + 6u;
++		if (__atomic_fetch_add(&n662_used, cost, __ATOMIC_RELAXED) + cost > room) {
++			__atomic_fetch_sub(&n662_used, cost, __ATOMIC_RELAXED);
++			return;
++		}
++		__atomic_fetch_add(&n662_reps, 1u, __ATOMIC_RELAXED);
++		__atomic_store_n(&n662_lrep, i + 1u, __ATOMIC_RELAXED);
++	} else {
++		for (;;) {                                      /* a lost race for the number is formatted again: one format, no number twice */
++			if (slot >= N662_LINES) {
++				return;
++			}
++			m = snprintf(ub, sizeof(ub) - 2, "N660M %d %u [%s]", pid, slot + 1u, txt);
++			if (m <= 0 || m >= (int)sizeof(ub) - 2) {
++				return;
++			}
++			cost = (uint32_t)m + 1u + 6u;
++			if (__atomic_fetch_add(&n662_used, cost, __ATOMIC_RELAXED) + cost > room) {
++				__atomic_fetch_sub(&n662_used, cost, __ATOMIC_RELAXED);
++				return;                                 /* a shorter line may still fit; no number is used */
++			}
++			if (__atomic_compare_exchange_n(&n662_n, &slot, slot + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++				break;
++			}
++			__atomic_fetch_sub(&n662_used, cost, __ATOMIC_RELAXED);
++		}
++		__atomic_store_n(&n662_seen[slot], h, __ATOMIC_RELAXED);
++		__atomic_store_n(&n662_lrep, 0u, __ATOMIC_RELAXED);
++	}
++	ub[m++] = '\n';
++	n10_dsslog_final(ub, m);
 +}
 +
 +static int
@@ -1889,7 +2119,7 @@ index aa9d71a..af26272 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +3199,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +3429,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -1898,7 +2128,7 @@ index aa9d71a..af26272 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +3294,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +3524,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -1958,7 +2188,7 @@ index aa9d71a..af26272 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +3384,45 @@ n10_swc_final(void)
+@@ -1816,6 +3614,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -2004,7 +2234,7 @@ index aa9d71a..af26272 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +3440,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +3670,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -2012,7 +2242,7 @@ index aa9d71a..af26272 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +3491,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +3721,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -2020,7 +2250,7 @@ index aa9d71a..af26272 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +3521,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +3751,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -2036,7 +2266,7 @@ index aa9d71a..af26272 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +3674,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3904,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -2050,7 +2280,7 @@ index aa9d71a..af26272 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +3691,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +3921,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -2080,7 +2310,7 @@ index aa9d71a..af26272 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2730,6 +4371,27 @@ n471s_visit(proc_t p, void *arg)
+@@ -2730,6 +4601,27 @@ n471s_visit(proc_t p, void *arg)
  	return PROC_RETURNED;
  }
  
@@ -2108,7 +2338,7 @@ index aa9d71a..af26272 100644
  static void
  n471s_snap(uint32_t t, char why)
  {
-@@ -2913,10 +4575,18 @@ n10_sb_final(void)
+@@ -2913,10 +4805,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -2127,7 +2357,7 @@ index aa9d71a..af26272 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +4768,7 @@ unix_syscall(
+@@ -3098,6 +4998,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -2135,7 +2365,7 @@ index aa9d71a..af26272 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +4785,7 @@ unix_syscall(
+@@ -3114,6 +5015,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -2143,7 +2373,7 @@ index aa9d71a..af26272 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +4873,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +5103,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -2152,7 +2382,7 @@ index aa9d71a..af26272 100644
  		n10_xpc_note(0, code, error);
  	}
 diff --git a/bsd/dev/n10_ufs.c b/bsd/dev/n10_ufs.c
-index 2eff1da..c4c472f 100644
+index 2eff1da..604a4bc 100644
 --- a/bsd/dev/n10_ufs.c
 +++ b/bsd/dev/n10_ufs.c
 @@ -104,6 +104,20 @@
@@ -2211,7 +2441,7 @@ index 2eff1da..c4c472f 100644
  /* v455 (F76): READ + WRITE commands, lock-wait ms, lock-hold ms so far (n10_wdt.c, CPU0 timer; plain loads). */
  void
  n10_ufs_totals(uint64_t *cmds, uint64_t *lw_ms, uint64_t *hold_ms)
-@@ -1061,6 +1096,2996 @@ n10_ufs_handoff(void)
+@@ -1061,6 +1096,3000 @@ n10_ufs_handoff(void)
  	nu.nexus = nexus_page + (vm_offset_t)(nexus_pa & PAGE_MASK);
  }
  
@@ -3765,7 +3995,11 @@ index 2eff1da..c4c472f 100644
 +			n576_tick++;
 +			if (n576_tick == 1u || n576_tick == 2u || n576_tick == 3u || n576_tick == 5u) {      /* v576 0240-C: 60 / 120 / 180 / 300 s */
 +				lck_mtx_unlock(&n553_lock);             /* never read user stacks with n553_lock held */
-+				n576_sample(n576_tick);
++				static volatile int n662_n576;     /* v662 DESIGN 241 E 2: 0 = no N576T samples (the code and its formats stay) */
++
++				if (n662_n576 != 0) {
++					n576_sample(n576_tick);
++				}
 +				lck_mtx_lock(&n553_lock);
 +			}
 +		}
@@ -5208,7 +5442,7 @@ index 2eff1da..c4c472f 100644
  static void
  n10_ufs_init(void)
  {
-@@ -1098,6 +4123,11 @@ n10_ufs_init(void)
+@@ -1098,6 +4127,11 @@ n10_ufs_init(void)
  	devfs_make_node(makedev(nu.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rn10ufs1");
  	n10_ufs_stop_call = thread_call_allocate_with_priority(n10_ufs_stop_sync, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
  	nu.ready = true;
@@ -5285,7 +5519,7 @@ index a7e3f29..2f9e47a 100644
  			bcopy(&ctl_info, data, sizeof(ctl_info));
  		}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8c5292c..44a8301 100644
+index 8c5292c..f6d2a42 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -477,7 +477,111 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
@@ -5562,7 +5796,7 @@ index 8c5292c..44a8301 100644
 +	 */
 +	{
 +		static const char n568_env[] = "OS_ACTIVITY_DT_MODE=YES";
-+		static volatile int n576_dbg_env = 0;   /* v576 0240-A: 0 = the OS_ACTIVITY_MODE=debug string below is not added (the 0238-A code stays, off) */
++		static volatile int n576_dbg_env = 1;   /* v662 (0325, ios16_wifi7a_0325), DESIGN 241 E 1: on for this build only, mediaserverd writes its debug lines (0238-A) */
 +		const char *n568_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 +
 +		if (strcmp(n568_path, "/usr/sbin/bluetoothd") == 0 || strcmp(n568_path, "/usr/sbin/mediaserverd") == 0) {
@@ -12410,7 +12644,7 @@ index c3df3f6..5526d3b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..521c850 100644
+index 499bbd6..4f54cd7 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -361,6 +361,7 @@ extern "C" void n471s_start(void);           /* v471 (0139): bsd/dev/arm/systemc
@@ -14361,7 +14595,7 @@ index 499bbd6..521c850 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,4805 +4022,17087 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,4805 +4022,17088 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -34630,6 +34864,7 @@ index 499bbd6..521c850 100644
 +	N548_LOG("N659V 0322\n");                             /* v659 (ios16_wifi7a_0322), DESIGN 237 */
 +	N548_LOG("N660V 0323\n");                             /* v660 (ios16_wifi7a_0323), DESIGN 238 / 239 */
 +	N548_LOG("N661V 0324\n");                             /* v661 (ios16_wifi7a_0324), DESIGN 240 */
++	N548_LOG("N662V 0325\n");                             /* v662 (ios16_wifi7a_0325), DESIGN 241 */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 1;             /* v638 (0301): on again, DESIGN 216 A; v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -35213,7 +35448,7 @@ index 499bbd6..521c850 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +21192,17 @@ n10_disp_final(void)
+@@ -7455,6 +21193,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -35231,7 +35466,7 @@ index 499bbd6..521c850 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +21346,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +21347,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -35249,7 +35484,7 @@ index 499bbd6..521c850 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +21391,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +21392,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -35263,7 +35498,7 @@ index 499bbd6..521c850 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +21410,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +21411,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -35272,7 +35507,7 @@ index 499bbd6..521c850 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +21453,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +21454,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -35305,7 +35540,7 @@ index 499bbd6..521c850 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +21487,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +21488,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -35313,7 +35548,7 @@ index 499bbd6..521c850 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +21505,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +21506,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -35338,7 +35573,7 @@ index 499bbd6..521c850 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +21559,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +21560,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -35464,7 +35699,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..2b7e710 100644
+index 8677060..649a5ca 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,16 @@
@@ -35563,7 +35798,7 @@ index 8677060..2b7e710 100644
  void n10_dsslog_grid(const char *s, int n);
  void n10_dsslog_stop(const char *s, int n);
  extern int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
-@@ -274,9 +324,29 @@ n10_dss_emit(void)
+@@ -274,9 +324,30 @@ n10_dss_emit(void)
  		return;                                 /* v424: quiet-phase console text: panel only */
  	}
  	if (n10_dss_state == N10_DSS_ON) {
@@ -35579,6 +35814,7 @@ index 8677060..2b7e710 100644
 +		    (len >= 10u && memcmp(n636_t, "N659", 4) == 0) ||        /* v659 */
 +		    (len >= 10u && memcmp(n636_t, "N660", 4) == 0) ||        /* v660 */
 +		    (len >= 10u && memcmp(n636_t, "N661", 4) == 0) ||        /* v661 */
++		    (len >= 10u && memcmp(n636_t, "N662", 4) == 0) ||        /* v662 */
 +		    (__atomic_load_n(&n636_key_on, __ATOMIC_RELAXED) != 0u && len >= 12u && (memcmp(n636_t, "N630", 4) == 0 || memcmp(n636_t, "N627", 4) == 0 ||
 +		    memcmp(n636_t, "N632", 4) == 0 || memcmp(n636_t, "N636", 4) == 0 || memcmp(n636_t, "N551X", 5) == 0 || memcmp(n636_t, "N564B", 5) == 0));
 +		uint32_t n636_res = N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
@@ -35596,7 +35832,7 @@ index 8677060..2b7e710 100644
  	} else if (n10_dss_state == N10_DSS_EARLY_STATE) {
  		if (len <= N10_DSS_EARLY - n10_dss_early_len) {
  			for (uint32_t i = 0; i < len; i++) {
-@@ -391,6 +461,42 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
+@@ -391,6 +462,42 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
  	return n;
  }
  
@@ -35639,7 +35875,7 @@ index 8677060..2b7e710 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -469,6 +575,542 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +576,542 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -36182,7 +36418,7 @@ index 8677060..2b7e710 100644
  static uint32_t
  n10_hex(char *out, uint32_t at, uint64_t value, uint32_t digits)
  {
-@@ -785,11 +1427,16 @@ n10_sleh_fiq(arm_saved_state_t *state)
+@@ -785,11 +1428,16 @@ n10_sleh_fiq(arm_saved_state_t *state)
  	n10_sync_capture(0, state, 0xfc000000ull, isr);
  }
  
