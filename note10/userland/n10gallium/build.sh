@@ -1,0 +1,51 @@
+#!/bin/sh
+# R2b (GPU design 35.2 / 42): Mesa 25.0.7 with the panfrost gallium driver over our libdrm stand-in.
+# usage: build.sh <work dir> <build name> <mock|probe> [extra meson setup arguments]
+# mock: host build whose kernel is memory (n10k_mock.c); probe: the device's IOKit transport (n10k_iokit.c).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+work=$1 name=$2 kind=$3
+shift 3
+mkdir -p "$work"
+cd "$work"
+if [ ! -d mesa-25.0.7 ]; then
+  curl -fsSLO https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+  echo '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  mesa-25.0.7.tar.xz' > mesa.sha256
+  if command -v sha256sum > /dev/null; then sha256sum -c mesa.sha256; else shasum -a 256 -c mesa.sha256; fi
+  tar xf mesa-25.0.7.tar.xz
+  cp "$here/xf86drm.h" mesa-25.0.7/include/
+  mkdir mesa-25.0.7/src/n10
+  cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" \
+     "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
+  # the three changes of GPU design 42: map, unmap, tiler heap of 16 MiB (N10_BO_MAX); each must match exactly once
+  python3 - <<'PY'
+for path, old, new in (
+    ('src/panfrost/lib/kmod/pan_kmod.h', 'os_mmap(', 'n10_drm_mmap('),
+    ('src/gallium/drivers/panfrost/pan_bo.c', 'os_munmap(', 'n10_drm_unmap('),
+    ('src/gallium/drivers/panfrost/pan_device.c', '128 * 1024 * 1024, PAN_BO_INVISIBLE', '16 * 1024 * 1024, PAN_BO_INVISIBLE'),
+):
+    path = 'mesa-25.0.7/' + path
+    text = open(path).read()
+    assert text.count(old) == 1, (path, old, text.count(old))
+    open(path, 'w').write(text.replace(old, new))
+PY
+  cat >> mesa-25.0.7/src/meson.build <<'MESON'
+
+n10_args = {
+  'include_directories' : [inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux, inc_panfrost],
+  'link_with' : [libgallium],
+  'dependencies' : [driver_panfrost, idep_xmlconfig, idep_nir, idep_mesautil],
+  'build_by_default' : false,
+}
+executable('n10gallium_mock', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_mock.c'), kwargs : n10_args)
+if host_machine.system() == 'darwin'
+  executable('n10gallium_probe', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
+             link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'], kwargs : n10_args)
+endif
+MESON
+fi
+meson setup "$name" mesa-25.0.7 "$@" -Dbuildtype=debugoptimized -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
+  -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dglvnd=disabled \
+  -Dvideo-codecs= -Dshader-cache=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dzlib=disabled -Dzstd=disabled \
+  -Dlibunwind=disabled -Dvalgrind=disabled -Dtools=
+ninja -C "$name" "src/n10gallium_$kind"

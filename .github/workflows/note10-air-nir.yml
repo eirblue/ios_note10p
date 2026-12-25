@@ -1,0 +1,59 @@
+name: Note10 Metal bitcode to NIR (R3a, our own shader, no device; does not gate a build)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: metallib and function bitcodes
+        run: |
+          mkdir -p out
+          xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10air/n10tri.metal -o out/n10tri.metallib
+          python3 note10/userland/n10air/n10mlib.py out/n10tri.metallib out
+          test -s out/n10_vs.bc
+          test -s out/n10_fs.bc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n10-air-bitcode
+          retention-days: 7
+          path: out/
+  translate:
+    needs: metal
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: n10-air-bitcode
+          path: air
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-14-dev ninja-build pkg-config bison flex libdrm-dev
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install meson==1.7.2 mako==1.3.9 pyyaml==6.0.2 packaging==24.2
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Text form (our own shader)
+        run: |
+          for f in n10_vs n10_fs; do /usr/lib/llvm-14/bin/llvm-dis "air/$f.bc" -o "air/$f.ll"; cat "air/$f.ll"; done
+      - name: Build
+        run: sh note10/userland/n10air/build.sh "$RUNNER_TEMP/w"
+      - name: Translate and compile (gate, valid NIR and a binary for both)
+        run: |
+          for f in n10_vs n10_fs; do "$RUNNER_TEMP/w/b/src/panfrost/n10air" "air/$f.bc" 2> "air/$f.nir.txt" | tee -a air/result.txt || true; cat "air/$f.nir.txt"; done
+          test "$(grep -c '^AIR ' air/result.txt)" = 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: n10-air-nir
+          retention-days: 7
+          path: air/

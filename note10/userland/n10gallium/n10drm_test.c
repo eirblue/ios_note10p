@@ -1,0 +1,52 @@
+/* H20 (GPU design 43.8): the libdrm stand-in against the mock kernel. */
+#include <stdio.h>
+#include <sys/mman.h>
+#include "xf86drm.h"
+#include "drm-uapi/panfrost_drm.h"
+#include "n10_gpu_abi.h"
+
+extern uint32_t mock_status, mock_fail_map, mock_unmaps, mock_frees, mock_slot;
+extern uint64_t mock_freed;
+
+#define CHECK(x) do { if (!(x)) { printf("H20 FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+int main(void)
+{
+    int fd = n10_drm_open();
+    CHECK(fd >= 0);
+
+    struct drm_panfrost_get_param g = { .param = DRM_PANFROST_PARAM_GPU_PROD_ID };
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_GET_PARAM, &g) && g.value == 0x7211);
+    g.param = DRM_PANFROST_PARAM_SHADER_PRESENT;
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_GET_PARAM, &g) && g.value == 0x770077);
+
+    /* the kernel's handle 0 is Mesa's 1, and back */
+    struct drm_panfrost_create_bo c = { .size = 8192, .flags = PANFROST_BO_NOEXEC };
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &c) && c.handle == 1 && c.offset);
+    struct drm_panfrost_mmap_bo m = { .handle = c.handle };
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_MMAP_BO, &m));
+    mock_fail_map = 1;
+    CHECK(n10_drm_mmap(NULL, 8192, 3, 1, fd, m.offset) == MAP_FAILED);
+    mock_fail_map = 0;
+    void *p = n10_drm_mmap(NULL, 8192, 3, 1, fd, m.offset);
+    CHECK(p != MAP_FAILED);
+    CHECK(!n10_drm_unmap(p, 8192) && mock_unmaps == 1);
+    CHECK(n10_drm_unmap(p, 8192) && mock_unmaps == 1);
+    CHECK(!drmCloseBufferHandle(fd, c.handle) && mock_frees == 1 && mock_freed == 0 && mock_unmaps == 1);
+    CHECK(drmCloseBufferHandle(fd, c.handle) && mock_frees == 1);
+    /* a buffer still mapped is unmapped before it is freed */
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &c));
+    m.handle = c.handle;
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_MMAP_BO, &m) && n10_drm_mmap(NULL, 8192, 3, 1, fd, m.offset) != MAP_FAILED);
+    CHECK(!drmCloseBufferHandle(fd, c.handle) && mock_unmaps == 2 && mock_frees == 2);
+
+    struct drm_panfrost_submit s = { .jc = 0x2000000 };
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && mock_slot == 1);
+    s.requirements = PANFROST_JD_REQ_FS;
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && mock_slot == 0);
+    mock_status = N10_ST_JOB_FAULT;
+    CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && n10_drm_last_status == N10_ST_JOB_FAULT && n10_drm_jobs == 3);
+
+    printf("H20 PASS\n");
+    return 0;
+}

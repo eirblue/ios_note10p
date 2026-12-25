@@ -1,0 +1,54 @@
+name: Note10 Mesa gallium driver for iOS (R2b, no device; does not gate a build)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          brew install bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install meson==1.7.2 ninja==1.11.1.4 mako==1.3.9 pyyaml==6.0.2 packaging==24.2
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Native build against the mock kernel (screen and context), H20
+        run: |
+          sh note10/userland/n10gallium/build.sh "$RUNNER_TEMP/w" mac mock
+          m="$RUNNER_TEMP/w/mesa-25.0.7"
+          src=note10/userland/n10gallium
+          clang -O1 -Wall -Wextra -Werror -I"$m/include" -I"$m/src" -I"$m/src/n10" "$src/n10drm.c" "$src/n10k_mock.c" "$src/n10drm_test.c" -o "$RUNNER_TEMP/h20"
+          "$RUNNER_TEMP/h20"
+          "$RUNNER_TEMP/w/mac/src/n10gallium_mock" | tee gallium-mock.txt
+          grep -qx 'G done' gallium-mock.txt
+      - name: iphoneos arm64 (one static library and the probe linked with it alone)
+        run: |
+          sh note10/userland/n10gallium/build.sh "$RUNNER_TEMP/w" ios probe --cross-file "$PWD/note10/userland/n10mesa/iphoneos.ini"
+          mkdir -p out
+          objs="$RUNNER_TEMP/w/ios/src/n10gallium_probe.p"
+          find "$RUNNER_TEMP/w/ios/src" -name '*.a' | sort | tee out/archives.txt
+          xcrun --sdk iphoneos libtool -static -o out/libn10mesa.a $(cat out/archives.txt) \
+            $(find "$objs" -name '*n10drm.c.o' -o -name '*n10k_iokit.c.o')
+          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -Wl,-dead_strip -Wl,-x \
+            $(find "$objs" -name '*n10gallium_probe.c.o') out/libn10mesa.a -framework IOKit -framework CoreFoundation -o out/n10gallium_probe
+          xcrun vtool -show-build out/n10gallium_probe | tee out/build-version.txt
+          grep -Eq 'platform +IOS$' out/build-version.txt
+          # no real libdrm and no Mac-only library may have crept in
+          xcrun otool -L out/n10gallium_probe | tee out/libraries.txt
+          if grep -Eq 'libdrm|/opt/|/usr/local/' out/libraries.txt; then exit 1; fi
+          shasum -a 256 out/libn10mesa.a out/n10gallium_probe
+          ls -l out
+          cp gallium-mock.txt out/
+          cp -R "$RUNNER_TEMP/w/mesa-25.0.7/licenses" out/mesa-licenses
+          cp "$RUNNER_TEMP/w/mesa-25.0.7/docs/license.rst" out/mesa-license.rst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n10-mesa-gallium-ios
+          retention-days: 7
+          path: out/
