@@ -1,0 +1,104 @@
+name: Note10 GPU captures (Mesa panfrost under drm-shim, no device)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config python3-mako python3-yaml python3-packaging bison flex libdrm-dev libexpat1-dev zlib1g-dev libzstd-dev
+      - name: Mesa 25.0.7
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+          echo '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  mesa-25.0.7.tar.xz' | sha256sum -c -
+          tar xf mesa-25.0.7.tar.xz
+          cd mesa-25.0.7
+          meson setup build -Dprefix="$RUNNER_TEMP/inst" -Dlibdir=lib -Dbuildtype=debugoptimized -Dgallium-drivers=panfrost,softpipe -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=enabled -Dgbm=enabled -Dgles1=disabled -Dgles2=enabled -Dllvm=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools=drm-shim,panfrost
+          ninja -C build install
+      - name: Capture library, scene program, self test
+        working-directory: note10/userland/n10gpucap
+        run: |
+          cc -shared -fPIC -O1 -Wall -Wextra -I"$RUNNER_TEMP/mesa-25.0.7/include/drm-uapi" n10cap.c -o n10cap.so -ldl -lpthread
+          cc -O1 -Wall -Wextra -I"$RUNNER_TEMP/inst/include" n10scene.c -o n10scene -L"$RUNNER_TEMP/inst/lib" -lEGL -lGLESv2 -lgbm
+          python3 selftest.py | tee selftest.txt
+          grep -qx 'SELFTEST PASS' selftest.txt
+      - name: Scenes (reference, capture, decoder text)
+        working-directory: note10/userland/n10gpucap
+        run: |
+          shim=$(find "$RUNNER_TEMP/mesa-25.0.7/build" "$RUNNER_TEMP/inst" -name libpanfrost_noop_drm_shim.so | head -n 1)
+          test -n "$shim"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/inst/lib" LIBGL_DRIVERS_PATH="$RUNNER_TEMP/inst/lib/dri"
+          ls /dev/dri || echo 'no /dev/dri (expected)'
+          mkdir -p out
+          scenes='clear tri trin two idx uni scis vary tex blend depth bgra spill big bigtex'
+          # $1 = gbm|sl, $2 = capture file, $3 = PAN_MESA_DEBUG; further arguments are NAME=value
+          cap() {
+            local how=$1 file=$2 debug=$3
+            shift 3
+            rm -f "$file"
+            timeout 120 env LD_PRELOAD="$PWD/n10cap.so $shim" PAN_GPU_ID=7211 PAN_MESA_DEBUG="$debug" MESA_SHADER_CACHE_DISABLE=true N10CAP_OUT="$file" EGL_PLATFORM="$([ "$how" = gbm ] && echo gbm || echo surfaceless)" "$@" ./n10scene "$how" "$s"
+          }
+          for s in $scenes; do
+            echo "::group::$s"
+            if ! EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=true GALLIUM_DRIVER=softpipe timeout 120 ./n10scene sl "$s" "out/$s.ref" > "out/$s.meta"; then
+              echo "reference of $s failed"
+              rm -f "out/$s.ref" "out/$s.meta"
+            fi
+            extra=()
+            case $s in
+              trin) extra=(BIFROST_MESA_DEBUG=noidvs) ;;
+              spill) extra=(BIFROST_MESA_DEBUG=spill) ;;
+            esac
+            how=gbm
+            if ! cap gbm "out/$s.cap" linear,noafbc,nocrc,nocache "${extra[@]}" > "out/$s.log" 2>&1; then
+              how=sl
+              cat "out/$s.log"
+              cap sl "out/$s.cap" linear,noafbc,nocrc,nocache "${extra[@]}" > "out/$s.log" 2>&1 || { echo "capture of $s failed"; rm -f "out/$s.cap"; }
+            fi
+            echo "platform $how"
+            tail -n 20 "out/$s.log"
+            # decoder text for people only: reported, never fatal
+            cap "$how" "out/$s.cap2" linear,noafbc,nocrc,nocache,trace "${extra[@]}" PANDECODE_DUMP_FILE="$PWD/out/$s.trace" > "out/$s.trace.log" 2>&1 || echo "trace run of $s failed"
+            cmp "out/$s.cap" "out/$s.cap2" && echo "trace capture equal" || echo "trace capture differs"
+            echo '::endgroup::'
+          done
+          python3 n10cap2h.py out $scenes > n10_gpu_caps.h 2> caps-report.txt || echo 'converter exit non-zero'
+          cat caps-report.txt
+          sha256sum n10_gpu_caps.h
+          # references as PPM, top row first, for a look
+          python3 - <<'PY'
+          import glob
+          for ref in glob.glob('out/*.ref'):
+              w, h = [int(x) for x in open(ref[:-4] + '.meta').read().split()[:2]]
+              d = open(ref, 'rb').read()
+              rows = [d[y * w * 4:(y + 1) * w * 4] for y in range(h)]
+              with open(ref[:-4] + '.ppm', 'wb') as f:
+                  f.write(b'P6\n%d %d\n255\n' % (w, h))
+                  for r in reversed(rows):
+                      f.write(b''.join(r[i:i + 3] for i in range(0, len(r), 4)))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: n10-gpu-caps
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            note10/userland/n10gpucap/n10_gpu_caps.h
+            note10/userland/n10gpucap/caps-report.txt
+            note10/userland/n10gpucap/selftest.txt
+            note10/userland/n10gpucap/out/
+      - name: Gate (clear and tri in the header)
+        working-directory: note10/userland/n10gpucap
+        run: |
+          grep -qx 'scene clear: ok' caps-report.txt
+          grep -qx 'scene tri: ok' caps-report.txt
