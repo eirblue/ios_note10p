@@ -123,9 +123,29 @@ static void draw(GLuint p, GLenum mode, int n)
     glDrawArrays(mode, 0, n);
 }
 
+/* 63 triangles, one in every 8 x 8 pixel cell but the last: pixels (x0+1, y0+1), (x0+7, y0+1), (x0+1, y0+6) (GPU design 34.5) */
+static void cells_shape(int coloured)
+{
+    static float pos[63 * 6], col[63 * 9];
+    for (int c = 0; c < 63; c++) {
+        float x0 = 8 * (c % 8), y0 = 8 * (c / 8);
+        const float px[6] = { x0 + 1, y0 + 1, x0 + 7, y0 + 1, x0 + 1, y0 + 6 };
+        for (int k = 0; k < 6; k++)
+            pos[c * 6 + k] = px[k] / 32.0f - 1.0f;
+        for (int k = 0; k < 3; k++) {
+            col[c * 9 + k * 3] = ((c % 8) * 32 + 16) / 255.0f;
+            col[c * 9 + k * 3 + 1] = ((c / 8) * 32 + 16) / 255.0f;
+            col[c * 9 + k * 3 + 2] = 1.0f;
+        }
+    }
+    attribute(0, 2, pos, sizeof(pos));
+    if (coloured)
+        attribute(1, 3, col, sizeof(col));
+}
+
 int main(int argc, char **argv)
 {
-    static const char *const names[] = { "clear", "tri", "trin", "two", "idx", "uni", "scis", "vary", "tex", "blend", "depth", "bgra", "spill", "big", "bigtex" };
+    static const char *const names[] = { "clear", "tri", "trin", "two", "idx", "uni", "scis", "vary", "tex", "blend", "depth", "bgra", "spill", "big", "bigtex", "cells", "cellsv" };
     CHECK(argc >= 3);
     int surfaceless = !strcmp(argv[1], "sl");
     CHECK(surfaceless || !strcmp(argv[1], "gbm"));
@@ -137,7 +157,7 @@ int main(int argc, char **argv)
 #define IS(n) (!strcmp(s, n))
     int size = IS("big") || IS("bigtex") ? 512 : 64;
     int swap = IS("bgra");
-    int tolerance = IS("vary") || IS("spill") ? 3 : IS("blend") ? 2 : 0;
+    int tolerance = IS("vary") || IS("spill") || IS("cellsv") ? 3 : IS("blend") ? 2 : 0;
     context(surfaceless);
 
     GLuint fbo, depth;
@@ -230,6 +250,9 @@ int main(int argc, char **argv)
     } else if (IS("big")) {
         SHAPE(Q);
         draw(program(vs_pos, fs_green), GL_TRIANGLE_STRIP, 4);
+    } else if (IS("cells") || IS("cellsv")) {
+        cells_shape(IS("cellsv"));
+        draw(IS("cellsv") ? program(vs_vary, fs_vary) : program(vs_pos, fs_red), GL_TRIANGLES, 189);
     }
 
     glFinish();

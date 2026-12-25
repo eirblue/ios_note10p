@@ -22,6 +22,7 @@ static unsigned nbo;
 static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive: the shim may reach ioctl again */
 static int (*next_ioctl)(int, unsigned long, ...);
 static int started;
+static uint64_t low_next = 0x2000000;   /* 32 MiB; N10CAP_LOW (31.3 / 34.5): addresses allocated upwards as Linux does, never reused; under the lock */
 
 static const struct { uint32_t param; uint64_t value; } params[] = {
 #define P(n, v) { DRM_PANFROST_PARAM_##n, v }
@@ -147,10 +148,16 @@ int ioctl(int fd, unsigned long request, ...)
     int rc = next_ioctl(fd, request, arg);
     int err = errno;
     if (!rc && request == DRM_IOCTL_PANFROST_CREATE_BO) {
-        const struct drm_panfrost_create_bo *c = arg;
+        struct drm_panfrost_create_bo *c = arg;
         forget(c->handle);
         if (nbo == BO_CAP)
             die("buffer table");
+        if (getenv("N10CAP_LOW")) {             /* the address Mesa is given for the new buffer is ours */
+            uint64_t align = c->size >= 0x200000 ? 0x200000 : PAGE;
+            uint64_t va = (low_next + align - 1) & ~(align - 1);
+            low_next = va + ((c->size + PAGE - 1) & ~(uint64_t)(PAGE - 1));
+            c->offset = va;
+        }
         bos[nbo++] = (struct bo){ .handle = c->handle, .flags = c->flags, .bytes = c->size, .va = c->offset };
     } else if (!rc && request == DRM_IOCTL_GEM_CLOSE) {
         forget(((const struct drm_gem_close *)arg)->handle);

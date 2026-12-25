@@ -39,25 +39,31 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/inst/lib" LIBGL_DRIVERS_PATH="$RUNNER_TEMP/inst/lib/dri"
           ls /dev/dri || echo 'no /dev/dri (expected)'
           mkdir -p out
-          scenes='clear tri trin two idx uni scis vary tex blend depth bgra spill big bigtex'
+          scenes='clear tri trin two idx uni scis vary tex blend depth bgra spill big bigtex cells cellsn cellsv cellsvn tril trinl twon idxn unin scisn varyn texn blendn depthn bgran spilln bign bigtexn'
           # $1 = gbm|sl, $2 = capture file, $3 = PAN_MESA_DEBUG; further arguments are NAME=value
           cap() {
             local how=$1 file=$2 debug=$3
             shift 3
             rm -f "$file"
-            timeout 120 env LD_PRELOAD="$PWD/n10cap.so $shim" PAN_GPU_ID=7211 PAN_MESA_DEBUG="$debug" MESA_SHADER_CACHE_DISABLE=true N10CAP_OUT="$file" EGL_PLATFORM="$([ "$how" = gbm ] && echo gbm || echo surfaceless)" "$@" ./n10scene "$how" "$s"
+            timeout 120 env LD_PRELOAD="$PWD/n10cap.so $shim" PAN_GPU_ID=7211 PAN_MESA_DEBUG="$debug" MESA_SHADER_CACHE_DISABLE=true N10CAP_OUT="$file" EGL_PLATFORM="$([ "$how" = gbm ] && echo gbm || echo surfaceless)" "$@" ./n10scene "$how" "$base"
           }
           for s in $scenes; do
             echo "::group::$s"
-            if ! EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=true GALLIUM_DRIVER=softpipe timeout 120 ./n10scene sl "$s" "out/$s.ref" > "out/$s.meta"; then
-              echo "reference of $s failed"
-              rm -f "out/$s.ref" "out/$s.meta"
-            fi
-            extra=()
+            # the scene program gets the base name; every file keeps the scene's own name
+            base=$s; extra=()
             case $s in
               trin) extra=(BIFROST_MESA_DEBUG=noidvs) ;;
               spill) extra=(BIFROST_MESA_DEBUG=spill) ;;
+              spilln) base=spill; extra=(BIFROST_MESA_DEBUG=noidvs,spill) ;;
+              tril) base=tri; extra=(N10CAP_LOW=1) ;;
+              trinl) base=trin; extra=(BIFROST_MESA_DEBUG=noidvs N10CAP_LOW=1) ;;
+              cellsn|cellsvn|twon|idxn|unin|scisn|varyn|texn|blendn|depthn|bgran|bign|bigtexn)
+                base=${s%n}; extra=(BIFROST_MESA_DEBUG=noidvs) ;;
             esac
+            if ! EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=true GALLIUM_DRIVER=softpipe timeout 120 ./n10scene sl "$base" "out/$s.ref" > "out/$s.meta"; then
+              echo "reference of $s failed"
+              rm -f "out/$s.ref" "out/$s.meta"
+            fi
             how=gbm
             if ! cap gbm "out/$s.cap" linear,noafbc,nocrc,nocache "${extra[@]}" > "out/$s.log" 2>&1; then
               how=sl
@@ -71,6 +77,11 @@ jobs:
             cmp "out/$s.cap" "out/$s.cap2" && echo "trace capture equal" || echo "trace capture differs"
             echo '::endgroup::'
           done
+          # the cells references against their shape (gate)
+          python3 cellscheck.py --selftest
+          python3 cellscheck.py out
+          # the 15 v670 captures again: expected byte-identical; reported, not a gate
+          (cd out && sha256sum -c ../caps-v670.sha256) || echo 'some v670 captures differ'
           python3 n10cap2h.py out $scenes > n10_gpu_caps.h 2> caps-report.txt || echo 'converter exit non-zero'
           cat caps-report.txt
           sha256sum n10_gpu_caps.h
@@ -97,8 +108,9 @@ jobs:
             note10/userland/n10gpucap/caps-report.txt
             note10/userland/n10gpucap/selftest.txt
             note10/userland/n10gpucap/out/
-      - name: Gate (clear and tri in the header)
+      - name: Gate (clear, tri and trin in the header)
         working-directory: note10/userland/n10gpucap
         run: |
           grep -qx 'scene clear: ok' caps-report.txt
           grep -qx 'scene tri: ok' caps-report.txt
+          grep -qx 'scene trin: ok' caps-report.txt
