@@ -1,0 +1,82 @@
+name: Note10 Mesa compiler for iOS (R2a, no device; does not gate a build)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config python3-mako python3-yaml python3-packaging bison flex libdrm-dev
+      - name: Native probe
+        run: |
+          sh note10/userland/n10mesa/build.sh "$RUNNER_TEMP/w" linux
+          "$RUNNER_TEMP/w/linux/src/panfrost/n10mesa_probe" | tee probe-linux.txt
+          test "$(grep -c '^M ' probe-linux.txt)" = 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n10-mesa-probe-linux
+          retention-days: 7
+          path: probe-linux.txt
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          brew install bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install meson==1.7.2 ninja==1.11.1.4 mako==1.3.9 pyyaml==6.0.2 packaging==24.2
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Native probe (arm64 macOS)
+        run: |
+          sh note10/userland/n10mesa/build.sh "$RUNNER_TEMP/w" mac
+          "$RUNNER_TEMP/w/mac/src/panfrost/n10mesa_probe" | tee probe-mac.txt
+          test "$(grep -c '^M ' probe-mac.txt)" = 3
+      - name: iphoneos arm64 (one static library and the probe linked with it alone)
+        run: |
+          sh note10/userland/n10mesa/build.sh "$RUNNER_TEMP/w" ios --cross-file "$PWD/note10/userland/n10mesa/iphoneos.ini"
+          mkdir -p out
+          find "$RUNNER_TEMP/w/ios/src" -name '*.a' | sort | tee out/archives.txt
+          xcrun --sdk iphoneos libtool -static -o out/libn10mesa.a $(cat out/archives.txt)
+          obj=$(find "$RUNNER_TEMP/w/ios/src/panfrost/n10mesa_probe.p" -name '*.o')
+          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 "$obj" out/libn10mesa.a -o out/n10mesa_probe
+          xcrun vtool -show-build out/n10mesa_probe | tee out/build-version.txt
+          grep -Eq 'platform +IOS$' out/build-version.txt
+          shasum -a 256 out/libn10mesa.a out/n10mesa_probe
+          ls -l out
+          cp probe-mac.txt out/
+          # Mesa's licence texts travel with the library
+          cp -R "$RUNNER_TEMP/w/mesa-25.0.7/licenses" out/mesa-licenses
+          cp "$RUNNER_TEMP/w/mesa-25.0.7/docs/license.rst" out/mesa-license.rst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n10-mesa-ios
+          retention-days: 7
+          path: out/
+  gate:
+    needs: [linux, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: n10-mesa-probe-linux
+          path: linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: n10-mesa-ios
+          path: apple
+      - name: Sizes and CRCs equal
+        run: diff linux/probe-linux.txt apple/probe-mac.txt
