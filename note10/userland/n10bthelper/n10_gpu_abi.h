@@ -17,7 +17,19 @@
 #define N10_SEL_LOG             6u      /* struct in: up to N10_LOG_MAX bytes */
 #define N10_SEL_MODE            7u      /* in mode bits; out effective mode */
 #define N10_SEL_STATS           8u      /* out N10_STATS values */
-#define N10_SEL_COUNT           9u
+#define N10_SEL_TUNE            9u      /* v671 (0333), GPU design 34.3: in tune word; out the tune word in force */
+#define N10_SEL_PERF            10u     /* v671, GPU design 34.4: in GPU address of 8192 bytes, or 0 = off; out 1 = on */
+#define N10_SEL_COUNT           11u
+
+/* the tune word (0 = the v670 behaviour, the boot default) */
+#define N10_TUNE_SH             0x00000003u     /* page entry bits 9:8 */
+#define N10_TUNE_ATTR           0x0000001cu     /* page entry bits 4:2: MEMATTR entry 0..5 */
+#define N10_TUNE_ONECORE        0x00000100u     /* slot 1 jobs on the lowest ready core */
+#define N10_TUNE_CLEAN          0x00000200u     /* GPU cache clean and invalidate after every finished job */
+#define N10_TUNE_GROUP_SET      0x00008000u     /* JM_CONFIG bits 21:16 from N10_TUNE_GROUP, at the next power-on */
+#define N10_TUNE_GROUP          0x003f0000u
+#define N10_TUNE_MASK           0x003f831fu
+#define N10_PERF_BYTES          8192u
 
 /* PARAM: an id below 0x1000 is the GPU register read at power-on of the self test */
 #define N10_PARAM_ABI           0x10000u
@@ -27,6 +39,7 @@
 #define N10_PARAM_POST3         0x10004u
 #define N10_PARAM_NCAPS         0x10005u
 #define N10_PARAM_TOKEN         0x10006u        /* 1 for the first caller of this boot, then 0 */
+#define N10_PARAM_TUNE          0x10007u        /* v671: the tune word in force */
 
 #define N10_MODE_IRQ            1u
 #define N10_MODE_CLOCK          2u

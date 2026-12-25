@@ -6,7 +6,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -350,6 +352,373 @@ x_job(id<MTLCommandQueue> q, id<MTLBuffer> a, uint64_t target, uint64_t value, i
 	return (uint32_t)[cb status];
 }
 
+/* ---- v671 (GPU design 34.8), step X8: what CoreAnimation asks of a Metal device. Logging stand-ins on our classes; QuartzCore by run-time lookup. ---- */
+#define X8_SENDS        60u             /* result lines for forwarded sends; more are only counted */
+#define X8_PAIRS        200u
+#define X8_PIPES        8u
+#define X8_TEXS         16u
+
+static pthread_mutex_t x8_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t x8_conn, x8_all, x8_distinct, x8_ns, x8_pipes, x8_texs;
+static struct { Class cls; SEL sel; } x8_seen[X8_PAIRS];
+static Class x8_stub;
+static IMP x8_new_texture;
+
+/* one line of the result text, written at once */
+static void
+x8_text(const char *fmt, ...)
+{
+	char b[N10_LOG_MAX];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	if (n <= 0 || x8_conn == 0) {
+		return;
+	}
+	n = n < (int)sizeof(b) - 1 ? n : (int)sizeof(b) - 1;
+	for (int i = 0; i < n; i++) {
+		if (b[i] < 0x20 || b[i] > 0x7e) {
+			b[i] = '?';
+		}
+	}
+	(void)n10t_call(x8_conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)n);
+}
+
+static char
+x8_letter(const char *cls)
+{
+	static const struct { const char *name; char c; } k[] = { { "N10MTLDevice", 'D' }, { "N10MTLCommandQueue", 'Q' }, { "N10MTLCommandBuffer", 'C' },
+		{ "N10MTLRenderEncoder", 'E' }, { "N10MTLBuffer", 'B' }, { "N10MTLTexture", 'T' }, { "N10XStub", 'S' } };
+
+	for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+		if (strcmp(cls, k[i].name) == 0) {
+			return k[i].c;
+		}
+	}
+	return '?';
+}
+
+/* NSObject's answer, else the description of the selector in a protocol named MTL..., else "Q@:" (the caller reads 0 or nil) */
+static id
+x8_signature(id self, SEL cmd, SEL sel)
+{
+	static Protocol *__unsafe_unretained *protocols;
+	static unsigned int nprotocols;
+	IMP own = class_getMethodImplementation([NSObject class], cmd);
+	NSMethodSignature *sig = ((NSMethodSignature *(*)(id, SEL, SEL))own)(self, cmd, sel);
+
+	if (sig != nil) {
+		return sig;
+	}
+	pthread_mutex_lock(&x8_lock);
+	if (protocols == NULL) {
+		protocols = objc_copyProtocolList(&nprotocols);
+	}
+	pthread_mutex_unlock(&x8_lock);
+	for (int required = 1; required >= 0; required--) {
+		for (unsigned int i = 0; i < nprotocols; i++) {
+			struct objc_method_description d;
+
+			if (strncmp(protocol_getName(protocols[i]), "MTL", 3) != 0) {
+				continue;
+			}
+			d = protocol_getMethodDescription(protocols[i], sel, (BOOL)required, YES);
+			if (d.types != NULL) {
+				return [NSMethodSignature signatureWithObjCTypes:d.types];
+			}
+		}
+	}
+	__atomic_fetch_add(&x8_ns, 1u, __ATOMIC_RELAXED);
+	return [NSMethodSignature signatureWithObjCTypes:"Q@:"];
+}
+
+static void
+x8_forward(id self, SEL cmd, NSInvocation *inv)
+{
+	Class cls = object_getClass(self);
+	SEL sel = [inv selector];
+	NSUInteger len = [[inv methodSignature] methodReturnLength];
+	uint32_t i;
+
+	(void)cmd;
+	if (len != 0 && len <= 64u) {
+		uint8_t zero[64] = { 0 };
+
+		[inv setReturnValue:zero];
+	}
+	pthread_mutex_lock(&x8_lock);
+	x8_all++;
+	for (i = 0; i < x8_distinct && i < X8_PAIRS && (x8_seen[i].cls != cls || x8_seen[i].sel != sel); i++) {
+	}
+	if (i == x8_distinct && i < X8_PAIRS) {
+		x8_seen[i].cls = cls;
+		x8_seen[i].sel = sel;
+		x8_distinct++;
+		if (i < X8_SENDS) {
+			x8_text("N668X8 s%u %c %.90s", i + 1u, x8_letter(class_getName(cls)), sel_getName(sel));
+		}
+	}
+	pthread_mutex_unlock(&x8_lock);
+}
+
+static void
+x8_pipeline(MTLRenderPipelineDescriptor *d)
+{
+	pthread_mutex_lock(&x8_lock);
+	uint32_t n = ++x8_pipes;
+	pthread_mutex_unlock(&x8_lock);
+	if (n > X8_PIPES || d == nil) {
+		return;
+	}
+	MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
+
+	x8_text("N668X8 p%u v=%.24s f=%.24s fmt=%u bl=%u %u/%u/%u/%u wm=%x d=%u s=%u vd=%u", n, [[d.vertexFunction name] UTF8String] ?: "-",
+	    [[d.fragmentFunction name] UTF8String] ?: "-", (unsigned)c.pixelFormat, c.blendingEnabled ? 1u : 0u, (unsigned)c.sourceRGBBlendFactor,
+	    (unsigned)c.destinationRGBBlendFactor, (unsigned)c.sourceAlphaBlendFactor, (unsigned)c.destinationAlphaBlendFactor, (unsigned)c.writeMask,
+	    (unsigned)d.depthAttachmentPixelFormat, (unsigned)d.rasterSampleCount, d.vertexDescriptor != nil ? 1u : 0u);
+}
+
+static id
+x8_new_stub(void)
+{
+	return [[x8_stub alloc] init];          /* "new" methods: the caller owns it */
+}
+
+static id
+x8_pipe1(id self, SEL cmd, id desc, NSError **err)
+{
+	(void)self;
+	(void)cmd;
+	x8_pipeline(desc);
+	if (err != NULL) {
+		*err = nil;
+	}
+	return x8_new_stub();
+}
+
+static id
+x8_pipe2(id self, SEL cmd, id desc, NSUInteger options, id *reflection, NSError **err)
+{
+	(void)options;
+	if (reflection != NULL) {
+		*reflection = nil;
+	}
+	return x8_pipe1(self, cmd, desc, err);
+}
+
+static void
+x8_pipe3(id self, SEL cmd, id desc, void (^done)(id, NSError *))
+{
+	(void)self;
+	(void)cmd;
+	x8_pipeline(desc);
+	if (done != nil) {
+		done([x8_new_stub() autorelease], nil);
+	}
+}
+
+static void
+x8_pipe4(id self, SEL cmd, id desc, NSUInteger options, void (^done)(id, id, NSError *))
+{
+	(void)self;
+	(void)cmd;
+	(void)options;
+	x8_pipeline(desc);
+	if (done != nil) {
+		done([x8_new_stub() autorelease], nil, nil);
+	}
+}
+
+static id
+x8_state(id self, SEL cmd, id desc)
+{
+	(void)self;
+	(void)cmd;
+	(void)desc;
+	return x8_new_stub();
+}
+
+static id
+x8_texture(id self, SEL cmd, MTLTextureDescriptor *d)
+{
+	id t = ((id (*)(id, SEL, id))x8_new_texture)(self, cmd, d);
+
+	pthread_mutex_lock(&x8_lock);
+	uint32_t n = ++x8_texs;
+	pthread_mutex_unlock(&x8_lock);
+	if (n <= X8_TEXS) {
+		x8_text("N668X8 t%u fmt=%u w=%u h=%u use=%x ok=%u", n, (unsigned)d.pixelFormat, (unsigned)d.width, (unsigned)d.height, (unsigned)d.usage,
+		    t != nil ? 1u : 0u);
+	}
+	return t;
+}
+
+static NSUInteger
+x8_format80(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return 80u;                             /* BGRA8Unorm */
+}
+
+/* 1 = every class of the bundle has the stand-ins and the device the replaced methods */
+static int
+x8_install(void)
+{
+	static const char *const names[] = { "N10MTLDevice", "N10MTLCommandQueue", "N10MTLCommandBuffer", "N10MTLRenderEncoder", "N10MTLBuffer",
+		"N10MTLTexture", "N10XStub" };
+	Class dev = objc_getClass("N10MTLDevice");
+	Method m;
+	int ok = dev != Nil;
+
+	x8_stub = objc_allocateClassPair([NSObject class], "N10XStub", 0);
+	if (x8_stub == Nil) {
+		return 0;
+	}
+	objc_registerClassPair(x8_stub);
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Class c = objc_getClass(names[i]);
+
+		if (c == Nil) {
+			ok = 0;
+			continue;
+		}
+		(void)class_addMethod(c, @selector(methodSignatureForSelector:), (IMP)x8_signature, "@@::");
+		(void)class_addMethod(c, @selector(forwardInvocation:), (IMP)x8_forward, "v@:@");
+	}
+	if (dev == Nil) {
+		return 0;
+	}
+	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:error:"), (IMP)x8_pipe1, "@@:@^@");
+	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:"), (IMP)x8_pipe2, "@@:@Q^@^@");
+	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:completionHandler:"), (IMP)x8_pipe3, "v@:@@?");
+	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:options:completionHandler:"), (IMP)x8_pipe4, "v@:@Q@?");
+	(void)class_replaceMethod(dev, sel_registerName("newDepthStencilStateWithDescriptor:"), (IMP)x8_state, "@@:@");
+	(void)class_replaceMethod(dev, sel_registerName("newSamplerStateWithDescriptor:"), (IMP)x8_state, "@@:@");
+	m = class_getInstanceMethod(dev, sel_registerName("newTextureWithDescriptor:"));
+	if (m != NULL) {
+		x8_new_texture = method_getImplementation(m);
+		(void)class_replaceMethod(dev, sel_registerName("newTextureWithDescriptor:"), (IMP)x8_texture, "@@:@");
+	}
+	return ok && x8_new_texture != NULL;
+}
+
+/* the steps of X8 after X1 / X2; returns the mask of the passed steps and prints the ring line */
+static uint32_t
+x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, uint32_t pass, uint32_t fail, uint64_t t0)
+{
+	uint32_t b = 0, renderer = 0, nz = 0, first = 0, jobs = 0;
+	uint64_t s0[N10_STATS] = { 0 }, s1[N10_STATS] = { 0 };
+
+	x8_conn = conn;
+	@autoreleasepool {
+		id<MTLTexture> tex = nil;
+		id r = nil, layer = nil;
+		CGRect bounds = { { 0, 0 }, { 64, 64 } };
+		void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+		void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW);
+		Class CAR, CAL, CAT;
+
+		x8_text("N668X8 b0");
+		if (first_ok && x8_install()) {
+			b |= 1u;
+		}
+		x8_text("N668X8 b1");
+		if (b & 1u) {
+			MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+
+			[td setTextureType:MTLTextureType2D];
+			[td setPixelFormat:MTLPixelFormatRGBA8Unorm];
+			[td setWidth:64];
+			[td setHeight:64];
+			[td setStorageMode:MTLStorageModeShared];
+			[td setUsage:MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead];
+			tex = [dev newTextureWithDescriptor:td];
+			[td release];
+			b |= tex != nil ? 2u : 0u;
+		}
+		x8_text("N668X8 b2");
+		CAR = objc_getClass("CARenderer");
+		CAL = objc_getClass("CALayer");
+		CAT = objc_getClass("CATransaction");
+		if ((b & 2u) && qc != NULL && CAR != Nil) {
+			id const *key = (id const *)dlsym(qc, "kCARendererMetalCommandQueue");
+
+			if (key != NULL && *key != nil) {
+				id opts = [NSDictionary dictionaryWithObject:q forKey:*key];
+				SEL sel = sel_registerName("rendererWithMTLTexture:options:");
+
+				r = ((id (*)(id, SEL, id, id))objc_msgSend)(CAR, sel, tex, opts);
+				renderer = r != nil ? 1u : 0u;
+				if (r == nil) {
+					Class tc = objc_getClass("N10MTLTexture");
+
+					(void)class_replaceMethod(tc, sel_registerName("pixelFormat"), (IMP)x8_format80, "Q@:");
+					r = ((id (*)(id, SEL, id, id))objc_msgSend)(CAR, sel, tex, opts);
+					renderer = r != nil ? 2u : 0u;
+				}
+			}
+			b |= r != nil ? 4u : 0u;
+		}
+		x8_text("N668X8 b3");
+		if ((b & 4u) && cg != NULL && CAL != Nil && CAT != Nil) {
+			void *(*colour)(double, double, double, double) = (void *(*)(double, double, double, double))dlsym(cg, "CGColorCreateSRGB");
+
+			if (colour != NULL) {
+				layer = [[CAL alloc] init];
+				((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setBounds:"), bounds);
+				((void (*)(id, SEL, void *))objc_msgSend)(layer, sel_registerName("setBackgroundColor:"), colour(1.0, 0.0, 0.0, 1.0));
+				((void (*)(id, SEL, id))objc_msgSend)(r, sel_registerName("setLayer:"), layer);
+				((void (*)(id, SEL, CGRect))objc_msgSend)(r, sel_registerName("setBounds:"), bounds);
+				((void (*)(id, SEL))objc_msgSend)((id)CAT, sel_registerName("flush"));
+				b |= 8u;
+			}
+		}
+		x8_text("N668X8 b4");
+		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s0, N10_STATS, NULL, 0);
+		if (b & 8u) {
+			double (*now)(void) = (double (*)(void))dlsym(qc, "CACurrentMediaTime");
+
+			if (now != NULL) {
+				((void (*)(id, SEL, double, const void *))objc_msgSend)(r, sel_registerName("beginFrameAtTime:timeStamp:"), now(), NULL);
+				((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("updateBounds"));
+				((void (*)(id, SEL, CGRect))objc_msgSend)(r, sel_registerName("addUpdateRect:"), bounds);
+				((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("render"));
+				((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("endFrame"));
+				b |= 16u;
+			}
+		}
+		x8_text("N668X8 b5");
+		if (b & 16u) {
+			static uint32_t px[4096];
+
+			memset(px, 0, sizeof(px));
+			[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+			first = px[0];
+			for (uint32_t i = 0; i < 4096u; i++) {
+				nz += px[i] != 0 ? 1u : 0u;
+			}
+			b |= 32u;
+		}
+		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s1, N10_STATS, NULL, 0);
+		jobs = (uint32_t)(s1[N10_STAT_DONE] - s0[N10_STAT_DONE]);
+		[layer release];
+		[tex release];
+	}
+	if (b & 4u) {
+		pass |= 1u << 7;
+	} else {
+		fail |= 1u << 7;
+		n10e_err();
+	}
+	n10g_say(conn, "N668X x=%x/%x from=8 b=%x r=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u ms=%u", pass, fail, b, renderer, x8_distinct, x8_all,
+	    x8_ns, x8_pipes, x8_texs, jobs, first, nz, (uint32_t)(n10t_now_ms() - t0));
+	return b;
+}
+
 int
 n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
 {
@@ -398,6 +767,10 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
 		[q setLabel:@"n10"];
 		qok = q != nil && strcmp(object_getClassName(q), "N10MTLCommandQueue") == 0 && [q device] == dev && [[q label] isEqualToString:@"n10"];
 		X(1u, qok);
+	}
+	if (start == 8u) {                      /* v671: step X8 and its own ring line; no restart */
+		n10e_step(8);
+		(void)x8_run(conn, dev, q, dev != nil && qok, pass, fail, t0);
 	}
 	if (WANT(3u)) {
 		n10e_step(3);
@@ -559,7 +932,9 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
 			X(6u, fns == 141u && fn == 141u && ty[0] == 39u && ty[1] == 95u && ty[2] == 7u && bcn == 141u && par == 141u);
 		}
 	}
-	if (start >= 7u) {
+	if (start == 8u) {
+		/* printed by x8_run */
+	} else if (start >= 7u) {
 		n10g_say(conn, "N668X x=%x/%x from=%u d=%u fn=%u/%u ty=%u/%u/%u bc=%u par=%u md=%u/%u/%u kb=%u ms=%u", pass, fail, start, d, fn, fns, ty[0],
 		    ty[1], ty[2], bcn, par, md[0], md[1], md[2], (uint32_t)(bcb / 1024u), (uint32_t)(n10t_now_ms() - t0));
 	} else {

@@ -4,6 +4,7 @@
  * v669 (GPU design 28): one T round, then ladders L and X in children, ladder F (the first fragment job) here, ladder X6, end.
  * Result lines start with "N668" and go to fd 2 (the kernel copies them to its log) and, while a connection is open, to the result text (LOG).
  * v670 (GPU design 31.9): one T round, ladder D (child "gpud", n10gpud.c), step X7, end; L, X3-X6 and F passed in v669 and are not run.
+ * v671 (GPU design 34.9): one T round, ladder D (19 variants, every scene, the repeat), one T round under the chosen tune, step X8, end.
  * With -DN10T_HOST the transport functions come from the host test.
  */
 #include <stdarg.h>
@@ -522,8 +523,9 @@ ladder_f(void)
 int
 n10gpu_test(void)
 {
-	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0;
-	uint32_t conn;
+	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0, want = 0, tune = 0;
+	uint32_t conn, first = 1;
+	int cured;
 
 	for (;;) {
 		conn = n10t_open();
@@ -545,14 +547,35 @@ n10gpu_test(void)
 	n10t_mark(20);
 	/* one T round, the best the second POST allows; the service keeps its mode */
 	if ((p3 & POST_IRQ) == POST_IRQ && (p3 & POST_CLOCK) != 0) {
-		round_t(3, N10_MODE_IRQ | N10_MODE_CLOCK);
+		want = N10_MODE_IRQ | N10_MODE_CLOCK;
+		first = 3;
 	} else if ((p3 & POST_IRQ) == POST_IRQ) {
-		round_t(2, N10_MODE_IRQ);
-	} else {
-		round_t(1, 0);
+		want = N10_MODE_IRQ;
+		first = 2;
 	}
-	(void)ladder("gpud", 'D', 1u, n10gpu_d_scenes(), 0u, 90000u);
-	(void)ladder("gpux", 'X', 7u, 7u, 1u, 60000u);
+	round_t(first, want);
+	cured = ladder("gpud", 'D', 1u, 19u + n10gpu_d_scenes(), 0u, 120000u);
+	/* design 34.7: a T round under the tune the ladder chose, then tune 0 again */
+	tune = 0;
+	conn = n10t_open();
+	if (conn != 0) {
+		(void)param(conn, N10_PARAM_TUNE, &tune);
+		n10t_close(conn);
+	}
+	if (cured == 1 && tune != 0) {
+		say(0, "N668T tune=%x", (uint32_t)tune);
+		round_t(4, want);
+	}
+	if (tune != 0) {
+		conn = n10t_open();
+		if (conn != 0) {
+			uint64_t zero = 0, got = 0;
+
+			(void)n10t_call(conn, N10_SEL_TUNE, &zero, 1, &got, 1, NULL, 0);
+			n10t_close(conn);
+		}
+	}
+	(void)ladder("gpux", 'X', 8u, 8u, 1u, 60000u);
 	n10t_mark(21);
 	conn = n10t_open();
 	if (conn != 0) {
@@ -560,11 +583,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=670 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=671 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=670 open");
+		say(0, "N668T end v=671 open");
 	}
 	return 0;
 }
