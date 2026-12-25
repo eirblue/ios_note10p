@@ -1,7 +1,7 @@
 /*
  * n10bthelper: stands in for /usr/sbin/BlueTool on the Note10+ port (the kernel runs this file for launchd's job com.apple.BlueTool,
  * only when it exists). It answers bluetoothd's XPC requests and, for RunBuiltinScript "boot", brings the Bluetooth chip up over the
- * kernel control "com.apple.uart.bluetooth": HCI Reset, Read_Local_Version, Write_BD_ADDR. No baud change, no file writes,
+ * kernel control "com.apple.uart.bluetooth": HCI Reset, Read_Local_Version, Write_BD_ADDR. No file writes,
  * nothing else on the system is touched. The Bluetooth address only arrives in the request.
  *
  * v606, user approved: (P) if the private blob in __DATA,__n10bt was filled at packaging, a volatile patchram download into chip RAM
@@ -253,6 +253,37 @@ static int n606_set_addr(int fd, uint32_t addr_ok, const char *what)
 	return 0;
 }
 
+#define N669_BAUD 1000000u              /* v669 (DESIGN 246 H): the kernel has the same value (n10_ufs.c); 0 = no change */
+
+/* v669: Update_UART_Baud_Rate after the patch; its Command Complete still arrives at 115200, then the host follows (the kernel accepts one new speed) */
+static void n669_baud(int fd)
+{
+	uint8_t p[6] = { 0, 0, (uint8_t)N669_BAUD, (uint8_t)(N669_BAUD >> 8), (uint8_t)(N669_BAUD >> 16), (uint8_t)(N669_BAUD >> 24) };
+	uint8_t ret[64];
+	struct termios t;
+	size_t rl = 0;
+	int rc, st = 1;
+
+	if (N669_BAUD == 0u) {
+		return;
+	}
+	rc = n606_cc(fd, 0xfc18, p, sizeof(p), ret, sizeof(ret), &rl);
+	if (rc == 0) {
+		st = 2;
+		memset(&t, 0, sizeof(t));
+		cfmakeraw(&t);
+		cfsetspeed(&t, N669_BAUD);
+		t.c_cflag |= CS8 | CREAD | CLOCAL | CCTS_OFLOW | CRTS_IFLOW;
+		rc = setsockopt(fd, SYSPROTO_CONTROL, TIOCSETA, &t, sizeof(t)) != 0 ? -6 : 0;
+	}
+	if (rc == 0) {
+		st = 3;
+		usleep(50000);
+		rc = n606_cc(fd, 0x1001, NULL, 0, ret, sizeof(ret), &rl);      /* the first command at the new speed */
+	}
+	n606("N606B baud=%u st=%d rc=%d", N669_BAUD, rc == 0 ? 0 : st, rc);
+}
+
 /* section 172: the patch is loaded once per process, after the normal boot init, on the same connection. Failures stop at that step; no retry.
  * v639: a later call runs the address step only (no second download). */
 static void n606_patch(int fd)
@@ -350,6 +381,7 @@ static void n606_patch(int fd)
 		goto fail;
 	}
 	n606("N606P done st=0 ms=%llu", (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000u));
+	n669_baud(fd);
 	return;
 fail:
 	n606("N606P done st=%u rc=%d ms=%llu", step, rc, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000u));
@@ -690,8 +722,11 @@ int main(int argc, char **argv)
 	if (argc > 1 && strcmp(argv[1], "gpup") == 0) {
 		return n10gpu_probe_llvm();
 	}
-	if (argc > 1 && strcmp(argv[1], "gpul") == 0) {
-		return n10gpu_load();
+	if (argc > 1 && strcmp(argv[1], "gpul") == 0) {                  /* v669: gpul <start> */
+		return n10gpu_load(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u);
+	}
+	if (argc > 1 && strcmp(argv[1], "gpux") == 0) {                  /* v669: gpux <start> <last> <how> */
+		return n10gpu_x(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u, argc > 3 ? (uint32_t)atoi(argv[3]) : 5u, argc > 4 ? (uint32_t)atoi(argv[4]) : 2u);
 	}
 	if (create == NULL) {
 		say("xpc_connection_create_mach_service missing", 1, NULL);

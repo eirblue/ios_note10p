@@ -1,4 +1,7 @@
-/* v668: the entry points of n10gputest.c and its transport (IOKit on the device, the model in the host test) */
+/*
+ * v668: the entry points of n10gputest.c and its transport (IOKit on the device, the model in the host test).
+ * v669 (GPU design 28.3 - 28.7): ladders L (restart by step), X (n10gpux.m) and F, evidence in every child.
+ */
 #ifndef N10GPUTEST_H
 #define N10GPUTEST_H
 
@@ -6,17 +9,31 @@
 #include <stdint.h>
 
 int n10gpu_test(void);                  /* "n10bthelper gpu" */
-int n10gpu_probe_llvm(void);            /* "n10bthelper gpup" */
-int n10gpu_load(void);                  /* "n10bthelper gpul" (ladder L) */
+int n10gpu_probe_llvm(void);            /* "n10bthelper gpup" (not run by the test since v669) */
+int n10gpu_load(uint32_t start);        /* "n10bthelper gpul <start>" (ladder L); 0 = L5 passed */
+int n10gpu_x(uint32_t start, uint32_t last, uint32_t how);      /* "n10bthelper gpux <start> <last> <how>" (n10gpux.m) */
 
 uint32_t n10t_open(void);               /* 0 = no service or refused */
 void n10t_close(uint32_t conn);
 int n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout, const void *st, size_t stn);
 void *n10t_map(uint32_t conn, uint32_t handle, uint32_t bytes);
 uint64_t n10t_now_ms(void);
+uint64_t n10t_now_us(void);
 void n10t_sleep_ms(uint32_t ms);
 void n10t_print(const char *line, size_t n);
-void n10t_child_p(void);
-void n10t_child_l(void);
+void n10t_mark(uint32_t step);          /* the step in progress, for the evidence of a death */
+
+/* how a ladder child ended; code = exit code or signal */
+enum { N10T_EXIT, N10T_SIGNAL, N10T_TIMEOUT, N10T_SPAWN };
+int n10t_child(const char *const *argv, uint32_t limit_ms, int *code);
+
+void n10g_say(uint32_t conn, const char *fmt, ...);     /* one tool line: the ring (fd 2) and, with a connection, the result buffer */
+
+/* evidence (n10gpux.m, device only) */
+void n10e_start(int pipe_fd2);          /* signal handlers; 1: also the descriptor 2 pipe and the exception handler */
+void n10e_step(uint32_t s);
+void n10e_drain(void);
+void n10e_err(void);                    /* the kept text of descriptor 2 as N668E err lines */
+void n10e_metal(void *metal);           /* Metal's failure reports */
 
 #endif

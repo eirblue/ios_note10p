@@ -1,7 +1,8 @@
 /*
  * v668 (GPU design 25.7): the test of the GPU user client, built into n10bthelper (the only file of the system volume that is replaced) and run as
  * "n10bthelper gpu": ladder T (three rounds: polling, interrupts, interrupts + clock) and ladder P (the system LLVM, in a child "n10bthelper gpup").
- * Result lines start with "N668T" and go to fd 2 (the kernel copies them to its log) and, while a connection is open, to the result text (LOG).
+ * v669 (GPU design 28): one T round, then ladders L and X in children, ladder F (the first fragment job) here, ladder X6, end.
+ * Result lines start with "N668" and go to fd 2 (the kernel copies them to its log) and, while a connection is open, to the result text (LOG).
  * With -DN10T_HOST the transport functions come from the host test.
  */
 #include <stdarg.h>
@@ -11,6 +12,7 @@
 
 #include "n10_gpu_abi.h"
 #include "n10_gpu_job.h"
+#include "n10_gpu_frag.h"
 #include "n10gputest.h"
 
 #define VA_JOB          0x10000000ull
@@ -42,7 +44,9 @@ struct tctx {
 	struct tbuf job, data, large;
 };
 
-static void
+#define say n10g_say
+
+void
 say(uint32_t conn, const char *fmt, ...)
 {
 	char b[N10_LOG_MAX + 2];
@@ -50,13 +54,18 @@ say(uint32_t conn, const char *fmt, ...)
 	int n;
 
 	va_start(ap, fmt);
-	n = vsnprintf(b, N10_LOG_MAX, fmt, ap);
+	n = vsnprintf(b, N10_LOG_MAX - 1u, fmt, ap);           /* a line is at most 119 bytes with its newline */
 	va_end(ap);
 	if (n <= 0) {
 		return;
 	}
-	if (n > (int)N10_LOG_MAX - 1) {
-		n = (int)N10_LOG_MAX - 1;
+	if (n > (int)N10_LOG_MAX - 2) {
+		n = (int)N10_LOG_MAX - 2;
+	}
+	for (int i = 0; i < n; i++) {
+		if (b[i] < 0x20 || b[i] > 0x7e) {
+			b[i] = ' ';
+		}
 	}
 	if (conn != 0) {
 		(void)n10t_call(conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)n);
@@ -104,7 +113,7 @@ buf_new(uint32_t conn, uint32_t bytes, uint64_t hint, struct tbuf *b)
 
 /* 1 = the job finished with a status; r = status, slot or fault status, fault address low, high */
 static int
-run(struct tctx *t, uint32_t conn, uint64_t jc, uint32_t slot, uint64_t r[4])
+run_ms(struct tctx *t, uint32_t conn, uint64_t jc, uint32_t slot, uint32_t ms, uint64_t r[4])
 {
 	uint64_t in[2] = { jc, slot }, id = 0, w[2];
 
@@ -116,12 +125,18 @@ run(struct tctx *t, uint32_t conn, uint64_t jc, uint32_t slot, uint64_t r[4])
 	}
 	t->jobs++;
 	w[0] = id;
-	w[1] = 5000;
+	w[1] = ms;
 	if (n10t_call(conn, N10_SEL_WAIT, w, 2, r, 4, NULL, 0) != 0) {
 		return 0;
 	}
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	return r[0] != N10_ST_PENDING;
+}
+
+static int
+run(struct tctx *t, uint32_t conn, uint64_t jc, uint32_t slot, uint64_t r[4])
+{
+	return run_ms(t, conn, jc, slot, 5000u, r);
 }
 
 static uint32_t *
@@ -313,12 +328,201 @@ round_t(uint32_t round, uint64_t want)
 	}
 }
 
-/* "n10bthelper gpu": waits for the service, takes the run token of this boot, runs the rounds */
+/*
+ * v669 (28.3): a ladder in a child. A child that died in step s says so itself and exits 64 + s: the ladder starts again at s + 1, at most
+ * twice, and not when s is below the step it was started at (a prerequisite died again). Returns 1 when a child exited 0.
+ */
+static int
+ladder(const char *mode_arg, char tag, uint32_t first, uint32_t last, uint32_t how, uint32_t limit_ms)
+{
+	uint32_t s = first, restarts = 0;
+
+	for (;;) {
+		char a_start[12], a_last[12], a_how[12];
+		const char *argv[] = { "n10bthelper", mode_arg, a_start, NULL, NULL, NULL };
+		uint32_t step;
+		int code = 0, r;
+
+		(void)snprintf(a_start, sizeof(a_start), "%u", s);
+		if (tag == 'X') {
+			(void)snprintf(a_last, sizeof(a_last), "%u", last);
+			(void)snprintf(a_how, sizeof(a_how), "%u", how);
+			argv[3] = a_last;
+			argv[4] = a_how;
+		}
+		r = n10t_child(argv, limit_ms, &code);
+		if (r == N10T_SPAWN) {
+			say(0, "N668%c die spawn", tag);
+		} else if (r == N10T_SIGNAL) {
+			say(0, "N668%c die sig=%d", tag, code);
+		} else if (r == N10T_TIMEOUT) {
+			say(0, "N668%c die timeout", tag);
+		}
+		if (r != N10T_EXIT) {
+			return 0;
+		}
+		if (code == 0) {
+			return 1;
+		}
+		if (code < 64) {
+			return 0;
+		}
+		step = (uint32_t)code - 64u;
+		if (step < s || step >= last || restarts >= 2u) {
+			return 0;
+		}
+		restarts++;
+		s = step + 1u;
+	}
+}
+
+/* ---- v669 (28.5): ladder F, a fragment job that only clears, through the kernel interface ---- */
+#define VA_FRAG         0x10400000ull
+#define FRAG_BYTES      0x6000u
+#define FRAG_TARGET     0x2000u         /* pages 2..5: 64 x 64, stride 256 */
+#define FRAG_C1         0xff332211u
+#define FRAG_C2         0xff665544u
+
+static void
+log_words(uint32_t conn, const char *what, const uint32_t *page)
+{
+	const uint32_t *j = page + N10_FR_JOB / 4u, *f = page + N10_FR_FBD / 4u, *r = page + N10_FR_RT / 4u;
+	char b[N10_LOG_MAX];
+	int n;
+
+#define LOG_LINE(...) do { \
+		n = snprintf(b, sizeof(b), __VA_ARGS__); \
+		if (n > 0) { \
+			(void)n10t_call(conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)(n < (int)sizeof(b) - 1 ? n : (int)sizeof(b) - 1)); \
+		} \
+	} while (0)
+	LOG_LINE("N668F %s job hdr0=%08x w4=%08x w9=%08x w10=%08x w11=%08x", what, j[0], j[4], j[9], j[10], j[11]);
+	LOG_LINE("N668F %s fbd w4=%08x w5=%08x w8=%08x w10=%08x w11=%08x w12=%08x", what, f[4], f[5], f[8], f[10], f[11], f[12]);
+	LOG_LINE("N668F %s rt w0=%08x w1=%08x w8=%08x w9=%08x w10=%08x w12=%08x", what, r[0], r[1], r[8], r[9], r[10], r[12]);
+#undef LOG_LINE
+}
+
+/* one run of the ladder in the service's mode; 1 = F1 passed */
+static int
+ladder_f_run(uint32_t conn)
+{
+	struct tctx t;
+	struct tbuf b;
+	uint64_t r[4], s0[N10_STATS], s1[N10_STATS], m = 0, t0;
+	uint32_t pass = 0, fail = 0, st1 = 9u, st2 = 9u, code = 0, fa = 0, px1 = 0, px2 = 0, bad = 0, bad_at = 0, us1 = 0, us2 = 0;
+	int have_s0, f1 = 0;
+
+	memset(&t, 0, sizeof(t));
+	t.conn = conn;
+	/* F0: create and map, a null job on slot 0 */
+	if (buf_new(conn, FRAG_BYTES, VA_FRAG, &b)) {
+		n10_job_null(job_at(&b, 0x1000u), 1u, 0u);
+		step(&t, 0, run_ms(&t, conn, VA_FRAG + 0x1000u, 0u, 2000u, r) && r[0] == N10_ST_DONE);
+	} else {
+		step(&t, 0, 0);
+	}
+	(void)param(conn, N10_PARAM_MODE, &m);
+	have_s0 = stats(conn, s0) == 0;
+	if ((t.pass & 1u) != 0u) {
+		volatile uint32_t *px = (volatile uint32_t *)(void *)(b.p + FRAG_TARGET);
+		uint32_t i;
+
+		/* F1: 64 x 64 */
+		for (i = 0; i < 4096u; i++) {
+			px[i] = 0x5a5a5a5au;
+		}
+		(void)n10_frag_clear(job_at(&b, 0u), VA_FRAG, VA_FRAG + FRAG_TARGET, 256u, 64u, 64u, FRAG_C1);
+		t0 = n10t_now_us();
+		if (run_ms(&t, conn, VA_FRAG, 0u, 2000u, r)) {
+			st1 = (uint32_t)r[0];
+		} else {
+			st1 = 255u;
+		}
+		us1 = (uint32_t)(n10t_now_us() - t0);
+		if (st1 != N10_ST_DONE) {
+			code = (uint32_t)r[1];
+			fa = (uint32_t)r[2];
+		}
+		for (i = 0; i < 4096u; i++) {
+			if (px[i] == FRAG_C1) {
+				px1++;
+			} else if (bad_at == 0u) {
+				bad = px[i];
+				bad_at = i * 4u + 1u;
+			}
+		}
+		log_words(conn, "f1", job_at(&b, 0u));
+		f1 = st1 == N10_ST_DONE && px1 == 4096u;
+		step(&t, 1, f1);
+		/* F2: 48 x 32 on top, only after a good F1 status */
+		if (st1 == N10_ST_DONE) {
+			uint32_t out = 0;
+
+			(void)n10_frag_clear(job_at(&b, 0x1000u), VA_FRAG + 0x1000u, VA_FRAG + FRAG_TARGET, 256u, 48u, 32u, FRAG_C2);
+			t0 = n10t_now_us();
+			if (run_ms(&t, conn, VA_FRAG + 0x1000u, 0u, 2000u, r)) {
+				st2 = (uint32_t)r[0];
+			} else {
+				st2 = 255u;
+			}
+			us2 = (uint32_t)(n10t_now_us() - t0);
+			if (st2 != N10_ST_DONE && code == 0u) {
+				code = (uint32_t)r[1];
+				fa = (uint32_t)r[2];
+			}
+			for (i = 0; i < 4096u; i++) {
+				if (i % 64u < 48u && i / 64u < 32u) {
+					px2 += px[i] == FRAG_C2 ? 1u : 0u;
+				} else {
+					out += px[i] == FRAG_C1 ? 1u : 0u;
+				}
+			}
+			log_words(conn, "f2", job_at(&b, 0x1000u));
+			step(&t, 2, st2 == N10_ST_DONE && px2 == 1536u && out == 2560u);
+		}
+	}
+	/* F3: no fault and no reset over F1 and F2 */
+	step(&t, 3, have_s0 && stats(conn, s1) == 0 && s1[N10_STAT_JOBFAULT] == s0[N10_STAT_JOBFAULT] &&
+	    s1[N10_STAT_MMUFAULT] == s0[N10_STAT_MMUFAULT] && s1[N10_STAT_RESETS] == s0[N10_STAT_RESETS]);
+	pass = t.pass;
+	fail = t.fail;
+	say(conn, "N668F f=%x/%x m=%x st=%u/%u code=%x fa=%x px=%u/%u bad=%x@%x us=%u/%u", pass, fail, (uint32_t)m, st1, st2, code, fa, px1, px2,
+	    bad, bad_at != 0u ? bad_at - 1u : 0u, us1, us2);
+	return f1;
+}
+
+/* in the service's mode; once more in mode 0 (26 MHz, polling) if F1 failed there */
+static int
+ladder_f(void)
+{
+	uint32_t conn = n10t_open();
+	uint64_t m = 0;
+	int ok = 0;
+
+	if (conn == 0) {
+		say(0, "N668F f=0/1 open");
+		return 0;
+	}
+	ok = ladder_f_run(conn);
+	(void)param(conn, N10_PARAM_MODE, &m);
+	n10t_close(conn);
+	if (!ok && m != 0u) {
+		conn = n10t_open();
+		if (conn != 0) {
+			(void)mode(conn, 0);
+			ok = ladder_f_run(conn);
+			n10t_close(conn);
+		}
+	}
+	return ok;
+}
+
+/* "n10bthelper gpu": waits for the service, takes the run token of this boot, runs the ladders */
 int
 n10gpu_test(void)
 {
 	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0;
-	uint32_t conn;
+	uint32_t conn, how;
 
 	for (;;) {
 		conn = n10t_open();
@@ -337,26 +541,32 @@ n10gpu_test(void)
 	}
 	(void)param(conn, N10_PARAM_POST3, &p3);
 	n10t_close(conn);
-	round_t(1, 0);
-	n10t_child_p();
-	n10t_child_l();                         /* ladder L: the loader, in its own process */
-	if ((p3 & POST_IRQ) == POST_IRQ) {
-		round_t(2, N10_MODE_IRQ);
-	} else {
-		say(0, "N668T r=2 skip");
-	}
+	n10t_mark(20);
+	/* one T round, the best the second POST allows; the service keeps its mode */
 	if ((p3 & POST_IRQ) == POST_IRQ && (p3 & POST_CLOCK) != 0) {
 		round_t(3, N10_MODE_IRQ | N10_MODE_CLOCK);
+	} else if ((p3 & POST_IRQ) == POST_IRQ) {
+		round_t(2, N10_MODE_IRQ);
 	} else {
-		say(0, "N668T r=3 skip");
+		round_t(1, 0);
+	}
+	how = ladder("gpul", 'L', 1u, 5u, 0u, 10000u) ? 1u : 2u;
+	(void)ladder("gpux", 'X', 1u, 5u, how, 15000u);
+	n10t_mark(21);
+	if (ladder_f()) {
+		(void)ladder("gpux", 'X', 6u, 6u, how, 15000u);
 	}
 	conn = n10t_open();
 	if (conn != 0) {
+		uint64_t st[N10_STATS];
+
 		(void)mode(conn, 0);
-		say(conn, "N668T end");
+		(void)stats(conn, st);
+		say(conn, "N668T end v=669 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end");
+		say(0, "N668T end v=669 open");
 	}
 	return 0;
 }
@@ -369,6 +579,7 @@ n10gpu_test(void)
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -441,6 +652,12 @@ n10t_now_ms(void)
 	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull;
 }
 
+uint64_t
+n10t_now_us(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000ull;
+}
+
 void
 n10t_sleep_ms(uint32_t ms)
 {
@@ -450,51 +667,55 @@ n10t_sleep_ms(uint32_t ms)
 void
 n10t_print(const char *line, size_t n)
 {
+	n10e_drain();                           /* in a child descriptor 2 is a pipe: make room first */
 	(void)write(2, line, n);                /* one write per line: the kernel copies "N668" lines to its log */
 }
 
-/* a ladder in a child, so a crash inside a system library does not end the test */
-static void
-child(const char *mode_arg, const char *tag, uint32_t all, uint32_t limit_ms)
+void
+n10t_mark(uint32_t step)
 {
-	char *const argv[] = { "n10bthelper", (char *)mode_arg, NULL };
-	char *const envp[] = { NULL };
+	static int armed;
+
+	if (armed == 0) {
+		armed = 1;
+		n10e_start(0);                  /* the parent: signals only */
+	}
+	n10e_step(step);
+}
+
+/* a ladder in a child, so a crash inside a system library does not end the test */
+int
+n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
+{
+	char *const envp[] = { "CFLOG_FORCE_STDERR=YES", NULL };
 	pid_t pid = 0;
 	int st = 0;
+	uint32_t i;
 
-	if (posix_spawn(&pid, "/usr/libexec/n10bthelper", NULL, NULL, argv, envp) != 0) {
-		say(0, "N668T %s=0/%x spawn", tag, all);
-		return;
+	if (posix_spawn(&pid, "/usr/libexec/n10bthelper", NULL, NULL, (char *const *)argv, envp) != 0) {
+		return N10T_SPAWN;
 	}
-	for (uint32_t i = 0; i < limit_ms / 100u; i++) {
-		pid_t w = waitpid(pid, &st, WNOHANG);
-
-		if (w == pid) {
-			if (!WIFEXITED(st)) {
-				say(0, "N668T %s=0/%x signal=%d", tag, all, WTERMSIG(st));
-			}
-			return;
-		}
+	for (i = 0; i < limit_ms / 100u && waitpid(pid, &st, WNOHANG) != pid; i++) {
 		n10t_sleep_ms(100);
 	}
-	(void)kill(pid, SIGKILL);
-	(void)waitpid(pid, &st, 0);
-	say(0, "N668T %s=0/%x timeout", tag, all);
+	if (i == limit_ms / 100u) {
+		(void)kill(pid, SIGTERM);       /* the child's handler says where it waits */
+		n10t_sleep_ms(1000);
+		if (waitpid(pid, &st, WNOHANG) != pid) {
+			(void)kill(pid, SIGKILL);
+			(void)waitpid(pid, &st, 0);
+			return N10T_TIMEOUT;
+		}
+	}
+	if (!WIFEXITED(st)) {
+		*code = WTERMSIG(st);
+		return N10T_SIGNAL;
+	}
+	*code = WEXITSTATUS(st);
+	return N10T_EXIT;
 }
 
-void
-n10t_child_p(void)
-{
-	child("gpup", "p", 7u, 30000u);
-}
-
-void
-n10t_child_l(void)
-{
-	child("gpul", "l", 0x1fu, 20000u);
-}
-
-/* ---- ladder L (design 25.7): the loader. L1 dlopen, L2 class, L3 NSBundle, L4 init, L5 Metal's own path, L6 queue (logged only) ---- */
+/* ---- ladder L (design 28.4): the loader. L1 dlopen, L2 classes, L3 NSBundle, L4 init, L5 Metal's own path ---- */
 #define N10_BUNDLE      "/System/Library/Extensions/N10Metal.bundle"
 #define N10_DEVNAME     "N10 Mali-G76"
 
@@ -510,81 +731,174 @@ msg1(id o, const char *sel, id a)
 	return ((id (*)(id, SEL, id))objc_msgSend)(o, sel_registerName(sel), a);
 }
 
+static uint64_t
+msg_u(id o, const char *sel)
+{
+	return ((uint64_t (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel));
+}
+
+static const char *
+text_of(id s)
+{
+	return s != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(s, sel_registerName("UTF8String")) : NULL;
+}
+
 static int
 named(id dev)
 {
-	id s = dev != NULL ? msg0(dev, "name") : NULL;
-	const char *c = s != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(s, sel_registerName("UTF8String")) : NULL;
+	const char *c = dev != NULL ? text_of(msg0(dev, "name")) : NULL;
 
 	return c != NULL && strcmp(c, N10_DEVNAME) == 0;
 }
 
-int
-n10gpu_load(void)
+static int
+under(const char *name, const char *base)
 {
-	uint32_t pass = 0, fail = 0;
-	Class cls = NULL;
-	void *h, *metal;
+	Class c = (Class)objc_getClass(name);
 
-#define L(bit, ok) do { if (ok) { pass |= 1u << (bit); } else { fail |= 1u << (bit); } } while (0)
+	while (c != NULL && strcmp(class_getName(c), base) != 0) {
+		c = class_getSuperclass(c);
+	}
+	return c != NULL;
+}
+
+static int
+responds(id dev, const char *sel)
+{
+	return ((signed char (*)(id, SEL, SEL))objc_msgSend)(dev, sel_registerName("respondsToSelector:"), sel_registerName(sel)) != 0;
+}
+
+static int
+conforms(id dev, const char *protocol)
+{
+	return ((signed char (*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("conformsToProtocol:"), (id)objc_getProtocol(protocol)) != 0;
+}
+
+/* the 44 methods of 27.4 */
+static const char *const need[] = {
+	"currentAllocatedSize", "hasUnifiedMemory", "heapBufferSizeAndAlignWithLength:options:", "heapTextureSizeAndAlignWithDescriptor:",
+	"isDepth24Stencil8PixelFormatSupported", "isHeadless", "isLowPower", "isRemovable", "maxBufferLength", "maxThreadgroupMemoryLength",
+	"maxThreadsPerThreadgroup", "minimumTextureBufferAlignmentForPixelFormat:", "newBufferWithBytes:length:options:",
+	"newBufferWithBytesNoCopy:length:options:deallocator:", "newBufferWithLength:options:", "newDepthStencilStateWithDescriptor:", "newFence",
+	"newHeapWithDescriptor:", "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", "newSamplerStateWithDescriptor:",
+	"newTextureWithDescriptor:", "newTextureWithDescriptor:iosurface:plane:", "recommendedMaxWorkingSetSize", "registryID",
+	"sparseTileSizeWithTextureType:pixelFormat:sampleCount:", "sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize:",
+	"supportsVertexAmplificationCount:", "dedicatedMemorySize", "doubleFPConfig", "featureProfile", "halfFPConfig", "metalAssertionsEnabled",
+	"newBufferWithIOSurface:", "newIndirectArgumentBufferLayoutWithStructType:", "newIndirectCommandBufferWithDescriptor:maxCount:options:",
+	"newIndirectComputeCommandEncoderWithBuffer:", "newIndirectRenderCommandEncoderWithBuffer:", "newIntersectionFunctionTableWithDescriptor:",
+	"newVisibleFunctionTableWithDescriptor:", "setMetalAssertionsEnabled:", "sharedMemorySize", "singleFPConfig", "supportPriorityBand",
+	"supportsSampleCount:"
+};
+_Static_assert(sizeof(need) / sizeof(need[0]) == 44u, "n669: the 44 methods of 27.4");
+
+int
+n10gpu_load(uint32_t start)
+{
+	uint32_t pass = 0, fail = 0, c = 0, r = 0, fp = 0, mbl = 0, fam = 0, mca = 0, conn;
+	unsigned long n = 0;
+	Class cls;
+	void *h, *metal;
+	id dev4 = NULL, dev5 = NULL, list = NULL;
+
+#define L(bit, ok) do { if (ok) { pass |= 1u << (bit); } else { fail |= 1u << (bit); n10e_err(); } } while (0)
+	n10e_start(1);
+	conn = n10t_open();
+	n10e_step(1);                           /* L1 runs in every child */
 	metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
 	h = dlopen(N10_BUNDLE "/N10Metal", RTLD_NOW);
-	L(0, h != NULL);
-	if (h == NULL) {
-		const char *e = dlerror();
+	n10e_metal(metal);
+	if (start <= 1u) {
+		if (metal == NULL || h == NULL) {
+			const char *e = dlerror();
 
-		say(0, "N668T l1 %.100s", e != NULL ? e : "?");
+			say(conn, "N668L l1 %.100s", e != NULL ? e : "?");
+		}
+		L(0, metal != NULL && h != NULL);
 	}
 	cls = (Class)objc_getClass("N10MTLDevice");
-	{
-		Class c = cls;
-
-		while (c != NULL && strcmp(class_getName(c), "_MTLDevice") != 0) {
-			c = class_getSuperclass(c);
-		}
-		L(1, c != NULL);
+	if (start <= 2u) {
+		n10e_step(2);
+		c = (cls != NULL && class_conformsToProtocol(cls, objc_getProtocol("MTLDevice")) ? 1u : 0u) |
+		    (cls != NULL && class_conformsToProtocol(cls, objc_getProtocol("MTLDeviceSPI")) ? 2u : 0u);
+		L(1, under("N10MTLDevice", "_MTLDevice") && c == 3u && under("N10MTLCommandQueue", "_MTLCommandQueue") &&
+		    under("N10MTLCommandBuffer", "_MTLCommandBuffer") && under("N10MTLBuffer", "_MTLResource") && under("N10MTLTexture", "_MTLResource"));
 	}
-	{
+	if (start <= 3u) {
+		n10e_step(3);
 		id b = msg1((id)objc_getClass("NSBundle"), "bundleWithPath:", (id)CFSTR(N10_BUNDLE));
-		int ok = b != NULL && ((signed char (*)(id, SEL))objc_msgSend)(b, sel_registerName("load")) != 0 &&
-		    msg1(b, "classNamed:", (id)CFSTR("N10MTLDevice")) == (id)cls && cls != NULL;
 
-		L(2, ok);
+		L(2, b != NULL && ((signed char (*)(id, SEL))objc_msgSend)(b, sel_registerName("load")) != 0 &&
+		    msg1(b, "classNamed:", (id)CFSTR("N10MTLDevice")) == (id)cls && cls != NULL);
 	}
-	{
+	if (start <= 4u) {
+		n10e_step(4);
 		mach_port_t s = IOServiceGetMatchingService(0, IOServiceMatching(N10_GPU_SERVICE));
-		id dev = NULL;
 
 		if (cls != NULL && s != 0) {
-			dev = msg0((id)cls, "alloc");
-			dev = ((id (*)(id, SEL, mach_port_t))objc_msgSend)(dev, sel_registerName("initWithAcceleratorPort:"), s);
-		}
-		L(3, named(dev));
-		if (dev != NULL) {
-			(void)msg0(dev, "release");
+			dev4 = msg0((id)cls, "alloc");
+			dev4 = ((id (*)(id, SEL, mach_port_t))objc_msgSend)(dev4, sel_registerName("initWithAcceleratorPort:"), s);
 		}
 		if (s != 0) {
 			(void)IOObjectRelease(s);
 		}
-	}
-	say(0, "N668T l=%x/%x", pass, fail);
-	{
-		id (*create)(void) = metal != NULL ? (id (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
-		id (*all)(void) = metal != NULL ? (id (*)(void))dlsym(metal, "MTLCopyAllDevices") : NULL;
-		id dev = create != NULL ? create() : NULL;
-		id list = all != NULL ? all() : NULL;
+		if (dev4 != NULL) {
+			int devp = 0;
 
-		L(4, named(dev));
-		say(0, "N668T l=%x/%x n=%lu", pass, fail,
-		    list != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(list, sel_registerName("count")) : 0ul);
-		if (dev != NULL) {                      /* L6: logged only; a throw or a crash is reported by the parent */
-			id q = msg0(dev, "newCommandQueue");
+			for (uint32_t i = 0; i < 44u; i++) {
+				if (responds(dev4, need[i])) {
+					r++;
+				} else {
+					char b[N10_LOG_MAX];
+					int len = snprintf(b, sizeof(b), "N668L no %s", need[i]);
 
-			say(0, "N668T l6 q=%u", q != NULL ? 1u : 0u);
+					(void)n10t_call(conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)(len < (int)sizeof(b) - 1 ? len : (int)sizeof(b) - 1));
+				}
+			}
+			fp = (uint32_t)msg_u(dev4, "featureProfile");
+			mbl = (uint32_t)msg_u(dev4, "maxBufferLength");
+			devp = conforms(dev4, "MTLDevice") && conforms(dev4, "MTLDeviceSPI");
+			L(3, named(dev4) && r == 44u && fp == 1u && mbl == 0x1000000u && devp);
+		} else {
+			L(3, 0);
 		}
 	}
+	{
+		n10e_step(5);
+		id (*create)(void) = metal != NULL ? (id (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+		id (*all)(void) = metal != NULL ? (id (*)(void))dlsym(metal, "MTLCopyAllDevices") : NULL;
+		static const uint32_t families[5] = { 1001u, 1002u, 1003u, 3001u, 3002u };
+		int ours = 0;
+
+		dev5 = create != NULL ? create() : NULL;
+		list = all != NULL ? all() : NULL;
+		n = list != NULL ? (unsigned long)msg_u(list, "count") : 0ul;
+		if (dev5 != NULL) {
+			ours = strcmp(object_getClassName(dev5), "N10MTLDevice") == 0 && named(dev5);
+			for (uint32_t i = 0; i < 5u; i++) {
+				if (((signed char (*)(id, SEL, long))objc_msgSend)(dev5, sel_registerName("supportsFamily:"), (long)families[i]) != 0) {
+					fam |= 1u << i;
+				}
+			}
+			mca = (uint32_t)msg_u(dev5, "maxColorAttachments");
+		}
+		L(4, ours && fam == 0xbu && mca == 8u);
+	}
+	say(conn, "N668L l=%x/%x from=%u c=%x r=%u fp=%u mbl=%x n=%lu fam=%x mca=%u", pass, fail, start, c, r, fp, mbl, n, fam, mca);
+	n10e_step(15);                          /* teardown: the result is out */
+	if (dev4 != NULL) {
+		(void)msg0(dev4, "release");
+	}
+	if (dev5 != NULL) {
+		(void)msg0(dev5, "release");
+	}
+	if (list != NULL) {
+		(void)msg0(list, "release");
+	}
+	if (conn != 0) {
+		n10t_close(conn);
+	}
 #undef L
-	return 0;
+	return (pass & 0x10u) != 0u ? 0 : 1;
 }
 
 static uint64_t

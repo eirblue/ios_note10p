@@ -1,0 +1,201 @@
+// v669 (GPU design 28.2): command queue, command buffer and a render encoder that can only clear. The base classes run the machinery; the queue's
+// submitCommandBuffers:count: is the driver's hook.
+#import "N10Metal.h"
+#include <mach/mach_time.h>
+
+@interface N10RPAttachment : NSObject
+- (id)texture;
+- (NSUInteger)loadAction;
+- (N10Color)clearColor;
+@end
+@interface N10RPArray : NSObject
+- (N10RPAttachment *)objectAtIndexedSubscript:(NSUInteger)i;
+@end
+@interface N10RPDesc : NSObject
+- (N10RPArray *)colorAttachments;
+@end
+
+@implementation N10MTLCommandQueue
++ (void)load
+{
+	n10_add_protocol(self, "MTLCommandQueue");
+}
+
+- (instancetype)initWithDevice:(id)device descriptor:(id)descriptor
+{
+	self = [super initWithDevice:device descriptor:descriptor];
+	if (self != nil) {
+		_n10dev = device;
+	}
+	return self;
+}
+
+- (id)device { return _n10dev; }
+
+- (id)commandBuffer
+{
+	return [[[N10MTLCommandBuffer alloc] initWithQueue:self retainedReferences:YES synchronousDebugMode:NO] autorelease];
+}
+
+- (id)commandBufferWithUnretainedReferences
+{
+	return [[[N10MTLCommandBuffer alloc] initWithQueue:self retainedReferences:NO synchronousDebugMode:NO] autorelease];
+}
+
+// both calls happen once per buffer on every path: without them waitUntilCompleted never returns
+- (void)submitCommandBuffers:(id const *)list count:(NSUInteger)n
+{
+	for (NSUInteger i = 0; i < n; i++) {
+		@autoreleasepool {
+			N10MTLCommandBuffer *b = list[i];
+			uint64_t t0 = mach_absolute_time();
+			NSError *error;
+
+			[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
+			error = [b n10Run];
+			[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+		}
+	}
+}
+@end
+
+@implementation N10MTLCommandBuffer
++ (void)load
+{
+	n10_add_protocol(self, "MTLCommandBuffer");
+}
+
+- (instancetype)initWithQueue:(id)queue retainedReferences:(BOOL)retained synchronousDebugMode:(BOOL)debug
+{
+	self = [super initWithQueue:queue retainedReferences:retained synchronousDebugMode:debug];
+	if (self != nil) {
+		_n10dev = [(N10MTLCommandQueue *)queue device];
+	}
+	return self;
+}
+
+- (id)device { return _n10dev; }
+
+- (BOOL)n10AddJob:(uint64_t)address slot:(uint32_t)slot
+{
+	if (_n10ops >= N10_OPS) {
+		return NO;
+	}
+	_n10op[_n10ops++] = (N10Op){ 0u, slot, 0u, address, nil };
+	return YES;
+}
+
+- (BOOL)n10AddClear:(id)texture color:(uint32_t)color
+{
+	if (_n10ops >= N10_OPS) {
+		return NO;
+	}
+	_n10op[_n10ops++] = (N10Op){ 1u, 0u, color, 0u, [texture retain] };
+	return YES;
+}
+
+- (id)renderCommandEncoderWithDescriptor:(id)descriptor
+{
+	return [[[N10MTLRenderEncoder alloc] initWithCommandBuffer:self descriptor:descriptor] autorelease];
+}
+
+// the job chain at address on slot; 0 = done, else the status of WAIT (255 = a call failed)
+- (uint32_t)n10Submit:(uint64_t)address slot:(uint32_t)slot result:(uint64_t *)r
+{
+	uint32_t conn = [(N10MTLDevice *)_n10dev n10Conn];
+	uint64_t in[2] = { address, slot }, id_ = 0, w[2];
+
+	memset(r, 0, 4u * sizeof(r[0]));
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (n10m_call(conn, N10_SEL_SUBMIT, in, 2, &id_, 1) != 0) {
+		return 255u;
+	}
+	w[0] = id_;
+	w[1] = 2000u;
+	if (n10m_call(conn, N10_SEL_WAIT, w, 2, r, 4) != 0) {
+		return 255u;
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return (uint32_t)r[0];
+}
+
+- (NSError *)n10Run
+{
+	for (uint32_t i = 0; i < _n10ops; i++) {
+		const N10Op *op = &_n10op[i];
+		uint64_t r[4] = { 0, 0, 0, 0 };
+		uint32_t st = 255u;
+
+		if (op->clear == 0u) {
+			st = [self n10Submit:op->address slot:op->slot result:r];
+		} else {
+			N10MTLTexture *t = (N10MTLTexture *)op->texture;
+			N10MTLBuffer *page = [[N10MTLBuffer alloc] initWithDevice:_n10dev length:4096u];
+
+			if (page != nil) {
+				uint64_t job = n10_frag_clear((uint32_t *)[page contents], [page gpuAddress], [t n10Address], (uint32_t)[t n10Stride],
+				    (uint32_t)[t width], (uint32_t)[t height], op->color);
+
+				st = [self n10Submit:job slot:0u result:r];
+				[page release];
+			}
+		}
+		if (st != N10_ST_DONE) {
+			NSDictionary *info = @{ @"N10Status" : @(st), @"N10Code" : @((uint32_t)r[1]), @"N10Address" : @((unsigned long long)(r[2] | r[3] << 32)) };
+
+			return [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:info];
+		}
+	}
+	return nil;
+}
+
+- (void)dealloc
+{
+	for (uint32_t i = 0; i < _n10ops; i++) {
+		[_n10op[i].texture release];
+	}
+	[super dealloc];
+}
+@end
+
+@implementation N10MTLRenderEncoder
++ (void)load
+{
+	n10_add_protocol(self, "MTLRenderCommandEncoder");
+}
+
+static uint32_t n10_channel(double v)
+{
+	v = v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v;
+	return (uint32_t)lround(v * 255.0);
+}
+
+- (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer descriptor:(id)descriptor
+{
+	self = [super init];
+	if (self != nil) {
+		N10RPAttachment *a = [[(N10RPDesc *)descriptor colorAttachments] objectAtIndexedSubscript:0];
+		N10Color c = [a clearColor];
+
+		_n10cb = [buffer retain];
+		_n10tex = [[a texture] retain];
+		_n10load = [a loadAction];
+		_n10color = n10_channel(c.r) | n10_channel(c.g) << 8 | n10_channel(c.b) << 16 | n10_channel(c.a) << 24;
+	}
+	return self;
+}
+
+- (void)endEncoding
+{
+	if ([_n10tex isKindOfClass:[N10MTLTexture class]] && _n10load == 2u /* MTLLoadActionClear */) {
+		(void)[_n10cb n10AddClear:_n10tex color:_n10color];
+	}
+}
+
+- (void)dealloc
+{
+	[_n10tex release];
+	[_n10cb release];
+	[super dealloc];
+}
+@end
