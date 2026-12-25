@@ -28,7 +28,7 @@ jobs:
         working-directory: note10/userland/n10gpucap
         run: |
           cc -shared -fPIC -O1 -Wall -Wextra -I"$RUNNER_TEMP/mesa-25.0.7/include/drm-uapi" n10cap.c -o n10cap.so -ldl -lpthread
-          cc -O1 -Wall -Wextra -I"$RUNNER_TEMP/inst/include" n10scene.c -o n10scene -L"$RUNNER_TEMP/inst/lib" -lEGL -lGLESv2 -lgbm
+          cc -O1 -Wall -Wextra -I"$RUNNER_TEMP/inst/include" n10scene.c -o n10scene -L"$RUNNER_TEMP/inst/lib" -Wl,-rpath-link,"$RUNNER_TEMP/inst/lib" -lEGL -lGLESv2 -lgbm
           python3 selftest.py | tee selftest.txt
           grep -qx 'SELFTEST PASS' selftest.txt
       - name: Scenes (reference, capture, decoder text)
