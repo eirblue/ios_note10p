@@ -1,6 +1,7 @@
 /*
  * v668: the entry points of n10gputest.c and its transport (IOKit on the device, the model in the host test).
  * v669 (GPU design 28.3 - 28.7): ladders L (restart by step), X (n10gpux.m) and F, evidence in every child.
+ * v670 (GPU design 31): ladder D (n10gpud.c) and step X7.
  */
 #ifndef N10GPUTEST_H
 #define N10GPUTEST_H
@@ -12,6 +13,10 @@ int n10gpu_test(void);                  /* "n10bthelper gpu" */
 int n10gpu_probe_llvm(void);            /* "n10bthelper gpup" (not run by the test since v669) */
 int n10gpu_load(uint32_t start);        /* "n10bthelper gpul <start>" (ladder L); 0 = L5 passed */
 int n10gpu_x(uint32_t start, uint32_t last, uint32_t how);      /* "n10bthelper gpux <start> <last> <how>" (n10gpux.m) */
+
+int n10gpu_d(uint32_t first);           /* "n10bthelper gpud <first>" (ladder D, n10gpud.c); steps = scene numbers */
+uint32_t n10gpu_d_scenes(void);
+int n10gpu_bitcode(const void *bc, size_t len, uint32_t md[3]); /* 0 = parsed; md = air.vertex / fragment / kernel operands (device only) */
 
 uint32_t n10t_open(void);               /* 0 = no service or refused */
 void n10t_close(uint32_t conn);

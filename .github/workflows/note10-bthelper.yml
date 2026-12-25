@@ -14,7 +14,7 @@ jobs:
       - name: Build, ad-hoc sign, hash
         working-directory: note10/userland/n10bthelper
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -o n10bthelper n10bthelper.c n10gputest.c n10gpux.m -framework IOKit -framework CoreFoundation -framework Foundation -lobjc
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -o n10bthelper n10bthelper.c n10gputest.c n10gpud.c n10gpux.m -framework IOKit -framework CoreFoundation -framework Foundation -lobjc
           mkdir -p n10metal-out          # sign the bare file: no bundle seal directory is installed
           xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -fno-objc-arc -bundle -I . -o n10metal-out/N10Metal ../n10metal/N10Metal.m ../n10metal/N10MTLQueue.m ../n10metal/N10MTLResource.m ../n10metal/N10Transport.c -framework Foundation -framework IOKit -framework Metal -Wl,-U,'_OBJC_CLASS_$__MTLDevice' -Wl,-U,'_OBJC_METACLASS_$__MTLDevice' -Wl,-U,'_OBJC_CLASS_$__MTLCommandQueue' -Wl,-U,'_OBJC_METACLASS_$__MTLCommandQueue' -Wl,-U,'_OBJC_CLASS_$__MTLCommandBuffer' -Wl,-U,'_OBJC_METACLASS_$__MTLCommandBuffer' -Wl,-U,'_OBJC_CLASS_$__MTLResource' -Wl,-U,'_OBJC_METACLASS_$__MTLResource'
           cp ../n10metal/Info.plist n10metal-out/Info.plist

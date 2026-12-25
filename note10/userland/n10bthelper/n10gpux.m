@@ -266,6 +266,7 @@ n10e_metal(void *metal)
 @interface NSObject (N10X)
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 - (BOOL)n10AddJob:(uint64_t)address slot:(uint32_t)slot;
+- (NSData *)bitcodeData;
 @end
 
 static uint32_t x_ran, x_order[8];
@@ -354,6 +355,8 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
 {
 	uint32_t pass = 0, fail = 0, d = 0, qok = 0, cbn = 0, bufok = 0, wv[3] = { 0, 0, 0 }, conn;
 	int clr = -1;
+	uint32_t fns = 0, fn = 0, ty[3] = { 0, 0, 0 }, bcn = 0, par = 0, md[3] = { 0, 0, 0 };
+	size_t bcb = 0;
 	uint64_t t0 = n10t_now_ms();
 	id<MTLDevice> dev = nil;
 	id<MTLCommandQueue> q = nil;
@@ -501,8 +504,68 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
 			X(5u, ok);
 		}
 	}
-	n10g_say(conn, "N668X x=%x/%x from=%u d=%u q=%u cb=%u/%u buf=%u wv=%u/%u/%u clr=%d ms=%u", pass, fail, start, d, qok, cbn, 10u, bufok, wv[0], wv[1],
+	if (WANT(7u)) {                         /* v670 (31.7): function objects, their bitcode, LLVM */
+		n10e_step(7);
+		@autoreleasepool {
+			NSError *err = nil;
+			id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"/System/Library/Frameworks/QuartzCore.framework/default.metallib"]
+			    error:&err];
+			NSArray *names = [lib functionNames];
+			int told = 0;
+
+			fns = (uint32_t)[names count];
+			for (NSString *name in names) {
+				@autoreleasepool {
+					id<MTLFunction> f = [lib newFunctionWithName:name];
+					NSData *bc = f != nil ? [(NSObject *)f bitcodeData] : nil;
+					uint32_t one[3] = { 0, 0, 0 };
+					int parsed = 0;
+
+					if (f != nil) {
+						uint32_t t = (uint32_t)[f functionType];
+
+						if (fn == 0) {
+							char b[N10_LOG_MAX];
+							int len = snprintf(b, sizeof(b), "N668X cls %.40s %.40s", object_getClassName(lib), object_getClassName(f));
+
+							(void)n10t_call(conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)(len < (int)sizeof(b) - 1 ? len : (int)sizeof(b) - 1));
+						}
+						fn++;
+						if (t >= 1u && t <= 3u) {
+							ty[t - 1u]++;
+						}
+					}
+					if (bc != nil && [bc length] != 0) {
+						bcn++;
+						bcb += [bc length];
+						parsed = n10gpu_bitcode([bc bytes], [bc length], one) == 0;
+					}
+					if (parsed) {
+						par++;
+						for (int i = 0; i < 3; i++) {
+							md[i] += one[i] != 0 ? 1u : 0u;
+						}
+					} else if (told == 0) {
+						char b[N10_LOG_MAX];
+						int len = snprintf(b, sizeof(b), "N668X bad %.90s", [name UTF8String]);
+
+						told = 1;
+						(void)n10t_call(conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)(len < (int)sizeof(b) - 1 ? len : (int)sizeof(b) - 1));
+					}
+					[f release];
+				}
+			}
+			[lib release];
+			X(6u, fns == 141u && fn == 141u && ty[0] == 39u && ty[1] == 95u && ty[2] == 7u && bcn == 141u && par == 141u);
+		}
+	}
+	if (start >= 7u) {
+		n10g_say(conn, "N668X x=%x/%x from=%u d=%u fn=%u/%u ty=%u/%u/%u bc=%u par=%u md=%u/%u/%u kb=%u ms=%u", pass, fail, start, d, fn, fns, ty[0],
+		    ty[1], ty[2], bcn, par, md[0], md[1], md[2], (uint32_t)(bcb / 1024u), (uint32_t)(n10t_now_ms() - t0));
+	} else {
+		n10g_say(conn, "N668X x=%x/%x from=%u d=%u q=%u cb=%u/%u buf=%u wv=%u/%u/%u clr=%d ms=%u", pass, fail, start, d, qok, cbn, 10u, bufok, wv[0], wv[1],
 	    wv[2], clr, (uint32_t)(n10t_now_ms() - t0));
+	}
 	n10e_step(15);                          /* teardown: the result is out */
 	@autoreleasepool {
 		[tex release];

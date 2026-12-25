@@ -3,6 +3,7 @@
  * "n10bthelper gpu": ladder T (three rounds: polling, interrupts, interrupts + clock) and ladder P (the system LLVM, in a child "n10bthelper gpup").
  * v669 (GPU design 28): one T round, then ladders L and X in children, ladder F (the first fragment job) here, ladder X6, end.
  * Result lines start with "N668" and go to fd 2 (the kernel copies them to its log) and, while a connection is open, to the result text (LOG).
+ * v670 (GPU design 31.9): one T round, ladder D (child "gpud", n10gpud.c), step X7, end; L, X3-X6 and F passed in v669 and are not run.
  * With -DN10T_HOST the transport functions come from the host test.
  */
 #include <stdarg.h>
@@ -491,8 +492,8 @@ ladder_f_run(uint32_t conn)
 	return f1;
 }
 
-/* in the service's mode; once more in mode 0 (26 MHz, polling) if F1 failed there */
-static int
+/* in the service's mode; once more in mode 0 (26 MHz, polling) if F1 failed there (passed in v669: kept, not run since v670) */
+static int __attribute__((unused))
 ladder_f(void)
 {
 	uint32_t conn = n10t_open();
@@ -522,7 +523,7 @@ int
 n10gpu_test(void)
 {
 	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0;
-	uint32_t conn, how;
+	uint32_t conn;
 
 	for (;;) {
 		conn = n10t_open();
@@ -550,23 +551,20 @@ n10gpu_test(void)
 	} else {
 		round_t(1, 0);
 	}
-	how = ladder("gpul", 'L', 1u, 5u, 0u, 10000u) ? 1u : 2u;
-	(void)ladder("gpux", 'X', 1u, 5u, how, 15000u);
+	(void)ladder("gpud", 'D', 1u, n10gpu_d_scenes(), 0u, 90000u);
+	(void)ladder("gpux", 'X', 7u, 7u, 1u, 60000u);
 	n10t_mark(21);
-	if (ladder_f()) {
-		(void)ladder("gpux", 'X', 6u, 6u, how, 15000u);
-	}
 	conn = n10t_open();
 	if (conn != 0) {
 		uint64_t st[N10_STATS];
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=669 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=670 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=669 open");
+		say(0, "N668T end v=670 open");
 	}
 	return 0;
 }
@@ -917,6 +915,59 @@ g32le(const uint8_t *p)
 
 	memcpy(&v, p, 4);
 	return v;
+}
+
+/* v670 (31.7): P3 as a function. A new context per call; module, buffer and context are disposed. */
+int
+n10gpu_bitcode(const void *bc, size_t len, uint32_t md[3])
+{
+	static void *(*mkctx)(void);
+	static void *(*mkbuf)(const char *, size_t, const char *);
+	static int (*parse)(void *, void *, void **);
+	static unsigned (*named_md)(void *, const char *);
+	static void (*rm_mod)(void *);
+	static void (*rm_buf)(void *);
+	static void (*rm_ctx)(void *);
+	static int tried;
+	void *ctx, *buf, *mod = NULL;
+	int rc = -1;
+
+	if (tried == 0) {
+		void *lib = dlopen("/usr/lib/libLLVM.dylib", RTLD_NOW);
+
+		tried = 1;
+		if (lib != NULL) {
+			mkctx = (void *(*)(void))dlsym(lib, "LLVMContextCreate");
+			mkbuf = (void *(*)(const char *, size_t, const char *))dlsym(lib, "LLVMCreateMemoryBufferWithMemoryRangeCopy");
+			parse = (int (*)(void *, void *, void **))dlsym(lib, "LLVMParseBitcodeInContext2");
+			named_md = (unsigned (*)(void *, const char *))dlsym(lib, "LLVMGetNamedMetadataNumOperands");
+			rm_mod = (void (*)(void *))dlsym(lib, "LLVMDisposeModule");
+			rm_buf = (void (*)(void *))dlsym(lib, "LLVMDisposeMemoryBuffer");
+			rm_ctx = (void (*)(void *))dlsym(lib, "LLVMContextDispose");
+		}
+	}
+	md[0] = md[1] = md[2] = 0;
+	if (mkctx == NULL || mkbuf == NULL || parse == NULL || named_md == NULL || rm_mod == NULL || rm_buf == NULL || rm_ctx == NULL) {
+		return -1;
+	}
+	ctx = mkctx();
+	buf = ctx != NULL ? mkbuf(bc, len, "f") : NULL;
+	if (buf != NULL && parse(ctx, buf, &mod) == 0 && mod != NULL) {
+		md[0] = named_md(mod, "air.vertex");
+		md[1] = named_md(mod, "air.fragment");
+		md[2] = named_md(mod, "air.kernel");
+		rc = 0;
+	}
+	if (mod != NULL) {
+		rm_mod(mod);
+	}
+	if (buf != NULL) {
+		rm_buf(buf);
+	}
+	if (ctx != NULL) {
+		rm_ctx(ctx);
+	}
+	return rc;
 }
 
 /* "n10bthelper gpup": P1 the LLVM C functions, P2 QuartzCore's metallib, P3 parse the first function's bitcode. Bits 0..2 = P1..P3. */
