@@ -5,6 +5,8 @@
  * Result lines start with "N668" and go to fd 2 (the kernel copies them to its log) and, while a connection is open, to the result text (LOG).
  * v670 (GPU design 31.9): one T round, ladder D (child "gpud", n10gpud.c), step X7, end; L, X3-X6 and F passed in v669 and are not run.
  * v671 (GPU design 34.9): one T round, ladder D (19 variants, every scene, the repeat), one T round under the chosen tune, step X8, end.
+ * v673 (GPU design 38.5): T round, ladder D part one (child "gpud 1 36"), step X8, ladder D part two (child "gpud 37 51"), T round, end; before
+ * each part the parent puts the mode and the default tune back.
  * With -DN10T_HOST the transport functions come from the host test.
  */
 #include <stdarg.h>
@@ -346,10 +348,12 @@ ladder(const char *mode_arg, char tag, uint32_t first, uint32_t last, uint32_t h
 		int code = 0, r;
 
 		(void)snprintf(a_start, sizeof(a_start), "%u", s);
-		if (tag == 'X') {
+		if (tag == 'X' || tag == 'D') {
 			(void)snprintf(a_last, sizeof(a_last), "%u", last);
-			(void)snprintf(a_how, sizeof(a_how), "%u", how);
 			argv[3] = a_last;
+		}
+		if (tag == 'X') {
+			(void)snprintf(a_how, sizeof(a_how), "%u", how);
 			argv[4] = a_how;
 		}
 		r = n10t_child(argv, limit_ms, &code);
@@ -519,13 +523,26 @@ ladder_f(void)
 	return ok;
 }
 
+/* v673 (design 38.5): the mode and the default tune again, with no buffer alive (no power-on); a child that died leaves neither behind */
+static void
+settle(uint64_t want)
+{
+	uint32_t conn = n10t_open();
+	uint64_t tune = N10_TUNE_DEFAULT, got = 0;
+
+	if (conn != 0) {
+		(void)mode(conn, want);
+		(void)n10t_call(conn, N10_SEL_TUNE, &tune, 1, &got, 1, NULL, 0);
+		n10t_close(conn);
+	}
+}
+
 /* "n10bthelper gpu": waits for the service, takes the run token of this boot, runs the ladders */
 int
 n10gpu_test(void)
 {
-	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0, want = 0, tune = 0;
-	uint32_t conn, first = 1;
-	int cured;
+	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0, want = 0;
+	uint32_t conn, first = 1, rep;
 
 	for (;;) {
 		conn = n10t_open();
@@ -553,29 +570,18 @@ n10gpu_test(void)
 		want = N10_MODE_IRQ;
 		first = 2;
 	}
+	/* six parts, each whatever the one before did */
+	rep = n10gpu_d_scenes() + 3u;                   /* the last step of part two: scenes and repeats */
+	settle(want);
 	round_t(first, want);
-	cured = ladder("gpud", 'D', 1u, 19u + n10gpu_d_scenes(), 0u, 120000u);
-	/* design 34.7: a T round under the tune the ladder chose, then tune 0 again */
-	tune = 0;
-	conn = n10t_open();
-	if (conn != 0) {
-		(void)param(conn, N10_PARAM_TUNE, &tune);
-		n10t_close(conn);
-	}
-	if (cured == 1 && tune != 0) {
-		say(0, "N668T tune=%x", (uint32_t)tune);
-		round_t(4, want);
-	}
-	if (tune != 0) {
-		conn = n10t_open();
-		if (conn != 0) {
-			uint64_t zero = 0, got = 0;
-
-			(void)n10t_call(conn, N10_SEL_TUNE, &zero, 1, &got, 1, NULL, 0);
-			n10t_close(conn);
-		}
-	}
+	settle(want);
+	(void)ladder("gpud", 'D', 1u, rep, 0u, 60000u);
+	settle(want);
 	(void)ladder("gpux", 'X', 8u, 8u, 1u, 60000u);
+	settle(want);
+	(void)ladder("gpud", 'D', rep + 1u, rep + 15u, 0u, 60000u);
+	settle(want);
+	round_t(4, want);
 	n10t_mark(21);
 	conn = n10t_open();
 	if (conn != 0) {
@@ -583,11 +589,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=671 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=673 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=671 open");
+		say(0, "N668T end v=673 open");
 	}
 	return 0;
 }

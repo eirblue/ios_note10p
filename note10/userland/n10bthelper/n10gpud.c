@@ -3,6 +3,8 @@
  * The only file that includes n10_gpu_caps.h.
  * v671 (GPU design 34.6): three passes. Child "n10bthelper gpud <first>"; steps 1-19 are the variants of pass A, step 19 + i is scene i of pass B
  * (header order); pass C is the repeat. A shadow copy of the scene's buffers shows what every job wrote; the kernel's tune word and counters are used.
+ * v673 (GPU design 38.6): "gpud <first> <last>", S = 33 scenes. Steps 1..S the scenes (counters off), S+1..S+3 the repeats, S+4..S+6 quiet passes
+ * over all scenes, S+7..S+17 the controls, S+18 eight power cycles. No power (BO_CREATE of a scene's first buffer refused twice): the child stops.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -31,11 +33,12 @@ d_mode(uint32_t conn)
 #if N10_CAP_SCENES == 0
 
 int
-n10gpu_d(uint32_t first)
+n10gpu_d(uint32_t first, uint32_t last)
 {
 	uint32_t conn = n10t_open();
 
 	(void)first;
+	(void)last;
 	n10g_say(conn, "N668D sum m=%x n=0 ok=0 bad=0 skip=0 fl=0 first=- jobs=0 ms=0", conn != 0 ? d_mode(conn) : 0u);
 	if (conn != 0) {
 		n10t_close(conn);
@@ -53,14 +56,13 @@ n10gpu_d(uint32_t first)
 #define PICTURE         4096u           /* pixels of a scene that has a reference */
 #define NOT_RUN         9u
 #define US_CAP          999999u
-#define VARIANTS        19u
 #define SHADOW_MAX      0x400000u       /* copy of the mappings; a scene above this runs without the scan */
 #define RUNS            6u
 #define RUN_WORDS       12u
 #define RUN_PRINT       3u
 #define HWORDS          12u
 #define REF_WORDS       64u
-#define DETAIL_MAX      200u
+#define DETAIL_MAX      120u
 #define DUMP_BYTES      8192u
 #define DUMP_BLOCK      64u             /* words */
 #define CNT_CAP         99999u
@@ -113,7 +115,8 @@ static struct {
 static uint8_t *d_copy, *d_shadow[N10_BOS], d_seg[N10_BOS];
 static uint64_t ref_va, d_cores;
 static uint32_t ref_n, ref_w[REF_WORDS];
-static uint32_t d_nocnt, d_blocks, d_l2, d_detail_lines, d_tune_now;
+static uint32_t d_blocks, d_l2, d_detail_lines, d_tune_now;
+static uint32_t d_step, d_nopower, d_stop;     /* v673: the step in progress; a refused first buffer; power refused twice */
 static const uint8_t *d_dump;
 static char d_pict[64][65], d_pict_name[8];
 
@@ -154,7 +157,11 @@ d_open(uint32_t conn, const struct n10_cap_scene *s, uint32_t premap)
 		uint32_t len = (b->flags & N10_CAP_HEAP) != 0 && b->bytes > premap ? premap : b->bytes;
 		uint64_t in[3] = { len, b->flags & N10_BO_NOEXEC, b->va }, out[2] = { 0, 0 };
 
-		if (n10t_call(conn, N10_SEL_BO_CREATE, in, 3, out, 2, NULL, 0) != 0 || out[1] != b->va) {
+		if (n10t_call(conn, N10_SEL_BO_CREATE, in, 3, out, 2, NULL, 0) != 0) {
+			d_nopower = i == 0 ? 1u : 0u;           /* the first buffer is what powers the GPU */
+			return 0;
+		}
+		if (out[1] != b->va) {
 			return 0;
 		}
 		db[i].va = b->va;
@@ -398,9 +405,6 @@ d_perf(uint32_t conn)
 	uint32_t top = 0;
 
 	d_dump = NULL;
-	if (d_nocnt) {
-		return;
-	}
 	if (d_blocks == 0) {
 		id = 0x010u;                            /* MEM_FEATURES: L2 slices in bits 11:8, plus one */
 		if (n10t_call(conn, N10_SEL_PARAM, &id, 1, &v, 1, NULL, 0) != 0) {
@@ -861,21 +865,46 @@ d_detail(uint32_t out, const char *tag, int full)
 }
 
 /*
+ * The scene's connection and buffers. No power (design 38.6): close, 300 ms, once more; refused again: the child stops. The connection stays in
+ * *conn, also after a failure; d_done closes it.
+ */
+static int
+d_power(uint32_t *conn, const struct n10_cap_scene *s, uint32_t premap)
+{
+	for (int again = 0;; again = 1) {
+		ndb = 0;
+		d_nopower = 0;
+		*conn = n10t_open();
+		if (*conn != 0 && d_open(*conn, s, premap)) {
+			return 1;
+		}
+		if (!d_nopower) {
+			return 0;
+		}
+		if (again) {
+			d_stop = 1;
+			n10g_say(*conn, "N668D stop power step=%u", d_step);
+			return 0;
+		}
+		n10t_close(*conn);
+		n10t_sleep_ms(300);
+	}
+}
+
+/*
  * A scene on its own connection: opened, loaded and run; 0 = it could not be set up (r->pass says whether it was loaded). The connection stays
  * in *conn for the lines that read the buffers; d_done closes it.
  */
 static int
-d_run(uint32_t *conn, const struct n10_cap_scene *s, uint32_t premap, char how, int counters, struct res *r)
+d_run(uint32_t *conn, const struct n10_cap_scene *s, uint32_t premap, char how, int counters, int scan, struct res *r)
 {
 	memset(r, 0, sizeof(*r));
 	r->bo = -1;
 	r->pe = -1;
-	ndb = 0;
 	d_cur = 0;
 	d_dump = NULL;
 	memset(&sc, 0, sizeof(sc));
-	*conn = n10t_open();
-	if (*conn == 0 || !d_open(*conn, s, premap) || !d_load(s)) {
+	if (!d_power(conn, s, premap) || !d_load(s)) {
 		r->fail = 1u;
 		return 0;
 	}
@@ -889,7 +918,7 @@ d_run(uint32_t *conn, const struct n10_cap_scene *s, uint32_t premap, char how, 
 	if (counters) {
 		d_perf(*conn);
 	}
-	d_jobs_and_picture(*conn, s, premap, how, 1, r);
+	d_jobs_and_picture(*conn, s, premap, how, scan, r);
 	return 1;
 }
 
@@ -905,6 +934,13 @@ d_done(uint32_t conn)
 
 /* pass B: one scene with the lines of v670; the first three failed scenes get the buffer and job lines and the full detail */
 static void
+d_line(char b[N10_LOG_MAX], const struct n10_cap_scene *s, const struct res *r)
+{
+	(void)snprintf(b, N10_LOG_MAX, "N668D %.7s m=%x d=%x/%x st=%u/%u c=%x fa=%x bo=%d px=%u/%u bad=%x@%x us=%u/%u", s->name, d_cur, r->pass, r->fail,
+	    r->st[0], r->st[1], r->code, r->fa, r->bo, r->px, r->total, r->bad, r->bad_at, r->us[0], r->us[1]);
+}
+
+static void
 d_scene(uint32_t out, const struct n10_cap_scene *s, uint32_t premap, uint32_t *ringed, uint32_t *detailed, struct res *r)
 {
 	uint32_t conn = 0, bytes = 0;
@@ -912,7 +948,11 @@ d_scene(uint32_t out, const struct n10_cap_scene *s, uint32_t premap, uint32_t *
 	char b[N10_LOG_MAX];
 	int bad, full;
 
-	(void)d_run(&conn, s, premap, 'p', 1, r);
+	(void)d_run(&conn, s, premap, 'p', 0, 1, r);
+	if (d_stop) {
+		d_done(conn);
+		return;
+	}
 	bad = !(r->fail == 0 && (r->pass & 8u) != 0);
 	full = bad && !r->grow && *detailed < 3u && r->pass != 0;
 	if (full) {
@@ -939,8 +979,7 @@ d_scene(uint32_t out, const struct n10_cap_scene *s, uint32_t premap, uint32_t *
 			d_keep_picture(s);
 		}
 	}
-	(void)snprintf(b, sizeof(b), "N668D %.7s m=%x d=%x/%x st=%u/%u c=%x fa=%x bo=%d px=%u/%u bad=%x@%x us=%u/%u", s->name, d_cur, r->pass, r->fail,
-	    r->st[0], r->st[1], r->code, r->fa, r->bo, r->px, r->total, r->bad, r->bad_at, r->us[0], r->us[1]);
+	d_line(b, s, r);
 	if (bad && !r->grow && *ringed < 8u) {
 		(*ringed)++;
 		n10g_say(out, "%s", b);
@@ -957,9 +996,9 @@ d_scene(uint32_t out, const struct n10_cap_scene *s, uint32_t premap, uint32_t *
 static void
 d_repeat(uint32_t out, const struct n10_cap_scene *s, uint32_t premap)
 {
-	uint32_t conn = n10t_open(), ok = 0, lo[2] = { US_CAP, US_CAP }, hi[2] = { 0, 0 };
+	uint32_t conn = 0, ok = 0, lo[2] = { US_CAP, US_CAP }, hi[2] = { 0, 0 };
 
-	if (conn != 0 && d_open(conn, s, premap)) {
+	if (d_power(&conn, s, premap)) {
 		for (uint32_t n = 0; n < 16u; n++) {
 			struct res r;
 
@@ -975,6 +1014,10 @@ d_repeat(uint32_t out, const struct n10_cap_scene *s, uint32_t premap)
 				hi[k] = r.us[k] > hi[k] ? r.us[k] : hi[k];
 			}
 		}
+	}
+	if (d_stop) {
+		d_done(conn);
+		return;
 	}
 	n10g_say(out, "N668D rep %.7s m=%x n=16 ok=%u us=%u-%u/%u-%u", s->name, d_first, ok, hi[0] != 0 ? lo[0] : 0u, hi[0], hi[1] != 0 ? lo[1] : 0u, hi[1]);
 	d_done(conn);
@@ -1027,190 +1070,292 @@ d_scene_of(const char *name)
 	return k;
 }
 
-/* pass A: the variants first..19 (design 34.6); returns the chosen tune word, *by = the variant that gave it (0: none) */
 static uint32_t
-d_variants(uint32_t *out, uint32_t first, uint32_t *by)
+d_type(const struct n10_cap_scene *s)
 {
-	static const struct {
-		const char *scene;
-		uint32_t tune;
-		char how;
-	} v[VARIANTS] = {
-		{ "trin", 0, 'p' }, { "tri", 0, 'p' }, { "tri", 0, 'f' }, { "tri", 0, 'w' }, { "tri", 0, 'a' }, { "tri", 0, 'p' }, { "tri", 0x3, 'p' },
-		{ "trin", 0x3, 'p' }, { "tri", 0x2, 'p' }, { "tri", 0x7, 'p' }, { "tri", 0x14, 'p' }, { "tri", 0x100, 'p' }, { "tri", 0x8000, 'p' },
-		{ "tri", 0, 'p' }, { "cellsn", 0, 'p' }, { "cells", 0, 'p' }, { "tril", 0, 'p' }, { "trinl", 0, 'p' }, { "tri", 0x200, 'p' },
-	};
-	static const uint8_t cure[7] = { 7, 9, 10, 11, 12, 13, 19 };
-	uint32_t passed = 0, ran2 = 0, d2 = 0, px2 = 0;
-
-	for (uint32_t n = first; n <= VARIANTS; n++) {
-		uint32_t k = d_scene_of(v[n - 1u].scene), conn = 0;
-		const struct n10_cap_scene *s;
-		struct res r;
-		uint64_t got = 0;
-		int set, ok;
-
-		n10t_mark(n);
-		if (k == N10_CAP_SCENES) {
-			n10g_say(*out, "N668D v%u skip", n);
-			continue;
-		}
-		s = &n10_cap_scenes[k];
-		if (!d_tune(out, v[n - 1u].tune, &got)) {
-			n10g_say(*out, "N668D v%u skip t=%x/%x", n, v[n - 1u].tune, (uint32_t)got);
-			continue;
-		}
-		if (n == 14u) {
-			*out = d_set_mode(*out, 0);             /* 26 MHz, polling */
-		}
-		set = d_run(&conn, s, PREMAP, v[n - 1u].how, n >= 6u, &r);
-		if (!set && (v[n - 1u].how == 'f' || v[n - 1u].how == 'w') && r.pass != 0) {
-			n10g_say(*out, "N668D v%u skip ref", n);
-		} else {
-			char tag[8];
-
-			ok = set && r.fail == 0 && (r.pass & 8u) != 0;
-			passed |= ok ? 1u << n : 0u;
-			if (n == 1u && ok && sc.ow != 0) {
-				ref_va = sc.ov;
-				ref_n = sc.on;
-				memcpy(ref_w, sc.ov_w, sizeof(ref_w));
-			}
-			if (n == 2u) {
-				ran2 = 1;
-				d2 = r.pass << 8 | r.fail;
-				px2 = r.px;
-			}
-			if (n == 6u && ran2 && (d2 != (r.pass << 8 | r.fail) || px2 != r.px)) {
-				uint64_t zero = 0, on = 0;
-
-				d_nocnt = 1;                            /* the counters change the result: off for the rest of this child */
-				if (conn != 0) {
-					(void)n10t_call(conn, N10_SEL_PERF, &zero, 1, &on, 1, NULL, 0);
-				}
-			}
-			n10g_say(*out, "N668D v%u t=%x %.7s %c d=%x/%x st=%u/%u px=%u/%u bad=%x@%x pe=%d hw=%u ow=%u us=%u/%u", n, v[n - 1u].tune, s->name,
-			    v[n - 1u].how, r.pass, r.fail, r.st[0], r.st[1], r.px, r.total, r.bad, r.bad_at, r.pe, r.hw, r.ow, r.us[0], r.us[1]);
-			if (set) {
-				(void)snprintf(tag, sizeof(tag), "v%u", n);
-				d_map(*out, s, &r);
-				d_detail(*out, tag, n == 1u || n == 2u || n == 6u || n == 7u || (n >= 15u && n <= 18u && !ok));
-			}
-		}
-		d_done(conn);
-		if (n == 14u) {
-			*out = d_set_mode(*out, d_first != 0 ? d_first : N10_MODE_IRQ | N10_MODE_CLOCK);
-		}
-	}
-	*by = 0;
-	if ((passed >> 2 & 1u) != 0) {
-		*by = 2u;
-		return v[1].tune;
-	}
-	for (uint32_t i = 0; i < 7u; i++) {
-		if ((passed >> cure[i] & 1u) != 0 && (cure[i] != 7u || (passed >> 8 & 1u) != 0)) {
-			*by = cure[i];
-			return v[cure[i] - 1u].tune;
+	for (uint32_t i = 0; i < s->njob; i++) {
+		if (n10_cap_jobs[s->job0 + i].slot == 1u) {
+			return n10_cap_jobs[s->job0 + i].type;
 		}
 	}
 	return 0;
 }
 
-int
-n10gpu_d(uint32_t first)
+/* steps S+4..S+6 (design 38.6): every scene under one tune word; one line for the pass, a scene's own line only when it fails */
+static void
+d_quiet(uint32_t *out, uint32_t step, uint32_t word, int counters)
 {
-	uint32_t out = n10t_open(), ok = 0, bad = 0, skip = 0, fl = 0, streak = 0, clear_ok = 0, ringed = 0, detailed = 0, by = 0, tc;
-	uint32_t n = N10_CAP_SCENES, cure = N10_CAP_SCENES, k, rep = N10_CAP_SCENES, rep_pre = 0, idvs = 0, idvs_n = 0, no = 0, no_n = 0;
-	uint32_t from = first != 0 ? first : 1u;
+	uint32_t ok = 0, bad = 0, skip = 0, streak = 0, detailed = 0, idvs = 0, idvs_n = 0, no = 0, no_n = 0;
 	const char *first_bad = "-";
-	uint64_t t0 = n10t_now_ms(), v = 0, id = N10_PARAM_TUNE, got = 0;
+	uint64_t got = 0;
+
+	if (!d_tune(out, word, &got)) {
+		n10g_say(*out, "N668D v%u skip t=%x/%x", step, word, (uint32_t)got);
+		return;
+	}
+	for (uint32_t k = 0; k < N10_CAP_SCENES; k++) {
+		const struct n10_cap_scene *s = &n10_cap_scenes[k];
+		uint32_t type = d_type(s), premap = PREMAP, conn = 0;
+		struct res r;
+
+		idvs_n += type == 10u ? 1u : 0u;
+		no_n += type == 5u ? 1u : 0u;
+		if (d_stop || streak >= 3u) {
+			skip++;
+			continue;
+		}
+		(void)d_run(&conn, s, premap, 'p', counters, counters, &r);
+		if (r.grow) {
+			d_done(conn);
+			premap = PREMAP_GROWN;
+			(void)d_run(&conn, s, premap, 'p', counters, counters, &r);
+		}
+		if (d_stop) {
+			d_done(conn);
+			skip++;
+			continue;
+		}
+		streak = r.timeout ? streak + 1u : 0u;
+		if (r.fail == 0 && (r.pass & 8u) != 0) {
+			ok++;
+			idvs += type == 10u ? 1u : 0u;
+			no += type == 5u ? 1u : 0u;
+		} else {
+			char b[N10_LOG_MAX];
+
+			bad++;
+			if (first_bad[0] == '-') {
+				first_bad = s->name;
+			}
+			d_line(b, s, &r);
+			D_LOG(*out, "%s", b);
+			if (counters && detailed < 3u && r.pass != 0) {
+				detailed++;
+				d_detail(*out, s->name, 1);
+			}
+		}
+		d_done(conn);
+	}
+	n10g_say(*out, "N668D all v%u t=%x cnt=%u ok=%u bad=%u skip=%u first=%.7s idvs=%u/%u no=%u/%u", step, word, counters ? 1u : 0u, ok, bad, skip,
+	    first_bad, idvs, idvs_n, no, no_n);
+}
+
+#define CONTROLS        11u
+
+/* steps S+7..S+17 (design 38.6): one scene per step, i = 0..10 */
+static void
+d_control(uint32_t *out, uint32_t step, uint32_t i)
+{
+	static const struct {
+		const char *scene;
+		uint32_t tune;
+		char how;
+	} v[CONTROLS] = {
+		{ "trin", 0, 'p' }, { "tri", 0, 'p' }, { "tri", 0, 'w' }, { "tri", 0x200, 'p' }, { "cellsn", 0, 'p' }, { "cells", 0, 'p' },
+		{ "tril", 0, 'p' }, { "tri", 0, 'p' }, { "tri", 0x8000, 'p' }, { "tri", 0x8003, 'p' }, { "tri", 0x103, 'p' },
+	};
+	uint32_t k = d_scene_of(v[i].scene), conn = 0;
+	const struct n10_cap_scene *s;
+	struct res r;
+	uint64_t got = 0;
+	int set, ok;
+
+	if (k == N10_CAP_SCENES) {
+		n10g_say(*out, "N668D v%u skip", step);
+		return;
+	}
+	s = &n10_cap_scenes[k];
+	if (i == CONTROLS - 1u) {                       /* the line connection closed and opened once */
+		if (*out != 0) {
+			n10t_close(*out);
+		}
+		*out = n10t_open();
+	}
+	if (!d_tune(out, v[i].tune, &got)) {
+		n10g_say(*out, "N668D v%u skip t=%x/%x", step, v[i].tune, (uint32_t)got);
+		return;
+	}
+	if (i == 7u) {
+		*out = d_set_mode(*out, 0);             /* 26 MHz, polling */
+	}
+	set = d_run(&conn, s, PREMAP, v[i].how, i != CONTROLS - 1u, 1, &r);
+	if (d_stop) {
+		d_done(conn);
+		return;
+	}
+	if (!set && v[i].how == 'w' && r.pass != 0) {
+		n10g_say(*out, "N668D v%u skip ref", step);
+	} else {
+		char tag[8];
+
+		ok = set && r.fail == 0 && (r.pass & 8u) != 0;
+		if (i == 0 && ok && sc.ow != 0) {
+			ref_va = sc.ov;
+			ref_n = sc.on;
+			memcpy(ref_w, sc.ov_w, sizeof(ref_w));
+		}
+		n10g_say(*out, "N668D v%u t=%x %.7s %c d=%x/%x st=%u/%u px=%u/%u bad=%x@%x pe=%d hw=%u ow=%u us=%u/%u", step, v[i].tune, s->name,
+		    v[i].how, r.pass, r.fail, r.st[0], r.st[1], r.px, r.total, r.bad, r.bad_at, r.pe, r.hw, r.ow, r.us[0], r.us[1]);
+		if (set) {
+			(void)snprintf(tag, sizeof(tag), "v%u", step);
+			d_map(*out, s, &r);
+			d_detail(*out, tag, (i >= 1u && i <= 3u) || !ok);
+		}
+	}
+	d_done(conn);
+	if (i == 7u) {
+		*out = d_set_mode(*out, d_first != 0 ? d_first : N10_MODE_IRQ | N10_MODE_CLOCK);
+	}
+	if (i == CONTROLS - 1u) {                       /* power-off after a one-core job */
+		(void)d_tune(out, 0x3u, &got);
+		if (*out != 0) {
+			n10t_close(*out);
+		}
+		*out = 0;
+	}
+}
+
+/* step S+18: eight open / tri / close cycles, counters in the odd ones; pw = the power-offs the service counted */
+static void
+d_cycles(uint32_t *out)
+{
+	uint32_t k = d_scene_of("tri"), ok = 0;
+	uint64_t s0[N10_STATS] = { 0 }, s1[N10_STATS] = { 0 }, got = 0;
+
+	if (*out == 0) {
+		*out = n10t_open();
+	}
+	if (k == N10_CAP_SCENES || !d_tune(out, 0x3u, &got)) {
+		n10g_say(*out, "N668D pwr skip");
+		return;
+	}
+	(void)n10t_call(*out, N10_SEL_STATS, NULL, 0, s0, N10_STATS, NULL, 0);
+	n10t_close(*out);
+	*out = 0;
+	for (uint32_t c = 1; c <= 8u && !d_stop; c++) {
+		uint32_t conn = 0;
+		struct res r;
+
+		(void)d_run(&conn, &n10_cap_scenes[k], PREMAP, 'p', (int)(c & 1u), 0, &r);
+		ok += r.fail == 0 && (r.pass & 8u) != 0 ? 1u : 0u;
+		d_done(conn);
+	}
+	*out = n10t_open();
+	if (*out != 0) {
+		(void)n10t_call(*out, N10_SEL_STATS, NULL, 0, s1, N10_STATS, NULL, 0);
+	}
+	n10g_say(*out, "N668D pwr n=8 ok=%u pw=%u", ok, (uint32_t)(s1[N10_STAT_POWER] - s0[N10_STAT_POWER]));
+}
+
+int
+n10gpu_d(uint32_t first, uint32_t last)
+{
+	uint32_t out = n10t_open(), ok = 0, bad = 0, skip = 0, fl = 0, streak = 0, ringed = 0, detailed = 0, tc;
+	uint32_t n = N10_CAP_SCENES, k, rep[3] = { N10_CAP_SCENES, N10_CAP_SCENES, N10_CAP_SCENES }, rep_pre[3] = { 0, 0, 0 };
+	uint32_t idvs = 0, idvs_n = 0, no = 0, no_n = 0;
+	uint32_t from = first != 0 ? first : 1u, to = last != 0 ? last : N10_CAP_SCENES + 18u;
+	const char *first_bad = "-";
+	uint64_t t0 = n10t_now_ms(), v = 0, id = N10_PARAM_TUNE;
 
 	d_jobs = 0;
 	d_first = 0;
-	d_nocnt = 0;
 	d_blocks = 0;
 	d_detail_lines = 0;
 	d_pict_name[0] = 0;
 	ref_n = 0;
 	d_tune_now = 0;
+	d_stop = 0;
 	if (out != 0 && n10t_call(out, N10_SEL_PARAM, &id, 1, &v, 1, NULL, 0) == 0) {
 		d_tune_now = (uint32_t)v;
 	}
-	if (from <= VARIANTS) {
-		tc = d_variants(&out, from, &by);
-		if (!d_tune(&out, tc, &got)) {
-			tc = d_tune_now;
-		}
-		n10g_say(out, "N668D tune t=%x by=v%u", tc, by);
-	} else {
-		tc = d_tune_now;
-	}
+	tc = d_tune_now;
 	for (k = 0; k < n; k++) {
 		const struct n10_cap_scene *s = &n10_cap_scenes[k];
-		uint32_t premap = PREMAP, type = 0;
+		uint32_t premap = PREMAP, type = d_type(s);
 		struct res r;
 
-		for (uint32_t i = 0; i < s->njob; i++) {
-			if (n10_cap_jobs[s->job0 + i].slot == 1u) {
-				type = n10_cap_jobs[s->job0 + i].type;
-				break;
-			}
-		}
 		idvs_n += type == 10u ? 1u : 0u;
 		no_n += type == 5u ? 1u : 0u;
-		if (VARIANTS + k + 1u < from) {
-			continue;                                       /* a child started above this scene */
+		if (k + 1u < from || k + 1u > to) {
+			continue;
 		}
-		if (streak >= 3u) {
+		if (d_stop || streak >= 3u) {
 			skip++;
 			continue;
 		}
-		n10t_mark(VARIANTS + k + 1u);
+		d_step = k + 1u;
+		n10t_mark(d_step);
 		d_scene(out, s, premap, &ringed, &detailed, &r);
-		if (r.grow) {
+		if (!d_stop && r.grow) {
 			premap = PREMAP_GROWN;
 			d_scene(out, s, premap, &ringed, &detailed, &r);
 		}
+		if (d_stop) {
+			skip++;
+			continue;
+		}
 		streak = r.timeout ? streak + 1u : 0u;
 		if (r.fail == 0 && (r.pass & 8u) != 0) {
+			uint32_t which = strcmp(s->name, "cells") == 0 ? 1u : strcmp(s->name, "big") == 0 ? 2u : 3u;
+
 			ok++;
 			fl += r.fl;
 			idvs += type == 10u ? 1u : 0u;
 			no += type == 5u ? 1u : 0u;
-			if (strcmp(s->name, "clear") == 0) {
-				clear_ok = 1;
-			} else if (strcmp(s->name, "tri") == 0 || (strcmp(s->name, "trin") == 0 && rep == n)) {
-				rep = k;
-				rep_pre = premap;
+			if (strcmp(s->name, "tri") == 0 || (strcmp(s->name, "trin") == 0 && rep[0] == n)) {
+				which = 0;
+			}
+			if (which < 3u) {
+				rep[which] = k;
+				rep_pre[which] = premap;
 			}
 		} else {
 			bad++;
 			if (first_bad[0] == '-') {
 				first_bad = s->name;
 			}
-			if (clear_ok && r.faulted && cure == n) {
-				cure = k;
-			}
 		}
 	}
 	d_print_picture(out);
-	if (rep != n) {
-		n10t_mark(VARIANTS + n + 1u);
-		d_repeat(out, &n10_cap_scenes[rep], rep_pre);
-	}
-	if (cure != n && d_first != 0u) {
-		struct res r;
-		uint32_t a = 8u, b = 3u;                        /* the rerun in mode 0: no ring line from the scene itself and no full detail */
+	for (uint32_t i = 0; i < 3u; i++) {
+		uint32_t step = n + 1u + i;
 
-		n10t_mark(VARIANTS + n + 2u);
-		out = d_set_mode(out, 0);
-		d_scene(out, &n10_cap_scenes[cure], PREMAP, &a, &b, &r);
-		n10g_say(out, "N668D %.7s m=0 d=%x/%x st=%u/%u px=%u/%u", n10_cap_scenes[cure].name, r.pass, r.fail, r.st[0], r.st[1], r.px, r.total);
-		out = d_set_mode(out, d_first);
+		if (step >= from && step <= to && !d_stop && rep[i] != n) {
+			d_step = step;
+			n10t_mark(step);
+			d_repeat(out, &n10_cap_scenes[rep[i]], rep_pre[i]);
+		}
+	}
+	for (uint32_t i = 0; i < 3u; i++) {
+		static const uint32_t word[3] = { 0x2u, 0x7u, 0x3u };
+		uint32_t step = n + 4u + i;
+
+		if (step >= from && step <= to && !d_stop) {
+			d_step = step;
+			n10t_mark(step);
+			d_quiet(&out, step, word[i], i == 2u);
+		}
+	}
+	for (uint32_t i = 0; i < CONTROLS; i++) {
+		uint32_t step = n + 7u + i;
+
+		if (step >= from && step <= to && !d_stop) {
+			d_step = step;
+			n10t_mark(step);
+			d_control(&out, step, i);
+		}
+	}
+	if (n + 18u >= from && n + 18u <= to && !d_stop) {
+		d_step = n + 18u;
+		n10t_mark(d_step);
+		d_cycles(&out);
+	}
+	if (out == 0) {
+		out = n10t_open();
 	}
 	n10g_say(out, "N668D sum t=%x m=%x n=%u ok=%u bad=%u skip=%u fl=%u first=%.7s idvs=%u/%u no=%u/%u jobs=%u ms=%u", tc, d_first, n, ok, bad, skip, fl,
 	    first_bad, idvs, idvs_n, no, no_n, d_jobs, (uint32_t)(n10t_now_ms() - t0));
-	n10t_mark(VARIANTS + n + 3u);
+	n10t_mark(to + 1u);
 	if (out != 0) {
 		n10t_close(out);
 	}

@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..355704e 100644
+index aa9d71a..0be8426 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -214,7 +214,7 @@ index aa9d71a..355704e 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -385,177 +553,1879 @@ n10_sb_who(proc_t p)
+@@ -385,177 +553,1839 @@ n10_sb_who(proc_t p)
  	if (p == PROC_NULL) {
  		return 0;
  	}
@@ -959,12 +959,12 @@ index aa9d71a..355704e 100644
 +#define N662_RAW        768u            /* bytes read of one piece */
 +#define N662_TXT        176u            /* text of one line */
 +#define N662_LINES      250u            /* different lines in the run */
-+#define N662_ROOM1      9000u           /* bytes (line + 6), summed over the run, until the second opening */
-+#define N662_ROOM2      10000u          /* until the third opening */
-+#define N662_ROOM3      11000u          /* from the third opening on (v669: review texts print once) */
++#define N662_ROOM1      0u              /* bytes (line + 6), summed over the run, until the second opening */
++#define N662_ROOM2      0u              /* until the third opening */
++#define N662_ROOM3      0u              /* from the third opening on (v669: review texts print once) */
 +_Static_assert(N660_WIN_S == 180u && N662_RAW == 768u && N662_TXT == 176u, "n662: DESIGN 241 E 4 sizes");
 +_Static_assert(N662_LINES == 250u, "n662: DESIGN 248 E 3 counts");
-+_Static_assert(N662_ROOM1 == 9000u && N662_ROOM2 == 10000u && N662_ROOM3 == 11000u && N662_ROOM1 < N662_ROOM2 && N662_ROOM2 < N662_ROOM3, "n662: DESIGN 248 E 3 room");
++_Static_assert(N662_ROOM1 == 0u && N662_ROOM2 == 0u && N662_ROOM3 == 0u, "n662: DESIGN 250 G, no N660M line is printed (v673)");
 +static uint64_t n660m_end;                      /* mach time; 0 = no window */
 +static uint32_t n662_opens, n662_used, n662_n;
 +static uint32_t n662_seen[N662_LINES];          /* hash of the printed text of line i + 1 */
@@ -1414,16 +1414,6 @@ index aa9d71a..355704e 100644
 +	return 6;
 +}
 +
-+/*
-+ * v671 (0333, ios16_wifi7a_0333), DESIGN 248 E 2, log only: lines of mediaserverd after sound has streamed in this boot, by three words with a count of their own.
-+ */
-+#define N671_CPMS       12u
-+#define N671_TIMEDOUT   8u
-+#define N671_OLUME      24u
-+#define N671_TEXT       120
-+_Static_assert(N671_CPMS == 12u && N671_TIMEDOUT == 8u && N671_OLUME == 24u && N671_TEXT == 120, "n671: DESIGN 248 E 2");
-+extern uint32_t n671_frames(void);      /* bsd/dev/n10_ufs.c: SBC first frames since boot */
-+
 +static void
 +n660m_line(int pid, uint64_t base, uint64_t len)
 +{
@@ -1464,36 +1454,6 @@ index aa9d71a..355704e 100644
 +				ub[m++] = '\n';
 +				n10_dsslog_final(ub, m);
 +			}
-+		}
-+	}
-+	if (n671_frames() != 0u) {                              /* v671: a late line does not go to the route rules */
-+		static const char *const late[3] = { "CPMS", "timed out", "olume" };
-+		static const uint32_t most[3] = { N671_CPMS, N671_TIMEDOUT, N671_OLUME };
-+		static uint32_t n671_count[3];
-+		uint64_t ns = 0;
-+
-+		for (i = 0; i < 3u; i++) {
-+			if (n660_find(s, late[i]) == NULL) {
-+				continue;
-+			}
-+			if (__atomic_fetch_add(&n671_count[i], 1u, __ATOMIC_RELAXED) >= most[i]) {
-+				return;
-+			}
-+			if (route) {
-+				n662_route(s, txt, sizeof(txt));
-+			} else {
-+				n660_clean((const uint8_t *)s, (uint32_t)strlen(s), txt, sizeof(txt));
-+			}
-+			n630_mask(txt, sizeof(txt));
-+			n660_quote_mask(txt);
-+			n660_arg_mask(txt);
-+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-+			m = snprintf(ub, sizeof(ub) - 2, "N671L %llu [%.*s]", (unsigned long long)(ns / 1000000u), N671_TEXT, txt);
-+			if (m > 0 && m < (int)sizeof(ub) - 2) {
-+				ub[m++] = '\n';
-+				n10_dsslog_final(ub, m);
-+			}
-+			return;
 +		}
 +	}
 +	if (!n662_keep(s, route)) {
@@ -2257,7 +2217,7 @@ index aa9d71a..355704e 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -1684,7 +3554,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +3514,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -2266,7 +2226,7 @@ index aa9d71a..355704e 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +3649,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +3609,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -2326,7 +2286,7 @@ index aa9d71a..355704e 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +3739,45 @@ n10_swc_final(void)
+@@ -1816,6 +3699,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -2372,7 +2332,7 @@ index aa9d71a..355704e 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +3795,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +3755,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -2380,7 +2340,7 @@ index aa9d71a..355704e 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +3846,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +3806,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -2388,7 +2348,7 @@ index aa9d71a..355704e 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +3876,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +3836,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -2404,7 +2364,7 @@ index aa9d71a..355704e 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +4029,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +3989,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -2418,7 +2378,7 @@ index aa9d71a..355704e 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +4046,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +4006,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -2448,7 +2408,7 @@ index aa9d71a..355704e 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2730,6 +4726,27 @@ n471s_visit(proc_t p, void *arg)
+@@ -2730,6 +4686,27 @@ n471s_visit(proc_t p, void *arg)
  	return PROC_RETURNED;
  }
  
@@ -2476,7 +2436,7 @@ index aa9d71a..355704e 100644
  static void
  n471s_snap(uint32_t t, char why)
  {
-@@ -2913,10 +4930,18 @@ n10_sb_final(void)
+@@ -2913,10 +4890,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -2495,7 +2455,7 @@ index aa9d71a..355704e 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +5123,7 @@ unix_syscall(
+@@ -3098,6 +5083,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -2503,7 +2463,7 @@ index aa9d71a..355704e 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +5140,7 @@ unix_syscall(
+@@ -3114,6 +5100,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -2511,7 +2471,7 @@ index aa9d71a..355704e 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +5228,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +5188,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -12948,7 +12908,7 @@ index c3df3f6..55246cc 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..db324c4 100644
+index 499bbd6..472423b 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -14910,7 +14870,7 @@ index 499bbd6..db324c4 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,4805 +4026,18056 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,4805 +4026,18057 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -36181,6 +36141,7 @@ index 499bbd6..db324c4 100644
 +	N548_LOG("N670V 0332\n");                             /* v670 (ios16_wifi7a_0332), DESIGN 247, GPU design section 31 */
 +	N548_LOG("N671V 0333\n");                             /* v671 (ios16_wifi7a_0333), DESIGN 248, GPU design section 34 */
 +	N548_LOG("N672V 0334\n");                             /* v672 (ios16_wifi7a_0334), DESIGN 249 E */
++	N548_LOG("N673V 0335\n");                             /* v673 (ios16_wifi7a_0335), GPU DESIGN 38 */
 +	N548_LOG("N668V 0330\n");                             /* v668 (ios16_wifi7a_0330), GPU design section 25 */
 +	N548_LOG("N667V 0329\n");                             /* v667 (ios16_wifi7a_0329), DESIGN 244 F */
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
@@ -36769,7 +36730,7 @@ index 499bbd6..db324c4 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +22165,17 @@ n10_disp_final(void)
+@@ -7455,6 +22166,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -36787,7 +36748,7 @@ index 499bbd6..db324c4 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +22319,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +22320,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -36805,7 +36766,7 @@ index 499bbd6..db324c4 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +22364,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +22365,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -36819,7 +36780,7 @@ index 499bbd6..db324c4 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +22383,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +22384,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -36828,7 +36789,7 @@ index 499bbd6..db324c4 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +22426,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +22427,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -36861,7 +36822,7 @@ index 499bbd6..db324c4 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +22460,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +22461,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -36869,7 +36830,7 @@ index 499bbd6..db324c4 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +22478,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +22479,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -36894,7 +36855,7 @@ index 499bbd6..db324c4 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +22532,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +22533,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -38040,10 +38001,10 @@ index 7d74612..e1c92e0 100644
  		} else if ((s1 & 0x21u) != 0x21u) {
 diff --git a/osfmk/arm64/note10/n10_gpu.c b/osfmk/arm64/note10/n10_gpu.c
 new file mode 100644
-index 0000000..b4ef553
+index 0000000..cd4c8f5
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_gpu.c
-@@ -0,0 +1,2806 @@
+@@ -0,0 +1,2838 @@
 +/*
 + * v666 (0328, ios16_wifi7a_0328), GPU design section 21 (GB1), handoff/V664-GPU-METAL-STANDING-APPROVAL-RECORD-20261225: polled bring-up chain of the Mali GPU.
 + *
@@ -38263,13 +38224,12 @@ index 0000000..b4ef553
 +	}
 +}
 +
-+static uint32_t gpu_tune;       /* v671 (0333), design 34.3: 0 at boot; changed only by n10_svc_tune, with no buffer alive and no job unfinished */
++static uint32_t gpu_tune;       /* v671 design 34.3: changed only by n10_svc_tune, with no buffer alive and no job unfinished; v673: N10_TUNE_DEFAULT */
 +
 +static uint64_t
 +leaf(uint64_t pa, int noexec)
 +{
-+	return pa | N10_G_PTE_TABLE | N10_G_PTE_RW | (noexec ? N10_G_PTE_XN : 0ull) |
-+	       (uint64_t)(gpu_tune & N10_TUNE_ATTR) | (uint64_t)(gpu_tune & N10_TUNE_SH) << 8;
++	return pa | N10_G_PTE_TABLE | N10_G_PTE_RW | (noexec ? N10_G_PTE_XN : 0ull);
 +}
 +
 +/* ---- job descriptors (32 byte header, payload at +32) ---- */
@@ -39781,6 +39741,7 @@ index 0000000..b4ef553
 +	uint32_t ready, dead, beat, powered, epoch, token, next_id;
 +	uint32_t mode, want, avail, mode_req, mode_done;        /* mode in force / asked; request and answer counters */
 +	uint32_t req_power, on_seq, on_fail;
++	uint32_t held;                  /* v673: GPU_STATUS stayed busy: the domain was left on */
 +	uint32_t slot0, flush_ok, khz;
 +	uint32_t stats[N10_STATS];
 +	uint32_t n_on, n_off, n_flt, n_job;
@@ -39790,7 +39751,7 @@ index 0000000..b4ef553
 +} sv;
 +static const int sv_ev_thread, sv_ev_client;    /* sleep events */
 +
-+#define SVC_LOG_MAX     16u             /* v671: about ten power cycles in one run */
++#define SVC_LOG_MAX     32u             /* v673: the tool's parts power the GPU more often */
 +
 +static void
 +svc_stage(uint32_t step)
@@ -39822,6 +39783,7 @@ index 0000000..b4ef553
 +	sv.stats[N10_STAT_IRQ_GPU] = gi.total[2];
 +	sv.stats[N10_STAT_SPURIOUS] = gi.spur;
 +	sv.stats[N10_STAT_STORM] = gi.storm;
++	gpu_tune = N10_TUNE_DEFAULT;                    /* v673: not for the self test's mappings */
 +	sv.ready = 1u;
 +	return 1;
 +}
@@ -39891,19 +39853,54 @@ index 0000000..b4ef553
 +	sv.mode = m;
 +}
 +
++/* v671 K2 (design 34.4): service thread only, GPU powered and idle */
++static void
++svc_perf_off(struct gpu_ctx *c)
++{
++	wr(c, N10_G_PRFCNT_CONFIG, 0u);
++	wr(c, N10_G_PRFCNT_JM_EN, 0u);
++	wr(c, N10_G_PRFCNT_SHADER_EN, 0u);
++	wr(c, N10_G_PRFCNT_TILER_EN, 0u);
++	wr(c, N10_G_PRFCNT_MMU_L2_EN, 0u);
++	sv.perf_armed = 0;
++}
++
++/*
++ * v673 (design 38.3): every power-off of the service. power(0) is asked only when GPU_STATUS has no busy bit: with a counter armed the domain
++ * refuses and is lost until reboot (v672). gs = status before, after S14, at the end.
++ */
++static uint32_t
++svc_domain_off(struct gpu_ctx *c, uint32_t gs[3])
++{
++	uint32_t ok;
++
++	gs[0] = rd(c, N10_G_STATUS);
++	svc_perf_off(c);
++	ok = s14_exit(c);
++	gs[1] = rd(c, N10_G_STATUS);
++	if ((gs[1] & N10_G_STATUS_BUSY) != 0u) {
++		ok &= s2_reset(c, 15u);
++		(void)wait_reg(c, N10_G_STATUS, N10_G_STATUS_BUSY, 0u, 20000u);
++	}
++	gs[2] = rd(c, N10_G_STATUS);
++	if ((gs[2] & N10_G_STATUS_BUSY) != 0u) {
++		sv.held = 1u;                           /* do not ask: the domain stays on, idle, at the low clock */
++		return 0;
++	}
++	svc_stage(4u);
++	return ok & (sv.o->power(0) != 0 ? 1u : 0u);
++}
++
 +static void
 +svc_off(struct gpu_ctx *c)
 +{
-+	uint32_t ok;
++	uint32_t ok, gs[3];
 +
 +	svc_stage(3u);
 +	(void)clock_down(c, &clk_svc);
 +	sv.khz = c->khz;
 +	irq_disarm(c);
-+	ok = s14_exit(c);
-+	svc_stage(4u);
-+	ok &= sv.o->power(0) != 0 ? 1u : 0u;
-+	sv.perf_armed = 0;                      /* v671: the counter registers are gone with the power */
++	ok = svc_domain_off(c, gs);
 +	svc_stage(0u);
 +	sv.o->lock();
 +	svc_forget_hw();
@@ -39912,7 +39909,8 @@ index 0000000..b4ef553
 +	sv.epoch++;
 +	sv.stats[N10_STAT_POWER]++;
 +	sv.o->unlock();
-+	SVC_LINE(SVC_LOG_MAX, sv.n_off, "N668G off ok=%u jobs=%u flt=%u/%u rst=%u irq=%u/%u/%u spur=%u late=%u storm=%x\n", ok, sv.stats[N10_STAT_DONE],
++	SVC_LINE(SVC_LOG_MAX, sv.n_off, "N668G off ok=%u gs=%x/%x/%x held=%u jobs=%u flt=%u/%u rst=%u irq=%u/%u/%u spur=%u late=%u storm=%x\n", ok, gs[0],
++	    gs[1], gs[2], sv.held, sv.stats[N10_STAT_DONE],
 +	    sv.stats[N10_STAT_JOBFAULT], sv.stats[N10_STAT_MMUFAULT], sv.stats[N10_STAT_RESETS], sv.stats[N10_STAT_IRQ_JOB], sv.stats[N10_STAT_IRQ_MMU],
 +	    sv.stats[N10_STAT_IRQ_GPU], sv.stats[N10_STAT_SPURIOUS], sv.stats[N10_STAT_LATE], sv.stats[N10_STAT_STORM]);
 +}
@@ -39925,11 +39923,12 @@ index 0000000..b4ef553
 +	uint32_t ok;
 +
 +	svc_stage(1u);
-+	if (sv.o->power(1) == 0) {
++	if (sv.held == 0u && sv.o->power(1) == 0) {
 +		svc_stage(0u);
 +		SVC_LINE(SVC_LOG_MAX, sv.n_on, "N668G on ok=0 us=0 khz=0 mode=0 tune=%x\n", gpu_tune);
 +		return 0;
 +	}
++	sv.held = 0u;                                   /* v673: a held domain is on, the bring-up starts with a reset */
 +	c->running = 0;
 +	c->wrote = 1;
 +	ok = bring_up(c, 0u, NULL, NULL);
@@ -39938,8 +39937,9 @@ index 0000000..b4ef553
 +		sv.powered = 1;
 +		svc_apply_mode(c);
 +	} else {
-+		(void)s14_exit(c);
-+		(void)sv.o->power(0);
++		uint32_t gs[3];
++
++		(void)svc_domain_off(c, gs);
 +		sv.epoch++;
 +	}
 +	svc_stage(0u);
@@ -39980,18 +39980,6 @@ index 0000000..b4ef553
 +	wr(c, N10_G_JOB_CLEAR, bits);
 +	c->running = 0;
 +	return svc_reset(c);
-+}
-+
-+/* v671 K2 (design 34.4): service thread only, GPU powered and idle */
-+static void
-+svc_perf_off(struct gpu_ctx *c)
-+{
-+	wr(c, N10_G_PRFCNT_CONFIG, 0u);
-+	wr(c, N10_G_PRFCNT_JM_EN, 0u);
-+	wr(c, N10_G_PRFCNT_SHADER_EN, 0u);
-+	wr(c, N10_G_PRFCNT_TILER_EN, 0u);
-+	wr(c, N10_G_PRFCNT_MMU_L2_EN, 0u);
-+	sv.perf_armed = 0;
 +}
 +
 +/* before a job of client k: off for every other client, on for the one that asked, its space on */
@@ -40049,6 +40037,7 @@ index 0000000..b4ef553
 +		return;
 +	}
 +	wr(c, N10_G_COMMAND, N10_G_CMD_PRFCNT_CLEAR);
++	svc_perf_off(c);                                /* v673 (design 38.2): never armed while idle; armed again before the next job */
 +}
 +
 +static void
@@ -40160,6 +40149,9 @@ index 0000000..b4ef553
 +		rec = svc_recover(c, js, as);
 +	}
 +done:
++	if (sv.perf_armed != 0u) {
++		svc_perf_off(c);                        /* v673: no sample for this job */
++	}
 +	svc_stage(0u);
 +	job->status = status;
 +	sv.stats[N10_STAT_IRQ_JOB] = gi.total[1];
@@ -40473,7 +40465,8 @@ index 0000000..b4ef553
 +			r = N10_E_NOMEM;
 +			goto out;
 +		}
-+		*e = leaf(pa[i], (flags & N10_BO_NOEXEC) != 0u);
++		/* v673 (design 38.4): the tune's share and attribute bits are for client buffers only */
++		*e = leaf(pa[i], (flags & N10_BO_NOEXEC) != 0u) | (gpu_tune & N10_TUNE_ATTR) | (uint64_t)(gpu_tune & N10_TUNE_SH) << 8;
 +	}
 +	sv.e->barrier();
 +	cl->dirty = 1;
@@ -41033,10 +41026,10 @@ index 0000000..4be1c22
 +#endif /* N10_GPU_H */
 diff --git a/osfmk/arm64/note10/n10_gpu_abi.h b/osfmk/arm64/note10/n10_gpu_abi.h
 new file mode 100644
-index 0000000..c17ddca
+index 0000000..97b8ec3
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_gpu_abi.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,79 @@
 +/*
 + * v668 (0330, ios16_wifi7a_0330), GPU design 25.6: selectors, parameter ids, status codes and limits of the GPU user client. The only definition for both sides:
 + * note10/userland/n10bthelper/n10_gpu_abi.h is a byte copy.
@@ -41060,7 +41053,8 @@ index 0000000..c17ddca
 +#define N10_SEL_PERF            10u     /* v671, GPU design 34.4: in GPU address of 8192 bytes, or 0 = off; out 1 = on */
 +#define N10_SEL_COUNT           11u
 +
-+/* the tune word (0 = the v670 behaviour, the boot default) */
++/* the tune word (0 = boot default: replaced by N10_TUNE_DEFAULT when the service starts, v673) */
++#define N10_TUNE_DEFAULT        0x00000003u     /* v673: share 3 for client buffers */
 +#define N10_TUNE_SH             0x00000003u     /* page entry bits 9:8 */
 +#define N10_TUNE_ATTR           0x0000001cu     /* page entry bits 4:2: MEMATTR entry 0..5 */
 +#define N10_TUNE_ONECORE        0x00000100u     /* slot 1 jobs on the lowest ready core */
@@ -41185,10 +41179,10 @@ index 0000000..06c1669
 +#endif /* N10_GPU_JOB_H */
 diff --git a/osfmk/arm64/note10/n10_gpu_regs.h b/osfmk/arm64/note10/n10_gpu_regs.h
 new file mode 100644
-index 0000000..d6d848f
+index 0000000..cb3fed0
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_gpu_regs.h
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,182 @@
 +/* Generated by H1 (h1.py) from GPU design sections 18 and 21. Do not edit by hand. */
 +#ifndef N10_GPU_REGS_H
 +#define N10_GPU_REGS_H
@@ -41254,6 +41248,7 @@ index 0000000..d6d848f
 +#define N10_G_IRQ_PRFCNT             0x10000u        /* GPU_IRQ bit 16: sample done; bit 17 is N10_G_IRQ_CACHE */
 +#define N10_G_IRQ_ALL                0xFFFFFFFFu
 +#define N10_G_STATUS_PROTECTED       0x80u
++#define N10_G_STATUS_BUSY            0x47u
 +#define N10_G_CMD_SOFT_RESET         0x1u
 +#define N10_G_CMD_HARD_RESET         0x2u
 +#define N10_G_CMD_CYCLE_START        0x5u

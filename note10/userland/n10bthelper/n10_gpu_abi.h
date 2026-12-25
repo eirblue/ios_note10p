@@ -21,7 +21,8 @@
 #define N10_SEL_PERF            10u     /* v671, GPU design 34.4: in GPU address of 8192 bytes, or 0 = off; out 1 = on */
 #define N10_SEL_COUNT           11u
 
-/* the tune word (0 = the v670 behaviour, the boot default) */
+/* the tune word (0 = boot default: replaced by N10_TUNE_DEFAULT when the service starts, v673) */
+#define N10_TUNE_DEFAULT        0x00000003u     /* v673: share 3 for client buffers */
 #define N10_TUNE_SH             0x00000003u     /* page entry bits 9:8 */
 #define N10_TUNE_ATTR           0x0000001cu     /* page entry bits 4:2: MEMATTR entry 0..5 */
 #define N10_TUNE_ONECORE        0x00000100u     /* slot 1 jobs on the lowest ready core */

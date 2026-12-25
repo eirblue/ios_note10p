@@ -725,8 +725,8 @@ int main(int argc, char **argv)
 	if (argc > 1 && strcmp(argv[1], "gpul") == 0) {                  /* v669: gpul <start> */
 		return n10gpu_load(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u);
 	}
-	if (argc > 1 && strcmp(argv[1], "gpud") == 0) {                  /* v670: gpud <first> */
-		return n10gpu_d(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u);
+	if (argc > 1 && strcmp(argv[1], "gpud") == 0) {                  /* v673: gpud <first> <last> */
+		return n10gpu_d(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u, argc > 3 ? (uint32_t)atoi(argv[3]) : 0u);
 	}
 	if (argc > 1 && strcmp(argv[1], "gpux") == 0) {                  /* v669: gpux <start> <last> <how> */
 		return n10gpu_x(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u, argc > 3 ? (uint32_t)atoi(argv[3]) : 5u, argc > 4 ? (uint32_t)atoi(argv[4]) : 2u);

@@ -355,7 +355,7 @@ x_job(id<MTLCommandQueue> q, id<MTLBuffer> a, uint64_t target, uint64_t value, i
 /* ---- v671 (GPU design 34.8), step X8: what CoreAnimation asks of a Metal device. Logging stand-ins on our classes; QuartzCore by run-time lookup. ---- */
 #define X8_SENDS        60u             /* result lines for forwarded sends; more are only counted */
 #define X8_PAIRS        200u
-#define X8_PIPES        8u
+#define X8_PIPES        16u
 #define X8_TEXS         16u
 
 static pthread_mutex_t x8_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -606,6 +606,83 @@ x8_install(void)
 	return ok && x8_new_texture != NULL;
 }
 
+/*
+ * v673 (GPU design 38.7): three more frames with the renderer of X8, each with its own sublayer: rounded and half transparent, an image, a
+ * gradient. Each is announced first, so a death loses nothing already printed.
+ */
+static void
+x8_more(uint32_t conn, id r, id root, id<MTLTexture> tex, void *qc, void *cg)
+{
+	CGRect bounds = { { 0, 0 }, { 64, 64 } }, part = { { 16, 16 }, { 32, 32 } };
+	void *(*colour)(double, double, double, double) = (void *(*)(double, double, double, double))dlsym(cg, "CGColorCreateSRGB");
+	void *(*space)(void) = (void *(*)(void))dlsym(cg, "CGColorSpaceCreateDeviceRGB");
+	void *(*provider)(void *, const void *, size_t, void *) = (void *(*)(void *, const void *, size_t, void *))dlsym(cg, "CGDataProviderCreateWithData");
+	void *(*image)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, int) =
+	    (void *(*)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, int))dlsym(cg, "CGImageCreate");
+	double (*now)(void) = (double (*)(void))dlsym(qc, "CACurrentMediaTime");
+	Class CAL = objc_getClass("CALayer"), CAG = objc_getClass("CAGradientLayer"), CAT = objc_getClass("CATransaction");
+	static uint32_t dots[64], px[4096];
+	id prev = nil;
+
+	if (colour == NULL || now == NULL || CAL == Nil || CAT == Nil) {
+		return;
+	}
+	for (uint32_t i = 0; i < 64u; i++) {
+		dots[i] = ((i ^ i >> 3) & 1u) != 0 ? 0xff00ff00u : 0xffff0000u;
+	}
+	for (uint32_t f = 2; f <= 4u; f++) {
+		uint64_t s0[N10_STATS] = { 0 }, s1[N10_STATS] = { 0 };
+		uint32_t nz = 0;
+		id sub = nil;
+
+		x8_text("N668X8 f%u", f);
+		if (f < 4u) {
+			sub = [[CAL alloc] init];
+		} else if (CAG != Nil) {
+			sub = [[CAG alloc] init];
+		}
+		if (sub == nil) {
+			continue;
+		}
+		((void (*)(id, SEL, CGRect))objc_msgSend)(sub, sel_registerName("setFrame:"), part);
+		if (f == 2u) {
+			((void (*)(id, SEL, void *))objc_msgSend)(sub, sel_registerName("setBackgroundColor:"), colour(0.0, 1.0, 0.0, 1.0));
+			((void (*)(id, SEL, float))objc_msgSend)(sub, sel_registerName("setOpacity:"), 0.5f);
+			((void (*)(id, SEL, double))objc_msgSend)(sub, sel_registerName("setCornerRadius:"), 8.0);
+		} else if (f == 3u && space != NULL && provider != NULL && image != NULL) {
+			void *img = image(8, 8, 8, 32, 32, space(), 1u /* premultiplied, alpha last */, provider(NULL, dots, sizeof(dots), NULL), NULL, false, 0);
+
+			((void (*)(id, SEL, id))objc_msgSend)(sub, sel_registerName("setContents:"), (id)img);
+		} else if (f == 4u) {
+			NSArray *two = [NSArray arrayWithObjects:(id)colour(0.0, 0.0, 1.0, 1.0), (id)colour(1.0, 1.0, 0.0, 1.0), nil];
+
+			((void (*)(id, SEL, id))objc_msgSend)(sub, sel_registerName("setColors:"), two);
+		}
+		if (prev != nil) {
+			((void (*)(id, SEL))objc_msgSend)(prev, sel_registerName("removeFromSuperlayer"));
+			[prev release];
+		}
+		prev = sub;
+		((void (*)(id, SEL, id))objc_msgSend)(root, sel_registerName("addSublayer:"), sub);
+		((void (*)(id, SEL))objc_msgSend)((id)CAT, sel_registerName("flush"));
+		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s0, N10_STATS, NULL, 0);
+		((void (*)(id, SEL, double, const void *))objc_msgSend)(r, sel_registerName("beginFrameAtTime:timeStamp:"), now(), NULL);
+		((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("updateBounds"));
+		((void (*)(id, SEL, CGRect))objc_msgSend)(r, sel_registerName("addUpdateRect:"), bounds);
+		((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("render"));
+		((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("endFrame"));
+		memset(px, 0, sizeof(px));
+		[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+		for (uint32_t i = 0; i < 4096u; i++) {
+			nz += px[i] != 0 ? 1u : 0u;
+		}
+		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s1, N10_STATS, NULL, 0);
+		n10g_say(conn, "N668X fr=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u", f, x8_distinct, x8_all, x8_ns, x8_pipes, x8_texs,
+		    (uint32_t)(s1[N10_STAT_DONE] - s0[N10_STAT_DONE]), px[32u * 64u + 32u], nz);
+	}
+	[prev release];
+}
+
 /* the steps of X8 after X1 / X2; returns the mask of the passed steps and prints the ring line */
 static uint32_t
 x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, uint32_t pass, uint32_t fail, uint64_t t0)
@@ -705,17 +782,20 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		}
 		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s1, N10_STATS, NULL, 0);
 		jobs = (uint32_t)(s1[N10_STAT_DONE] - s0[N10_STAT_DONE]);
+		if (b & 4u) {
+			pass |= 1u << 7;
+		} else {
+			fail |= 1u << 7;
+			n10e_err();
+		}
+		n10g_say(conn, "N668X x=%x/%x from=8 b=%x r=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u ms=%u", pass, fail, b, renderer, x8_distinct, x8_all,
+		    x8_ns, x8_pipes, x8_texs, jobs, first, nz, (uint32_t)(n10t_now_ms() - t0));
+		if (r != nil && layer != nil && (b & 16u) && qc != NULL && cg != NULL) {
+			x8_more(conn, r, layer, tex, qc, cg);
+		}
 		[layer release];
 		[tex release];
 	}
-	if (b & 4u) {
-		pass |= 1u << 7;
-	} else {
-		fail |= 1u << 7;
-		n10e_err();
-	}
-	n10g_say(conn, "N668X x=%x/%x from=8 b=%x r=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u ms=%u", pass, fail, b, renderer, x8_distinct, x8_all,
-	    x8_ns, x8_pipes, x8_texs, jobs, first, nz, (uint32_t)(n10t_now_ms() - t0));
 	return b;
 }
 
