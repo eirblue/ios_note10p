@@ -138,6 +138,7 @@ static int compile(struct sink *s, const char *name, gl_shader_stage stage, bool
 }
 
 /* two rounds of seven lines; 0 = every shader compiled and fitted the buffer */
+int n10mesa_probe_run(char *out, size_t cap);    /* Mesa builds with -Werror=missing-prototypes */
 __attribute__((visibility("default"))) int n10mesa_probe_run(char *out, size_t cap)
 {
     struct sink s = { out, cap, 0 };
