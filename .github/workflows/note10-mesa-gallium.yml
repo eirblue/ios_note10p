@@ -23,7 +23,8 @@ jobs:
           sh note10/userland/n10gallium/build.sh "$RUNNER_TEMP/w" mac mock
           m="$RUNNER_TEMP/w/mesa-25.0.7"
           src=note10/userland/n10gallium
-          clang -O1 -Wall -Wextra -Werror -I"$m/include" -I"$m/src" -I"$m/src/n10" "$src/n10drm.c" "$src/n10k_mock.c" "$src/n10drm_test.c" -o "$RUNNER_TEMP/h20"
+          # -isystem: Mesa's own headers are not held to -Werror
+          clang -O1 -Wall -Wextra -Werror -isystem "$m/include" -isystem "$m/src" -I"$m/src/n10" "$src/n10drm.c" "$src/n10k_mock.c" "$src/n10drm_test.c" -o "$RUNNER_TEMP/h20"
           "$RUNNER_TEMP/h20"
           "$RUNNER_TEMP/w/mac/src/n10gallium_mock" | tee gallium-mock.txt
           grep -qx 'G done' gallium-mock.txt

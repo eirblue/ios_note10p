@@ -100,12 +100,12 @@ static nir_def *vec_of(LLVMValueRef v)
             stop_at("not a vector", v);
         return x->def;
     }
+    if (LLVMIsAConstantInt(v))          /* also the 64-bit indices of getelementptr */
+        return nir_imm_int(&b, (int)LLVMConstIntGetSExtValue(v));
     LLVMTypeRef t = LLVMTypeOf(v);
     unsigned n = components(t);
     if (LLVMIsUndef(v))
         return nir_undef(&b, n, 32);
-    if (LLVMIsAConstantInt(v))
-        return nir_imm_int(&b, (int)LLVMConstIntGetSExtValue(v));
     if (LLVMIsAConstantFP(v)) {
         LLVMBool loses;
         return nir_imm_float(&b, (float)LLVMConstRealGetDouble(v, &loses));
@@ -323,8 +323,13 @@ static unsigned location(LLVMValueRef *ops, unsigned n)
     return (unsigned)LLVMConstIntGetZExtValue(ops[at + 1]);
 }
 
-static nir_variable *io_var(nir_variable_mode mode, unsigned n, unsigned slot, const char *name)
+static nir_variable *io_var(nir_variable_mode mode, LLVMTypeRef t, unsigned slot, const char *name)
 {
+    unsigned n = components(t);
+    if (LLVMGetTypeKind(t) == LLVMVectorTypeKind)
+        t = LLVMGetElementType(t);
+    if (LLVMGetTypeKind(t) != LLVMFloatTypeKind)
+        stop("integer stage input or output");
     nir_variable *var = nir_variable_create(b.shader, mode, glsl_vector_type(GLSL_TYPE_FLOAT, n), name);
     var->data.location = slot;
     return var;
@@ -359,11 +364,11 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage)
             nir_def *d = nir_load_vertex_id(&b);
             add(p)->def = d;
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.vertex_input")) {
-            nir_variable *var = io_var(nir_var_shader_in, components(LLVMTypeOf(p)), VERT_ATTRIB_GENERIC0 + location(a, n), "attr");
+            nir_variable *var = io_var(nir_var_shader_in, LLVMTypeOf(p), VERT_ATTRIB_GENERIC0 + location(a, n), "attr");
             nir_def *d = nir_load_var(&b, var);
             add(p)->def = d;
         } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.fragment_input")) {
-            nir_variable *var = io_var(nir_var_shader_in, components(LLVMTypeOf(p)), VARYING_SLOT_VAR0 + slot, "vary");
+            nir_variable *var = io_var(nir_var_shader_in, LLVMTypeOf(p), VARYING_SLOT_VAR0 + slot, "vary");
             var->data.interpolation = has(a, n, "air.flat") >= 0 ? INTERP_MODE_FLAT
                                     : has(a, n, "air.no_perspective") >= 0 ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             fprintf(stderr, "n10air: input %u = %s\n", slot, str(a[2]));
@@ -382,11 +387,12 @@ static void outputs(LLVMValueRef ret, LLVMValueRef list, gl_shader_stage stage)
     if (!LLVMGetNumOperands(ret))
         stop("no return value");
     LLVMValueRef v = LLVMGetOperand(ret, 0);
-    int is_struct = LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMStructTypeKind;
+    LLVMTypeRef type = LLVMTypeOf(v);
+    int is_struct = LLVMGetTypeKind(type) == LLVMStructTypeKind;
     struct value *s = find(v);
     if (is_struct && !s)
         stop_at("returned value", v);
-    if (!is_struct && nouts != 1)
+    if (nouts != (is_struct ? LLVMCountStructElementTypes(type) : 1))
         stop_at("outputs", v);
 
     for (unsigned i = 0; i < nouts; i++) {
@@ -407,18 +413,20 @@ static void outputs(LLVMValueRef ret, LLVMValueRef list, gl_shader_stage stage)
         nir_def *d = is_struct ? s->member[i] : vec_of(v);
         if (!d)
             stop_at("output never written", ret);
-        nir_store_var(&b, io_var(nir_var_shader_out, d->num_components, slot, "out"), d, BITFIELD_MASK(d->num_components));
+        nir_store_var(&b, io_var(nir_var_shader_out, is_struct ? LLVMStructGetTypeAtIndex(type, i) : type, slot, "out"), d, BITFIELD_MASK(d->num_components));
     }
 }
 
-/* the driver's part for the viewport system values: a 64 x 64 viewport (as n10mesa_probe.c) */
+/* the driver's part for the system values: a 64 x 64 viewport (as n10mesa_probe.c) and no base vertex (the vertex
+ * offset that bifrost_preprocess_nir adds to vertex_id) */
 static bool viewport(nir_builder *bb, nir_intrinsic_instr *intr, void *data)
 {
     (void)data;
-    if (intr->intrinsic != nir_intrinsic_load_viewport_scale && intr->intrinsic != nir_intrinsic_load_viewport_offset)
+    int offset = intr->intrinsic == nir_intrinsic_load_raw_vertex_offset_pan;
+    if (!offset && intr->intrinsic != nir_intrinsic_load_viewport_scale && intr->intrinsic != nir_intrinsic_load_viewport_offset)
         return false;
     bb->cursor = nir_before_instr(&intr->instr);
-    nir_def_rewrite_uses(&intr->def, nir_imm_vec3(bb, 32.0f, 32.0f, 0.5f));
+    nir_def_rewrite_uses(&intr->def, offset ? nir_imm_int(bb, 0) : nir_imm_vec3(bb, 32.0f, 32.0f, 0.5f));
     nir_instr_remove(&intr->instr);
     return true;
 }
