@@ -537,6 +537,35 @@ settle(uint64_t want)
 	}
 }
 
+/* v674 (design 43): one child for one part; a death is printed by the child itself (exit 64 + step) or here */
+static int
+part(char tag, const char *const *argv, int *code)
+{
+	int r = n10t_child(argv, 60000u, code);
+
+	if (r == N10T_SPAWN) {
+		say(0, "N668%c die spawn", tag);
+	} else if (r == N10T_SIGNAL) {
+		say(0, "N668%c die sig=%d", tag, *code);
+	} else if (r == N10T_TIMEOUT) {
+		say(0, "N668%c die timeout", tag);
+	}
+	return r;
+}
+
+/* v674 (design 43.5): X8; a child that died between b2 and its x= line (step 9) runs once more, with stubs */
+static void
+x8_part(void)
+{
+	const char *argv[] = { "n10bthelper", "gpux", "8", "8", "1", NULL, NULL };
+	int code = 0, r = part('X', argv, &code);
+
+	if ((r == N10T_EXIT && code == 64 + 9) || r == N10T_SIGNAL || r == N10T_TIMEOUT) {
+		argv[5] = "1";
+		(void)part('X', argv, &code);
+	}
+}
+
 /* "n10bthelper gpu": waits for the service, takes the run token of this boot, runs the ladders */
 int
 n10gpu_test(void)
@@ -570,16 +599,23 @@ n10gpu_test(void)
 		want = N10_MODE_IRQ;
 		first = 2;
 	}
-	/* six parts, each whatever the one before did */
-	rep = n10gpu_d_scenes() + 3u;                   /* the last step of part two: scenes and repeats */
+	/* v674 (design 43.7): each part whatever the one before did */
+	rep = n10gpu_d_scenes();
 	settle(want);
 	round_t(first, want);
 	settle(want);
 	(void)ladder("gpud", 'D', 1u, rep, 0u, 60000u);
 	settle(want);
-	(void)ladder("gpux", 'X', 8u, 8u, 1u, 60000u);
+	{
+		const char *argv[] = { "n10bthelper", "gpum", NULL };
+		int code = 0;
+
+		(void)part('M', argv, &code);
+	}
 	settle(want);
-	(void)ladder("gpud", 'D', rep + 1u, rep + 15u, 0u, 60000u);
+	x8_part();
+	settle(want);
+	(void)ladder("gpud", 'D', rep + 18u, rep + 18u, 0u, 60000u);
 	settle(want);
 	round_t(4, want);
 	n10t_mark(21);
@@ -589,11 +625,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=673 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=674 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=673 open");
+		say(0, "N668T end v=674 open");
 	}
 	return 0;
 }

@@ -140,6 +140,17 @@ void n10_add_protocol(Class cls, const char *name)
 }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1u; }
 
+// v674 (GPU design 43.5): no pipeline libraries; the base method reads targetDeviceInfo (0 here) and faults in QuartzCore
+- (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error
+{
+	(void)path;
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"N10Metal" code:1
+					 userInfo:@{ NSLocalizedDescriptionKey : @"N10 Mali-G76 has no pipeline libraries" }];
+	}
+	return nil;
+}
+
 // MTLDeviceSPI
 - (NSUInteger)dedicatedMemorySize { return 0u; }
 - (NSUInteger)doubleFPConfig { return 0u; }

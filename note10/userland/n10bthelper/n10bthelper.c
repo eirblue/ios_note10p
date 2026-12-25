@@ -729,7 +729,11 @@ int main(int argc, char **argv)
 		return n10gpu_d(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u, argc > 3 ? (uint32_t)atoi(argv[3]) : 0u);
 	}
 	if (argc > 1 && strcmp(argv[1], "gpux") == 0) {                  /* v669: gpux <start> <last> <how> */
-		return n10gpu_x(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u, argc > 3 ? (uint32_t)atoi(argv[3]) : 5u, argc > 4 ? (uint32_t)atoi(argv[4]) : 2u);
+		return n10gpu_x(argc > 2 ? (uint32_t)atoi(argv[2]) : 1u, argc > 3 ? (uint32_t)atoi(argv[3]) : 5u, argc > 4 ? (uint32_t)atoi(argv[4]) : 2u,
+		    argc > 5 ? (uint32_t)atoi(argv[5]) : 0u);
+	}
+	if (argc > 1 && strcmp(argv[1], "gpum") == 0) {                  /* v674: Mesa's compiler (design 43.4) */
+		return n10gpu_m();
 	}
 	if (create == NULL) {
 		say("xpc_connection_create_mach_service missing", 1, NULL);

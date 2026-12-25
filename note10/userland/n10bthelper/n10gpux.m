@@ -362,6 +362,7 @@ static pthread_mutex_t x8_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t x8_conn, x8_all, x8_distinct, x8_ns, x8_pipes, x8_texs;
 static struct { Class cls; SEL sel; } x8_seen[X8_PAIRS];
 static Class x8_stub;
+static int x8_stubs;           /* v674 (design 43.5): the retry answers object returns with a stub */
 static IMP x8_new_texture;
 
 /* one line of the result text, written at once */
@@ -448,6 +449,21 @@ x8_forward(id self, SEL cmd, NSInvocation *inv)
 		uint8_t zero[64] = { 0 };
 
 		[inv setReturnValue:zero];
+	}
+	if (x8_stubs && len == sizeof(id)) {
+		const char *t = [[inv methodSignature] methodReturnType];
+
+		while (*t != '\0' && strchr("rnNoORV", *t) != NULL) {
+			t++;
+		}
+		if (*t == '@' && t[1] != '?') {
+			id stub = [[x8_stub alloc] init];
+
+			if (strncmp(sel_getName(sel), "new", 3) != 0) {
+				[stub autorelease];
+			}
+			[inv setReturnValue:&stub];
+		}
 	}
 	pthread_mutex_lock(&x8_lock);
 	x8_all++;
@@ -718,6 +734,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 			b |= tex != nil ? 2u : 0u;
 		}
 		x8_text("N668X8 b2");
+		n10e_step(9);                   /* from here to the x= line: the parent's one retry */
 		CAR = objc_getClass("CARenderer");
 		CAL = objc_getClass("CALayer");
 		CAT = objc_getClass("CATransaction");
@@ -748,7 +765,9 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 				layer = [[CAL alloc] init];
 				((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setBounds:"), bounds);
 				((void (*)(id, SEL, void *))objc_msgSend)(layer, sel_registerName("setBackgroundColor:"), colour(1.0, 0.0, 0.0, 1.0));
+				x8_text("N668X8 a1");
 				((void (*)(id, SEL, id))objc_msgSend)(r, sel_registerName("setLayer:"), layer);
+				x8_text("N668X8 a2");
 				((void (*)(id, SEL, CGRect))objc_msgSend)(r, sel_registerName("setBounds:"), bounds);
 				((void (*)(id, SEL))objc_msgSend)((id)CAT, sel_registerName("flush"));
 				b |= 8u;
@@ -760,10 +779,15 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 			double (*now)(void) = (double (*)(void))dlsym(qc, "CACurrentMediaTime");
 
 			if (now != NULL) {
+				x8_text("N668X8 a3");
 				((void (*)(id, SEL, double, const void *))objc_msgSend)(r, sel_registerName("beginFrameAtTime:timeStamp:"), now(), NULL);
+				x8_text("N668X8 a4");
 				((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("updateBounds"));
+				x8_text("N668X8 a5");
 				((void (*)(id, SEL, CGRect))objc_msgSend)(r, sel_registerName("addUpdateRect:"), bounds);
+				x8_text("N668X8 a6");
 				((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("render"));
+				x8_text("N668X8 a7");
 				((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("endFrame"));
 				b |= 16u;
 			}
@@ -790,6 +814,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		}
 		n10g_say(conn, "N668X x=%x/%x from=8 b=%x r=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u ms=%u", pass, fail, b, renderer, x8_distinct, x8_all,
 		    x8_ns, x8_pipes, x8_texs, jobs, first, nz, (uint32_t)(n10t_now_ms() - t0));
+		n10e_step(10);
 		if (r != nil && layer != nil && (b & 16u) && qc != NULL && cg != NULL) {
 			x8_more(conn, r, layer, tex, qc, cg);
 		}
@@ -800,7 +825,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 }
 
 int
-n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
+n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 {
 	uint32_t pass = 0, fail = 0, d = 0, qok = 0, cbn = 0, bufok = 0, wv[3] = { 0, 0, 0 }, conn;
 	int clr = -1;
@@ -814,6 +839,7 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how)
 
 #define X(bit, ok) do { if ((bit) + 1u >= start && (bit) + 1u <= last) { if (ok) { pass |= 1u << (bit); } else { fail |= 1u << (bit); n10e_err(); } } } while (0)
 #define WANT(s) ((s) >= start && (s) <= last)
+	x8_stubs = stubs != 0u;
 	n10e_start(1);
 	conn = n10t_open();
 	n10e_step(1);                           /* X1 and X2 run in every child */

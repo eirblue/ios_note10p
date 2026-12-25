@@ -19,7 +19,7 @@ jobs:
         run: |
           sh note10/userland/n10mesa/build.sh "$RUNNER_TEMP/w" linux
           "$RUNNER_TEMP/w/linux/src/panfrost/n10mesa_probe" | tee probe-linux.txt
-          test "$(grep -c '^M ' probe-linux.txt)" = 3
+          test "$(grep -c '^M ' probe-linux.txt)" = 14
       - uses: actions/upload-artifact@v4
         with:
           name: n10-mesa-probe-linux
@@ -43,7 +43,7 @@ jobs:
         run: |
           sh note10/userland/n10mesa/build.sh "$RUNNER_TEMP/w" mac
           "$RUNNER_TEMP/w/mac/src/panfrost/n10mesa_probe" | tee probe-mac.txt
-          test "$(grep -c '^M ' probe-mac.txt)" = 3
+          test "$(grep -c '^M ' probe-mac.txt)" = 14
       - name: iphoneos arm64 (one static library and the probe linked with it alone)
         run: |
           sh note10/userland/n10mesa/build.sh "$RUNNER_TEMP/w" ios --cross-file "$PWD/note10/userland/n10mesa/iphoneos.ini"

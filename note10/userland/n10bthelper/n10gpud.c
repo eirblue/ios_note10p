@@ -1353,8 +1353,10 @@ n10gpu_d(uint32_t first, uint32_t last)
 	if (out == 0) {
 		out = n10t_open();
 	}
-	n10g_say(out, "N668D sum t=%x m=%x n=%u ok=%u bad=%u skip=%u fl=%u first=%.7s idvs=%u/%u no=%u/%u jobs=%u ms=%u", tc, d_first, n, ok, bad, skip, fl,
-	    first_bad, idvs, idvs_n, no, no_n, d_jobs, (uint32_t)(n10t_now_ms() - t0));
+	if (ok + bad + skip != 0u) {    /* v674 (design 40.2): n = the scenes run by this child */
+		n10g_say(out, "N668D sum t=%x m=%x n=%u ok=%u bad=%u skip=%u fl=%u first=%.7s idvs=%u/%u no=%u/%u jobs=%u ms=%u", tc, d_first, ok + bad + skip, ok,
+		    bad, skip, fl, first_bad, idvs, idvs_n, no, no_n, d_jobs, (uint32_t)(n10t_now_ms() - t0));
+	}
 	n10t_mark(to + 1u);
 	if (out != 0) {
 		n10t_close(out);

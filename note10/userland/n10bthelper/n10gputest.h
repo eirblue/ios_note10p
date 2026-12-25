@@ -12,7 +12,8 @@
 int n10gpu_test(void);                  /* "n10bthelper gpu" */
 int n10gpu_probe_llvm(void);            /* "n10bthelper gpup" (not run by the test since v669) */
 int n10gpu_load(uint32_t start);        /* "n10bthelper gpul <start>" (ladder L); 0 = L5 passed */
-int n10gpu_x(uint32_t start, uint32_t last, uint32_t how);      /* "n10bthelper gpux <start> <last> <how>" (n10gpux.m) */
+int n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs);      /* "n10bthelper gpux <start> <last> <how> [stubs]" (n10gpux.m) */
+int n10gpu_m(void);                     /* "n10bthelper gpum" (v674, n10gpum.c) */
 
 int n10gpu_d(uint32_t first, uint32_t last);    /* "n10bthelper gpud <first> <last>" (ladder D, n10gpud.c; v673: design 38.6) */
 uint32_t n10gpu_d_scenes(void);
