@@ -334,3 +334,22 @@ int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t
     (void)flags;
     return 0;
 }
+
+/* Mesa builds renderonly.c (display-only devices) only with a real libdrm, but pan_resource.c refers to two of its
+ * functions. Our screen is created without a renderonly device, so neither is ever called. */
+struct renderonly_scanout *renderonly_create_gpu_import_for_resource(void *resource, void *ro, void *handle);
+void renderonly_scanout_destroy(void *scanout, void *ro);
+
+struct renderonly_scanout *renderonly_create_gpu_import_for_resource(void *resource, void *ro, void *handle)
+{
+    (void)resource;
+    (void)ro;
+    (void)handle;
+    return NULL;
+}
+
+void renderonly_scanout_destroy(void *scanout, void *ro)
+{
+    (void)scanout;
+    (void)ro;
+}
