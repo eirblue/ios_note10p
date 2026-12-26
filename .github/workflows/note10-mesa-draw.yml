@@ -1,0 +1,72 @@
+name: Note10 Mesa gallium draw (R2c, no device; gate for gallium drawing on the device)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config python3-mako python3-yaml python3-packaging bison flex libdrm-dev
+      - name: Build (softpipe, panfrost, no-op shim, capture library)
+        run: |
+          sh note10/userland/n10gallium/build_draw.sh "$RUNNER_TEMP/w" linux
+          cc -shared -fPIC -O1 -Wall -Wextra -I"$RUNNER_TEMP/w/mesa-25.0.7/include/drm-uapi" note10/userland/n10gpucap/n10cap.c -o "$RUNNER_TEMP/n10cap.so" -ldl -lpthread
+      - name: Pictures on softpipe against the device's reference tables
+        run: |
+          mkdir out
+          "$RUNNER_TEMP/w/linux/src/n10gallium_draw" sw out | tee out/softpipe.txt
+      - name: Command streams of panfrost, captured under the shim
+        run: |
+          shim="$RUNNER_TEMP/w/linux/src/panfrost/drm-shim/libpanfrost_noop_drm_shim.so"
+          scenes='clear tri vary tex blend depth'
+          for s in $scenes; do
+            timeout 120 env LD_PRELOAD="$RUNNER_TEMP/n10cap.so $shim" PAN_GPU_ID=7211 N10CAP_OUT="out/$s.cap" \
+              "$RUNNER_TEMP/w/linux/src/n10gallium_draw" drm "$s" 2> "out/$s.log" || { cat "out/$s.log"; exit 1; }
+          done
+          python3 note10/userland/n10gpucap/n10cap2h.py out $scenes > out/gallium_caps.h 2> out/caps-report.txt || true
+          cat out/caps-report.txt
+          for s in $scenes; do grep -qx "scene $s: ok" out/caps-report.txt; done
+          python3 note10/userland/n10gallium/n10jobs.py out/gallium_caps.h note10/userland/n10bthelper/n10_gpu_caps.h $scenes | tee out/jobs.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: n10-mesa-draw-linux
+          if-no-files-found: warn
+          retention-days: 7
+          path: out/
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          brew install bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install meson==1.7.2 ninja==1.11.1.4 mako==1.3.9 pyyaml==6.0.2 packaging==24.2
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: The same scenes over the libdrm stand-in and the mock kernel
+        run: |
+          sh note10/userland/n10gallium/build_draw.sh "$RUNNER_TEMP/w" mac
+          "$RUNNER_TEMP/w/mac/src/n10gallium_draw_mock" n10 | tee draw-mock.txt
+          grep -qx 'G2 sum fail=0' draw-mock.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: n10-mesa-draw-mock
+          retention-days: 7
+          path: draw-mock.txt

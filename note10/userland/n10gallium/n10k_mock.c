@@ -8,6 +8,9 @@ static struct { void *p; uint64_t bytes; } bo[N10_BOS];
 static uint64_t next_va = 0x2000000;
 uint32_t mock_status = N10_ST_DONE, mock_fail_map, mock_unmaps, mock_frees, mock_slot;
 uint64_t mock_freed;
+/* buffers held now and the most at once, for n10gallium_draw */
+uint32_t mock_live, mock_peak;
+uint64_t mock_bytes, mock_peak_bytes;
 
 static const struct { uint32_t off, v; } regs[] = {
     { 0x0, 0x72110000 }, { 0x4, 0x07120206 }, { 0x8, 0 }, { 0xc, 0x809 }, { 0x10, 0x301 }, { 0x14, 0x2830 }, { 0x18, 0xff },
@@ -44,6 +47,10 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
                 out[0] = i;
                 out[1] = next_va;
                 next_va += bo[i].bytes;
+                if (++mock_live > mock_peak)
+                    mock_peak = mock_live;
+                if ((mock_bytes += bo[i].bytes) > mock_peak_bytes)
+                    mock_peak_bytes = mock_bytes;
                 return 0;
             }
         return -1;
@@ -53,6 +60,8 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
         free(bo[in[0]].p);
         bo[in[0]].p = NULL;
         mock_frees++;
+        mock_live--;
+        mock_bytes -= bo[in[0]].bytes;
         mock_freed = in[0];
         return 0;
     case N10_SEL_SUBMIT:
