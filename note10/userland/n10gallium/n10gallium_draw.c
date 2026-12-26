@@ -101,6 +101,8 @@ static void *shader(struct pipe_context *ctx, gl_shader_stage stage, enum look l
     nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
     nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, stage);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    /* what the GL state tracker sets after lowering uniforms: block 0, if any, is the pushable one (panfrost asserts it) */
+    nir->info.first_ubo_is_default_ubo = true;
 
     struct pipe_shader_state state;
     memset(&state, 0, sizeof(state));
