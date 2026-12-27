@@ -12,6 +12,8 @@
 
 /* what n10drm.c provides on the device; softpipe has no jobs */
 uint32_t n10_drm_jobs, n10_drm_last_status = 1;
+uint32_t n10_drm_live(void);
+uint64_t n10_drm_bytes(void);
 uint32_t n10_drm_live(void) { return 0; }
 uint64_t n10_drm_bytes(void) { return 0; }
 
