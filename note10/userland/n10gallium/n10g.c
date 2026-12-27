@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include "n10g.h"
 
@@ -26,6 +27,8 @@ static void die(int line)
 #include "n10_gpu_abi.h"
 #include "n10air.h"
 #include "util/format/u_format.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
 #ifndef N10_HOSTSW
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
@@ -43,6 +46,8 @@ uint64_t n10_drm_bytes(void);
 #endif
 
 static struct pipe_screen *gpu;
+static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cache work) and in the surfaces' cache work */
+static int test_fault;                  /* v680 (C12, host test): the next pass gets a wanted fault */
 static struct pipe_context *gctx;
 static int failed_before;
 #ifndef N10_HOSTSW
@@ -50,6 +55,7 @@ static int failed_before;
 extern uint32_t n10_drm_nomem;
 extern uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
 extern uint64_t n10_drm_bytes(void);
+extern uint32_t n10_drm_break_next;
 int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
 void n10_drm_import_end(uint32_t handle);
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
@@ -92,8 +98,8 @@ static int up(void)
     };
     static driOptionCache info, cache;
 
-    if (gctx)
-        return 0;
+    if (gpu)
+        return gctx ? 0 : -1;       /* v680: one screen; a lost context that could not be made again stays lost */
 #ifdef N10_HOSTSW
     const char *host = getenv("N10_R3B");
     if (!host || strcmp(host, "drm")) {
@@ -211,17 +217,48 @@ __attribute__((visibility("default"))) int n10g_probe(int part, n10g_say_fn say)
 
 enum { K_BUFFER = 0x4e31, K_TEXTURE, K_SAMPLER, K_PIPELINE };
 
-struct buffer { uint32_t kind; struct pipe_resource *r; struct pipe_transfer *t; uint8_t *map; size_t bytes; };
+/* v680 (design 62.2): every object starts with this, so the states of a lost context can be dropped */
+struct head { uint32_t kind; struct head *next, *prev; };
+static struct head objects = { 0, &objects, &objects };
+
+static void listed(void *o)
+{
+    struct head *h = o;
+
+    h->next = objects.next;
+    h->prev = &objects;
+    objects.next->prev = h;
+    objects.next = h;
+}
+
+static void unlisted(void *o)
+{
+    struct head *h = o;
+
+    h->prev->next = h->next;
+    h->next->prev = h->prev;
+}
+
+struct buffer { uint32_t kind; struct head *next, *prev; struct pipe_resource *r; struct pipe_transfer *t; uint8_t *map; size_t bytes; };
 struct texture {
-    uint32_t kind, width, height, bpp;
+    uint32_t kind; struct head *next, *prev;
+    uint32_t width, height, bpp;
     uint32_t surface;                   /* v679: the stand-in's handle of an imported IOSurface, else 0 */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
-struct sampler { uint32_t kind; void *cso; };
+struct sampler { uint32_t kind; struct head *next, *prev; void *cso; struct n10g_sampler_desc desc; };
 struct pipeline {
-    uint32_t kind;
+    uint32_t kind; struct head *next, *prev;
     void *vs, *fs, *blend, *ve;
+    /* v680: what makes the four states and the constant samplers again in a new context */
+    void *ir[2];                        /* the serialized NIR of both stages */
+    size_t ir_len[2];
+    const struct nir_shader_compiler_options *options[2];
+    struct pipe_vertex_element elements[N10G_SLOTS];
+    struct pipe_blend_state blend_desc;
+    struct n10g_sampler_desc constant_desc[2][N10G_SLOTS];
+    uint32_t constants[2];
     uint32_t ubos[2], textures[2];      /* per stage: the buffers read as constants; texture and sampler slots */
     void *constant[2][N10G_SLOTS];      /* v679: the shader's constant samplers by unit */
     uint8_t constant_texture[2][N10G_SLOTS];
@@ -291,6 +328,7 @@ static void *buffer_run(void *arg)
         return NULL;
     }
     memset(o->map, 0, c->bytes);
+    listed(o);
     c->result = o;
     return NULL;
 }
@@ -332,6 +370,7 @@ static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t hei
         free(o);
         return NULL;
     }
+    listed(o);
     return o;
 }
 
@@ -428,11 +467,13 @@ static void *sampler_run(void *arg)
     if (up() || !(o = calloc(1, sizeof(*o))))
         return NULL;
     o->kind = K_SAMPLER;
+    o->desc = *c->sampler;
     o->cso = sampler_cso(c->sampler);
     if (!o->cso) {
         free(o);
         return NULL;
     }
+    listed(o);
     c->result = o;
     return NULL;
 }
@@ -574,6 +615,8 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
         const struct n10g_sampler_desc sd = { .min_filter = x->min, .mag_filter = x->mag, .s = mode[x->s], .t = mode[x->t],
                                               .r = mode[x->r], .lod_max = 16.0f };
         p->constant_texture[f][x->unit] = x->texture;
+        p->constant_desc[f][x->unit] = sd;
+        p->constants[f] |= 1u << x->unit;
         if (!(p->constant[f][x->unit] = sampler_cso(&sd))) {
             snprintf(c->why, c->cap, "constant sampler refused by the driver");
             ralloc_free(nir);
@@ -589,8 +632,16 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
                 ralloc_free(nir);
                 return NULL;
             }
+        memcpy(p->elements, ve, sizeof(ve));
         p->ve = gctx->create_vertex_elements_state(gctx, p->nattr, ve);
     }
+    struct blob blob;
+    blob_init(&blob);
+    nir_serialize(&blob, nir, false);
+    CHECK(!blob.out_of_memory);
+    p->ir[f] = blob.data;
+    p->ir_len[f] = blob.size;
+    p->options[f] = nir->options;
     struct pipe_shader_state state;
     memset(&state, 0, sizeof(state));
     state.type = PIPE_SHADER_IR_NIR;
@@ -631,11 +682,13 @@ static int blend_of(struct pipe_call *c, struct pipeline *p)
         blend.rt[0].alpha_src_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_alpha];
         blend.rt[0].alpha_dst_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_alpha];
     }
+    p->blend_desc = blend;
     p->blend = gctx->create_blend_state(gctx, &blend);
     return p->blend ? 0 : -1;
 }
 
-static void pipeline_free(struct pipeline *p)
+/* v680: the states of the current context; NULL afterwards */
+static void pipeline_drop(struct pipeline *p)
 {
     if (p->vs)
         gctx->delete_vs_state(gctx, p->vs);
@@ -649,7 +702,50 @@ static void pipeline_free(struct pipeline *p)
         for (unsigned i = 0; i < N10G_SLOTS; i++)
             if (p->constant[s][i])
                 gctx->delete_sampler_state(gctx, p->constant[s][i]);
+    p->vs = p->fs = p->ve = p->blend = NULL;
+    memset(p->constant, 0, sizeof(p->constant));
+}
+
+static void pipeline_free(struct pipeline *p)
+{
+    if (gctx)
+        pipeline_drop(p);
+    free(p->ir[0]);
+    free(p->ir[1]);
     free(p);
+}
+
+static void *shader_again(const struct pipeline *p, int f)
+{
+    struct blob_reader r;
+    struct pipe_shader_state state;
+
+    blob_reader_init(&r, p->ir[f], p->ir_len[f]);
+    memset(&state, 0, sizeof(state));
+    state.type = PIPE_SHADER_IR_NIR;
+    state.ir.nir = nir_deserialize(NULL, p->options[f], &r);
+    CHECK(state.ir.nir);
+    return f ? gctx->create_fs_state(gctx, &state) : gctx->create_vs_state(gctx, &state);
+}
+
+/* v680 (design 62.2): a pipeline made before the context was lost gets its states again at its first use; 1 = all there */
+static int pipeline_built(struct pipeline *p)
+{
+    if (p->vs && p->fs && p->ve && p->blend)
+        return 1;
+    if (!p->vs)
+        p->vs = shader_again(p, 0);
+    if (!p->fs)
+        p->fs = shader_again(p, 1);
+    if (!p->ve)
+        p->ve = gctx->create_vertex_elements_state(gctx, p->nattr, p->elements);
+    if (!p->blend)
+        p->blend = gctx->create_blend_state(gctx, &p->blend_desc);
+    for (unsigned s = 0; s < 2; s++)
+        for (unsigned i = 0; i < N10G_SLOTS; i++)
+            if ((p->constants[s] >> i & 1) && !p->constant[s][i] && !(p->constant[s][i] = sampler_cso(&p->constant_desc[s][i])))
+                return 0;
+    return p->vs && p->fs && p->ve && p->blend;
 }
 
 static void *pipeline_run(void *arg)
@@ -677,6 +773,7 @@ static void *pipeline_run(void *arg)
         pipeline_free(p);
         return NULL;
     }
+    listed(p);
     c->result = p;
     return NULL;
 }
@@ -697,7 +794,8 @@ static void *release_run(void *arg)
     switch (*(const uint32_t *)arg) {
     case K_BUFFER: {
         struct buffer *o = arg;
-        gctx->buffer_unmap(gctx, o->t);
+        if (o->t)
+            gctx->buffer_unmap(gctx, o->t);
         pipe_resource_reference(&o->r, NULL);
         break;
     }
@@ -708,14 +806,18 @@ static void *release_run(void *arg)
         break;
     }
     case K_SAMPLER:
-        gctx->delete_sampler_state(gctx, ((struct sampler *)arg)->cso);
+        if (((struct sampler *)arg)->cso)
+            gctx->delete_sampler_state(gctx, ((struct sampler *)arg)->cso);
         break;
     case K_PIPELINE:
+        unlisted(arg);
+        *(uint32_t *)arg = 0;
         pipeline_free(arg);
         return NULL;
     default:
         return NULL;
     }
+    unlisted(arg);
     *(uint32_t *)arg = 0;
     free(arg);
     return NULL;
@@ -799,6 +901,8 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
                 t = ps.blank;
             if (t->kind != K_TEXTURE || t == ps.target || (m && m->kind != K_SAMPLER) || !(views[i] = view_of(t)))
                 return -1;
+            if (m && m->kind == K_SAMPLER && !m->cso)        /* v680: made again after a lost context */
+                ((struct sampler *)(s ? d->fsmp[i] : d->vsmp[i]))->cso = sampler_cso(&m->desc);
             samplers[i] = p->constant[s][i] ? p->constant[s][i] : m ? m->cso : ps.plain;
         }
         gctx->set_sampler_views(gctx, stage, 0, n, 0, false, views);
@@ -812,10 +916,10 @@ static int one_draw(const struct n10g_draw *d)
 {
     static const enum mesa_prim prims[] = { MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP, MESA_PRIM_TRIANGLES,
                                             MESA_PRIM_TRIANGLE_STRIP };
-    const struct pipeline *p = d->pipeline;
+    struct pipeline *p = d->pipeline;
     const struct texture *target = ps.target;
 
-    if (!p || p->kind != K_PIPELINE || d->primitive >= ARRAY_SIZE(prims))
+    if (!p || p->kind != K_PIPELINE || d->primitive >= ARRAY_SIZE(prims) || !pipeline_built(p))
         return 0;
     if (!d->count || !d->instances)
         return 1;
@@ -976,6 +1080,59 @@ static void unbind(void)
     gctx->bind_blend_state(gctx, NULL);
 }
 
+/*
+ * v680 (design 62.2): after a failed pass the context is destroyed and a new one made on the same screen, at most three times in a
+ * process. Buffers and textures belong to the screen and survive; a buffer's persistent pointer is the resource's own memory and does
+ * not move when its transfer goes. Views, samplers and pipeline states are made again at their next use.
+ */
+static unsigned rebuilds;
+
+static void context_again(void)
+{
+    char text[96];
+
+    if (rebuilds >= 3) {
+        snprintf(text, sizeof(text), "N680G context lost: rebuild limit");
+    } else {
+        rebuilds++;
+        for (struct head *h = objects.next; h != &objects; h = h->next) {
+            if (h->kind == K_BUFFER && ((struct buffer *)h)->t) {
+                gctx->buffer_unmap(gctx, ((struct buffer *)h)->t);
+                ((struct buffer *)h)->t = NULL;
+            } else if (h->kind == K_TEXTURE) {
+                pipe_sampler_view_reference(&((struct texture *)h)->view, NULL);
+            } else if (h->kind == K_SAMPLER && ((struct sampler *)h)->cso) {
+                gctx->delete_sampler_state(gctx, ((struct sampler *)h)->cso);
+                ((struct sampler *)h)->cso = NULL;
+            } else if (h->kind == K_PIPELINE) {
+                pipeline_drop((struct pipeline *)h);
+            }
+        }
+        if (ps.plain)
+            gctx->delete_sampler_state(gctx, ps.plain);
+        ps.plain = NULL;
+        if (ps.blank)
+            (void)release_run(ps.blank);
+        ps.blank = NULL;
+        gctx->destroy(gctx);
+#ifndef N10_HOSTSW
+        n10_drm_nomem = 0;              /* before the create: a failed allocation inside it must stay seen */
+#endif
+        gctx = gpu->context_create(gpu, NULL, 0);
+#ifndef N10_HOSTSW
+        if (gctx && n10_drm_nomem)
+            gctx = NULL;                /* made without all its memory: a failed rebuild (not destroyed: it may be half made) */
+#endif
+        if (gctx)
+            failed_before = 0;
+        snprintf(text, sizeof(text), "N680G context %s n=%u", gctx ? "made again" : "lost: no new one", rebuilds);
+    }
+    if (sayer)
+        sayer(text);
+    else
+        fprintf(stderr, "%s\n", text);
+}
+
 struct pass_call { struct n10g_pass *p; int result; };
 
 #ifndef N10_HOSTSW
@@ -988,14 +1145,22 @@ static void sync_one(const void *texture, uint32_t dir)
         (void)n10_drm_surf_sync(t->surface, dir);
 }
 
+static uint64_t now_ns(void)
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
 static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
 {
+    const uint64_t t0 = now_ns();
+
     sync_one(p->target, dir);
     for (uint32_t i = 0; i < p->ndraws; i++)
         for (unsigned s = 0; s < N10G_SLOTS; s++) {
             sync_one(p->draws[i].vtex[s], dir);
             sync_one(p->draws[i].ftex[s], dir);
         }
+    sync_ns += now_ns() - t0;
 }
 
 /* ---- v679 (design 58.5): a texture over an IOSurface's memory ---- */
@@ -1080,6 +1245,12 @@ static void *pass_run(void *arg)
     if (up() || no_room())
         return NULL;
 #endif
+    const int wanted = test_fault;
+    test_fault = 0;
+#ifndef N10_HOSTSW
+    if (wanted)
+        n10_drm_break_next = 1;             /* v680 (C12): the pass's fragment job is sent to an unmapped address */
+#endif
     ps.target = p->target;
     if (!ps.target || ps.target->kind != K_TEXTURE)
         return NULL;
@@ -1129,6 +1300,7 @@ static void *pass_run(void *arg)
     n10_drm_last_status = N10_ST_DONE;
 #ifndef N10_HOSTSW
     sync_surfaces(p, N10_SURF_BEFORE_GPU);
+    const uint64_t t0 = now_ns();
 #endif
     if (!p->load) {
         const union pipe_color_union back = { .f = { p->clear[0], p->clear[1], p->clear[2], p->clear[3] } };
@@ -1139,10 +1311,21 @@ static void *pass_run(void *arg)
     finish_frame(gctx);
     p->jobs = n10_drm_jobs - before;
     p->status = n10_drm_last_status;
+#ifdef N10_HOSTSW
+    if (wanted)                             /* the host has no job to break */
+        p->status = ~0u;
+#else
+    (void)wanted;
+#endif
     failed_before = p->status != N10_ST_DONE;
 #ifndef N10_HOSTSW
-    if (ps.target->surface)
+    pass_ns += now_ns() - t0;
+    if (ps.target->surface) {
+        const uint64_t t1 = now_ns();
+
         (void)n10_drm_surf_sync(ps.target->surface, N10_SURF_AFTER_GPU);
+        sync_ns += now_ns() - t1;
+    }
     if (no_room() && n10_drm_nomem) {   /* an allocation failed inside this pass: whatever was drawn is not the picture */
         failed_before = 1;
         p->status = ~0u;
@@ -1158,6 +1341,8 @@ static void *pass_run(void *arg)
     gctx->set_framebuffer_state(gctx, &fb);
     pipe_surface_reference(&colour, NULL);
     c->result = failed_before ? -1 : 0;
+    if (failed_before)
+        context_again();
     return NULL;
 }
 
@@ -1169,6 +1354,22 @@ __attribute__((visibility("default"))) int n10g_pass(struct n10g_pass *p)
     p->status = ~0u;
     p->refused = 0;
     return on_thread(pass_run, &c) ? -1 : c.result;
+}
+
+__attribute__((visibility("default"))) void n10g_test_fault(void)
+{
+    test_fault = 1;
+}
+
+__attribute__((visibility("default"))) void n10g_set_say(n10g_say_fn say)
+{
+    sayer = say;
+}
+
+__attribute__((visibility("default"))) void n10g_times(uint64_t out[2])
+{
+    out[0] = pass_ns;
+    out[1] = sync_ns;
 }
 
 __attribute__((visibility("default"))) int n10g_kstats(uint64_t out[4])

@@ -70,6 +70,12 @@ struct n10g_pass {
 /* 0 = done; returns at once when the GPU failed earlier in this process */
 int n10g_pass(struct n10g_pass *p);
 
+/* v680 (C12, host test): the next pass ends with a fault */
+void n10g_test_fault(void);
+/* v680 (design 62.1): where die() and notes go */
+void n10g_set_say(n10g_say_fn say);
+/* v680 (design 62.3): nanoseconds spent in passes and in the surfaces' cache work since the process started */
+void n10g_times(uint64_t out[2]);
 void n10g_stats(uint32_t *buffers, uint64_t *bytes);    /* GPU buffers this process holds */
 /* v679: the kernel's counts for the library's connection (live, parked handles, table pages) and the buffers made so far; 0 = done */
 int n10g_kstats(uint64_t out[4]);

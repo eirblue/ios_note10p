@@ -537,68 +537,128 @@ settle(uint64_t want)
 	}
 }
 
-/* v674 (design 43): one child for one part; a death is printed by the child itself (exit 64 + step) or here */
-static int
-part(char tag, const char *const *argv, int *code)
-{
-	int r = n10t_child(argv, 60000u, code);
+/*
+ * v680 (design 62.1): every part is one child, and each child leaves one line through the connection, whatever it did. No part decides
+ * whether another runs. The list stops only when the service cannot be opened or the time budget is used. The speed parts (C9, S5,
+ * X9) run in the quiet time after the console's camera part.
+ */
+#define T_BUDGET_MS     100000u         /* no new child after this much test time (waiting not counted) */
+#define T_QUIET_MS      275000u         /* uptime before which no speed part starts */
+#define T_LATE_MS       340000u         /* uptime after which none starts either: the console is past its quiet time */
 
-	if (r == N10T_SPAWN) {
-		say(0, "N668%c die spawn", tag);
-	} else if (r == N10T_SIGNAL) {
-		say(0, "N668%c die sig=%d", tag, *code);
-	} else if (r == N10T_TIMEOUT) {
-		say(0, "N668%c die timeout", tag);
-	}
-	return r;
-}
+struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
-/* v674 (design 43.5): X8; a child that died between b2 and its x= line (step 9) runs once more, with stubs */
-static void
-x8_part(void)
-{
-	const char *argv[] = { "n10bthelper", "gpux", "8", "8", "1", NULL, NULL };
-	int code = 0, r = part('X', argv, &code);
+static const struct t_part t_plan[] = {
+	{ 'K', "gpuc", 11 }, { 'K', "gpuc", 12 }, { 'K', "gpuc", 13 },
+	{ 'C', "gpuc", 2 }, { 'C', "gpuc", 3 }, { 'C', "gpuc", 4 }, { 'C', "gpuc", 5 }, { 'C', "gpuc", 6 }, { 'C', "gpuc", 7 }, { 'C', "gpuc", 8 },
+	{ 'C', "gpuc", 10 }, { 'C', "gpuc", 14 },
+	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
+	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
+	{ 'C', "gpuc", 21 }, { 'C', "gpuc", 20 },               /* C12, C11 */
+	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
+	{ 'G', "gpug", 9 },                                     /* B1-B8 in one child */
+}, t_speed[] = { { 'C', "gpuc", 9 }, { 'C', "gpuc", 15 }, { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
 
-	if ((r == N10T_EXIT && (code == 64 + 9 || code == 81 /* v676: X8's 3 s stop */)) || r == N10T_SIGNAL || r == N10T_TIMEOUT) {
-		argv[5] = "1";
-		(void)part('X', argv, &code);
-	}
-}
-
-/* job and MMU faults of the service since boot */
-static uint32_t
+/* job and MMU faults of the service since boot; -1 = it cannot be opened */
+static int64_t
 faults(void)
 {
 	uint64_t st[N10_STATS] = { 0 };
 	uint32_t conn = n10t_open();
 
-	if (conn != 0) {
-		(void)stats(conn, st);
-		n10t_close(conn);
+	if (conn == 0) {
+		return -1;
 	}
-	return (uint32_t)(st[N10_STAT_JOBFAULT] + st[N10_STAT_MMUFAULT]);
+	(void)stats(conn, st);
+	n10t_close(conn);
+	return (int64_t)(st[N10_STAT_JOBFAULT] + st[N10_STAT_MMUFAULT]);
 }
 
-/* v678 (design 54.3): parts first..last of one mode, each in its own child; a fault ends only its child. *bad counts the children that
- * faulted or died; after three the remaining ones are not run. */
-static void
-each_part(char tag, const char *mode_arg, uint32_t first, uint32_t last, uint64_t want, uint32_t *bad)
-{
-	for (uint32_t i = first; i <= last; i++) {
-		char num[12];
-		const char *const argv[] = { "n10bthelper", mode_arg, num, NULL };
-		const uint32_t before = faults();
-		int code = 0, r;
+static uint32_t t_retries;
 
-		if (*bad >= 3u) {
-			say(0, "N678%c stop at %u", tag, i);
-			return;
+/* runs one part; 0 = the service is gone */
+static int
+t_one(const struct t_part *p, uint64_t want)
+{
+	char num[4];
+	const char *argv[] = { "n10bthelper", p->mode_arg, num, NULL, NULL, NULL, NULL };
+	const int64_t before = faults();
+	const uint64_t t0 = n10t_now_ms();
+	int64_t after;
+	uint32_t conn;
+	int code = 0, r;
+
+	if (before < 0) {
+		return 0;
+	}
+	(void)snprintf(num, sizeof(num), "%u", p->num);
+	if (p->tag == 'X') {            /* "gpux 8 <frame> 1 [stubs]": one frame of X8, 9 = X9 */
+		argv[2] = "8";
+		argv[3] = num;
+		argv[4] = "1";
+	}
+	r = n10t_child(argv, 60000u, &code);
+	/* v674 (design 43.5): an X8 child that died in the renderer runs once more, with stubs. v680: three such runs at most (result text) */
+	if (p->tag == 'X' && t_retries < 3u && ((r == N10T_EXIT && (code == 64 + 9 || code == 81)) || r == N10T_SIGNAL || r == N10T_TIMEOUT)) {
+		t_retries++;
+		argv[5] = "1";
+		r = n10t_child(argv, 60000u, &code);
+	}
+	settle(want);
+	after = faults();
+	conn = n10t_open();
+	say(conn, "N668T part=%c%u rc=%d sig=%d flt=+%u ms=%u", p->tag, p->num,
+	    r == N10T_EXIT ? code : r == N10T_TIMEOUT ? -2 : r == N10T_SPAWN ? -3 : -1, r == N10T_SIGNAL ? code : 0,
+	    after > before ? (uint32_t)(after - before) : 0u, (uint32_t)(n10t_now_ms() - t0));
+	if (conn != 0) {
+		n10t_close(conn);
+	}
+	return conn != 0;
+}
+
+/* the two lists; *ran and *planned for the end line */
+static void
+t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
+{
+	const uint32_t n = sizeof(t_plan) / sizeof(t_plan[0]), ns = sizeof(t_speed) / sizeof(t_speed[0]);
+	const uint64_t t0 = n10t_now_ms();
+	uint64_t waited = 0;
+	char left[N10_LOG_MAX] = "";
+	size_t len = 0;
+	int alive = 1;
+
+	*ran = 0;
+	*planned = n + ns;
+	t_retries = 0;
+	for (uint32_t i = 0; i < n + ns; i++) {
+		const struct t_part *p = i < n ? &t_plan[i] : &t_speed[i - n];
+		int skip;
+
+		if (i == n && n10t_now_ms() < T_QUIET_MS) {
+			const uint64_t from = n10t_now_ms();
+
+			while (n10t_now_ms() < T_QUIET_MS) {
+				n10t_sleep_ms(500);
+			}
+			waited = n10t_now_ms() - from;
 		}
-		(void)snprintf(num, sizeof(num), "%u", i);
-		r = part(tag, argv, &code);
-		*bad += r != N10T_EXIT || code != 0 || faults() != before ? 1u : 0u;
-		settle(want);
+		skip = !alive || (i < n ? n10t_now_ms() - t0 - waited >= T_BUDGET_MS : n10t_now_ms() >= T_LATE_MS);
+		if (!skip) {
+			alive = t_one(p, want);
+			*ran += alive ? 1u : 0u;
+			skip = !alive;
+		}
+		if (skip && len + 6u < sizeof(left) - 20u) {
+			len += (size_t)snprintf(left + len, sizeof(left) - len, " %c%u", p->tag, p->num);
+		}
+	}
+	if (len != 0) {
+		const uint32_t conn = n10t_open();
+
+		say(conn, "N668T left (%s):%s", alive ? "time" : "no service", left);
+		if (conn != 0) {
+			n10t_close(conn);
+		}
 	}
 }
 
@@ -607,7 +667,7 @@ int
 n10gpu_test(void)
 {
 	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0, want = 0;
-	uint32_t conn, first = 1, rep, bad = 0;
+	uint32_t conn, first = 1, rep, ran = 0, planned = 0;
 
 	for (;;) {
 		conn = n10t_open();
@@ -635,41 +695,14 @@ n10gpu_test(void)
 		want = N10_MODE_IRQ;
 		first = 2;
 	}
-	/* v674 (design 43.7): each part whatever the one before did */
+	/* v674 (design 43.7): each part whatever the one before did. v680 (62.1): the second T round, the D repeats and M are not run */
 	rep = n10gpu_d_scenes();
 	settle(want);
 	round_t(first, want);
 	settle(want);
 	(void)ladder("gpud", 'D', 1u, rep, 0u, 60000u);
 	settle(want);
-	{
-		const char *argv[] = { "n10bthelper", "gpum", NULL };
-		int code = 0;
-
-		(void)part('M', argv, &code);
-	}
-	settle(want);
-	(void)ladder("gpud", 'D', rep + 18u, rep + 18u, 0u, 60000u);
-	settle(want);
-	round_t(4, want);
-	settle(want);
-	/* v678 (design 54.3): B gallium draws, C the Metal parts, then D = X8 (last: it may stop the GPU) */
-	/* v679 (design 58.6): K (the service's buffers), B (= G), C, S, X8; K failing leaves out everything after B */
-	{
-		uint32_t kbad = 0;
-
-		each_part('K', "gpuc", 11u, 13u, want, &kbad);
-		bad += kbad;
-		each_part('G', "gpug", 0u, 8u, want, &bad);
-		if (kbad == 0u) {
-			each_part('C', "gpuc", 2u, 10u, want, &bad);
-			each_part('C', "gpuc", 14u, 15u, want, &bad);
-			each_part('S', "gpuc", 16u, 19u, want, &bad);
-			x8_part();
-		} else {
-			say(0, "N679T K failed: no C, S, X8");
-		}
-	}
+	t_parts(want, &ran, &planned);
 	settle(want);
 	n10t_mark(21);
 	conn = n10t_open();
@@ -678,11 +711,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=679 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
-		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
+		say(conn, "N668T end v=680 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=679 open");
+		say(0, "N668T end v=680 open");
 	}
 	return 0;
 }

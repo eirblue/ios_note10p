@@ -2,6 +2,7 @@
  * v676 / v678 (GPU design 50, 54.3), "n10bthelper gpug <part>": part B, one part per process. Mesa's gallium driver in n10mesa.dylib
  * draws the part (0..5 the scenes of the list, 6 computed texture coordinates, 7 two textures, 8 the repeats) and compares every
  * picture; the library prints its lines.
+ * v680 (design 62.1): part 9 = parts 0..8 one after another in one process (one context).
  */
 #include <dlfcn.h>
 #include <stdint.h>
@@ -39,11 +40,22 @@ n10gpu_g(uint32_t part)
 	g_line("N678G2 open");
 	lib = dlopen(N10MESA_PATH, RTLD_NOW);
 	if (lib != NULL) {
+		void (*set_say)(n10g_say_fn say) = NULL;
+
 		*(void **)&probe = dlsym(lib, "n10g_probe");
+		*(void **)&set_say = dlsym(lib, "n10g_set_say");
+		if (set_say != NULL) {
+			set_say(g_line);
+		}
 	}
 	if (probe != NULL) {
 		n10e_step(2);
-		rc = probe((int)part, g_line);
+		rc = 0;
+		for (uint32_t p = part == 9u ? 0u : part; p <= (part == 9u ? 8u : part); p++) {
+			const int r = probe((int)p, g_line);
+
+			rc = r != 0 ? r : rc;
+		}
 	}
 	n10g_say(g_conn, "N678G2 done p=%u dl=%u rc=%d ms=%u", part, probe != NULL ? 1u : 0u, rc, (uint32_t)(n10t_now_ms() - t0));
 	n10e_step(3);

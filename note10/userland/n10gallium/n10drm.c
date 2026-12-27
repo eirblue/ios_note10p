@@ -16,6 +16,7 @@
 /* one entry per kernel handle. No lock: entries are written only by the owner of the handle the kernel gave out. */
 static struct { uint64_t va, bytes; void *map; int live; uint32_t surface; } bos[N10_BOS];    /* surface: v679, an imported IOSurface id */
 uint32_t n10_drm_jobs, n10_drm_last_status;
+uint32_t n10_drm_break_next;        /* v680 (C12): the next job goes to an unmapped address */
 /* v679 (GPU design 58.2): a buffer could not be made. It stays: Mesa goes on after a failed allocation, so no job is started after one */
 uint32_t n10_drm_nomem;
 uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
@@ -122,6 +123,10 @@ static int submit(const struct drm_panfrost_submit *s)
 
     if (n10_drm_nomem)
         return err(ENOMEM);
+    if (n10_drm_break_next && (s->requirements & PANFROST_JD_REQ_FS)) {
+        n10_drm_break_next = 0;             /* v680 (C12): a wanted fault */
+        in[0] = 0xF0000000ull;
+    }
     if (n10k_call(N10_SEL_SUBMIT, in, 2, &id, 1))
         return err(EIO);
     n10_drm_jobs++;

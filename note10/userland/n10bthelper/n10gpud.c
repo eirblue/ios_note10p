@@ -971,7 +971,7 @@ d_scene(uint32_t out, const struct n10_cap_scene *s, uint32_t premap, uint32_t *
 		}
 	}
 	t = r->pass != 0 ? d_target(s) : NULL;
-	if (t != NULL) {
+	if (t != NULL && bad) {
 		D_LOG(out, "N668D %.7s hp=%u worst=%u fl=%u crc=%08x/%08x left=%u px=%08x %08x %08x %08x", s->name, r->hp, r->worst, r->fl, d_crc(s, t),
 		    s->crc, r->left, d_get(t), d_get(t + 4), d_get(t + 8), d_get(t + 12));
 		d_map(out, s, r);
@@ -984,7 +984,12 @@ d_scene(uint32_t out, const struct n10_cap_scene *s, uint32_t premap, uint32_t *
 		(*ringed)++;
 		n10g_say(out, "%s", b);
 	} else {
-		D_LOG(out, "%s", b);
+		/* v680 (review B1): a passed scene is one short line (the D ladder has passed since v675) */
+		if (bad) {
+			D_LOG(out, "%s", b);
+		} else {
+			D_LOG(out, "N668D %.7s ok", s->name);
+		}
 	}
 	if (full) {
 		d_detail(out, s->name, 1);

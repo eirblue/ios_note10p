@@ -13,6 +13,16 @@ struct n10_gallium_api n10_lib;
 static void (*n10_say)(const char *line);        // +n10SetSay: (the test tool); nil = nothing is printed
 static uint32_t n10_drew, n10_skipped, n10_jobs, n10_faults, n10_pipelines;
 
+// v680 (design 62.1): the library's die() and notes go where the pipelines' lines go
+static void n10_note(const char *line)
+{
+	if (n10_say != NULL) {
+		n10_say(line);
+	} else {
+		fprintf(stderr, "%s\n", line);
+	}
+}
+
 static void n10_count(uint32_t *at, uint32_t by)
 {
 	(void)__atomic_add_fetch(at, by, __ATOMIC_RELAXED);
@@ -622,6 +632,10 @@ static uint32_t n10_u32(NSUInteger v)
 		if (*need[i].at == NULL) {
 			return NO;
 		}
+	}
+	void (*set_say)(void (*say)(const char *line)) = (void (*)(void (*)(const char *)))dlsym(lib, "n10g_set_say");
+	if (set_say != NULL) {
+		set_say(n10_note);
 	}
 	for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); i++) {
 		Class c = objc_getClass(add[i].cls);

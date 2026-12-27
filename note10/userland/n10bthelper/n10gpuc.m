@@ -3,6 +3,7 @@
  * process, with our own metallib (n10c2.metal). 2: C1 (a pass that only clears) and C2 (one triangle); 3 indexed quad with a vertex
  * descriptor and scissor; 4 blending; 5 textured quads; 6 half values and control flow; 7 a buffer changed between command buffers, load
  * action Load, setVertexBytes; 8 create / draw / release rounds; 9 speed; 10 C2 again after two refused shaders.
+ * v680 (design 62.4): 20 = C11, command buffers committed without waiting; 21 = C12, a right pass, a wanted fault, a right pass.
  */
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
@@ -42,6 +43,20 @@ static id<MTLTexture> c_target;
 static void (*c_stats)(uint32_t *buffers, uint64_t *bytes);
 static uint32_t c_px[4096];
 static int (*c_kstats)(uint64_t out[4]);       /* v679: live, parked, table pages, buffers made (the library's connection) */
+static void (*c_fault)(void);                  /* v680: n10g_test_fault */
+
+/* v680 (design 62.1): the library's die() and notes go into the result text too */
+static void
+c_line(const char *s)
+{
+	static size_t left = 100;               /* v680 (review B1): these are notes; the part's own lines carry the verdict */
+	const size_t n = strlen(s) + 1u;
+
+	if (n <= left) {
+		left -= n;
+		n10g_say(c_conn, "%s", s);
+	}
+}
 
 static uint32_t
 c_done_jobs(uint32_t conn)
@@ -594,20 +609,32 @@ n10gpu_k(uint32_t part)
 		n10g_say(c_conn, "N679K%u ok=0 nobuffer", part - 10u);
 		return 1;
 	}
-	if (part == 11u) {                      /* K1: 2000 rounds: two buffers, a job, two frees */
-		uint64_t tables = 0;
+	uint32_t wraps = 0;
 
-		for (n = 0; n < 2000u && n10t_now_ms() - t0 < 45000u; n++) {
-			if (!k_new(0x10000u, 0, &a) || !k_new(0x10000u, 0, &b) || !k_null(&job) || !k_free(&a) || !k_free(&b)) {
+	if (part == 11u) {                      /* K1 (v680, design 62.1): 5000 rounds: two buffers, a job, two frees */
+		uint64_t tables = 0, last = 0;
+
+		for (n = 0; n < 5000u && n10t_now_ms() - t0 < 45000u; n++) {
+			if (!k_new(0x10000u, 0, &a)) {
 				break;
 			}
-			if (n == 1500u) {
+			wraps += a.va < last ? 1u : 0u;         /* a lower address than the one before: the search wrapped */
+			last = a.va;
+			if (!k_new(0x10000u, 0, &b)) {
+				break;
+			}
+			wraps += b.va < last ? 1u : 0u;
+			last = b.va;
+			if (!k_null(&job) || !k_free(&a) || !k_free(&b)) {
+				break;
+			}
+			if (n == 3999u) {
 				k_stats(s);
 				tables = s[N10_STAT_TABLES];
 			}
 		}
 		k_stats(s);
-		ok = n == 2000u && s[N10_STAT_PARKED] <= 4u && s[N10_STAT_TABLES] == tables;
+		ok = n == 5000u && s[N10_STAT_PARKED] <= 4u && s[N10_STAT_TABLES] <= 219u && s[N10_STAT_TABLES] == tables && wraps != 0u;
 		good = n;
 	} else if (part == 12u) {               /* K2: 200 frees without a job, then 200 creates */
 		for (uint32_t r = 0; r < 2u; r++) {
@@ -638,9 +665,9 @@ n10gpu_k(uint32_t part)
 		k_stats(s);
 		ok = good == 4u;
 	}
-	n10g_say(c_conn, "N679K%u ok=%d n=%u live=%u parked=%u tables=%u rst=%u flt=%u/%u ms=%u", part - 10u, ok, good, (uint32_t)s[N10_STAT_LIVE],
+	n10g_say(c_conn, "N679K%u ok=%d n=%u live=%u parked=%u tables=%u rst=%u flt=%u/%u ms=%u wraps=%u", part - 10u, ok, good, (uint32_t)s[N10_STAT_LIVE],
 	    (uint32_t)s[N10_STAT_PARKED], (uint32_t)s[N10_STAT_TABLES], (uint32_t)s[N10_STAT_RESETS], (uint32_t)s[N10_STAT_JOBFAULT],
-	    (uint32_t)s[N10_STAT_MMUFAULT], (uint32_t)(n10t_now_ms() - t0));
+	    (uint32_t)s[N10_STAT_MMUFAULT], (uint32_t)(n10t_now_ms() - t0), wraps);
 	return ok ? 0 : 1;
 }
 
@@ -660,6 +687,74 @@ c_constant(void)
 		c_strip(enc, ps, full, nil);
 		c_finish(cb, enc);
 		c_judge("samplers", CS_SAMPLERS, cb);
+	}
+	[t2 release];
+	[full release];
+	[(id)ps release];
+}
+
+/* v680 (design 62.4): C11: 16 command buffers on one serial queue, none waited for before the next commit */
+static void
+c_async(void)
+{
+	id<MTLCommandBuffer> cb[16];
+	__block uint32_t done = 0, order = 0, wrong = 0;
+	uint32_t ok = 0;
+
+	for (uint32_t i = 0; i < 16u; i++) {
+		cb[i] = [[c_q commandBuffer] retain];
+		id<MTLRenderCommandEncoder> enc = [cb[i] renderCommandEncoderWithDescriptor:
+		    c_pass(c_target, MTLLoadActionClear, i == 15u ? 1.0 : 0.0, 0, i == 15u ? 0.0 : 1.0)];
+
+		[enc endEncoding];
+		[cb[i] addCompletedHandler:^(id<MTLCommandBuffer> b) {
+			(void)b;
+			wrong |= __atomic_fetch_add(&order, 1u, __ATOMIC_SEQ_CST) != i;
+			(void)__atomic_add_fetch(&done, 1u, __ATOMIC_SEQ_CST);
+		}];
+		[cb[i] commit];
+	}
+	[cb[15] waitUntilCompleted];
+	for (uint32_t i = 0; i < 16u; i++) {
+		ok += [cb[i] status] == MTLCommandBufferStatusCompleted ? 1u : 0u;
+	}
+	for (uint32_t i = 0; i < 100u && __atomic_load_n(&done, __ATOMIC_SEQ_CST) < 16u; i++) {
+		n10t_sleep_ms(10);
+	}
+	c_read();
+	n10g_say(c_conn, "N680C11 ok=%u done=%u/%u order=%u px=%08x", ok == 16u && done == 16u && !wrong && c_px[2080] == 0xff0000ffu ? 1u : 0u,
+	    ok, done, wrong ? 0u : 1u, c_px[2080]);
+	for (uint32_t i = 0; i < 16u; i++) {
+		[cb[i] release];
+	}
+}
+
+/* v680 (design 62.2, C12): objects made before the fault must draw right after it (the library makes a new context) */
+static void
+c_recover(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6b_fs", 0);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLTexture> t2 = c_texture(MTLPixelFormatRGBA8Unorm, 2, 2, cs_texels2, 8);
+
+	if (ps == nil || t2 == nil || c_fault == NULL) {
+		n10g_say(c_conn, "N680C12 ok=0 ps=%u tex=%u hook=%u", ps != nil ? 1u : 0u, t2 != nil ? 1u : 0u, c_fault != NULL ? 1u : 0u);
+	}
+	for (uint32_t pass = 0; ps != nil && t2 != nil && c_fault != NULL && pass < 3u; pass++) {
+		id<MTLCommandBuffer> cb = [c_q commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 0)];
+
+		if (pass == 1u) {
+			c_fault();
+		}
+		[enc setFragmentTexture:t2 atIndex:0];
+		c_strip(enc, ps, full, nil);
+		c_finish(cb, enc);
+		if (pass == 1u) {
+			n10g_say(c_conn, "N680C12 wanted fault: st=%u ok=%u", (uint32_t)[cb status], [cb status] == MTLCommandBufferStatusError ? 1u : 0u);
+		} else {
+			c_judge(pass == 0u ? "before" : "after", CS_SAMPLERS, cb);
+		}
 	}
 	[t2 release];
 	[full release];
@@ -972,6 +1067,11 @@ n10gpu_c(uint32_t part)
 			if (mesa != NULL) {
 				*(void **)&c_stats = dlsym(mesa, "n10g_stats");
 				*(void **)&c_kstats = dlsym(mesa, "n10g_kstats");
+				*(void **)&c_fault = dlsym(mesa, "n10g_test_fault");
+				void (*set_say)(void (*say)(const char *line)) = (void (*)(void (*)(const char *)))dlsym(mesa, "n10g_set_say");
+				if (set_say != NULL) {
+					set_say(c_line);
+				}
 			}
 			c_q = [c_dev newCommandQueue];
 			c_target = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0);
@@ -998,6 +1098,8 @@ n10gpu_c(uint32_t part)
 			case 17: s_sample(); break;
 			case 18: s_rounds(); break;
 			case 19: s_panel(); break;
+			case 20: c_async(); break;
+			case 21: c_recover(); break;
 			default: break;
 			}
 		}
