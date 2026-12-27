@@ -13010,7 +13010,7 @@ index c3df3f6..55246cc 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..1e05a0e 100644
+index 499bbd6..83ad816 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -14972,7 +14972,7 @@ index 499bbd6..1e05a0e 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,4805 +4026,18060 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,4805 +4026,18160 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -21349,15 +21349,23 @@ index 499bbd6..1e05a0e 100644
 +#define N648_PH         342u
 +#define N648_X0         n648_x0
 +#define N648_Y0         896u                            /* 14 * 64, the band line next to the centre */
-+#define N648_Y1         (n648_y0 + n648_k * n648_dh)
++#define N648_Y1         (n648_y0 + n648_oh)
 +#define N648_SMAX       3024u                           /* v652: the longest input line (rear) */
 +static uint32_t n648_y0 = N648_Y0;                      /* v654: the box top; changes only while the view is off */
-+/* v655, DESIGN 233 C: the drawn picture (dw x dh, each point k x k) and its left edge; q quarter turns clockwise and m mirror of the reduce step */
++/*
++ * v655, DESIGN 233 C: the source cut (dw x dh of the turned picture), its drawn size ow x oh on the canvas and its left edge; q quarter turns clockwise and m mirror
++ * of the reduce step. n648_k = 2: the old box, each point 2 x 2; 0 (v677, DESIGN 253 C, app runs only): the Photo mode viewfinder, 1125 x 1500, bilinear.
++ */
 +static uint32_t n648_dw = N648_PW, n648_dh = N648_PH, n648_k = 2u, n648_x0 = (N10_FB_WIDTH - 2u * N648_PW) / 2u, n648_q, n648_m;
-+#define N655_DW         375u                            /* app view: at most 375 x 440 of the turned picture, x 3 */
-+#define N655_DH         440u
++static uint32_t n648_ow = 2u * N648_PW, n648_oh = 2u * N648_PH;
 +#define N655_Y          240u
-+static_assert(3u * N655_DW <= N10_FB_WIDTH && N655_Y >= 240u && N655_Y + 3u * N655_DH <= 1560u, "n655 picture inside the empty area of the Camera app");
++#define N677_W          1125u
++#define N677_H          1500u
++static_assert(N677_W <= N10_FB_WIDTH && N655_Y + N677_H <= N655_BY0, "n677 picture inside the canvas and above the switch button");
++static uint32_t n677_col[N677_W];                       /* per target column: source column << 8 | weight of the next one */
++static uint32_t n677_ln[2][N677_W];                     /* two source rows stretched to the target width */
++static uint64_t n677_sum_t, n677_max_t;                 /* draw ticks per picture copy, this view */
++static uint32_t n677_n, n677_ui;                        /* copies counted; app pixels that are not black in the last one */
 +static uint32_t n648_pw = N648_PW, n648_ph = N648_PH;   /* v652: 504 x 283 during the rear live view, then these again */
 +static uint32_t *n648_pic;                              /* 2 pictures, allocated at the first view, never freed */
 +static uint32_t n648_on, n648_once, n648_pi, n648_shown, n648_drawn;
@@ -22119,18 +22127,80 @@ index 499bbd6..1e05a0e 100644
 +
 +	for (uint32_t r = y > n648_y0 ? y : n648_y0; r < ye && r < N648_Y1; r++) {
 +		uint32_t *d = sh + (uint64_t)r * N10_FB_WIDTH + N648_X0;
-+		const uint32_t *a = p + ((r - n648_y0) / n648_k) * n648_dw;
++		const uint32_t *a = p + ((r - n648_y0) / 2u) * n648_dw;
 +
 +		for (uint32_t x = 0; x < n648_dw; x++) {
 +			uint32_t v = a[x];
 +
 +			*d++ = v;
 +			*d++ = v;
-+			if (n648_k == 3u) {
-+				*d++ = v;
-+			}
 +		}
 +	}
++}
++
++/* v677: (a * (256 - w) + b * w + 128) / 256 per colour byte, alpha dropped */
++static inline uint32_t
++n677_mix(uint32_t a, uint32_t b, uint32_t w)
++{
++	uint32_t rb = (((a & 0xff00ffu) * (256u - w) + (b & 0xff00ffu) * w + 0x800080u) >> 8) & 0xff00ffu;
++	uint32_t g = (((a & 0xff00u) * (256u - w) + (b & 0xff00u) * w + 0x8000u) >> 8) & 0xff00u;
++
++	return rb | g;
++}
++
++/* v677: the column table of one view; the first and last target columns are the first and last source columns */
++static void
++n677_cols(uint32_t dw)
++{
++	for (uint32_t x = 0; x < N677_W; x++) {
++		n677_col[x] = x * (dw - 1u) * 256u / (N677_W - 1u);
++	}
++}
++
++/*
++ * v677, DESIGN 253 C: rows y .. ye - 1 of the snapshot that are under the viewfinder get picture pi, scaled from dw x dh to 1125 x 1500. The app's own pixels stay:
++ * a black one (r = g = b = 0) becomes the camera pixel, else ui + cam * (255 - max(r, g, b)) / 255 (never above 255). The stretched rows are kept only inside one
++ * call, so the bands may come in any order. Returns the number of app pixels that are not black.
++ */
++static uint32_t
++n677_draw(uint32_t *sh, uint32_t y, uint32_t ye, uint32_t pi)
++{
++	const uint32_t *p = n648_pic + (pi & 1u) * (N648_PW * N648_PH);
++	const uint32_t dw = n648_dw, dh = n648_dh;
++	uint32_t have[2] = { ~0u, ~0u }, ui = 0;
++
++	for (uint32_t r = y > N655_Y ? y : N655_Y; r < ye && r < N655_Y + N677_H; r++) {
++		uint32_t sy = (r - N655_Y) * (dh - 1u) * 256u / (N677_H - 1u), wy = sy & 255u;
++		uint32_t row[2] = { sy >> 8, (sy >> 8) + 1u < dh ? (sy >> 8) + 1u : sy >> 8 };
++		uint32_t *d = sh + (uint64_t)r * N10_FB_WIDTH;
++
++		for (uint32_t i = 0; i < 2u; i++) {             /* two neighbour rows have different parities */
++			if (have[row[i] & 1u] != row[i]) {
++				const uint32_t *a = p + row[i] * dw;
++				uint32_t *o = n677_ln[row[i] & 1u];
++
++				for (uint32_t x = 0; x < N677_W; x++) {
++					uint32_t c = n677_col[x] >> 8;
++
++					o[x] = n677_mix(a[c], a[c + 1u < dw ? c + 1u : c], n677_col[x] & 255u);
++				}
++				have[row[i] & 1u] = row[i];
++			}
++		}
++		for (uint32_t x = 0; x < N677_W; x++) {
++			uint32_t cam = n677_mix(n677_ln[row[0] & 1u][x], n677_ln[row[1] & 1u][x], wy), u = d[x] & 0xffffffu;
++
++			if (u != 0u) {
++				uint32_t c0 = u & 255u, c1 = (u >> 8) & 255u, c2 = u >> 16;
++				uint32_t n = 255u - (c0 > c1 ? (c0 > c2 ? c0 : c2) : (c1 > c2 ? c1 : c2));
++
++				cam = (c0 + (cam & 255u) * n / 255u) | ((c1 + ((cam >> 8) & 255u) * n / 255u) << 8) | ((c2 + (cam >> 16) * n / 255u) << 16);
++				ui++;
++			}
++			d[x] = 0xff000000u | cam;
++		}
++	}
++	return ui;
 +}
 +
 +/* v523: defer != NULL and not a full pass: only hash + snapshot; the changed bands are returned in *defer (1 = deferred). */
@@ -22202,6 +22272,8 @@ index 499bbd6..1e05a0e 100644
 +	hs = mach_absolute_time() - t0;
 +	n482_rd_t += hs;
 +	uint64_t n524_cv = 0;                           /* v524: bands converted after all snapshots (split with the helper) */
++	uint64_t n677_t = 0;                            /* v677: scaled picture of this copy: ticks and app pixels */
++	uint32_t n677_px = 0;
 +	for (uint32_t b = 0; b < N482_NB; b++) {
 +		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
 +		uint64_t t1;
@@ -22214,7 +22286,14 @@ index 499bbd6..1e05a0e 100644
 +				memcpy(sh + (uint64_t)r * N10_FB_WIDTH, src + (uint64_t)r * (bpr / 4u), rw);
 +			}
 +			if (von != 0 && vb) {                   /* v648: the picture over the snapshot, before it is converted */
-+				n648_draw(sh, y, ye, vpi);
++				if (n648_k == 0u) {
++					uint64_t t2 = mach_absolute_time();
++
++					n677_px += n677_draw(sh, y, ye, vpi);
++					n677_t += mach_absolute_time() - t2;
++				} else {
++					n648_draw(sh, y, ye, vpi);
++				}
 +				if (b == n648_y0 / N482_BAND && n648_drawn != vpi + 1u) {
 +					n648_drawn = vpi + 1u;
 +					n648_shown++;
@@ -22229,6 +22308,12 @@ index 499bbd6..1e05a0e 100644
 +			}
 +			n482_bands++;
 +		}
++	}
++	if (n677_t != 0) {
++		n677_sum_t += n677_t;
++		n677_max_t = n677_t > n677_max_t ? n677_t : n677_max_t;
++		n677_ui = n677_px;
++		n677_n++;
 +	}
 +	if (n524_cv != 0) {
 +		uint64_t t1 = mach_absolute_time();
@@ -25422,14 +25507,14 @@ index 499bbd6..1e05a0e 100644
 -	} else {
 -		if (!sl->down) {
 -			return;
--		}
--		if (sl->chg == 1u) {
--			n10_ts_emit();                  /* press of this batch first */
 +	for (uint32_t i = 0; i < 11u; i++) {
 +		g[i] = n525u_rd(cmu, gate[i]);
 +		if (gate[i] >= 0x2014u && (g[i] & (1u << 20)) != 0 && (g[i] & (1u << 21)) == 0 && off == 0) {
 +			off = gate[i];                  /* MANUAL with CG_VAL 0: forced off */
  		}
+-		if (sl->chg == 1u) {
+-			n10_ts_emit();                  /* press of this batch first */
+-		}
 -		sl->down = 0;
 -		sl->chg = 3;                            /* release keeps the last accepted position */
 -		act = 'R';
@@ -25738,12 +25823,12 @@ index 499bbd6..1e05a0e 100644
 -	if (left != 0 && !n10_ts_cmd(0x61, ev + N10_TS_EV, N10_TS_EV * left)) {   /* READ_ALL_EVENT */
 -		n10_ts_tick_failed();
 -		return;
--	}
--	for (uint32_t i = 0; i <= left; i++) {
--		n10_ts_contact(ev + N10_TS_EV * i, left);
 +	if (c != 0) {
 +		n526_wr(N526_EVCOUNT, c);
  	}
+-	for (uint32_t i = 0; i <= left; i++) {
+-		n10_ts_contact(ev + N10_TS_EV * i, left);
+-	}
 -	n10_ts_emit();
  }
  
@@ -26666,14 +26751,7 @@ index 499bbd6..1e05a0e 100644
 +
 +			for (dl = 2; *p != 0; p++, dl += 2) {
 +				d[dl] = (uint8_t)*p;
- 			}
--		}
--		if (n474b_gate_ok(w[2], w[4]) && n474b_gate_ok(w[3], w[4])) {
--			rd = true;
--			ctl = n474b_rd(n474b_i2c, N10_I2C_CTL);
--			conf = n474b_rd(n474b_i2c, N10_I2C_CONF);
--			for (uint32_t i = 0; i < 3; i++) {
--				fs[i] = n474b_rd(n474b_i2c, N10_I2C_FS1 + 4u * i);
++			}
 +			d[0] = (uint8_t)dl;
 +			d[1] = 3;
 +		} else if (rq == 0) {
@@ -26702,11 +26780,13 @@ index 499bbd6..1e05a0e 100644
 +				(void)n526_cmd(ep, N526_UNSTALL, 0, 0);
 +				dl = 0;
  			}
--			trans = n474b_rd(n474b_i2c, N10_I2C_TRANS);
--			fifo = n474b_rd(n474b_i2c, N10_I2C_FIFO_ST);
--			usi = n474b_rd(n474b_i2c, N10_I2C_USI_CON);
--			ac = n474b_rd(n474b_i2c, N10_I2C_AUTO);
-+		}
+ 		}
+-		if (n474b_gate_ok(w[2], w[4]) && n474b_gate_ok(w[3], w[4])) {
+-			rd = true;
+-			ctl = n474b_rd(n474b_i2c, N10_I2C_CTL);
+-			conf = n474b_rd(n474b_i2c, N10_I2C_CONF);
+-			for (uint32_t i = 0; i < 3; i++) {
+-				fs[i] = n474b_rd(n474b_i2c, N10_I2C_FS1 + 4u * i);
 +	} else if ((rt & 0x60u) == 0x20u) {             /* CDC class */
 +		if (rq == 0x20 && len == 7u) {
 +			dl = 0;                         /* SET_LINE_CODING: 7 bytes follow */
@@ -26718,7 +26798,11 @@ index 499bbd6..1e05a0e 100644
 +				n526.logging = 0;
 +				n526.cmdlen = 0;
 +				n526_pump();
-+			}
+ 			}
+-			trans = n474b_rd(n474b_i2c, N10_I2C_TRANS);
+-			fifo = n474b_rd(n474b_i2c, N10_I2C_FIFO_ST);
+-			usi = n474b_rd(n474b_i2c, N10_I2C_USI_CON);
+-			ac = n474b_rd(n474b_i2c, N10_I2C_AUTO);
 +			n526.dtr = val & 1u;
 +			dl = 0;
 +		} else if (rq == 0x23) {
@@ -26979,12 +27063,12 @@ index 499bbd6..1e05a0e 100644
 +	    p + N526_POOL > (1ULL << 36) || md->getBytesNoCopy() == NULL) {
 +		md->release();                          /* never given to the controller */
 +		return false;
- 	}
++	}
 +	n526.va = (uint8_t *)md->getBytesNoCopy();
 +	n526.pa = p;
 +	for (uint32_t i = 0; i < N526_POOL / 8u; i++) {
 +		((volatile uint64_t *)n526.va)[i] = 0;
-+	}
+ 	}
 +	n526_dsb();
  	return true;
  }
@@ -27349,10 +27433,10 @@ index 499bbd6..1e05a0e 100644
  		}
 -		IODelay(2);
 +		stage++;
-+	}
+ 	}
 +	if (stage <= 3u && n525u_dwc != 0 && (n525u_rd(n525u_pmu, 0x2204) & 1u) != 0) {
 +		N525U_LOG("N525U s=%u t=%u cnt=%x dsts=%x", stage - 1u, t, n525u_rd(n525u_dwc, 0xc40c), n525u_rd(n525u_dwc, 0xc70c));
- 	}
++	}
 +#if N526F_USB
 +	if (stage == 3u) {
 +		n526_start();
@@ -27739,10 +27823,7 @@ index 499bbd6..1e05a0e 100644
 +			ok = 1;
 +			break;
  		}
-+	} while (mach_absolute_time() - t0 < lim);
-+	if (ok == 0) {
-+		*(volatile uint32_t *)(pmu + cfg) = before & ~1u;
- 	}
+-	}
 -	OSSafeReleaseNULL(svc);
 -	OSSafeReleaseNULL(pairs);
 -	OSSafeReleaseNULL(pair);
@@ -27754,6 +27835,10 @@ index 499bbd6..1e05a0e 100644
 -			uint64_t d;
 -			nanoseconds_to_absolutetime(N10_TS_FIRST_NS, &d);
 -			thread_call_enter_delayed(n10_ts_tmr, mach_absolute_time() + d);
++	} while (mach_absolute_time() - t0 < lim);
++	if (ok == 0) {
++		*(volatile uint32_t *)(pmu + cfg) = before & ~1u;
++	}
 +	int n = snprintf(ub, sizeof(ub) - 2, "N547H %s cfg=%x->%x st=%x ok=%u\n", tag, before, *(volatile uint32_t *)(pmu + cfg), st, ok);
 +
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
@@ -27965,11 +28050,11 @@ index 499bbd6..1e05a0e 100644
  			}
  		}
 -		IOLockUnlock(n10_surf_lock);
--	}
+ 	}
 -	if (notifyPort != NULL) {
 -		releaseNotificationPort(notifyPort);
 -		notifyPort = NULL;
- 	}
+-	}
 -	terminate();
 -	return kIOReturnSuccess;
 +	N548_LOG("N550M done req=%u rc=%u us=%u\n", req, rc, (uint32_t)n550_us(t0));
@@ -29422,9 +29507,7 @@ index 499bbd6..1e05a0e 100644
 +	{ 0x23, 0x30, 0xb0, 0 },                                /* LDO6 */
 +	{ 0x22, 0x24, 0xa4, 1000 },                             /* LDO5 */
 +};
- 
--static int
--n10_dt8_node(IORegistryEntry *parent, const char *name, const char *device_type, const char *p, unsigned int *props)
++
 +static bool
 +n596_rd(vm_offset_t h, uint32_t reg, uint32_t *val)
 +{
@@ -29453,7 +29536,9 @@ index 499bbd6..1e05a0e 100644
 +	}
 +	return ok;
 +}
-+
+ 
+-static int
+-n10_dt8_node(IORegistryEntry *parent, const char *name, const char *device_type, const char *p, unsigned int *props)
 +/* controller reset and timing again (rows 5 - 8), as the stock driver does after a failed transfer */
 +static void
 +n596_reinit(vm_offset_t h, uint32_t div, uint32_t n)
@@ -30108,11 +30193,11 @@ index 499bbd6..1e05a0e 100644
 +n626_word(const char *tag, vm_offset_t va, uint32_t base, uint32_t off)
  {
 -	char ub[80];
-+	uint32_t v;
- 
+-
 -	if (__atomic_fetch_add(&n472ns_closes, 1u, __ATOMIC_RELAXED) < N472NS_CLOSE_LINES) {
 -		uint32_t ms = n472ns_ms();
--
++	uint32_t v;
+ 
 -		n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NS close t=%u.%03u pid=%d\n", ms / 1000u, ms % 1000u,
 -		    proc_selfpid()), (int)sizeof(ub) - 2);
 -	}
@@ -31607,7 +31692,14 @@ index 499bbd6..1e05a0e 100644
 +	n620_mmu("off");
 +	if (n616_ph == 0) {                                     /* v618 / v620: the preview reads a whole frame, only in phase A1 */
 +		n609_post();
-+	}
+ 	}
+-	len = (uint64_t)sw * 4u * N10_FB_HEIGHT;         /* v400: the scanned rows only */
+-	n10_disp_pt = pt;
+-	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
+-	n10_disp_len = len;
+-	if (n10_disp_iova + len > 0x100000000ull) {
+-		why = "geometry";
+-		goto out;
 +}
 +
 +/*
@@ -31625,17 +31717,6 @@ index 499bbd6..1e05a0e 100644
 +	if (!n597_xfer(h, 0, &val, &is, false)) {
 +		return false;
  	}
--	len = (uint64_t)sw * 4u * N10_FB_HEIGHT;         /* v400: the scanned rows only */
--	n10_disp_pt = pt;
--	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
--	n10_disp_len = len;
--	if (n10_disp_iova + len > 0x100000000ull) {
--		why = "geometry";
--		goto out;
-+	val = 0;
-+	if (!n597_xfer(h, 1, &val, &is, false)) {
-+		return false;
- 	}
 -	for (uint64_t o = 0; o < len; o += 0x1000) {   /* v400: every 4 KiB page; contiguous pages form runs */
 -		uint64_t p = n10_disp_pa(o);
 -		if (o == 0) {
@@ -31650,6 +31731,10 @@ index 499bbd6..1e05a0e 100644
 -			if (r < N10_DISP_RUNS) {
 -				n10_disp_run[r].off = (uint32_t)o;
 -				n10_disp_run[r].va = (vm_offset_t)p;
++	val = 0;
++	if (!n597_xfer(h, 1, &val, &is, false)) {
++		return false;
++	}
 +	*out = val;
 +	return true;
 +}
@@ -31668,10 +31753,10 @@ index 499bbd6..1e05a0e 100644
 +				v = n604_u16(at + 4u + 4u * i + 2u);
  			}
 -			r++;
- 		}
+-		}
 -		if (r <= N10_DISP_RUNS) {
 -			n10_disp_run[r - 1].len += 0x1000u;
--		}
+ 		}
 -		last = p;
 -		n10_disp_pages++;
  	}
@@ -32076,7 +32161,7 @@ index 499bbd6..1e05a0e 100644
 +				end = i * 8u + j + 1u;
 +			}
 +		}
-+	}
+ 	}
 +	N548_LOG("N645L end=%u bytes=%u\n", end, cnt);
 +	for (c = 0; c < 3u; c++) {
 +		r = (const volatile uint32_t *)(n609_va + cand[c]);
@@ -32107,7 +32192,7 @@ index 499bbd6..1e05a0e 100644
 +				bad++;
 +			}
 +		}
- 	}
++	}
 +	N548_LOG("N645C stride=%u lines=%u bad=%u first=%u/%u\n", st, lines, bad, fl, fx);
 +	n646_st = st;
 +	n646_bar = lines;
@@ -32229,12 +32314,7 @@ index 499bbd6..1e05a0e 100644
 +	N548_LOG("N647L frames=%u drop=%u err=%u over=%u ms=%u\n", frames, drop, err, over, (uint32_t)(ns / 1000000u));
 +	return drop;
 +}
- 
--		b = b < n10_disp_len ? b : n10_disp_len;
--		a = a > lo ? a : lo;
--		b = b < hi ? b : hi;
--		if (a < b) {
--			n10_disp_put(a, b, n10_disp_run[i].va + (vm_offset_t)(a - n10_disp_run[i].off), src, bpr);
++
 +/* v648: box area of the snapshot, for the N648C lines */
 +static uint32_t
 +n648_sum(void)
@@ -32243,7 +32323,7 @@ index 499bbd6..1e05a0e 100644
 +	uint32_t h = 0x811c9dc5u;
 +
 +	for (uint32_t r = n648_y0; sh != NULL && r < N648_Y1; r++) {
-+		for (uint32_t x = 0; x < n648_k * n648_dw; x++) {
++		for (uint32_t x = 0; x < n648_ow; x++) {
 +			h = (h ^ sh[(uint64_t)r * N10_FB_WIDTH + N648_X0 + x]) * 0x01000193u;
 +		}
 +	}
@@ -32254,7 +32334,12 @@ index 499bbd6..1e05a0e 100644
 +n648_isqrt(uint32_t v)
 +{
 +	uint32_t r = 0, b;
-+
+ 
+-		b = b < n10_disp_len ? b : n10_disp_len;
+-		a = a > lo ? a : lo;
+-		b = b < hi ? b : hi;
+-		if (a < b) {
+-			n10_disp_put(a, b, n10_disp_run[i].va + (vm_offset_t)(a - n10_disp_run[i].off), src, bpr);
 +	for (b = 1u << 15; b != 0u; b >>= 1) {
 +		if ((r + b) * (r + b) <= v) {
 +			r += b;
@@ -32407,11 +32492,7 @@ index 499bbd6..1e05a0e 100644
  
 -	if (g == __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE)) {
 -		return;
--	}
--	for (uint32_t b = N482_NB / 2u; b < N482_NB; b++) {
--		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
--		uint64_t h = n485_bandhash(src, bpr, y, ye);
-+/* v655: app runs: turned, x 3 from y 240; boot, camview, camrear: the old box (unturned, x 2, y 896) */
++/* v655 / v677: app runs: turned, cut to 3:4, 1125 x 1500 from y 240; boot, camview, camrear: the old box (unturned, x 2, y 896) */
 +static void
 +n655_geom(void)
 +{
@@ -32421,11 +32502,19 @@ index 499bbd6..1e05a0e 100644
 +	n648_m = n654_run != 0u ? __atomic_load_n(&n655_mir[n655_cam], __ATOMIC_ACQUIRE) : 0u;
 +	tw = (n648_q & 1u) != 0u ? n648_ph : n648_pw;
 +	th = (n648_q & 1u) != 0u ? n648_pw : n648_ph;
-+	n648_dw = n654_run != 0u && tw > N655_DW ? N655_DW : tw;
-+	n648_dh = n654_run != 0u && th > N655_DH ? N655_DH : th;
-+	n648_k = n654_run != 0u ? 3u : 2u;
++	n648_dw = tw;
++	n648_dh = n654_run != 0u && th > tw * 4u / 3u ? tw * 4u / 3u : th;
++	n648_k = n654_run != 0u ? 0u : 2u;
++	n648_ow = n654_run != 0u ? N677_W : 2u * n648_dw;
++	n648_oh = n654_run != 0u ? N677_H : 2u * n648_dh;
 +	n648_y0 = n654_run != 0u ? N655_Y : N648_Y0;
-+	n648_x0 = (N10_FB_WIDTH - n648_k * n648_dw) / 2u;
++	n648_x0 = (N10_FB_WIDTH - n648_ow) / 2u;
++	if (n654_run != 0u) {
++		n677_cols(n648_dw);
+ 	}
+-	for (uint32_t b = N482_NB / 2u; b < N482_NB; b++) {
+-		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
+-		uint64_t h = n485_bandhash(src, bpr, y, ye);
 +}
  
 -		if (__atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != g) {
@@ -32451,6 +32540,8 @@ index 499bbd6..1e05a0e 100644
 +	N550_W(n608_csis, N623_INT0, N550_R(n608_csis, N623_INT0));     /* write-1-clear of what was read */
 +	n648_shown = 0;
 +	n648_drawn = 0;
++	n677_sum_t = n677_max_t = 0;
++	n677_n = n677_ui = 0;
 +	t0 = mach_absolute_time();
 +	while (n648_pic != NULL && ms < n649_view_ms) {
 +		if (n654_run != 0u) {
@@ -32528,7 +32619,6 @@ index 499bbd6..1e05a0e 100644
 +			static_assert(N648_PW * N648_PH <= N609_PW * N609_PH, "n648 picture inside the preview buffer");
 +			__atomic_add_fetch(&n609_seq, 1u, __ATOMIC_ACQ_REL);
 +			__atomic_thread_fence(__ATOMIC_RELEASE);
-+			static_assert(N648_PH * N655_DH <= N609_PW * N609_PH && N648_PW >= N655_DH, "n655 turned picture inside the preview buffer");
 +			n609_prev_w = n648_dw;
 +			n609_prev_h = n648_dh;
 +			for (i = 0; i < n648_dw * n648_dh; i++) {
@@ -32554,6 +32644,14 @@ index 499bbd6..1e05a0e 100644
 +	N548_LOG("N648V frames=%u shown=%u late=%u drop=%u err=%u over=%u ms=%u max_us=%u\n", frames, n648_shown, late, drop, err, over, (uint32_t)ms, max_us);
 +	N548_LOG("N648C a=%x b=%x c=%x after=%x before=%x gone=%u\n", cs[0], cs[1], cs[2], after, before,
 +	    __atomic_load_n(&n648_once, __ATOMIC_ACQUIRE) == 0u ? 1u : 0u);
++	if (n648_k == 0u) {                                     /* v677: draw time per picture copy (mean, max) */
++		uint64_t mean_ns = 0, max_ns = 0;
++
++		absolutetime_to_nanoseconds(n677_sum_t / (n677_n != 0u ? n677_n : 1u), &mean_ns);
++		absolutetime_to_nanoseconds(n677_max_t, &max_ns);
++		N548_LOG("N677C src=%ux%u dst=%ux%u draw_us=%u max=%u ui=%u\n", n648_dw, n648_dh, n648_ow, n648_oh, (uint32_t)(mean_ns / 1000u),
++		    (uint32_t)(max_ns / 1000u), n677_ui);
++	}
 +	/* mean = the last measured mean, first = the first one, last = ms of the last change */
 +	N548_LOG("N649A steps=%u exp=%x gain=%x mean=%u first=%u last=%u\n", steps, xe, xg, last, first, at);
 +	if (afail != 0u) {
@@ -35981,8 +36079,8 @@ index 499bbd6..1e05a0e 100644
 + * the next one only after the app has left the front. The same stages, registers and values as camview / camrear.
 + */
 +extern "C" void n654_camera(int *pid, int *pri, int *fg);       /* bsd/kern/kern_memorystatus.c */
-+static_assert((N10_FB_WIDTH - 3u * N648_PH) / 2u == 49u && (N10_FB_WIDTH - 3u * (N651_H / 4u)) / 2u == 138u && N651_W / 4u >= N655_DH &&
-+    (N651_H / 4u) * N655_DH <= N609_PW * N609_PH, "n655 turned front 1026 x 1320 at x 49, rear 849 x 1320 at x 138");
++static_assert((N651_H / 4u) * 4u / 3u == 377u && N648_PH * 4u / 3u == N648_PW && (N651_W / 4u) * (N651_H / 4u) <= N648_PW * N648_PH,
++    "n677 source cuts: rear 283 x 377, front 342 x 456; both pictures inside the n648 buffers");
 +static uint32_t n654_sel = 1u;                          /* 0 front, 1 rear; v658: the app opens in its rear mode, so rear first */
 +
 +/* v655: "camrot <0-3> <0|1>" = quarter turns clockwise and mirror of the current camera (the showing one, else the chosen one), from its next start */
@@ -36247,6 +36345,7 @@ index 499bbd6..1e05a0e 100644
 +	N548_LOG("N674V 0336\n");                             /* v674 (ios16_wifi7a_0336), DESIGN 251 H */
 +	N548_LOG("N675V 0337\n");                             /* v675 (ios16_wifi7a_0337): v674 content rerun */
 +	N548_LOG("N676V 0338\n");                             /* v676 (ios16_wifi7a_0338), DESIGN 252 H */
++	N548_LOG("N677V 0339\n");                             /* v677 (ios16_wifi7a_0339), DESIGN 253 C */
 +	N548_LOG("N668V 0330\n");                             /* v668 (ios16_wifi7a_0330), GPU design section 25 */
 +	N548_LOG("N667V 0329\n");                             /* v667 (ios16_wifi7a_0329), DESIGN 244 F */
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
@@ -36835,7 +36934,7 @@ index 499bbd6..1e05a0e 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +22169,17 @@ n10_disp_final(void)
+@@ -7455,6 +22269,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -36853,7 +36952,7 @@ index 499bbd6..1e05a0e 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +22323,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +22423,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -36871,7 +36970,7 @@ index 499bbd6..1e05a0e 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +22368,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +22468,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -36885,7 +36984,7 @@ index 499bbd6..1e05a0e 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +22387,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +22487,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -36894,7 +36993,7 @@ index 499bbd6..1e05a0e 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +22430,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +22530,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -36927,7 +37026,7 @@ index 499bbd6..1e05a0e 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +22464,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +22564,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -36935,7 +37034,7 @@ index 499bbd6..1e05a0e 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +22482,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +22582,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -36960,7 +37059,7 @@ index 499bbd6..1e05a0e 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +22536,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +22636,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
