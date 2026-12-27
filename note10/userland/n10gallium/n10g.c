@@ -427,6 +427,27 @@ static uint32_t ubo_mask(nir_shader *nir)
     return mask;
 }
 
+#ifdef N10_HOSTSW
+/* softpipe takes the position as an input, as the GL front end would give it. The translator emits the load_frag_coord
+ * intrinsic (what panfrost takes); nir_lower_sysvals_to_varyings only moves system value variables and leaves it, and
+ * softpipe then reads zero. */
+static bool position_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+    nir_variable **pos = data;
+
+    if (in->intrinsic != nir_intrinsic_load_frag_coord)
+        return false;
+    if (!*pos) {
+        *pos = nir_variable_create(b->shader, nir_var_shader_in, glsl_vec4_type(), "pos");
+        (*pos)->data.location = VARYING_SLOT_POS;
+        (*pos)->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+    }
+    b->cursor = nir_before_instr(&in->instr);
+    nir_def_replace(&in->def, nir_load_var(b, *pos));
+    return true;
+}
+#endif
+
 struct pipe_call { const struct n10g_pipeline_desc *d; char *why; size_t cap; void *result; };
 
 /* one vertex attribute of the shader: its element at the input's place */
@@ -483,10 +504,10 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
         return NULL;
     }
 #ifdef N10_HOSTSW
-    if (f && software) {        /* softpipe takes the position as an input, as the GL front end would give it */
-        const struct nir_lower_sysvals_to_varyings_options lower = { .frag_coord = true };
-        nir_lower_sysvals_to_varyings(nir, &lower);
-        nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
+    if (f && software) {
+        nir_variable *pos = NULL;
+        if (nir_shader_intrinsics_pass(nir, position_input, nir_metadata_control_flow, &pos))
+            nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
     }
 #endif
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));

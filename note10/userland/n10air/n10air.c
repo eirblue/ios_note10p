@@ -1247,7 +1247,9 @@ void n10air_survey(const void *bc, size_t len, const char *name, struct pipe_scr
     say(line);
     LLVMDisposeModule(module);
     LLVMContextDispose(context);
-    nir_shader *nir = n10air_nir(bc, len, screen, link, why, sizeof(why));
+    /* one function alone has no vertex outputs to match: no link, or every fragment input would stop it */
+    (void)link;
+    nir_shader *nir = n10air_nir(bc, len, screen, NULL, why, sizeof(why));
     snprintf(line, sizeof(line), "N678S %.6s xl=%.90s", name, nir ? "ok" : why);
     say(line);
     ralloc_free(nir);
