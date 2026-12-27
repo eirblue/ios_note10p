@@ -476,7 +476,7 @@ static nir_def *sample(LLVMValueRef inst, unsigned nargs)
 }
 
 /* the dot separated parts of "air.<name>[.<kind>].<type>..." */
-struct parts { char p[7][16]; unsigned n; };
+struct parts { char p[7][32]; unsigned n; };      /* "sample_texture_2d" is 17 characters */
 
 static void split(const char *s, struct parts *out)
 {
