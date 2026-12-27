@@ -1,5 +1,6 @@
-/* v676 (GPU design 50): n10mesa.dylib's interface for the device (n10g.h). Part B is n10gallium_draw.c's scenes on the GPU; parts C1 and
- * C2 are n10g_render and n10g_pipeline. Built with -DN10_DEVICE. */
+/* v676 / v678 (GPU design 50, 54): n10mesa.dylib's interface for the device (n10g.h): part B (n10gallium_draw.c's scenes) and the
+ * persistent buffers, textures, samplers, pipelines and passes that N10Metal uses. Built with -DN10_DEVICE; with -DN10_HOSTSW too, the
+ * host check n10r3b.c runs the same code over softpipe (or panfrost on the no-op shim with N10_R3B=drm). */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +13,7 @@ static void die(int line)
 {
     char text[64];
 
-    snprintf(text, sizeof(text), "N676G die line=%d", line);
+    snprintf(text, sizeof(text), "N678G die line=%d", line);
     if (sayer)
         sayer(text);
     _exit(80);
@@ -21,13 +22,26 @@ static void die(int line)
 
 #include "n10gallium_draw.c"
 #include "n10_gpu_abi.h"
+#include "n10air.h"
+#include "util/format/u_format.h"
+#ifdef N10_HOSTSW
+#include "gallium/drivers/softpipe/sp_public.h"
+#include "gallium/winsys/sw/null/null_sw_winsys.h"
+#endif
 
-struct nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, char *why, size_t cap);
-void n10air_survey(const void *bc, size_t len, const char *name, n10g_say_fn say);
+#ifdef N10_HOSTSW
+/* the libdrm stand-in's counters: the host check defines them (the Linux build has the real xf86drm.h) */
+extern uint32_t n10_drm_jobs, n10_drm_last_status;
+uint32_t n10_drm_live(void);
+uint64_t n10_drm_bytes(void);
+#endif
 
 static struct pipe_screen *gpu;
 static struct pipe_context *gctx;
 static int failed_before;
+#ifdef N10_HOSTSW
+static int software;                /* softpipe, not panfrost */
+#endif
 
 static int up(void)
 {
@@ -38,7 +52,19 @@ static int up(void)
 
     if (gctx)
         return 0;
+#ifdef N10_HOSTSW
+    const char *host = getenv("N10_R3B");
+    if (!host || strcmp(host, "drm")) {
+        glsl_type_singleton_init_or_ref();
+        gpu = softpipe_create_screen(null_sw_create());
+        gctx = gpu ? gpu->context_create(gpu, NULL, 0) : NULL;
+        software = 1;
+        return gctx ? 0 : -1;
+    }
+    const int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+#else
     const int fd = n10_drm_open();
+#endif
     if (fd < 0)
         return -1;
     setenv("PAN_MESA_DEBUG", "linear,noafbc,nocrc,nocache", 1);
@@ -75,191 +101,825 @@ static int on_thread(void *(*fn)(void *), void *arg)
 
 /* ---- part B ---- */
 
-struct probe_call { n10g_say_fn say; int result; };
+struct probe_call { n10g_say_fn say; int part, result; };
+
+static int probe_scene(struct probe_call *c, enum scene scene, unsigned frames, uint32_t (*pixels)[SIZE * SIZE])
+{
+    char line[112];
+    const uint32_t before = n10_drm_jobs, live = n10_drm_live();
+    unsigned right = 0, first = 0;
+
+    snprintf(line, sizeof(line), "N678G2 %s start", names[scene]);
+    c->say(line);
+    n10_drm_last_status = N10_ST_DONE;
+    draw(gctx, scene, frames, pixels);
+    for (unsigned f = 0; f < frames; f++) {
+        const unsigned bad = scene < REF_SCENES ? wrong(reference(names[scene]), pixels[f]) : wrong_extra(scene, pixels[f]);
+        right += bad == 0;
+        if (!f)
+            first = bad;
+    }
+    snprintf(line, sizeof(line), "N678G2 %s st=%u jobs=%u ok=%u/%u px=%u/%u bo=%u->%u", names[scene], n10_drm_last_status,
+             n10_drm_jobs - before, right, frames, SIZE * SIZE - first, SIZE * SIZE, live, n10_drm_live());
+    c->say(line);
+    failed_before = n10_drm_last_status != N10_ST_DONE;
+    /* + 1: the context's shader pool may start a new slab */
+    return right != frames || failed_before || n10_drm_live() > live + 1;
+}
 
 static void *probe_run(void *arg)
 {
     struct probe_call *c = arg;
     static uint32_t pixels[REPEATS][SIZE * SIZE];
-    char line[112];
-    int fails = 0, i;
+    char line[48];
+    int fails = 0;
 
     sayer = c->say;
     if (up()) {
-        c->say("N676G2 open fail");
-        c->result = -1;
+        c->say("N678G2 open fail");
         return NULL;
     }
-    for (i = 0; i < SCENES && !failed_before; i++) {
-        const struct n10_cap_scene *s = reference(names[i]);
-        const uint32_t before = n10_drm_jobs;
-
-        snprintf(line, sizeof(line), "N676G2 %s start", names[i]);
-        c->say(line);
-        draw(gctx, i, 1, pixels);
-        const unsigned bad = wrong(s, pixels[0]);
-        snprintf(line, sizeof(line), "N676G2 %s st=%u jobs=%u/%u px=%u/%u bo=%u", names[i], n10_drm_last_status, n10_drm_jobs - before,
-                 s->njob, SIZE * SIZE - bad, SIZE * SIZE, n10_drm_live());
-        c->say(line);
-        fails += bad != 0 || n10_drm_last_status != N10_ST_DONE;
-        failed_before = n10_drm_last_status != N10_ST_DONE;        /* stop after the first GPU fault or job timeout */
+    if (c->part >= 0 && c->part < SCENES) {
+        fails = probe_scene(c, c->part, 1, pixels);
+    } else if (c->part == SCENES) {
+        /* the context's own buffers are made by the first frame */
+        fails = probe_scene(c, S_TRI, 1, pixels);
+        if (!failed_before)
+            fails += probe_scene(c, S_TRI, REPEATS, pixels);
+        if (!failed_before)
+            fails += probe_scene(c, S_TEX, REPEATS, pixels);
+    } else {
+        return NULL;
     }
-    if (!failed_before) {
-        const struct n10_cap_scene *s = reference("tri");
-        const uint32_t before = n10_drm_jobs, live = n10_drm_live();
-        unsigned right = 0;
-
-        draw(gctx, S_TRI, REPEATS, pixels);
-        for (unsigned f = 0; f < REPEATS; f++)
-            right += wrong(s, pixels[f]) == 0;
-        snprintf(line, sizeof(line), "N676G2 rep st=%u ok=%u/%u jobs=%u bo=%u->%u", n10_drm_last_status, right, REPEATS,
-                 n10_drm_jobs - before, live, n10_drm_live());
-        c->say(line);
-        failed_before = n10_drm_last_status != N10_ST_DONE;
-        fails += right != REPEATS || failed_before || n10_drm_live() > live + 1;
-    }
-    snprintf(line, sizeof(line), "N676G2 sum fail=%d run=%d/%d", fails, i, SCENES);
+    snprintf(line, sizeof(line), "N678G2 part %d fail=%d", c->part, fails);
     c->say(line);
     c->result = fails;
     return NULL;
 }
 
-__attribute__((visibility("default"))) int n10g_probe(n10g_say_fn say)
+__attribute__((visibility("default"))) int n10g_probe(int part, n10g_say_fn say)
 {
-    struct probe_call c = { say, -1 };
+    struct probe_call c = { say, part, -1 };
 
     return on_thread(probe_run, &c) ? -1 : c.result;
 }
 
-/* ---- the translator's two entries ---- */
+/* ---- the persistent objects ---- */
 
-struct pipe_call { const void *vbc, *fbc; size_t vlen, flen; char *why; size_t cap; void *result; };
-struct n10g_pipe { void *vs, *fs; };
+enum { K_BUFFER = 0x4e31, K_TEXTURE, K_SAMPLER, K_PIPELINE };
 
-static void *compile(gl_shader_stage stage, const void *bc, size_t len, char *why, size_t cap)
+struct buffer { uint32_t kind; struct pipe_resource *r; struct pipe_transfer *t; uint8_t *map; size_t bytes; };
+struct texture { uint32_t kind, width, height, bpp; struct pipe_resource *r; struct pipe_sampler_view *view; };
+struct sampler { uint32_t kind; void *cso; };
+struct pipeline {
+    uint32_t kind;
+    void *vs, *fs, *blend, *ve;
+    uint32_t ubos[2], textures[2];      /* per stage: the buffers read as constants; texture and sampler slots */
+    uint32_t nvb, vb_metal[N10G_SLOTS]; /* vertex buffer slot -> Metal buffer index */
+    uint32_t nattr;
+    struct { uint32_t slot, offset, stride, size, step, rate; } attr[N10G_SLOTS];
+};
+
+static enum pipe_format format_of(uint32_t mtl, uint32_t *bpp)
 {
-    struct nir_shader *nir = n10air_nir(bc, len, gpu, why, cap);
+    static const struct { uint32_t mtl; enum pipe_format pipe; uint32_t bpp; } t[] = {
+        { 70, PIPE_FORMAT_R8G8B8A8_UNORM, 4 }, { 80, PIPE_FORMAT_B8G8R8A8_UNORM, 4 }, { 81, PIPE_FORMAT_B8G8R8A8_SRGB, 4 },
+        { 115, PIPE_FORMAT_R16G16B16A16_FLOAT, 8 }, { 10, PIPE_FORMAT_R8_UNORM, 1 }, { 30, PIPE_FORMAT_R8G8_UNORM, 2 },
+    };
 
-    if (!nir)
+    for (unsigned i = 0; i < ARRAY_SIZE(t); i++)
+        if (t[i].mtl == mtl) {
+            *bpp = t[i].bpp;
+            return t[i].pipe;
+        }
+    return PIPE_FORMAT_NONE;
+}
+
+static struct pipe_resource *buffer_resource(size_t bytes, unsigned flags)
+{
+    struct pipe_resource t;
+
+    memset(&t, 0, sizeof(t));
+    t.target = PIPE_BUFFER;
+    t.format = PIPE_FORMAT_R8_UNORM;
+    t.width0 = (unsigned)bytes;
+    t.height0 = 1;
+    t.depth0 = 1;
+    t.array_size = 1;
+    t.bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER;
+    t.flags = flags;
+    return gpu->resource_create(gpu, &t);
+}
+
+struct make_call {
+    size_t bytes;
+    uint32_t format, width, height;
+    const struct n10g_sampler_desc *sampler;
+    void *result;
+};
+
+static void *buffer_run(void *arg)
+{
+    struct make_call *c = arg;
+    struct buffer *o;
+    struct pipe_box box;
+
+    if (!c->bytes || c->bytes > 16u << 20 || up() || !(o = calloc(1, sizeof(*o))))
         return NULL;
-    if (nir->info.stage != stage) {
-        snprintf(why, cap, "wrong stage");
+    o->kind = K_BUFFER;
+    o->bytes = c->bytes;
+    o->r = buffer_resource(c->bytes, PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT);
+    if (o->r) {
+        u_box_1d(0, (int)c->bytes, &box);
+        o->map = gctx->buffer_map(gctx, o->r, 0,
+                                  PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT | PIPE_MAP_UNSYNCHRONIZED,
+                                  &box, &o->t);
+    }
+    if (!o->map) {
+        pipe_resource_reference(&o->r, NULL);
+        free(o);
         return NULL;
     }
+    memset(o->map, 0, c->bytes);
+    c->result = o;
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void *n10g_buffer(size_t bytes, void **contents)
+{
+    struct make_call c = { .bytes = bytes };
+
+    *contents = NULL;
+    if (on_thread(buffer_run, &c) || !c.result)
+        return NULL;
+    *contents = ((struct buffer *)c.result)->map;
+    return c.result;
+}
+
+static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t height)
+{
+    struct texture *o;
+    struct pipe_resource t;
+    uint32_t bpp = 0;
+    const enum pipe_format f = format_of(format, &bpp);
+
+    if (f == PIPE_FORMAT_NONE || !width || !height || width > 4096 || height > 4096 || !(o = calloc(1, sizeof(*o))))
+        return NULL;
+    memset(&t, 0, sizeof(t));
+    t.target = PIPE_TEXTURE_2D;
+    t.format = f;
+    t.width0 = width;
+    t.height0 = height;
+    t.depth0 = 1;
+    t.array_size = 1;
+    t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
+    o->kind = K_TEXTURE;
+    o->width = width;
+    o->height = height;
+    o->bpp = bpp;
+    o->r = gpu->resource_create(gpu, &t);
+    if (!o->r) {
+        free(o);
+        return NULL;
+    }
+    return o;
+}
+
+static void *texture_run(void *arg)
+{
+    struct make_call *c = arg;
+
+    if (!up())
+        c->result = texture_new(c->format, c->width, c->height);
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint32_t width, uint32_t height)
+{
+    struct make_call c = { .format = format, .width = width, .height = height };
+
+    return on_thread(texture_run, &c) ? NULL : c.result;
+}
+
+struct copy_call { struct texture *t; uint32_t x, y, w, h; void *data; size_t row; int write, result; };
+
+static void *copy_run(void *arg)
+{
+    struct copy_call *c = arg;
+    struct texture *t = c->t;
+    struct pipe_box box;
+
+    if (!t || t->kind != K_TEXTURE || !c->data || !c->w || !c->h || c->x >= t->width || c->y >= t->height ||
+        c->w > t->width - c->x || c->h > t->height - c->y || c->row < (size_t)c->w * t->bpp)
+        return NULL;
+    u_box_2d(c->x, c->y, c->w, c->h, &box);
+    if (c->write) {
+        gctx->texture_subdata(gctx, t->r, 0, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
+    } else {
+        struct pipe_transfer *transfer = NULL;
+        const uint8_t *map = gctx->texture_map(gctx, t->r, 0, PIPE_MAP_READ, &box, &transfer);
+        if (!map)
+            return NULL;
+        for (uint32_t y = 0; y < c->h; y++)
+            memcpy((uint8_t *)c->data + (size_t)y * c->row, map + (size_t)y * transfer->stride, (size_t)c->w * t->bpp);
+        gctx->texture_unmap(gctx, transfer);
+    }
+    c->result = 0;
+    return NULL;
+}
+
+__attribute__((visibility("default"))) int n10g_write(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data,
+                                                      size_t row)
+{
+    struct copy_call c = { texture, x, y, w, h, (void *)data, row, 1, -1 };
+
+    return on_thread(copy_run, &c) ? -1 : c.result;
+}
+
+__attribute__((visibility("default"))) int n10g_read(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data,
+                                                     size_t row)
+{
+    struct copy_call c = { texture, x, y, w, h, data, row, 0, -1 };
+
+    return on_thread(copy_run, &c) ? -1 : c.result;
+}
+
+static unsigned wrap_of(uint32_t mode)
+{
+    static const unsigned t[] = { PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE, PIPE_TEX_WRAP_REPEAT,
+                                  PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_CLAMP_TO_BORDER };
+
+    return mode < ARRAY_SIZE(t) ? t[mode] : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+}
+
+static void *sampler_cso(const struct n10g_sampler_desc *d)
+{
+    struct pipe_sampler_state s;
+
+    memset(&s, 0, sizeof(s));
+    s.wrap_s = wrap_of(d->s);
+    s.wrap_t = wrap_of(d->t);
+    s.wrap_r = wrap_of(d->r);
+    s.min_img_filter = d->min_filter ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+    s.mag_img_filter = d->mag_filter ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+    s.min_mip_filter = d->mip_filter == 2 ? PIPE_TEX_MIPFILTER_LINEAR : d->mip_filter == 1 ? PIPE_TEX_MIPFILTER_NEAREST
+                                                                                           : PIPE_TEX_MIPFILTER_NONE;
+    s.unnormalized_coords = d->unnormalized != 0;
+    s.min_lod = d->lod_min;
+    s.max_lod = d->lod_max > 16.0f ? 16.0f : d->lod_max;
+    return gctx->create_sampler_state(gctx, &s);
+}
+
+static void *sampler_run(void *arg)
+{
+    struct make_call *c = arg;
+    struct sampler *o;
+
+    if (up() || !(o = calloc(1, sizeof(*o))))
+        return NULL;
+    o->kind = K_SAMPLER;
+    o->cso = sampler_cso(c->sampler);
+    if (!o->cso) {
+        free(o);
+        return NULL;
+    }
+    c->result = o;
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void *n10g_sampler(const struct n10g_sampler_desc *d)
+{
+    struct make_call c = { .sampler = d };
+
+    return on_thread(sampler_run, &c) ? NULL : c.result;
+}
+
+/* ---- pipelines ---- */
+
+static enum pipe_format vertex_format(uint32_t mtl)
+{
+    static const enum pipe_format t[] = {
+        [7] = PIPE_FORMAT_R8G8_UNORM, [8] = PIPE_FORMAT_R8G8B8_UNORM, [9] = PIPE_FORMAT_R8G8B8A8_UNORM,
+        [10] = PIPE_FORMAT_R8G8_SNORM, [11] = PIPE_FORMAT_R8G8B8_SNORM, [12] = PIPE_FORMAT_R8G8B8A8_SNORM,
+        [19] = PIPE_FORMAT_R16G16_UNORM, [20] = PIPE_FORMAT_R16G16B16_UNORM, [21] = PIPE_FORMAT_R16G16B16A16_UNORM,
+        [22] = PIPE_FORMAT_R16G16_SNORM, [23] = PIPE_FORMAT_R16G16B16_SNORM, [24] = PIPE_FORMAT_R16G16B16A16_SNORM,
+        [25] = PIPE_FORMAT_R16G16_FLOAT, [26] = PIPE_FORMAT_R16G16B16_FLOAT, [27] = PIPE_FORMAT_R16G16B16A16_FLOAT,
+        [28] = PIPE_FORMAT_R32_FLOAT, [29] = PIPE_FORMAT_R32G32_FLOAT, [30] = PIPE_FORMAT_R32G32B32_FLOAT,
+        [31] = PIPE_FORMAT_R32G32B32A32_FLOAT, [42] = PIPE_FORMAT_B8G8R8A8_UNORM,
+    };
+
+    return mtl < ARRAY_SIZE(t) ? t[mtl] : PIPE_FORMAT_NONE;       /* gaps are 0 = PIPE_FORMAT_NONE */
+}
+
+/* the buffers a translated shader reads: every load_ubo has a constant block */
+static uint32_t ubo_mask(nir_shader *nir)
+{
+    uint32_t mask = 0;
+
+    nir_foreach_function_impl(impl, nir)
+        nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+                if (instr->type == nir_instr_type_intrinsic) {
+                    nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+                    if (i->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(i->src[0]))
+                        mask |= 1u << nir_src_as_uint(i->src[0]);
+                }
+    return mask;
+}
+
+struct pipe_call { const struct n10g_pipeline_desc *d; char *why; size_t cap; void *result; };
+
+/* one vertex attribute of the shader: its element at the input's place */
+static int attribute(struct pipe_call *c, struct pipeline *p, struct pipe_vertex_element *ve, unsigned location, unsigned at)
+{
+    const struct n10g_pipeline_desc *d = c->d;
+    unsigned i = 0, slot = 0;
+
+    while (i < d->nattr && i < N10G_SLOTS && d->attr[i].location != location)
+        i++;
+    if (i == d->nattr || i == N10G_SLOTS) {
+        snprintf(c->why, c->cap, "attribute %u not in the vertex descriptor", location);
+        return -1;
+    }
+    const struct n10g_attribute *a = &d->attr[i];
+    const enum pipe_format f = vertex_format(a->format);
+    if (f == PIPE_FORMAT_NONE || a->buffer >= N10G_SLOTS || a->step > 2 || a->stride > 2048 || at >= N10G_SLOTS) {
+        snprintf(c->why, c->cap, "attribute %u: format %u step %u stride %u", location, a->format, a->step, a->stride);
+        return -1;
+    }
+    while (slot < p->nvb && p->vb_metal[slot] != a->buffer)
+        slot++;
+    if (slot == p->nvb)
+        p->vb_metal[p->nvb++] = a->buffer;
+    ve[at].src_format = f;
+    ve[at].src_offset = a->offset;
+    ve[at].vertex_buffer_index = slot;
+    ve[at].src_stride = a->step ? a->stride : 0;
+    ve[at].instance_divisor = a->step == 2 ? (a->rate ? a->rate : 1) : 0;
+    p->attr[at].slot = slot;
+    p->attr[at].offset = a->offset;
+    p->attr[at].stride = ve[at].src_stride;
+    p->attr[at].size = util_format_get_blocksize(f);
+    p->attr[at].step = a->step;
+    p->attr[at].rate = ve[at].instance_divisor;
+    p->nattr = MAX2(p->nattr, at + 1);
+    return 0;
+}
+
+static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage stage, struct n10air_link *link)
+{
+    const struct n10g_pipeline_desc *d = c->d;
+    const int f = stage == MESA_SHADER_FRAGMENT;
+    char why[96] = "";
+
+    nir_shader *nir = n10air_nir(f ? d->fbc : d->vbc, f ? d->flen : d->vlen, gpu, link, why, sizeof(why));
+    if (!nir) {
+        snprintf(c->why, c->cap, "%s: %s", f ? "fragment" : "vertex", why);
+        return NULL;
+    }
+    if (nir->info.stage != stage) {
+        snprintf(c->why, c->cap, "wrong stage");
+        ralloc_free(nir);
+        return NULL;
+    }
+#ifdef N10_HOSTSW
+    if (f && software) {        /* softpipe takes the position as an input, as the GL front end would give it */
+        const struct nir_lower_sysvals_to_varyings_options lower = { .frag_coord = true };
+        nir_lower_sysvals_to_varyings(nir, &lower);
+        nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
+    }
+#endif
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     nir->info.first_ubo_is_default_ubo = true;     /* panfrost asserts it; block 0 (Metal buffer 0) is the pushable one */
+    p->textures[f] = n10_textures_used(nir);
+    p->ubos[f] = ubo_mask(nir);
+    if (!f) {
+        struct pipe_vertex_element ve[N10G_SLOTS];
+        memset(ve, 0, sizeof(ve));
+        nir_foreach_shader_in_variable(v, nir)
+            if (attribute(c, p, ve, v->data.location - VERT_ATTRIB_GENERIC0, v->data.driver_location)) {
+                ralloc_free(nir);
+                return NULL;
+            }
+        p->ve = gctx->create_vertex_elements_state(gctx, p->nattr, ve);
+    }
     struct pipe_shader_state state;
     memset(&state, 0, sizeof(state));
     state.type = PIPE_SHADER_IR_NIR;
     state.ir.nir = nir;                 /* the driver owns it */
-    void *cso = stage == MESA_SHADER_VERTEX ? gctx->create_vs_state(gctx, &state) : gctx->create_fs_state(gctx, &state);
+    void *cso = f ? gctx->create_fs_state(gctx, &state) : gctx->create_vs_state(gctx, &state);
     if (!cso)
-        snprintf(why, cap, "driver refused");
+        snprintf(c->why, c->cap, "driver refused");
     return cso;
+}
+
+static int blend_of(struct pipe_call *c, struct pipeline *p)
+{
+    static const unsigned factors[] = {
+        PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_SRC_COLOR, PIPE_BLENDFACTOR_INV_SRC_COLOR,
+        PIPE_BLENDFACTOR_SRC_ALPHA, PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLENDFACTOR_DST_COLOR, PIPE_BLENDFACTOR_INV_DST_COLOR,
+        PIPE_BLENDFACTOR_DST_ALPHA, PIPE_BLENDFACTOR_INV_DST_ALPHA, PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
+    };
+    static const unsigned ops[] = { PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT, PIPE_BLEND_MIN, PIPE_BLEND_MAX };
+    const struct n10g_pipeline_desc *d = c->d;
+    struct pipe_blend_state blend;
+
+    memset(&blend, 0, sizeof(blend));
+    blend.rt[0].colormask = (d->write_mask & 8 ? PIPE_MASK_R : 0) | (d->write_mask & 4 ? PIPE_MASK_G : 0) |
+                            (d->write_mask & 2 ? PIPE_MASK_B : 0) | (d->write_mask & 1 ? PIPE_MASK_A : 0);
+    if (d->blend) {
+        if (d->rgb_op >= ARRAY_SIZE(ops) || d->alpha_op >= ARRAY_SIZE(ops) || d->src_rgb >= ARRAY_SIZE(factors) ||
+            d->dst_rgb >= ARRAY_SIZE(factors) || d->src_alpha >= ARRAY_SIZE(factors) || d->dst_alpha >= ARRAY_SIZE(factors)) {
+            snprintf(c->why, c->cap, "blend %u %u/%u %u %u/%u", d->rgb_op, d->src_rgb, d->dst_rgb, d->alpha_op, d->src_alpha,
+                     d->dst_alpha);
+            return -1;
+        }
+        const int rgb_one = d->rgb_op >= 3, alpha_one = d->alpha_op >= 3;       /* min and max ignore the factors */
+        blend.rt[0].blend_enable = 1;
+        blend.rt[0].rgb_func = ops[d->rgb_op];
+        blend.rt[0].alpha_func = ops[d->alpha_op];
+        blend.rt[0].rgb_src_factor = rgb_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_rgb];
+        blend.rt[0].rgb_dst_factor = rgb_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_rgb];
+        blend.rt[0].alpha_src_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_alpha];
+        blend.rt[0].alpha_dst_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_alpha];
+    }
+    p->blend = gctx->create_blend_state(gctx, &blend);
+    return p->blend ? 0 : -1;
+}
+
+static void pipeline_free(struct pipeline *p)
+{
+    if (p->vs)
+        gctx->delete_vs_state(gctx, p->vs);
+    if (p->fs)
+        gctx->delete_fs_state(gctx, p->fs);
+    if (p->ve)
+        gctx->delete_vertex_elements_state(gctx, p->ve);
+    if (p->blend)
+        gctx->delete_blend_state(gctx, p->blend);
+    free(p);
 }
 
 static void *pipeline_run(void *arg)
 {
     struct pipe_call *c = arg;
+    static struct n10air_link link;
+    struct pipeline *p;
+    uint32_t bpp;
 
     if (up()) {
         snprintf(c->why, c->cap, "no GPU");
         return NULL;
     }
-    void *vs = compile(MESA_SHADER_VERTEX, c->vbc, c->vlen, c->why, c->cap);
-    void *fs = vs ? compile(MESA_SHADER_FRAGMENT, c->fbc, c->flen, c->why, c->cap) : NULL;
-    if (!fs)
+    if (format_of(c->d->format, &bpp) == PIPE_FORMAT_NONE) {
+        snprintf(c->why, c->cap, "colour format %u", c->d->format);
         return NULL;
-    struct n10g_pipe *p = calloc(1, sizeof(*p));
-    if (p) {
-        p->vs = vs;
-        p->fs = fs;
+    }
+    if (!(p = calloc(1, sizeof(*p))))
+        return NULL;
+    p->kind = K_PIPELINE;
+    link.n = 0;
+    p->vs = compile(c, p, MESA_SHADER_VERTEX, &link);
+    p->fs = p->vs ? compile(c, p, MESA_SHADER_FRAGMENT, &link) : NULL;
+    if (!p->fs || blend_of(c, p)) {
+        pipeline_free(p);
+        return NULL;
     }
     c->result = p;
     return NULL;
 }
 
-__attribute__((visibility("default"))) void *n10g_pipeline(const void *vbc, size_t vlen, const void *fbc, size_t flen, char *why, size_t cap)
+__attribute__((visibility("default"))) void *n10g_pipeline(const struct n10g_pipeline_desc *d, char *why, size_t cap)
 {
-    struct pipe_call c = { vbc, fbc, vlen, flen, why, cap, NULL };
+    struct pipe_call c = { d, why, cap, NULL };
 
     if (cap)
         why[0] = 0;
     return on_thread(pipeline_run, &c) ? NULL : c.result;
 }
 
-struct survey_call { const void *bc; size_t len; const char *name; n10g_say_fn say; };
+/* ---- release ---- */
 
-static void *survey_run(void *arg)
+static void *release_run(void *arg)
 {
-    struct survey_call *c = arg;
-
-    n10air_survey(c->bc, c->len, c->name, c->say);
+    switch (*(const uint32_t *)arg) {
+    case K_BUFFER: {
+        struct buffer *o = arg;
+        gctx->buffer_unmap(gctx, o->t);
+        pipe_resource_reference(&o->r, NULL);
+        break;
+    }
+    case K_TEXTURE: {
+        struct texture *o = arg;
+        pipe_sampler_view_reference(&o->view, NULL);
+        pipe_resource_reference(&o->r, NULL);
+        break;
+    }
+    case K_SAMPLER:
+        gctx->delete_sampler_state(gctx, ((struct sampler *)arg)->cso);
+        break;
+    case K_PIPELINE:
+        pipeline_free(arg);
+        return NULL;
+    default:
+        return NULL;
+    }
+    *(uint32_t *)arg = 0;
+    free(arg);
     return NULL;
 }
 
-__attribute__((visibility("default"))) void n10g_survey(const void *bc, size_t len, const char *name, n10g_say_fn say)
+__attribute__((visibility("default"))) void n10g_release(void *object)
 {
-    struct survey_call c = { bc, len, name, say };
-
-    (void)on_thread(survey_run, &c);
+    if (object)
+        (void)on_thread(release_run, object);
 }
 
-/* ---- render: clear or load, one triangle list, read back ---- */
+/* ---- a pass ---- */
 
-struct render_call { struct n10g_draw *d; int result; };
+struct pass_state {
+    struct texture *target;
+    struct texture *blank;              /* bound where a shader has a texture slot and the draw has none */
+    void *plain;                        /* the same for samplers */
+    void *copy[2][N10G_SLOTS];          /* constants copied for this draw */
+};
 
-static void bind_constants(gl_shader_stage stage, unsigned slot, struct pipe_resource *r, uint32_t bytes)
+static struct pass_state ps;
+
+static struct pipe_sampler_view *view_of(struct texture *t)
 {
-    struct pipe_constant_buffer cb;
-
-    memset(&cb, 0, sizeof(cb));
-    cb.buffer = r;
-    cb.buffer_size = bytes;
-    gctx->set_constant_buffer(gctx, stage, slot, false, r ? &cb : NULL);
+    if (!t->view) {
+        struct pipe_sampler_view v;
+        u_sampler_view_default_template(&v, t->r, t->r->format);
+        t->view = gctx->create_sampler_view(gctx, t->r, &v);
+    }
+    return t->view;
 }
 
-static void *render_run(void *arg)
+/* stage s (0 vertex, 1 fragment): constants, textures and samplers of one draw; 0 = done */
+static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s)
 {
-    struct render_call *c = arg;
-    struct n10g_draw *d = c->d;
+    const gl_shader_stage stage = s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+    const struct n10g_bind *bind = s ? d->fbuf : d->vbuf;
 
-    if (failed_before || up() || !d->pixels || !d->width || !d->height || d->width > 1024 || d->height > 1024 || d->stride < d->width * 4)
+    for (unsigned i = 0; i < N10G_SLOTS; i++) {
+        struct pipe_constant_buffer cb;
+        memset(&cb, 0, sizeof(cb));
+        free(ps.copy[s][i]);
+        ps.copy[s][i] = NULL;
+        if (p->ubos[s] >> i & 1) {
+            const struct buffer *o = bind[i].buffer;
+            const uint8_t *from = bind[i].bytes;
+            size_t len = bind[i].length;
+            if (o) {
+                if (o->kind != K_BUFFER || bind[i].offset >= o->bytes)
+                    return -1;
+                len = o->bytes - bind[i].offset;
+                from = o->map + bind[i].offset;
+            }
+            if (!from || !len)
+                return -1;              /* a buffer the shader reads is not bound */
+            len = MIN2(len, 65536);
+            cb.buffer_size = (unsigned)len;
+            if (o && !(bind[i].offset & 15)) {
+                cb.buffer = o->r;
+                cb.buffer_offset = bind[i].offset;
+            } else {
+                if (!(ps.copy[s][i] = calloc(1, (len + 15) & ~(size_t)15)))
+                    return -1;
+                memcpy(ps.copy[s][i], from, len);
+                cb.user_buffer = ps.copy[s][i];
+            }
+        }
+        gctx->set_constant_buffer(gctx, stage, i, false, cb.buffer_size ? &cb : NULL);
+    }
+
+    if (p->textures[s]) {
+        struct pipe_sampler_view *views[N10G_SLOTS];
+        void *samplers[N10G_SLOTS];
+        const unsigned n = p->textures[s];
+        for (unsigned i = 0; i < n; i++) {
+            struct texture *t = s ? d->ftex[i] : d->vtex[i];
+            const struct sampler *m = s ? d->fsmp[i] : d->vsmp[i];
+            if (!t)
+                t = ps.blank;
+            if (t->kind != K_TEXTURE || t == ps.target || (m && m->kind != K_SAMPLER) || !(views[i] = view_of(t)))
+                return -1;
+            samplers[i] = m ? m->cso : ps.plain;
+        }
+        gctx->set_sampler_views(gctx, stage, 0, n, 0, false, views);
+        gctx->bind_sampler_states(gctx, stage, 0, n, samplers);
+    }
+    return 0;
+}
+
+/* 1 = drawn (or nothing to draw), 0 = refused */
+static int one_draw(const struct n10g_draw *d)
+{
+    static const enum mesa_prim prims[] = { MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP, MESA_PRIM_TRIANGLES,
+                                            MESA_PRIM_TRIANGLE_STRIP };
+    const struct pipeline *p = d->pipeline;
+    const struct texture *target = ps.target;
+
+    if (!p || p->kind != K_PIPELINE || d->primitive >= ARRAY_SIZE(prims))
+        return 0;
+    if (!d->count || !d->instances)
+        return 1;
+    if (d->count > 1u << 22 || d->instances > 1u << 16 || d->start > 1u << 22 || d->base_instance > 1u << 16)
+        return 0;
+
+    struct pipe_scissor_state sc = { 0, 0, target->width, target->height };
+    if (d->has_scissor) {
+        const uint32_t x = MIN2(d->scissor[0], target->width), y = MIN2(d->scissor[1], target->height);
+        sc.minx = x;
+        sc.miny = y;
+        sc.maxx = x + MIN2(d->scissor[2], target->width - x);
+        sc.maxy = y + MIN2(d->scissor[3], target->height - y);
+        if (sc.minx >= sc.maxx || sc.miny >= sc.maxy)
+            return 1;
+    }
+
+    struct pipe_draw_info info;
+    struct pipe_draw_start_count_bias dc;
+    memset(&info, 0, sizeof(info));
+    memset(&dc, 0, sizeof(dc));
+    info.mode = prims[d->primitive];
+    info.instance_count = d->instances;
+    info.start_instance = d->base_instance;
+    dc.start = d->start;
+    dc.count = d->count;
+
+    /* the highest vertex that will be fetched */
+    int64_t top = (int64_t)d->start + d->count - 1;
+    if (d->index) {
+        const struct buffer *ib = d->index;
+        const uint32_t size = d->index_size;
+        if (ib->kind != K_BUFFER || (size != 2 && size != 4) || d->index_offset % size ||
+            d->index_offset + (uint64_t)d->count * size > ib->bytes)
+            return 0;
+        const int restart = d->primitive == 2 || d->primitive == 4;
+        const uint32_t cut = size == 2 ? 0xffffu : 0xffffffffu;
+        uint32_t low = ~0u, high = 0;
+        for (uint32_t k = 0; k < d->count; k++) {
+            uint32_t v = 0;
+            memcpy(&v, ib->map + d->index_offset + (size_t)k * size, size);
+            if (restart && v == cut)
+                continue;
+            low = MIN2(low, v);
+            high = MAX2(high, v);
+        }
+        if (low > high)
+            return 1;
+        if (high > 1u << 22 || (int64_t)low + d->base_vertex < 0)
+            return 0;
+        top = (int64_t)high + d->base_vertex;
+        info.index_size = size;
+        info.index.resource = ib->r;
+        info.index_bounds_valid = true;
+        info.min_index = low;
+        info.max_index = high;
+        info.primitive_restart = restart;
+        info.restart_index = cut;
+        dc.start = d->index_offset / size;
+        dc.index_bias = d->base_vertex;
+    }
+
+    /* every attribute fetch stays inside its buffer: outside it the GPU would fault */
+    struct pipe_resource *temporary[N10G_SLOTS] = { NULL };
+    struct pipe_vertex_buffer vb[N10G_SLOTS];
+    size_t have[N10G_SLOTS];
+    memset(vb, 0, sizeof(vb));
+    for (unsigned i = 0; i < p->nvb; i++) {
+        const struct n10g_bind *b = &d->vbuf[p->vb_metal[i]];
+        const struct buffer *o = b->buffer;
+        if (o) {
+            if (o->kind != K_BUFFER || b->offset >= o->bytes)
+                return 0;
+            have[i] = o->bytes - b->offset;
+        } else if (b->bytes && b->length && b->length <= 65536) {
+            have[i] = b->length;
+        } else {
+            return 0;
+        }
+    }
+    for (unsigned i = 0; i < p->nattr; i++) {
+        const uint64_t last = p->attr[i].step == 0 ? 0 : p->attr[i].step == 1 ? (uint64_t)top
+                              : d->base_instance + (d->instances - 1) / p->attr[i].rate;
+        if (p->attr[i].size && last * p->attr[i].stride + p->attr[i].offset + p->attr[i].size > have[p->attr[i].slot])
+            return 0;
+    }
+
+    if (bind_stage(p, d, 0) || bind_stage(p, d, 1))
+        return 0;
+
+    for (unsigned i = 0; i < p->nvb; i++) {
+        const struct n10g_bind *b = &d->vbuf[p->vb_metal[i]];
+        const struct buffer *o = b->buffer;
+        if (o) {
+            pipe_resource_reference(&vb[i].buffer.resource, o->r);      /* the driver takes the reference */
+            vb[i].buffer_offset = b->offset;
+        } else {
+            temporary[i] = buffer_resource(b->length, 0);
+            CHECK(temporary[i]);
+            pipe_buffer_write(gctx, temporary[i], 0, b->length, b->bytes);
+            pipe_resource_reference(&vb[i].buffer.resource, temporary[i]);
+        }
+    }
+    gctx->set_vertex_buffers(gctx, p->nvb, p->nvb ? vb : NULL);
+    gctx->bind_vertex_elements_state(gctx, p->ve);
+    gctx->bind_blend_state(gctx, p->blend);
+    gctx->bind_vs_state(gctx, p->vs);
+    gctx->bind_fs_state(gctx, p->fs);
+
+    float w = target->width, h = target->height, x = 0, y = 0, near = 0, far = 1;
+    if (d->has_viewport) {
+        x = d->viewport[0];
+        y = d->viewport[1];
+        w = d->viewport[2];
+        h = d->viewport[3];
+        near = d->viewport[4];
+        far = d->viewport[5];
+    }
+    struct pipe_viewport_state vp;
+    memset(&vp, 0, sizeof(vp));
+    vp.scale[0] = w / 2.0f;
+    vp.translate[0] = x + w / 2.0f;
+    vp.scale[1] = -h / 2.0f;                /* Metal: y up in clip space, row 0 at the top */
+    vp.translate[1] = y + h / 2.0f;
+    vp.scale[2] = far - near;
+    vp.translate[2] = near;
+    vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+    vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+    vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+    vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+    gctx->set_viewport_states(gctx, 0, 1, &vp);
+    gctx->set_scissor_states(gctx, 0, 1, &sc);
+    gctx->draw_vbo(gctx, &info, 0, NULL, &dc, 1);
+
+    for (unsigned i = 0; i < p->nvb; i++)
+        pipe_resource_reference(&temporary[i], NULL);
+    return 1;
+}
+
+static void unbind(void)
+{
+    static void *none[N10G_SLOTS];
+
+    for (int s = 0; s < 2; s++) {
+        const gl_shader_stage stage = s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+        for (unsigned i = 0; i < N10G_SLOTS; i++) {
+            gctx->set_constant_buffer(gctx, stage, i, false, NULL);
+            free(ps.copy[s][i]);
+            ps.copy[s][i] = NULL;
+        }
+        gctx->set_sampler_views(gctx, stage, 0, 0, N10G_SLOTS, false, NULL);
+        gctx->bind_sampler_states(gctx, stage, 0, N10G_SLOTS, none);
+    }
+    gctx->set_vertex_buffers(gctx, 0, NULL);
+    gctx->bind_vs_state(gctx, NULL);
+    gctx->bind_fs_state(gctx, NULL);
+    gctx->bind_vertex_elements_state(gctx, NULL);
+    gctx->bind_blend_state(gctx, NULL);
+}
+
+struct pass_call { struct n10g_pass *p; int result; };
+
+static void *pass_run(void *arg)
+{
+    struct pass_call *c = arg;
+    struct n10g_pass *p = c->p;
+    static const struct n10g_sampler_desc plain = { .s = 0, .lod_max = 16.0f };
+
+    if (failed_before || up())
         return NULL;
-
-    struct pipe_context *ctx = gctx;
-    struct pipe_resource *cbuf[2][N10G_SLOTS] = { { NULL } };
-    struct pipe_resource *target;
-    struct pipe_resource t;
-    memset(&t, 0, sizeof(t));
-    t.target = PIPE_TEXTURE_2D;
-    t.format = PIPE_FORMAT_R8G8B8A8_UNORM;
-    t.width0 = d->width;
-    t.height0 = d->height;
-    t.depth0 = 1;
-    t.array_size = 1;
-    t.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
-    target = gpu->resource_create(gpu, &t);
-    CHECK(target);
+    ps.target = p->target;
+    if (!ps.target || ps.target->kind != K_TEXTURE)
+        return NULL;
+    if (!ps.blank) {
+        static const uint32_t black[2] = { 0, 0 };
+        struct pipe_box box;
+        ps.blank = texture_new(70, 1, 1);
+        ps.plain = sampler_cso(&plain);
+        CHECK(ps.blank && ps.plain);
+        u_box_2d(0, 0, 1, 1, &box);
+        gctx->texture_subdata(gctx, ps.blank->r, 0, PIPE_MAP_WRITE, &box, black, 4, 0);
+    }
 
     struct pipe_surface st, *colour;
     memset(&st, 0, sizeof(st));
-    st.format = PIPE_FORMAT_R8G8B8A8_UNORM;
-    colour = ctx->create_surface(ctx, target, &st);
+    st.format = ps.target->r->format;
+    colour = gctx->create_surface(gctx, ps.target->r, &st);
     CHECK(colour);
     struct pipe_framebuffer_state fb;
     memset(&fb, 0, sizeof(fb));
-    fb.width = d->width;
-    fb.height = d->height;
+    fb.width = ps.target->width;
+    fb.height = ps.target->height;
     fb.nr_cbufs = 1;
     fb.cbufs[0] = colour;
-    ctx->set_framebuffer_state(ctx, &fb);
+    gctx->set_framebuffer_state(gctx, &fb);
 
-    struct pipe_blend_state blend;
     struct pipe_depth_stencil_alpha_state dsa;
     struct pipe_rasterizer_state raster;
-    memset(&blend, 0, sizeof(blend));
-    blend.rt[0].colormask = PIPE_MASK_RGBA;
     memset(&dsa, 0, sizeof(dsa));
     memset(&raster, 0, sizeof(raster));
     raster.half_pixel_center = 1;
@@ -268,104 +928,73 @@ static void *render_run(void *arg)
     raster.depth_clip_far = 1;
     raster.clip_halfz = 1;                      /* Metal's clip space: z from 0 to 1 */
     raster.cull_face = PIPE_FACE_NONE;
+    raster.scissor = 1;
     raster.point_size = 1.0f;
     raster.line_width = 1.0f;
-    void *blend_cso = ctx->create_blend_state(ctx, &blend);
-    void *dsa_cso = ctx->create_depth_stencil_alpha_state(ctx, &dsa);
-    void *raster_cso = ctx->create_rasterizer_state(ctx, &raster);
-    ctx->bind_blend_state(ctx, blend_cso);
-    ctx->bind_depth_stencil_alpha_state(ctx, dsa_cso);
-    ctx->bind_rasterizer_state(ctx, raster_cso);
-    ctx->set_sample_mask(ctx, ~0u);
+    void *dsa_cso = gctx->create_depth_stencil_alpha_state(gctx, &dsa);
+    void *raster_cso = gctx->create_rasterizer_state(gctx, &raster);
+    gctx->bind_depth_stencil_alpha_state(gctx, dsa_cso);
+    gctx->bind_rasterizer_state(gctx, raster_cso);
+    gctx->set_sample_mask(gctx, ~0u);
 
-    struct pipe_viewport_state vp;
-    memset(&vp, 0, sizeof(vp));
-    vp.scale[0] = vp.translate[0] = d->width / 2.0f;
-    vp.scale[1] = -(float)d->height / 2.0f;     /* Metal: y up in clip space, row 0 at the top */
-    vp.translate[1] = d->height / 2.0f;
-    vp.scale[2] = 1.0f;
-    vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
-    vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
-    vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-    vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
-    ctx->set_viewport_states(ctx, 0, 1, &vp);
-
-    struct pipe_box box;
-    u_box_2d(0, 0, d->width, d->height, &box);
-    if (d->load) {
-        ctx->texture_subdata(ctx, target, 0, PIPE_MAP_WRITE, &box, d->pixels, d->stride, 0);
-    } else {
-        const union pipe_color_union back = { .f = { d->clear[0], d->clear[1], d->clear[2], d->clear[3] } };
-        ctx->clear(ctx, PIPE_CLEAR_COLOR0, NULL, &back, 1.0, 0);
-    }
-
-    void *ve_cso = NULL;
-    const struct n10g_pipe *p = d->pipeline;
     const uint32_t before = n10_drm_jobs;
     n10_drm_last_status = N10_ST_DONE;
-    if (p && d->count) {
-        struct pipe_vertex_element ve[1];
-        memset(ve, 0, sizeof(ve));
-        ve_cso = ctx->create_vertex_elements_state(ctx, 0, ve);  /* vertices come from the buffers by vertex_id */
-        ctx->bind_vertex_elements_state(ctx, ve_cso);
-        for (unsigned s = 0; s < 2; s++)
-            for (unsigned i = 0; i < N10G_SLOTS; i++) {
-                const void *data = s ? d->fbuf[i].data : d->vbuf[i].data;
-                const uint32_t bytes = s ? d->fbuf[i].bytes : d->vbuf[i].bytes;
-                if (!data || !bytes || bytes > 4u << 20)
-                    continue;
-                cbuf[s][i] = pipe_buffer_create(gpu, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT, bytes);
-                CHECK(cbuf[s][i]);
-                pipe_buffer_write(ctx, cbuf[s][i], 0, bytes, data);
-                bind_constants(s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, i, cbuf[s][i], bytes);
-            }
-        ctx->bind_vs_state(ctx, p->vs);
-        ctx->bind_fs_state(ctx, p->fs);
-        util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, d->start, d->count);
+    if (!p->load) {
+        const union pipe_color_union back = { .f = { p->clear[0], p->clear[1], p->clear[2], p->clear[3] } };
+        gctx->clear(gctx, PIPE_CLEAR_COLOR0, NULL, &back, 1.0, 0);
     }
-    finish_frame(ctx);
+    for (uint32_t i = 0; i < p->ndraws; i++)
+        p->refused += !one_draw(&p->draws[i]);
+    finish_frame(gctx);
+    p->jobs = n10_drm_jobs - before;
+    p->status = n10_drm_last_status;
+    failed_before = p->status != N10_ST_DONE;
 
-    struct pipe_transfer *transfer = NULL;
-    const uint8_t *map = ctx->texture_map(ctx, target, 0, PIPE_MAP_READ, &box, &transfer);
-    CHECK(map);
-    for (unsigned y = 0; y < d->height; y++)
-        memcpy((uint8_t *)d->pixels + (size_t)y * d->stride, map + (size_t)y * transfer->stride, d->width * 4);
-    ctx->texture_unmap(ctx, transfer);
-    d->jobs = n10_drm_jobs - before;
-    d->status = n10_drm_last_status;
-    failed_before = d->status != N10_ST_DONE;
-
-    for (unsigned s = 0; s < 2; s++)
-        for (unsigned i = 0; i < N10G_SLOTS; i++)
-            if (cbuf[s][i]) {
-                bind_constants(s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, i, NULL, 0);
-                pipe_resource_reference(&cbuf[s][i], NULL);
-            }
-    ctx->bind_vs_state(ctx, NULL);
-    ctx->bind_fs_state(ctx, NULL);
-    if (ve_cso) {
-        ctx->bind_vertex_elements_state(ctx, NULL);
-        ctx->delete_vertex_elements_state(ctx, ve_cso);
-    }
-    ctx->bind_blend_state(ctx, NULL);
-    ctx->bind_depth_stencil_alpha_state(ctx, NULL);
-    ctx->bind_rasterizer_state(ctx, NULL);
-    ctx->delete_blend_state(ctx, blend_cso);
-    ctx->delete_depth_stencil_alpha_state(ctx, dsa_cso);
-    ctx->delete_rasterizer_state(ctx, raster_cso);
+    unbind();
+    gctx->bind_depth_stencil_alpha_state(gctx, NULL);
+    gctx->bind_rasterizer_state(gctx, NULL);
+    gctx->delete_depth_stencil_alpha_state(gctx, dsa_cso);
+    gctx->delete_rasterizer_state(gctx, raster_cso);
     memset(&fb, 0, sizeof(fb));
-    ctx->set_framebuffer_state(ctx, &fb);
+    gctx->set_framebuffer_state(gctx, &fb);
     pipe_surface_reference(&colour, NULL);
-    pipe_resource_reference(&target, NULL);
-    c->result = d->status == N10_ST_DONE ? 0 : -1;
+    c->result = failed_before ? -1 : 0;
     return NULL;
 }
 
-__attribute__((visibility("default"))) int n10g_render(struct n10g_draw *d)
+__attribute__((visibility("default"))) int n10g_pass(struct n10g_pass *p)
 {
-    struct render_call c = { d, -1 };
+    struct pass_call c = { p, -1 };
 
-    d->jobs = 0;
-    d->status = ~0u;
-    return on_thread(render_run, &c) ? -1 : c.result;
+    p->jobs = 0;
+    p->status = ~0u;
+    p->refused = 0;
+    return on_thread(pass_run, &c) ? -1 : c.result;
+}
+
+__attribute__((visibility("default"))) void n10g_stats(uint32_t *buffers, uint64_t *bytes)
+{
+    *buffers = n10_drm_live();
+    *bytes = n10_drm_bytes();
+}
+
+struct survey_call { const void *bc; size_t len; const char *name; n10g_say_fn say; };
+
+static void *survey_run(void *arg)
+{
+    struct survey_call *c = arg;
+    static struct n10air_link link;
+
+    if (up())
+        c->say("N678S no GPU");
+    else
+        n10air_survey(c->bc, c->len, c->name, gpu, &link, c->say);
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void n10g_survey(const void *bc, size_t len, const char *name, n10g_say_fn say)
+{
+    struct survey_call c = { bc, len, name, say };
+
+    (void)on_thread(survey_run, &c);
 }

@@ -45,6 +45,7 @@ int n10_drm_unmap(void *addr, size_t length);
 int n10_drm_open(void);
 extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines */
 uint32_t n10_drm_live(void);                             /* buffers this process holds */
+uint64_t n10_drm_bytes(void);                            /* their sizes */
 
 #ifdef __cplusplus
 }

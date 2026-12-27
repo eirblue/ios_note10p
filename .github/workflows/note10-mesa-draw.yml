@@ -38,6 +38,20 @@ jobs:
           cat out/caps-report.txt
           for s in $scenes; do grep -qx "scene $s: ok" out/caps-report.txt; done
           python3 note10/userland/n10gallium/n10jobs.py out/gallium_caps.h note10/userland/n10bthelper/n10_gpu_caps.h $scenes | tee out/jobs.txt
+      - name: Texture and sampler counts of the textured scenes (design 53.1), computed coordinates and two textures
+        run: |
+          shim="$RUNNER_TEMP/w/linux/src/panfrost/drm-shim/libpanfrost_noop_drm_shim.so"
+          draw="$RUNNER_TEMP/w/linux/src/n10gallium_draw"
+          for s in tex:1 tex2:1 two:2; do
+            scene=${s%:*} n=${s#*:}
+            mkdir -p "out/trace-$scene"
+            (cd "out/trace-$scene" && timeout 120 env LD_PRELOAD="$shim" PAN_GPU_ID=7211 N10_TRACE=1 "$draw" drm "$scene" > run.log 2>&1) ||
+              { cat "out/trace-$scene/run.log"; exit 1; }
+            cat out/trace-$scene/pandecode.dump* "out/trace-$scene/run.log" > "out/$scene.trace" 2>/dev/null || true
+            grep -E '(Texture|Sampler) count:' "out/$scene.trace" | sort | uniq -c || true
+            grep -qE "Texture count: *$n\b" "out/$scene.trace"
+            grep -qE "Sampler count: *$n\b" "out/$scene.trace"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

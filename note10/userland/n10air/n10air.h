@@ -1,0 +1,20 @@
+/* v678 (GPU design 54.2): the translator as a library (n10air.c built with N10_DEVICE or N10_LIB). */
+#ifndef N10AIR_H
+#define N10AIR_H
+
+#include <stddef.h>
+#include "n10g.h"
+
+#define N10AIR_SLOTS 16u            /* buffers, textures and samplers per stage */
+#define N10AIR_VARYINGS 16u
+
+struct nir_shader;
+struct pipe_screen;
+
+/* the vertex outputs' names; the fragment inputs take the slot of the same name */
+struct n10air_link { unsigned n; char name[N10AIR_VARYINGS][128]; };
+
+/* NULL = stopped, the reason in why. The NIR is the caller's (ralloc). */
+struct nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, struct n10air_link *link, char *why, size_t cap);
+void n10air_survey(const void *bc, size_t len, const char *name, struct pipe_screen *screen, struct n10air_link *link, n10g_say_fn say);
+#endif

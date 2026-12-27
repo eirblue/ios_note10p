@@ -1,6 +1,7 @@
 /*
- * v676 (GPU design 50), "n10bthelper gpug": part B. Mesa's gallium driver in n10mesa.dylib draws part B's list on the GPU and compares
- * every picture with the reference tables; the library prints one line per scene as it goes and stops after the first GPU fault.
+ * v676 / v678 (GPU design 50, 54.3), "n10bthelper gpug <part>": part B, one part per process. Mesa's gallium driver in n10mesa.dylib
+ * draws the part (0..5 the scenes of the list, 6 computed texture coordinates, 7 two textures, 8 the repeats) and compares every
+ * picture; the library prints its lines.
  */
 #include <dlfcn.h>
 #include <stdint.h>
@@ -25,9 +26,9 @@ g_line(const char *s)
 }
 
 int
-n10gpu_g(void)
+n10gpu_g(uint32_t part)
 {
-	int (*probe)(n10g_say_fn say) = NULL;
+	int (*probe)(int part, n10g_say_fn say) = NULL;
 	uint64_t t0 = n10t_now_ms();
 	int rc = -1;
 	void *lib;
@@ -35,19 +36,19 @@ n10gpu_g(void)
 	n10e_start(1);
 	g_conn = n10t_open();
 	n10e_step(1);
-	g_line("N676G2 open");
+	g_line("N678G2 open");
 	lib = dlopen(N10MESA_PATH, RTLD_NOW);
 	if (lib != NULL) {
 		*(void **)&probe = dlsym(lib, "n10g_probe");
 	}
 	if (probe != NULL) {
 		n10e_step(2);
-		rc = probe(g_line);
+		rc = probe((int)part, g_line);
 	}
-	n10g_say(g_conn, "N676G2 done dl=%u rc=%d ms=%u", probe != NULL ? 1u : 0u, rc, (uint32_t)(n10t_now_ms() - t0));
+	n10g_say(g_conn, "N678G2 done p=%u dl=%u rc=%d ms=%u", part, probe != NULL ? 1u : 0u, rc, (uint32_t)(n10t_now_ms() - t0));
 	n10e_step(3);
 	if (g_conn != 0) {
 		n10t_close(g_conn);
 	}
-	return 0;
+	return 0;                       /* a fault is seen by the parent in the service's counters */
 }

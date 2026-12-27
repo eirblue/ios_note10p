@@ -1,24 +1,35 @@
-/* n10air <function.bc> (GPU design 44, R3a): one AIR (Metal) function -> NIR -> Bifrost for GPU 0x7211, host only.
- * Reads LLVM through LLVM-C. Supported: arguments described by the air.vertex / air.fragment metadata, one basic block of
- * load, getelementptr, insert/extractelement, shufflevector, insertvalue, float arithmetic, zext/sext (vertex_id as an
- * index), bitcast, ret. Anything else stops with the instruction's text; nothing is guessed.
+/* n10air <function.bc> (GPU design 44, R3a; v678 design 54.2): one AIR (Metal) function -> NIR -> Bifrost for GPU 0x7211.
+ * Reads LLVM through LLVM-C. Supported: arguments described by the air.vertex / air.fragment metadata, acyclic control flow of at most
+ * 64 blocks (flattened: every block gets a condition, phi = selection by edge condition), integer and float arithmetic and comparisons,
+ * conversions, buffer loads, 2D texture sampling and the calls listed in call(). half is computed as float32; narrow integers are kept
+ * zero extended in 32 bits. Anything else stops with a reason; nothing is guessed.
  *
  * The device's LLVM is Apple's and old: it has typed pointers and takes the shuffle mask as an operand. So the host is
  * LLVM <= 14 (typed pointers too), and only calls in the device's export list are used; shuffle_mask() is the one place
  * that differs between the two.
  *
- * Buffers are UBOs numbered by their Metal buffer index. Varyings are numbered in the order of the metadata, which pairs
- * the two stages only while both list them alike; linking by name is for the pipeline state (GPU design 45.2). */
+ * Buffers are UBOs numbered by their Metal buffer index, textures and samplers keep their Metal indices. Varyings are linked by the
+ * name string of the metadata when the caller passes a struct n10air_link (vertex first), else numbered in metadata order.
+ *
+ * Builds: N10_DEVICE (in n10mesa.dylib over the device's libLLVM), N10_LIB (host library for the softpipe check), else the host tool.
+ * With N10_HOSTSW as well as N10_DEVICE: the library over the host's LLVM (n10r3b.c). */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef N10_DEVICE
-/* v676: the same translator in n10mesa.dylib, over the device's libLLVM; stops return to the caller instead of ending the process */
+/* the host check (n10r3b.c) builds with the device's defines and N10_HOSTSW: a library over the host's LLVM */
+#if defined(N10_DEVICE) && !defined(N10_HOSTSW)
+#define N10_APPLE_LLVM
+#endif
+#if defined(N10_DEVICE) || defined(N10_LIB)
+/* a library: stops return to the caller instead of ending the process */
+#define N10_AS_LIB
 #include <setjmp.h>
-#include "n10llvm.h"
-#include "n10g.h"
 #include "pipe/p_screen.h"
+#endif
+#include "n10air.h"
+#ifdef N10_APPLE_LLVM
+#include "n10llvm.h"
 #else
 #include <llvm-c/BitReader.h>
 #include <llvm-c/Core.h>
@@ -28,29 +39,44 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "panfrost/compiler/bifrost_compile.h"
+#include "n10deriv.h"               /* n10_ddx / n10_ddy: the builder names differ between Mesa versions (made by the build script) */
 
-#if !defined(N10_DEVICE) && LLVM_VERSION_MAJOR > 14
+#if !defined(N10_APPLE_LLVM) && LLVM_VERSION_MAJOR > 14
 #error "typed pointers needed: build with LLVM 14 or older"
 #endif
 
 #define GPU_ID 0x7211
-#define MAX_VALUES 1024
+#define MAX_VALUES 4096
 #define MAX_MEMBERS 8
+#define MAX_BLOCKS 64
 
-/* an LLVM value's NIR form: a vector (def), a pointer into a UBO (def = byte offset) or a returned struct (members) */
+/* an LLVM value's NIR form: a vector (def), a pointer into a UBO (def = byte offset), a returned struct (members), a texture or sampler */
+enum kind { V_DEF, V_PTR, V_STRUCT, V_TEX, V_SMP };
+#define NULL_TEXTURE (-1)
+
 struct value {
     LLVMValueRef v;
+    enum kind kind;
     nir_def *def;
-    int ubo;                    /* -1: not a pointer */
+    int index;                      /* V_PTR: UBO; V_TEX / V_SMP: Metal index */
     nir_def *member[MAX_MEMBERS];
 };
 
 static struct value values[MAX_VALUES];
 static unsigned nvalues;
+static uint32_t units;              /* texture slots that are sampled */
 static nir_builder b;
 static LLVMTargetDataRef layout;
 
-#ifdef N10_DEVICE
+/* control flow: blocks, their conditions and the edge conditions */
+static LLVMBasicBlockRef blocks[MAX_BLOCKS];
+static unsigned nblocks, order[MAX_BLOCKS], norder;
+static nir_def *edge[MAX_BLOCKS][MAX_BLOCKS], *block_cond;
+static unsigned block_now;
+static struct { LLVMValueRef inst; nir_def *cond; } returns[MAX_BLOCKS];
+static unsigned nreturns;
+
+#ifdef N10_AS_LIB
 static jmp_buf escape;
 static char stopped[160];
 
@@ -94,8 +120,12 @@ static struct value *add(LLVMValueRef v)
     struct value *x = &values[nvalues++];
     memset(x, 0, sizeof(*x));
     x->v = v;
-    x->ubo = -1;
     return x;
+}
+
+static void define(LLVMValueRef v, nir_def *d)
+{
+    add(v)->def = d;
 }
 
 static struct value *find(LLVMValueRef v)
@@ -106,22 +136,55 @@ static struct value *find(LLVMValueRef v)
     return NULL;
 }
 
-/* components of a float or i32 scalar or vector; other types stop */
+static LLVMTypeRef scalar_of(LLVMTypeRef t)
+{
+    return LLVMGetTypeKind(t) == LLVMVectorTypeKind ? LLVMGetElementType(t) : t;
+}
+
+/* bits of a scalar or vector element: 16 = half; integers as they are; other types stop */
+static unsigned width(LLVMTypeRef t)
+{
+    t = scalar_of(t);
+    const LLVMTypeKind k = LLVMGetTypeKind(t);
+    if (k == LLVMFloatTypeKind)
+        return 32;
+    if (k == LLVMHalfTypeKind)
+        return 16;
+    if (k == LLVMIntegerTypeKind)
+        return LLVMGetIntTypeWidth(t);
+    stop("type kind %d", (int)k);
+    return 0;
+}
+
+static int is_float(LLVMTypeRef t)
+{
+    const LLVMTypeKind k = LLVMGetTypeKind(scalar_of(t));
+    return k == LLVMFloatTypeKind || k == LLVMHalfTypeKind;
+}
+
 static unsigned components(LLVMTypeRef t)
 {
-    unsigned n = 1;
-    if (LLVMGetTypeKind(t) == LLVMVectorTypeKind) {
-        n = LLVMGetVectorSize(t);
-        t = LLVMGetElementType(t);
-    }
-    if (n > 4 || !(LLVMGetTypeKind(t) == LLVMFloatTypeKind ||
-                   (LLVMGetTypeKind(t) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(t) == 32)))
-#ifdef N10_DEVICE
-        stop("type kind %d", (int)LLVMGetTypeKind(t));
-#else
-        stop("type %s", LLVMPrintTypeToString(t));
-#endif
+    const unsigned n = LLVMGetTypeKind(t) == LLVMVectorTypeKind ? LLVMGetVectorSize(t) : 1;
+    (void)width(t);
+    if (n > 4)
+        stop("vector of %u", n);
     return n;
+}
+
+/* the NIR bit size of an LLVM value: bool or 32 */
+static unsigned nbits(LLVMTypeRef t)
+{
+    return width(t) == 1 ? 1 : 32;
+}
+
+static nir_def *zx(nir_def *d, unsigned w)
+{
+    return w >= 32 || w == 1 ? d : nir_iand_imm(&b, d, (1u << w) - 1);
+}
+
+static nir_def *sx(nir_def *d, unsigned w)
+{
+    return w >= 32 || w == 1 ? d : nir_ishr_imm(&b, nir_ishl_imm(&b, d, 32 - w), 32 - w);
 }
 
 /* the NIR vector of an operand: an earlier result, or a constant */
@@ -129,16 +192,21 @@ static nir_def *vec_of(LLVMValueRef v)
 {
     struct value *x = find(v);
     if (x) {
-        if (x->ubo >= 0 || !x->def)
+        if (x->kind != V_DEF || !x->def)
             stop_at("not a vector", v);
         return x->def;
     }
-    if (LLVMIsAConstantInt(v))          /* also the 64-bit indices of getelementptr */
-        return nir_imm_int(&b, (int)LLVMConstIntGetSExtValue(v));
     LLVMTypeRef t = LLVMTypeOf(v);
-    unsigned n = components(t);
+    if (LLVMIsAConstantInt(v)) {       /* also the 64-bit indices of getelementptr */
+        const unsigned w = width(t);
+        const unsigned long long z = LLVMConstIntGetZExtValue(v);
+        if (w == 1)
+            return nir_imm_bool(&b, z != 0);
+        return nir_imm_int(&b, (int)(uint32_t)z);
+    }
+    unsigned n = components(t), bits = nbits(t);
     if (LLVMIsUndef(v))
-        return nir_undef(&b, n, 32);
+        return nir_undef(&b, n, bits);
     if (LLVMIsAConstantFP(v)) {
         LLVMBool loses;
         return nir_imm_float(&b, (float)LLVMConstRealGetDouble(v, &loses));
@@ -146,7 +214,7 @@ static nir_def *vec_of(LLVMValueRef v)
     nir_def *c[4];
     for (unsigned i = 0; i < n; i++) {
         if (LLVMIsAConstantAggregateZero(v))
-            c[i] = nir_imm_int(&b, 0);
+            c[i] = bits == 1 ? nir_imm_bool(&b, false) : nir_imm_int(&b, 0);
         else if (LLVMIsAConstantDataVector(v))
             c[i] = vec_of(LLVMGetElementAsConstant(v, i));
         else if (LLVMIsAConstantVector(v))
@@ -164,10 +232,24 @@ static unsigned const_index(LLVMValueRef v, unsigned below, LLVMValueRef inst)
     return (unsigned)LLVMConstIntGetZExtValue(v);
 }
 
+/* bcsel with a scalar condition for a vector */
+static nir_def *pick(nir_def *cond, nir_def *yes, nir_def *no)
+{
+    if (yes->num_components != no->num_components || yes->bit_size != no->bit_size)
+        stop("selection of different types");
+    if (cond->num_components == 1 && yes->num_components > 1) {
+        nir_def *c[4];
+        for (unsigned i = 0; i < yes->num_components; i++)
+            c[i] = cond;
+        cond = nir_vec(&b, c, yes->num_components);
+    }
+    return nir_bcsel(&b, cond, yes, no);
+}
+
 /* -1 = undefined lane */
 static int shuffle_mask(LLVMValueRef inst, unsigned i)
 {
-#ifdef N10_DEVICE
+#ifdef N10_APPLE_LLVM
     if (LLVMGetNumOperands(inst) < 3) {
         if (!LLVMGetMaskValue || !LLVMGetUndefMaskElem)
             stop("shuffle mask");
@@ -198,10 +280,10 @@ static int shuffle_mask(LLVMValueRef inst, unsigned i)
 static void gep(LLVMValueRef inst)
 {
     struct value *base = find(LLVMGetOperand(inst, 0));
-    if (!base || base->ubo < 0)
+    if (!base || base->kind != V_PTR)
         stop_at("base pointer", inst);
     nir_def *off = base->def;
-    int ubo = base->ubo;
+    int ubo = base->index;
     LLVMTypeRef t = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(inst, 0)));
     for (int i = 1; i < LLVMGetNumOperands(inst); i++) {
         LLVMValueRef index = LLVMGetOperand(inst, i);
@@ -219,8 +301,372 @@ static void gep(LLVMValueRef inst)
         off = nir_iadd(&b, off, nir_imul_imm(&b, vec_of(index), LLVMABISizeOfType(layout, t)));
     }
     struct value *x = add(inst);
-    x->ubo = ubo;
+    x->kind = V_PTR;
+    x->index = ubo;
     x->def = off;
+}
+
+/* a load from a UBO: 32-bit elements in one vector, narrower ones from the word that holds them (no 8 / 16-bit UBO load) */
+static void load(LLVMValueRef inst)
+{
+    struct value *p = find(LLVMGetOperand(inst, 0));
+    if (!p || p->kind != V_PTR)
+        stop_at("load", inst);
+    LLVMTypeRef t = LLVMTypeOf(inst);
+    const unsigned n = components(t), w = width(t);
+    nir_def *block = nir_imm_int(&b, p->index);
+    if (w == 32) {
+        define(inst, nir_load_ubo(&b, n, 32, block, p->def, .align_mul = 4, .range = ~0));
+        return;
+    }
+    if (w != 16 && w != 8)
+        stop("load of %u bits", w);
+    nir_def *c[4];
+    for (unsigned i = 0; i < n; i++) {
+        nir_def *at = nir_iadd_imm(&b, p->def, i * (w / 8));
+        nir_def *word = nir_load_ubo(&b, 1, 32, block, nir_iand_imm(&b, at, ~3u), .align_mul = 4, .range = ~0);
+        nir_def *low = nir_ushr(&b, word, nir_imul_imm(&b, nir_iand_imm(&b, at, 3), 8));
+        c[i] = is_float(t) ? nir_unpack_half_2x16_split_x(&b, low) : zx(low, w);
+    }
+    define(inst, nir_vec(&b, c, n));
+}
+
+static void integer_op(LLVMValueRef inst, LLVMOpcode op)
+{
+    const unsigned w = width(LLVMTypeOf(inst));
+    nir_def *l = vec_of(LLVMGetOperand(inst, 0)), *r = vec_of(LLVMGetOperand(inst, 1)), *d;
+    if (w == 1 && op != LLVMAnd && op != LLVMOr && op != LLVMXor)
+        stop("boolean arithmetic");
+    switch (op) {
+    case LLVMAdd: d = nir_iadd(&b, l, r); break;
+    case LLVMSub: d = nir_isub(&b, l, r); break;
+    case LLVMMul: d = nir_imul(&b, l, r); break;
+    case LLVMUDiv: d = nir_udiv(&b, l, r); break;
+    case LLVMSDiv: d = nir_idiv(&b, sx(l, w), sx(r, w)); break;
+    case LLVMURem: d = nir_umod(&b, l, r); break;
+    case LLVMSRem: d = nir_irem(&b, sx(l, w), sx(r, w)); break;
+    case LLVMShl: d = nir_ishl(&b, l, r); break;
+    case LLVMLShr: d = nir_ushr(&b, l, r); break;
+    case LLVMAShr: d = nir_ishr(&b, sx(l, w), r); break;
+    case LLVMAnd: d = nir_iand(&b, l, r); break;
+    case LLVMOr: d = nir_ior(&b, l, r); break;
+    default: d = nir_ixor(&b, l, r); break;
+    }
+    define(inst, zx(d, w));
+}
+
+static void compare(LLVMValueRef inst, LLVMOpcode op)
+{
+    LLVMValueRef a = LLVMGetOperand(inst, 0);
+    nir_def *l = vec_of(a), *r = vec_of(LLVMGetOperand(inst, 1)), *d;
+    if (op == LLVMICmp) {
+        const unsigned w = width(LLVMTypeOf(a));
+        const LLVMIntPredicate p = LLVMGetICmpPredicate(inst);
+        if (w == 1 && p != LLVMIntEQ && p != LLVMIntNE)
+            stop("boolean order comparison");
+        if (p >= LLVMIntSGT) {
+            l = sx(l, w);
+            r = sx(r, w);
+        }
+        switch (p) {
+        case LLVMIntEQ: d = nir_ieq(&b, l, r); break;
+        case LLVMIntNE: d = nir_ine(&b, l, r); break;
+        case LLVMIntUGT: d = nir_ult(&b, r, l); break;
+        case LLVMIntUGE: d = nir_uge(&b, l, r); break;
+        case LLVMIntULT: d = nir_ult(&b, l, r); break;
+        case LLVMIntULE: d = nir_uge(&b, r, l); break;
+        case LLVMIntSGT: d = nir_ilt(&b, r, l); break;
+        case LLVMIntSGE: d = nir_ige(&b, l, r); break;
+        case LLVMIntSLT: d = nir_ilt(&b, l, r); break;
+        case LLVMIntSLE: d = nir_ige(&b, r, l); break;
+        default: stop("integer predicate %d", (int)p); return;
+        }
+    } else {
+        /* NIR: feq, flt, fge are ordered (false with NaN), fneu is unordered */
+        const LLVMRealPredicate p = LLVMGetFCmpPredicate(inst);
+        nir_def *ordered = nir_iand(&b, nir_feq(&b, l, l), nir_feq(&b, r, r));
+        nir_def *differ = nir_ior(&b, nir_flt(&b, l, r), nir_flt(&b, r, l));
+        switch (p) {
+        case LLVMRealOEQ: d = nir_feq(&b, l, r); break;
+        case LLVMRealOGT: d = nir_flt(&b, r, l); break;
+        case LLVMRealOGE: d = nir_fge(&b, l, r); break;
+        case LLVMRealOLT: d = nir_flt(&b, l, r); break;
+        case LLVMRealOLE: d = nir_fge(&b, r, l); break;
+        case LLVMRealONE: d = differ; break;
+        case LLVMRealORD: d = ordered; break;
+        case LLVMRealUNO: d = nir_inot(&b, ordered); break;
+        case LLVMRealUEQ: d = nir_inot(&b, differ); break;
+        case LLVMRealUGT: d = nir_inot(&b, nir_fge(&b, r, l)); break;
+        case LLVMRealUGE: d = nir_inot(&b, nir_flt(&b, l, r)); break;
+        case LLVMRealULT: d = nir_inot(&b, nir_fge(&b, l, r)); break;
+        case LLVMRealULE: d = nir_inot(&b, nir_flt(&b, r, l)); break;
+        case LLVMRealUNE: d = nir_fneu(&b, l, r); break;
+        default: stop("float predicate %d", (int)p); return;
+        }
+    }
+    define(inst, d);
+}
+
+/* value d of width from (signed if s) as an integer of width to, or a float */
+static nir_def *convert_int(nir_def *d, unsigned from, int s, unsigned to)
+{
+    if (to == 1)
+        return from == 1 ? d : nir_ine_imm(&b, nir_iand_imm(&b, d, 1), 0);
+    if (from == 1)
+        return zx(s ? nir_ineg(&b, nir_b2i32(&b, d)) : nir_b2i32(&b, d), to);
+    return zx(s ? sx(d, from) : d, to);
+}
+
+static nir_def *int_to_float(nir_def *d, unsigned from, int s)
+{
+    if (from == 1)
+        return s ? nir_fneg(&b, nir_b2f32(&b, d)) : nir_b2f32(&b, d);
+    return s ? nir_i2f32(&b, sx(d, from)) : nir_u2f32(&b, d);
+}
+
+static nir_def *sample(LLVMValueRef inst, unsigned nargs)
+{
+    struct value *t = nargs >= 3 ? find(LLVMGetOperand(inst, 0)) : NULL, *s = nargs >= 3 ? find(LLVMGetOperand(inst, 1)) : NULL;
+    if (!t || t->kind != V_TEX)
+        stop("sample: the texture is not an argument");
+    if (t->index == NULL_TEXTURE)
+        return nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (!s || s->kind != V_SMP)
+        stop("sample: the sampler is not an argument (constant sampler)");
+    nir_def *coord = vec_of(LLVMGetOperand(inst, 2)), *extra = NULL;
+    if (coord->num_components != 2)
+        stop("sample: coordinate of %u", coord->num_components);
+    /* after the coordinate: flags and offset; the first float is the bias, or the level when the flag before it is true */
+    int flag = 0, level = 0, floats = 0;
+    for (unsigned i = 3; i < nargs; i++) {
+        LLVMValueRef a = LLVMGetOperand(inst, i);
+        LLVMTypeRef type = LLVMTypeOf(a);
+        if (LLVMGetTypeKind(type) == LLVMVectorTypeKind) {
+            if (!LLVMIsAConstantAggregateZero(a) && !LLVMIsUndef(a))
+                stop("sample: offset");
+        } else if (LLVMGetTypeKind(type) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(type) == 1) {
+            if (!LLVMIsAConstantInt(a))
+                stop("sample: computed flag");
+            flag = LLVMConstIntGetZExtValue(a) != 0;
+        } else if (is_float(type) && !floats++) {
+            level = flag;
+            if (!level && LLVMIsAConstantFP(a)) {
+                LLVMBool loses;
+                const double v = LLVMConstRealGetDouble(a, &loses);
+                if (v == 0.0 || v != v)
+                    continue;                   /* no bias (a NaN counts as 0) */
+            }
+            extra = vec_of(a);
+        }
+    }
+    nir_tex_instr *tex = nir_tex_instr_create(b.shader, extra ? 2 : 1);
+    tex->op = !extra ? nir_texop_tex : level ? nir_texop_txl : nir_texop_txb;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->dest_type = nir_type_float32;
+    tex->coord_components = 2;
+    units |= 1u << t->index;
+    tex->texture_index = t->index;
+    tex->sampler_index = s->index;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+    if (extra)
+        tex->src[1] = nir_tex_src_for_ssa(level ? nir_tex_src_lod : nir_tex_src_bias, extra);
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(&b, &tex->instr);
+    return &tex->def;
+}
+
+/* the dot separated parts of "air.<name>[.<kind>].<type>..." */
+struct parts { char p[7][16]; unsigned n; };
+
+static void split(const char *s, struct parts *out)
+{
+    memset(out, 0, sizeof(*out));
+    while (*s && out->n < 7) {
+        const size_t len = strcspn(s, ".");
+        snprintf(out->p[out->n++], sizeof(out->p[0]), "%.*s", (int)len, s);
+        s += len + (s[len] == '.');
+    }
+}
+
+static void call(LLVMValueRef inst)
+{
+    size_t len;
+    const char *full = LLVMGetValueName2(LLVMGetCalledValue(inst), &len);
+    const unsigned nargs = (unsigned)LLVMGetNumOperands(inst) - 1;      /* the last operand is the callee */
+
+    if (!strcmp(full, "air.discard_fragment")) {
+        nir_terminate_if(&b, block_cond);
+        b.shader->info.fs.uses_discard = true;
+        return;
+    }
+    /* a call whose result nothing uses has no effect here, unless it writes */
+    if (!LLVMGetFirstUse(inst)) {
+        if (strstr(full, "write") || strstr(full, "atomic") || strstr(full, "store"))
+            stop("call %.80s", full);
+        return;
+    }
+    const int air = !strncmp(full, "air.", 4), llvm = !strncmp(full, "llvm.", 5);
+    if (!air && !llvm)
+        stop("call of a function");
+    const char *s = full + (air ? 4 : 5);
+    if (!strncmp(s, "fast_", 5))
+        s += 5;
+    struct parts p;
+    split(s, &p);
+    const char *f = p.p[0];
+    nir_def *a[3] = { NULL, NULL, NULL }, *d = NULL;
+
+    if (!strncmp(f, "sample_texture_2d", 17) && !f[17]) {
+        if (p.p[1][0] != 'v' || !strchr(p.p[1], 'f'))
+            stop("call %.80s", full);
+        d = sample(inst, nargs);
+        if (LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMStructTypeKind) {
+            struct value *x = add(inst);
+            x->kind = V_STRUCT;
+            x->member[0] = d;
+            x->member[1] = nir_imm_int(&b, 0);
+        } else {
+            define(inst, d);
+        }
+        return;
+    }
+    if (!strncmp(f, "get_null_texture", 16)) {
+        struct value *x = add(inst);
+        x->kind = V_TEX;
+        x->index = NULL_TEXTURE;
+        return;
+    }
+    if (!strncmp(f, "is_null_texture", 15)) {
+        struct value *t = nargs ? find(LLVMGetOperand(inst, 0)) : NULL;
+        if (!t || t->kind != V_TEX)
+            stop("call %.80s", full);
+        define(inst, nir_imm_bool(&b, t->index == NULL_TEXTURE));
+        return;
+    }
+    if (nargs < 1 || nargs > 3)
+        stop("call %.80s", full);
+    LLVMValueRef first = LLVMGetOperand(inst, 0);
+    for (unsigned i = 0; i < nargs; i++)
+        a[i] = vec_of(LLVMGetOperand(inst, i));
+
+    if (!strcmp(f, "convert")) {        /* air.convert.<f|s|u>.<type>.<f|s|u>.<type> */
+        const unsigned to = width(LLVMTypeOf(inst)), from = width(LLVMTypeOf(first));
+        const char dk = p.p[1][0], sk = p.p[3][0];
+        if (strstr(s, ".sat"))
+            stop("call %.80s", full);
+        if (sk == 'f' && dk == 'f')
+            d = a[0];
+        else if (sk == 'f')
+            d = zx(dk == 's' ? nir_f2i32(&b, a[0]) : nir_f2u32(&b, a[0]), to);
+        else if (dk == 'f')
+            d = int_to_float(a[0], from, sk == 's');
+        else
+            d = convert_int(a[0], from, sk == 's', to);
+        define(inst, d);
+        return;
+    }
+    if (!is_float(LLVMTypeOf(first)) && (!strcmp(f, "min") || !strcmp(f, "max") || !strcmp(f, "clamp") || !strcmp(f, "abs"))) {
+        const unsigned w = width(LLVMTypeOf(first));
+        const int sign = p.p[1][0] == 's';
+        for (unsigned i = 0; i < nargs; i++)
+            a[i] = sign ? sx(a[i], w) : a[i];
+        if (!strcmp(f, "abs") && nargs == 1)
+            d = sign ? nir_iabs(&b, a[0]) : a[0];
+        else if (!strcmp(f, "min") && nargs == 2)
+            d = sign ? nir_imin(&b, a[0], a[1]) : nir_umin(&b, a[0], a[1]);
+        else if (!strcmp(f, "max") && nargs == 2)
+            d = sign ? nir_imax(&b, a[0], a[1]) : nir_umax(&b, a[0], a[1]);
+        else if (!strcmp(f, "clamp") && nargs == 3)
+            d = sign ? nir_imin(&b, nir_imax(&b, a[0], a[1]), a[2]) : nir_umin(&b, nir_umax(&b, a[0], a[1]), a[2]);
+        else
+            stop("call %.80s", full);
+        define(inst, zx(d, w));
+        return;
+    }
+    if (nargs == 1) {
+        if (!strcmp(f, "fabs")) d = nir_fabs(&b, a[0]);
+        else if (!strcmp(f, "saturate")) d = nir_fsat(&b, a[0]);
+        else if (!strcmp(f, "fract")) d = nir_ffract(&b, a[0]);
+        else if (!strcmp(f, "floor")) d = nir_ffloor(&b, a[0]);
+        else if (!strcmp(f, "ceil")) d = nir_fceil(&b, a[0]);
+        else if (!strcmp(f, "trunc")) d = nir_ftrunc(&b, a[0]);
+        else if (!strcmp(f, "rint")) d = nir_fround_even(&b, a[0]);
+        else if (!strcmp(f, "sqrt")) d = nir_fsqrt(&b, a[0]);
+        else if (!strcmp(f, "rsqrt")) d = nir_frsq(&b, a[0]);
+        else if (!strcmp(f, "exp2")) d = nir_fexp2(&b, a[0]);
+        else if (!strcmp(f, "log2")) d = nir_flog2(&b, a[0]);
+        else if (!strcmp(f, "exp")) d = nir_fexp2(&b, nir_fmul_imm(&b, a[0], 1.4426950408889634));
+        else if (!strcmp(f, "log")) d = nir_fmul_imm(&b, nir_flog2(&b, a[0]), 0.6931471805599453);
+        else if (!strcmp(f, "sign")) d = nir_fsign(&b, a[0]);
+        else if (!strcmp(f, "dfdx")) d = n10_ddx(&b, a[0]);
+        else if (!strcmp(f, "dfdy")) d = n10_ddy(&b, a[0]);
+        else if (!strcmp(f, "fwidth")) d = nir_fadd(&b, nir_fabs(&b, n10_ddx(&b, a[0])), nir_fabs(&b, n10_ddy(&b, a[0])));
+        else if (!strcmp(f, "any") || !strcmp(f, "all")) {
+            d = nir_channel(&b, a[0], 0);
+            for (unsigned i = 1; i < a[0]->num_components; i++)
+                d = f[1] == 'n' ? nir_ior(&b, d, nir_channel(&b, a[0], i)) : nir_iand(&b, d, nir_channel(&b, a[0], i));
+        }
+    } else if (nargs == 2) {
+        if (!strcmp(f, "fmin")) d = nir_fmin(&b, a[0], a[1]);
+        else if (!strcmp(f, "fmax")) d = nir_fmax(&b, a[0], a[1]);
+        else if (!strcmp(f, "dot")) d = nir_fdot(&b, a[0], a[1]);
+        else if (!strcmp(f, "powr") || !strcmp(f, "pow")) d = nir_fpow(&b, a[0], a[1]);
+        else if (!strcmp(f, "fmod")) d = nir_frem(&b, a[0], a[1]);
+        else if (!strcmp(f, "step")) d = nir_b2f32(&b, nir_fge(&b, a[1], a[0]));
+    } else {
+        if (!strcmp(f, "clamp")) d = nir_fmin(&b, nir_fmax(&b, a[0], a[1]), a[2]);
+        else if (!strcmp(f, "mix")) d = nir_flrp(&b, a[0], a[1], a[2]);
+        else if (!strcmp(f, "fmuladd") || !strcmp(f, "fma")) d = nir_fadd(&b, nir_fmul(&b, a[0], a[1]), a[2]);
+    }
+    if (!d)
+        stop("call %.80s", full);
+    define(inst, d);
+}
+
+static unsigned block_index(LLVMBasicBlockRef bb)
+{
+    for (unsigned i = 0; i < nblocks; i++)
+        if (blocks[i] == bb)
+            return i;
+    stop("unknown block");
+    return 0;
+}
+
+static void phi(LLVMValueRef inst)
+{
+    const unsigned n = LLVMCountIncoming(inst);
+    const int members = LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMStructTypeKind ? (int)LLVMCountStructElementTypes(LLVMTypeOf(inst)) : 0;
+    nir_def *val = NULL, *m[MAX_MEMBERS] = { NULL };
+
+    if (members > MAX_MEMBERS)
+        stop("phi of a large struct");
+    for (unsigned i = 0; i < n; i++) {
+        nir_def *c = edge[block_index(LLVMGetIncomingBlock(inst, i))][block_now];
+        if (!c)
+            continue;           /* a block that cannot be reached */
+        LLVMValueRef in = LLVMGetIncomingValue(inst, i);
+        if (members) {
+            struct value *s = find(in);
+            if (!s || s->kind != V_STRUCT)
+                stop_at("phi of a struct", inst);
+            for (int k = 0; k < members; k++) {
+                nir_def *d = s->member[k];
+                m[k] = !m[k] ? d : d ? pick(c, d, m[k]) : m[k];
+            }
+        } else {
+            nir_def *d = vec_of(in);
+            val = val ? pick(c, d, val) : d;
+        }
+    }
+    if (members) {
+        struct value *x = add(inst);
+        x->kind = V_STRUCT;
+        memcpy(x->member, m, sizeof(m));
+    } else {
+        if (!val)
+            stop_at("phi", inst);
+        define(inst, val);
+    }
 }
 
 static void instruction(LLVMValueRef inst)
@@ -233,58 +679,98 @@ static void instruction(LLVMValueRef inst)
         return;
     case LLVMBitCast: {
         struct value *s = find(LLVMGetOperand(inst, 0));
-        if (s && s->ubo >= 0) {
-            struct value copy = *s, *x = add(inst);
-            x->ubo = copy.ubo;
-            x->def = copy.def;
+        if (s && s->kind != V_DEF) {
+            const struct value copy = *s;
+            struct value *x = add(inst);
+            *x = copy;
+            x->v = inst;
         } else {
-            unsigned n = components(LLVMTypeOf(inst));
+            LLVMTypeRef from = LLVMTypeOf(LLVMGetOperand(inst, 0)), to = LLVMTypeOf(inst);
             nir_def *d = vec_of(LLVMGetOperand(inst, 0));
-            if (d->num_components != n)
-                stop_at("bitcast", inst);
-            add(inst)->def = d;
+            /* half is a float32 here, so its bits are not the value's */
+            if (width(from) != width(to) || components(from) != components(to) || (width(to) == 16 && is_float(from) != is_float(to)))
+                stop("bitcast of half or to another shape");
+            define(inst, d);
         }
         return;
     }
-    case LLVMLoad: {
-        struct value *p = find(LLVMGetOperand(inst, 0));
-        if (!p || p->ubo < 0)
-            stop_at("load", inst);
-        unsigned n = components(LLVMTypeOf(inst));
-        nir_def *d = nir_load_ubo(&b, n, 32, nir_imm_int(&b, p->ubo), p->def, .align_mul = 4, .range = ~0);
-        add(inst)->def = d;
+    case LLVMLoad:
+        load(inst);
         return;
-    }
     case LLVMFAdd:
     case LLVMFSub:
     case LLVMFMul:
-    case LLVMFDiv: {
+    case LLVMFDiv:
+    case LLVMFRem: {
         nir_def *l = vec_of(LLVMGetOperand(inst, 0)), *r = vec_of(LLVMGetOperand(inst, 1));
-        nir_def *d = op == LLVMFAdd ? nir_fadd(&b, l, r) : op == LLVMFSub ? nir_fsub(&b, l, r)
-                   : op == LLVMFMul ? nir_fmul(&b, l, r) : nir_fdiv(&b, l, r);
-        add(inst)->def = d;
+        define(inst, op == LLVMFAdd ? nir_fadd(&b, l, r) : op == LLVMFSub ? nir_fsub(&b, l, r)
+                   : op == LLVMFMul ? nir_fmul(&b, l, r) : op == LLVMFDiv ? nir_fdiv(&b, l, r) : nir_frem(&b, l, r));
         return;
     }
-    case LLVMFNeg: {
-        nir_def *d = nir_fneg(&b, vec_of(LLVMGetOperand(inst, 0)));
-        add(inst)->def = d;
+    case LLVMFNeg:
+        define(inst, nir_fneg(&b, vec_of(LLVMGetOperand(inst, 0))));
         return;
-    }
+    case LLVMAdd:
+    case LLVMSub:
+    case LLVMMul:
+    case LLVMUDiv:
+    case LLVMSDiv:
+    case LLVMURem:
+    case LLVMSRem:
+    case LLVMShl:
+    case LLVMLShr:
+    case LLVMAShr:
+    case LLVMAnd:
+    case LLVMOr:
+    case LLVMXor:
+        integer_op(inst, op);
+        return;
+    case LLVMICmp:
+    case LLVMFCmp:
+        compare(inst, op);
+        return;
     case LLVMZExt:
-    case LLVMSExt: {
-        /* only the widening of a 32-bit index to 64 bits: offsets stay 32 bits */
+    case LLVMSExt:
+    case LLVMTrunc: {
         LLVMValueRef s = LLVMGetOperand(inst, 0);
-        if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMIntegerTypeKind || LLVMGetIntTypeWidth(LLVMTypeOf(inst)) != 64 ||
-            components(LLVMTypeOf(s)) != 1)
-            stop_at("instruction", inst);
+        (void)components(LLVMTypeOf(inst));
+        unsigned to = width(LLVMTypeOf(inst)), from = width(LLVMTypeOf(s));
         nir_def *d = vec_of(s);
-        add(inst)->def = d;
+        /* 64 bits (indices) stay 32 */
+        define(inst, convert_int(d, from > 32 ? 32 : from, op == LLVMSExt, to > 32 ? 32 : to));
         return;
     }
+    case LLVMFPExt:
+    case LLVMFPTrunc:
+        (void)components(LLVMTypeOf(inst));
+        define(inst, vec_of(LLVMGetOperand(inst, 0)));
+        return;
+    case LLVMFPToUI:
+    case LLVMFPToSI: {
+        nir_def *s = vec_of(LLVMGetOperand(inst, 0));
+        define(inst, zx(op == LLVMFPToSI ? nir_f2i32(&b, s) : nir_f2u32(&b, s), width(LLVMTypeOf(inst))));
+        return;
+    }
+    case LLVMUIToFP:
+    case LLVMSIToFP: {
+        LLVMValueRef s = LLVMGetOperand(inst, 0);
+        define(inst, int_to_float(vec_of(s), width(LLVMTypeOf(s)), op == LLVMSIToFP));
+        return;
+    }
+    case LLVMSelect: {
+        nir_def *cond = vec_of(LLVMGetOperand(inst, 0)), *y = vec_of(LLVMGetOperand(inst, 1)), *n = vec_of(LLVMGetOperand(inst, 2));
+        define(inst, pick(cond, y, n));
+        return;
+    }
+    case LLVMPHI:
+        phi(inst);
+        return;
+    case LLVMCall:
+        call(inst);
+        return;
     case LLVMExtractElement: {
         nir_def *v = vec_of(LLVMGetOperand(inst, 0));
-        nir_def *d = nir_channel(&b, v, const_index(LLVMGetOperand(inst, 1), v->num_components, inst));
-        add(inst)->def = d;
+        define(inst, nir_channel(&b, v, const_index(LLVMGetOperand(inst, 1), v->num_components, inst)));
         return;
     }
     case LLVMInsertElement: {
@@ -293,7 +779,7 @@ static void instruction(LLVMValueRef inst)
         unsigned at = const_index(LLVMGetOperand(inst, 2), n, inst);
         for (unsigned i = 0; i < n; i++)
             c[i] = i == at ? e : nir_channel(&b, v, i);
-        add(inst)->def = nir_vec(&b, c, n);
+        define(inst, nir_vec(&b, c, n));
         return;
     }
     case LLVMShuffleVector: {
@@ -301,10 +787,18 @@ static void instruction(LLVMValueRef inst)
         nir_def *l = vec_of(LLVMGetOperand(inst, 0)), *r = vec_of(LLVMGetOperand(inst, 1));
         for (unsigned i = 0; i < n; i++) {
             int m = shuffle_mask(inst, i);
-            c[i] = m < 0 ? nir_undef(&b, 1, 32)
+            c[i] = m < 0 ? nir_undef(&b, 1, l->bit_size)
                  : (unsigned)m < l->num_components ? nir_channel(&b, l, m) : nir_channel(&b, r, m - l->num_components);
         }
-        add(inst)->def = nir_vec(&b, c, n);
+        define(inst, nir_vec(&b, c, n));
+        return;
+    }
+    case LLVMExtractValue: {
+        struct value *s = find(LLVMGetOperand(inst, 0));
+        if (!s || s->kind != V_STRUCT || LLVMGetNumIndices(inst) != 1 || LLVMGetIndices(inst)[0] >= MAX_MEMBERS ||
+            !s->member[LLVMGetIndices(inst)[0]])
+            stop_at("extractvalue", inst);
+        define(inst, s->member[LLVMGetIndices(inst)[0]]);
         return;
     }
     case LLVMInsertValue: {
@@ -318,17 +812,106 @@ static void instruction(LLVMValueRef inst)
             stop_at("instruction", inst);
         nir_def *d = vec_of(LLVMGetOperand(inst, 1));
         struct value *x = add(inst);
+        x->kind = V_STRUCT;
         memcpy(x->member, old.member, sizeof(old.member));
         x->member[LLVMGetIndices(inst)[0]] = d;
         return;
     }
     default:
-        if (op == LLVMCall) {
-            size_t len;
-            stop("call %s", LLVMGetValueName2(LLVMGetCalledValue(inst), &len));
-        }
         stop_at("instruction", inst);
     }
+}
+
+/* ---- control flow ---- */
+
+static void visit(unsigned i, uint8_t *state)
+{
+    state[i] = 1;
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[i]);
+    const unsigned n = term ? LLVMGetNumSuccessors(term) : 0;
+    for (unsigned k = 0; k < n; k++) {
+        const unsigned s = block_index(LLVMGetSuccessor(term, k));
+        if (state[s] == 1)
+            stop("loop");
+        if (!state[s])
+            visit(s, state);
+    }
+    state[i] = 2;
+    order[norder++] = i;            /* post order: walked backwards */
+}
+
+static void add_edge(LLVMBasicBlockRef to, nir_def *cond)
+{
+    nir_def **e = &edge[block_now][block_index(to)];
+    *e = *e ? nir_ior(&b, *e, cond) : cond;
+}
+
+static void terminator(LLVMValueRef term)
+{
+    switch (LLVMGetInstructionOpcode(term)) {
+    case LLVMRet:
+        returns[nreturns].inst = term;
+        returns[nreturns++].cond = block_cond;
+        return;
+    case LLVMBr:
+        if (LLVMIsConditional(term)) {
+            nir_def *c = vec_of(LLVMGetCondition(term));
+            add_edge(LLVMGetSuccessor(term, 0), nir_iand(&b, block_cond, c));
+            add_edge(LLVMGetSuccessor(term, 1), nir_iand(&b, block_cond, nir_inot(&b, c)));
+        } else {
+            add_edge(LLVMGetSuccessor(term, 0), block_cond);
+        }
+        return;
+    case LLVMSwitch: {
+        nir_def *v = vec_of(LLVMGetOperand(term, 0)), *any = nir_imm_bool(&b, false);
+        const unsigned n = LLVMGetNumSuccessors(term);
+        for (unsigned k = 1; k < n; k++) {
+            nir_def *is = nir_ieq(&b, v, vec_of(LLVMGetOperand(term, 2 * k)));
+            any = nir_ior(&b, any, is);
+            add_edge(LLVMGetSuccessor(term, k), nir_iand(&b, block_cond, is));
+        }
+        add_edge(LLVMGetSuccessor(term, 0), nir_iand(&b, block_cond, nir_inot(&b, any)));
+        return;
+    }
+    case LLVMUnreachable:
+        return;
+    default:
+        stop("terminator");
+    }
+}
+
+/* every instruction of the function, block by block in topological order */
+static void body(LLVMValueRef fn)
+{
+    uint8_t state[MAX_BLOCKS] = { 0 };
+
+    nblocks = norder = nreturns = 0;
+    memset(edge, 0, sizeof(edge));
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        if (nblocks == MAX_BLOCKS)
+            stop("more than %u blocks", MAX_BLOCKS);
+        blocks[nblocks++] = bb;
+    }
+    if (!nblocks)
+        stop("no blocks");
+    visit(0, state);
+    for (unsigned at = norder; at--;) {
+        block_now = order[at];
+        block_cond = block_now ? NULL : nir_imm_bool(&b, true);
+        for (unsigned p = 0; p < nblocks; p++)
+            if (edge[p][block_now])
+                block_cond = block_cond ? nir_ior(&b, block_cond, edge[p][block_now]) : edge[p][block_now];
+        if (!block_cond)
+            stop("block without a way in");
+        LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[block_now]);
+        for (LLVMValueRef i = LLVMGetFirstInstruction(blocks[block_now]); i && i != term; i = LLVMGetNextInstruction(i))
+            instruction(i);
+        if (!term)
+            stop("no terminator");
+        terminator(term);
+    }
+    if (!nreturns)
+        stop("no ret");
 }
 
 /* ---- metadata ---- */
@@ -372,17 +955,16 @@ static unsigned location(LLVMValueRef *ops, unsigned n)
 
 static nir_variable *io_var(nir_variable_mode mode, LLVMTypeRef t, unsigned slot, const char *name)
 {
-    unsigned n = components(t);
-    if (LLVMGetTypeKind(t) == LLVMVectorTypeKind)
-        t = LLVMGetElementType(t);
-    if (LLVMGetTypeKind(t) != LLVMFloatTypeKind)
+    const unsigned n = components(t);
+    if (!is_float(t))
         stop("integer stage input or output");
     nir_variable *var = nir_variable_create(b.shader, mode, glsl_vector_type(GLSL_TYPE_FLOAT, n), name);
     var->data.location = slot;
     return var;
 }
 
-static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage)
+/* the function's arguments, by the metadata */
+static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage, struct n10air_link *link)
 {
     LLVMValueRef args[64], a[32];
     unsigned nargs = node(list, args, 64), varying = 0;
@@ -396,53 +978,64 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage)
             stop("argument %u of %u", index, LLVMCountParams(fn));
         LLVMValueRef p = LLVMGetParam(fn, index);
         const char *kind = str(a[1]);
-        unsigned slot = stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.fragment_input") ? varying++ : 0;
+        const int input = stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.fragment_input");
+        unsigned slot = input ? varying++ : 0;
         if (!LLVMGetFirstUse(p))
             continue;
         if (!strcmp(kind, "air.buffer")) {
             unsigned ubo = location(a, n);
-            if (LLVMGetTypeKind(LLVMTypeOf(p)) != LLVMPointerTypeKind)
+            if (LLVMGetTypeKind(LLVMTypeOf(p)) != LLVMPointerTypeKind || ubo >= N10AIR_SLOTS)
                 stop_at("buffer", p);
             struct value *x = add(p);
-            x->ubo = (int)ubo;
+            x->kind = V_PTR;
+            x->index = (int)ubo;
             x->def = nir_imm_int(&b, 0);
             b.shader->info.num_ubos = MAX2(b.shader->info.num_ubos, ubo + 1);
+        } else if (!strcmp(kind, "air.texture") || !strcmp(kind, "air.sampler")) {
+            unsigned at = location(a, n);
+            if (at >= N10AIR_SLOTS)
+                stop("texture or sampler %u", at);
+            struct value *x = add(p);
+            x->kind = kind[4] == 't' ? V_TEX : V_SMP;
+            x->index = (int)at;
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.vertex_id")) {
-            nir_def *d = nir_load_vertex_id(&b);
-            add(p)->def = d;
+            define(p, nir_load_vertex_id(&b));
+        } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.instance_id")) {
+            define(p, nir_load_instance_id(&b));
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.vertex_input")) {
             nir_variable *var = io_var(nir_var_shader_in, LLVMTypeOf(p), VERT_ATTRIB_GENERIC0 + location(a, n), "attr");
-            nir_def *d = nir_load_var(&b, var);
-            add(p)->def = d;
-        } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.fragment_input")) {
+            define(p, nir_load_var(&b, var));
+        } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.position")) {
+            define(p, nir_load_frag_coord(&b));
+        } else if (input) {
+            if (link) {                 /* the same name = the same slot as the vertex output */
+                const char *name = str(a[2]);
+                for (slot = 0; slot < link->n && strcmp(link->name[slot], name); slot++)
+                    ;
+                if (slot == link->n)
+                    stop("input without a vertex output");
+            }
             nir_variable *var = io_var(nir_var_shader_in, LLVMTypeOf(p), VARYING_SLOT_VAR0 + slot, "vary");
             var->data.interpolation = has(a, n, "air.flat") >= 0 ? INTERP_MODE_FLAT
                                     : has(a, n, "air.no_perspective") >= 0 ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
-#ifndef N10_DEVICE
-            fprintf(stderr, "n10air: input %u = %s\n", slot, str(a[2]));
-#endif
-            nir_def *d = nir_load_var(&b, var);
-            add(p)->def = d;
+            define(p, nir_load_var(&b, var));
         } else {
-            stop("argument kind %s", kind);
+            stop("argument kind %.60s", kind);
         }
     }
 }
 
-static void outputs(LLVMValueRef ret, LLVMValueRef list, gl_shader_stage stage)
+static void outputs(LLVMValueRef list, gl_shader_stage stage, struct n10air_link *link)
 {
     LLVMValueRef outs[MAX_MEMBERS], o[32];
     unsigned nouts = node(list, outs, MAX_MEMBERS), varying = 0;
-    if (!LLVMGetNumOperands(ret))
-        stop("no return value");
-    LLVMValueRef v = LLVMGetOperand(ret, 0);
-    LLVMTypeRef type = LLVMTypeOf(v);
-    int is_struct = LLVMGetTypeKind(type) == LLVMStructTypeKind;
-    struct value *s = find(v);
-    if (is_struct && !s)
-        stop_at("returned value", v);
+    for (unsigned r = 0; r < nreturns; r++)
+        if (!LLVMGetNumOperands(returns[r].inst))
+            stop("no return value");
+    LLVMTypeRef type = LLVMTypeOf(LLVMGetOperand(returns[0].inst, 0));
+    const int is_struct = LLVMGetTypeKind(type) == LLVMStructTypeKind;
     if (nouts != (is_struct ? LLVMCountStructElementTypes(type) : 1))
-        stop_at("outputs", v);
+        stop("outputs");
 
     for (unsigned i = 0; i < nouts; i++) {
         unsigned n = node(outs[i], o, 32), slot;
@@ -452,26 +1045,41 @@ static void outputs(LLVMValueRef ret, LLVMValueRef list, gl_shader_stage stage)
         if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.position")) {
             slot = VARYING_SLOT_POS;
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.vertex_output")) {
-#ifndef N10_DEVICE
-            fprintf(stderr, "n10air: output %u = %s\n", varying, str(o[1]));
-#endif
+            if (link) {
+                if (varying == N10AIR_VARYINGS)
+                    stop("too many outputs");
+                snprintf(link->name[varying], sizeof(link->name[0]), "%s", str(o[1]));
+                link->n = varying + 1;
+            }
             slot = VARYING_SLOT_VAR0 + varying++;
         } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.render_target")) {
             slot = FRAG_RESULT_DATA0 + (unsigned)LLVMConstIntGetZExtValue(o[1]);
         } else {
-            stop("output kind %s", kind);
+            stop("output kind %.60s", kind);
         }
-        nir_def *d = is_struct ? s->member[i] : vec_of(v);
-        if (!d)
-            stop_at("output never written", ret);
-        nir_store_var(&b, io_var(nir_var_shader_out, is_struct ? LLVMStructGetTypeAtIndex(type, i) : type, slot, "out"), d, BITFIELD_MASK(d->num_components));
+        nir_def *d = NULL;
+        for (unsigned r = 0; r < nreturns; r++) {
+            LLVMValueRef v = LLVMGetOperand(returns[r].inst, 0);
+            struct value *s = find(v);
+            nir_def *one;
+            if (is_struct) {
+                if (!s || s->kind != V_STRUCT || !s->member[i])
+                    stop("output never written");
+                one = s->member[i];
+            } else {
+                one = vec_of(v);
+            }
+            d = d ? pick(returns[r].cond, one, d) : one;
+        }
+        nir_store_var(&b, io_var(nir_var_shader_out, is_struct ? LLVMStructGetTypeAtIndex(type, i) : type, slot, "out"), d,
+                      BITFIELD_MASK(d->num_components));
     }
 }
 
 typedef const nir_shader_compiler_options *(*options_fn)(void *data, gl_shader_stage stage);
 
 /* one module (one vertex or fragment function) -> NIR, inputs and outputs numbered, nothing compiled yet */
-static nir_shader *translate(LLVMModuleRef module, options_fn options, void *data, const char **name_out)
+static nir_shader *translate(LLVMModuleRef module, options_fn options, void *data, struct n10air_link *link, const char **name_out)
 {
     layout = LLVMGetModuleDataLayout(module);
 
@@ -492,19 +1100,22 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
     const char *fname = LLVMGetValueName2(fn, &len);
 
     nvalues = 0;
+    units = 0;
     b = nir_builder_init_simple_shader(stage, options(data, stage), "%s", fname);
-    LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn);
-    if (!block || LLVMGetNextBasicBlock(block))
-        stop("control flow");
-    arguments(fn, e[2], stage);
-    LLVMValueRef inst = LLVMGetFirstInstruction(block);
-    for (; inst && LLVMGetInstructionOpcode(inst) != LLVMRet; inst = LLVMGetNextInstruction(inst))
-        instruction(inst);
-    if (!inst)
-        stop("no ret");
-    outputs(inst, e[1], stage);
+    if (stage == MESA_SHADER_VERTEX && link)
+        link->n = 0;
+    block_cond = NULL;
+    arguments(fn, e[2], stage, link);
+    body(fn);
+    outputs(e[1], stage, link);
 
     nir_shader *nir = b.shader;
+    /* a sampler variable per unit, as the GL front end would declare (the TGSI path of the host check reads them) */
+    u_foreach_bit(unit, units) {
+        nir_variable *var = nir_variable_create(nir, nir_var_uniform,
+                                                glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t");
+        var->data.binding = unit;
+    }
     nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
     nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, stage);
     nir_validate_shader(nir, "n10air");
@@ -514,7 +1125,18 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
     return nir;
 }
 
-#ifdef N10_DEVICE
+static uint32_t crc32_of(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xffffffffu;
+    while (n--) {
+        c ^= *p++;
+        for (int i = 0; i < 8; i++)
+            c = c >> 1 ^ (0xedb88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
+#ifdef N10_AS_LIB
 static const nir_shader_compiler_options *screen_options(void *data, gl_shader_stage stage)
 {
     struct pipe_screen *screen = data;
@@ -523,11 +1145,13 @@ static const nir_shader_compiler_options *screen_options(void *data, gl_shader_s
 
 static LLVMModuleRef parse(const void *bc, size_t len, LLVMContextRef *context)
 {
-    const char *missing = n10llvm_load();
     LLVMModuleRef module = NULL;
 
+#ifdef N10_APPLE_LLVM
+    const char *missing = n10llvm_load();
     if (missing)
         stop("no %s", missing);
+#endif
     *context = LLVMContextCreate();
     LLVMMemoryBufferRef buffer = LLVMCreateMemoryBufferWithMemoryRangeCopy(bc, len, "f");
     if (LLVMParseBitcodeInContext2(*context, buffer, &module))
@@ -537,8 +1161,7 @@ static LLVMModuleRef parse(const void *bc, size_t len, LLVMContextRef *context)
 }
 
 /* NULL = stopped, the reason in why. The NIR is the caller's (ralloc). */
-nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, char *why, size_t cap);
-nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, char *why, size_t cap)
+nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, struct n10air_link *link, char *why, size_t cap)
 {
     static LLVMContextRef context;
     static LLVMModuleRef module;
@@ -547,31 +1170,38 @@ nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, c
     context = NULL;
     module = NULL;
     nir = NULL;
+    b.shader = NULL;
     if (setjmp(escape)) {
+        ralloc_free(b.shader);
+        if (module)
+            LLVMDisposeModule(module);
+        if (context)
+            LLVMContextDispose(context);
         snprintf(why, cap, "%s", stopped);
         return NULL;
     }
     module = parse(bc, len, &context);
-    nir = translate(module, screen_options, screen, NULL);
+    nir = translate(module, screen_options, screen, link, NULL);
     LLVMDisposeModule(module);
     LLVMContextDispose(context);
     return nir;
 }
 
-/* GPU design 50.3 items 1 and 2: blocks, MTL_FC_INIT globals still read, and every instruction or call that the translator does not take.
- * Names and counts only; no instruction text. */
-void n10air_survey(const void *bc, size_t len, const char *name, n10g_say_fn say);
-void n10air_survey(const void *bc, size_t len, const char *name, n10g_say_fn say)
+/* GPU design 54.4: one function of a pipeline. Its CRC, size, blocks, instructions, half values, argument kinds (b buffer, t texture,
+ * s sampler, p position, v vertex_id, i instance_id, n vertex input, f fragment input, ? other), MTL_FC_INIT globals still read, and
+ * whether it translates (else why). Names, counts and reasons only; no instruction text. */
+void n10air_survey(const void *bc, size_t len, const char *name, struct pipe_screen *screen, struct n10air_link *link, n10g_say_fn say)
 {
     static const char *const kinds[] = { "air.vertex", "air.fragment", "air.kernel" };
-    static struct { char what[40]; unsigned n; } tally[24];
+    static const char *const known[] = { "air.buffer", "air.texture", "air.sampler", "air.position", "air.vertex_id",
+                                         "air.instance_id", "air.vertex_input", "air.fragment_input" };
     static LLVMContextRef context;
     static LLVMModuleRef module;
-    char line[112];
-    unsigned ntally = 0, blocks = 0, insts = 0, bad = 0, fc = 0, fcused = 0, generic = 0;
+    char line[120], why[96], args[64] = "";
+    unsigned blocks_seen = 0, insts = 0, half = 0, fc = 0, fcused = 0;
 
     if (setjmp(escape)) {
-        snprintf(line, sizeof(line), "N676S %.24s stop %.60s", name, stopped);
+        snprintf(line, sizeof(line), "N678S %.6s stop %.80s", name, stopped);
         say(line);
         return;
     }
@@ -579,73 +1209,48 @@ void n10air_survey(const void *bc, size_t len, const char *name, n10g_say_fn say
     for (LLVMValueRef g = LLVMGetFirstGlobal(module); g; g = LLVMGetNextGlobal(g)) {
         size_t n = 0;
         const char *s = LLVMGetValueName2(g, &n);
-        if (n >= 11 && !strncmp(s, "MTL_FC_INIT", 11)) {
+        if (strstr(s, "MTL_FC_INIT")) {
             fc++;
             fcused += LLVMGetFirstUse(g) != NULL;
-            generic += strstr(s, "generic") != NULL && LLVMGetFirstUse(g) != NULL;
         }
     }
     for (unsigned k = 0; k < 3; k++) {
-        LLVMValueRef entry[1], e[8];
+        LLVMValueRef entry[1], e[8], list[64], a[32];
         if (LLVMGetNamedMetadataNumOperands(module, kinds[k]) != 1)
             continue;
         LLVMGetNamedMetadataOperands(module, kinds[k], entry);
-        if (node(entry[0], e, 8) < 1 || !e[0] || !LLVMIsAFunction(e[0]))
+        const unsigned ne = node(entry[0], e, 8);
+        if (ne < 1 || !e[0] || !LLVMIsAFunction(e[0]))
             continue;
+        const unsigned na = ne > 2 ? node(e[2], list, 64) : 0;
+        size_t at = 0;
+        for (unsigned i = 0; i < na && at + 2 < sizeof(args); i++) {
+            const unsigned m = node(list[i], a, 32);
+            const char *kind = m > 1 ? str(a[1]) : "";
+            unsigned t = 0;
+            while (t < 8 && strcmp(kind, known[t]))
+                t++;
+            args[at++] = "btspvinf?"[t];
+            args[at] = 0;
+        }
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(e[0]); bb; bb = LLVMGetNextBasicBlock(bb)) {
-            blocks++;
+            blocks_seen++;
             for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i)) {
-                const LLVMOpcode op = LLVMGetInstructionOpcode(i);
-                char what[40];
-                unsigned t = 0;
-
+                LLVMTypeRef t = LLVMTypeOf(i);
                 insts++;
-                if (op == LLVMRet || op == LLVMGetElementPtr || op == LLVMBitCast || op == LLVMLoad || op == LLVMFAdd || op == LLVMFSub ||
-                    op == LLVMFMul || op == LLVMFDiv || op == LLVMFNeg || op == LLVMZExt || op == LLVMSExt || op == LLVMExtractElement ||
-                    op == LLVMInsertElement || op == LLVMShuffleVector || op == LLVMInsertValue)
-                    continue;
-                if (op == LLVMCall) {
-                    size_t n = 0;
-                    const char *s = LLVMGetValueName2(LLVMGetCalledValue(i), &n);
-                    if (n > 4 && (!strncmp(s, "air.", 4) || !strncmp(s, "llvm.", 5)))
-                        snprintf(what, sizeof(what), "%.*s", (int)(n > 36 ? 36 : n), s);
-                    else
-                        snprintf(what, sizeof(what), "call");
-                } else {
-                    snprintf(what, sizeof(what), "op%d", (int)op);
-                }
-                bad++;
-                while (t < ntally && strcmp(tally[t].what, what))
-                    t++;
-                if (t == ntally && ntally < 24) {
-                    memcpy(tally[t].what, what, sizeof(what));
-                    tally[t].n = 0;
-                    ntally++;
-                }
-                if (t < ntally)
-                    tally[t].n++;
+                half += LLVMGetTypeKind(scalar_of(t)) == LLVMHalfTypeKind;
             }
         }
     }
-    snprintf(line, sizeof(line), "N676S %.24s bytes=%u blk=%u ins=%u fc=%u/%u gen=%u bad=%u", name, (unsigned)len, blocks, insts, fcused, fc,
-             generic, bad);
+    snprintf(line, sizeof(line), "N678S %.6s crc=%08x bytes=%u blk=%u ins=%u half=%u args=%s fc=%u/%u", name,
+             crc32_of(bc, len), (unsigned)len, blocks_seen, insts, half, args, fcused, fc);
     say(line);
-    size_t at = 0;
-    for (unsigned t = 0; t < ntally; t++) {
-        char one[48];
-        const int n = snprintf(one, sizeof(one), " %s:%u", tally[t].what, tally[t].n);
-        if (at && at + (size_t)n >= 100) {
-            say(line);
-            at = 0;
-        }
-        if (!at)
-            at = (size_t)snprintf(line, sizeof(line), "N676S  ");
-        at += (size_t)snprintf(line + at, sizeof(line) - at, "%s", one);
-    }
-    if (at)
-        say(line);
     LLVMDisposeModule(module);
     LLVMContextDispose(context);
+    nir_shader *nir = n10air_nir(bc, len, screen, link, why, sizeof(why));
+    snprintf(line, sizeof(line), "N678S %.6s xl=%.90s", name, nir ? "ok" : why);
+    say(line);
+    ralloc_free(nir);
 }
 #else
 static const nir_shader_compiler_options *host_options(void *data, gl_shader_stage stage)
@@ -669,17 +1274,6 @@ static bool viewport(nir_builder *bb, nir_intrinsic_instr *intr, void *data)
     return true;
 }
 
-static uint32_t crc32_of(const uint8_t *p, size_t n)
-{
-    uint32_t c = 0xffffffffu;
-    while (n--) {
-        c ^= *p++;
-        for (int i = 0; i < 8; i++)
-            c = c >> 1 ^ (0xedb88320u & (0u - (c & 1)));
-    }
-    return ~c;
-}
-
 int main(int argc, char **argv)
 {
     char *message = NULL;
@@ -694,7 +1288,7 @@ int main(int argc, char **argv)
         stop("not bitcode: %s", argv[1]);
     glsl_type_singleton_init_or_ref();
     const char *fname = "";
-    nir_shader *nir = translate(module, host_options, NULL, &fname);
+    nir_shader *nir = translate(module, host_options, NULL, NULL, &fname);
     gl_shader_stage stage = nir->info.stage;
     nir_print_shader(nir, stderr);
 

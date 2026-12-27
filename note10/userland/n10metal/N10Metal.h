@@ -12,6 +12,7 @@
 #include "n10_gpu_abi.h"
 #include "n10_gpu_job.h"
 #include "n10_gpu_frag.h"
+#include "n10g.h"
 
 struct __IOSurface;
 
@@ -26,6 +27,21 @@ typedef struct { NSUInteger a, b; } N10Pair;                                    
 typedef struct { NSUInteger w, h, d; } N10Size;                                  // MTLSize
 typedef struct { NSUInteger x, y, z, w, h, d; } N10Region;                       // MTLRegion
 typedef struct { double r, g, b, a; } N10Color;                                  // MTLClearColor
+typedef struct { double x, y, w, h, znear, zfar; } N10Viewport;                  // MTLViewport
+typedef struct { NSUInteger x, y, w, h; } N10Scissor;                            // MTLScissorRect
+
+// n10mesa.dylib's functions (n10g.h), filled by +[N10MTLDevice n10Gallium]
+struct n10_gallium_api {
+	void *(*buffer)(size_t bytes, void **contents);
+	void *(*texture)(uint32_t format, uint32_t width, uint32_t height);
+	int (*write)(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);
+	int (*read)(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
+	void *(*sampler)(const struct n10g_sampler_desc *d);
+	void *(*pipeline)(const struct n10g_pipeline_desc *d, char *why, size_t cap);
+	void (*release)(void *object);
+	int (*pass)(struct n10g_pass *p);
+};
+extern struct n10_gallium_api n10_lib;
 
 // one buffer object of a connection, mapped
 typedef struct { uint32_t handle; uint64_t va; void *map; uint64_t bytes; } N10BO;
@@ -64,14 +80,16 @@ void n10_add_protocol(Class cls, const char *name);
 - (id)device;
 @end
 
-#define N10_OPS 8u
+#define N10_OPS_MAX 4096u
 typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N10Op;
 
 @interface N10MTLCommandBuffer : _MTLCommandBuffer {
 	id _n10dev;
-	N10Op _n10op[N10_OPS];
-	uint32_t _n10ops;
+	N10Op *_n10op;				// grows
+	uint32_t _n10ops, _n10room;
+	BOOL _n10drop;				// an op could not be added: the buffer fails
 }
+- (BOOL)n10Add:(const N10Op *)op;
 - (id)device;
 - (BOOL)n10AddJob:(uint64_t)address slot:(uint32_t)slot;
 - (BOOL)n10AddClear:(id)texture color:(uint32_t)color;
@@ -83,8 +101,8 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	id _n10tex;
 	NSUInteger _n10load;
 	uint32_t _n10color;
+	N10Color _n10clear;
 	id _n10state;				// v676: the pass state of N10MTLGallium.m (gallium only)
-	uint32_t _n10draws;
 }
 - (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer descriptor:(id)descriptor;
 - (void)endEncoding;
@@ -92,9 +110,11 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 
 @interface N10MTLBuffer : _MTLResource {
 	id _n10dev;
-	N10BO _n10bo;
+	N10BO _n10bo;				// with gallium only map (the contents) and bytes are used
 	NSUInteger _n10len;
+	void *_n10g;				// the library's object (gallium only)
 }
+- (void *)n10Object;
 - (instancetype)initWithDevice:(id)device length:(NSUInteger)length;
 - (NSUInteger)length;
 - (void *)contents;
@@ -104,8 +124,10 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 @interface N10MTLTexture : _MTLResource {
 	id _n10dev;
 	N10BO _n10bo;
-	NSUInteger _n10w, _n10h, _n10stride, _n10usage;
+	NSUInteger _n10w, _n10h, _n10stride, _n10usage, _n10format;
+	void *_n10g;				// the library's object (gallium only)
 }
+- (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
 - (uint64_t)n10Address;
 - (NSUInteger)n10Stride;

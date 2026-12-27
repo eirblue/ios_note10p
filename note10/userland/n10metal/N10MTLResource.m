@@ -55,6 +55,11 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 	- (NSUInteger)resourceOptions { return 1u; } \
 	- (NSUInteger)hazardTrackingMode { return 0u; } \
 	- (NSUInteger)allocatedSize { return (NSUInteger)_n10bo.bytes; } \
+	- (void *)n10Object { return _n10g; } \
+	- (NSUInteger)protectionOptions { return 0u; } \
+	- (void)setProtectionOptions:(NSUInteger)options { (void)options; } \
+	- (NSString *)label { return nil; } \
+	- (void)setLabel:(NSString *)label { (void)label; } \
 	- (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2u; } \
 	- (id)heap { return nil; } \
 	- (NSUInteger)heapOffset { return 0u; } \
@@ -62,7 +67,10 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 	- (void)removeAllDebugMarkers {} \
 	- (void)dealloc \
 	{ \
-		if (_n10bo.map != NULL) { \
+		if (_n10g != NULL) { \
+			n10_lib.release(_n10g); \
+			[(N10MTLDevice *)_n10dev n10Account:-(int64_t)_n10bo.bytes]; \
+		} else if (_n10bo.map != NULL) { \
 			int64_t bytes = (int64_t)_n10bo.bytes; \
 			n10_bo_free([(N10MTLDevice *)_n10dev n10Conn], &_n10bo); \
 			[(N10MTLDevice *)_n10dev n10Account:-bytes]; \
@@ -85,6 +93,18 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 	}
 	_n10dev = [device retain];
 	_n10len = length;
+	if (n10_gallium) {
+		if (length != 0u && length <= N10_BO_MAX) {
+			_n10g = n10_lib.buffer(length, &_n10bo.map);
+		}
+		if (_n10g == NULL) {
+			[self release];
+			return nil;
+		}
+		_n10bo.bytes = length;
+		[(N10MTLDevice *)device n10Account:(int64_t)length];
+		return self;
+	}
 	if (length == 0u || length > N10_BO_MAX || !n10_bo_new([(N10MTLDevice *)device n10Conn], (length + 4095u) & ~(NSUInteger)4095u, &_n10bo)) {
 		[self release];
 		return nil;
@@ -114,6 +134,28 @@ N10_RESOURCE_METHODS
 		return nil;
 	}
 	_n10dev = [device retain];
+	if (n10_gallium) {
+		const NSUInteger f = d != nil ? [d pixelFormat] : 0u;
+		const NSUInteger bpp = f == 115u ? 8u : f == 10u ? 1u : f == 30u ? 2u : 4u;
+
+		// 2D, one level, one sample, depth 1, one slice; the library knows the formats
+		if (d != nil && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u && [d depth] == 1u &&
+		    [d arrayLength] == 1u && [d width] >= 1u && [d width] <= 4096u && [d height] >= 1u && [d height] <= 4096u) {
+			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)[d width], (uint32_t)[d height]);
+		}
+		if (_n10g == NULL) {
+			NSLog(@"N10Metal: texture refused: type %lu format %lu", (unsigned long)[d textureType], (unsigned long)f);
+			[self release];
+			return nil;
+		}
+		_n10w = [d width];
+		_n10h = [d height];
+		_n10usage = [d usage];
+		_n10format = f;
+		_n10bo.bytes = _n10w * _n10h * bpp;
+		[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
+		return self;
+	}
 	// 2D (2), RGBA8Unorm (70), one level, one sample, depth 1, one slice, 1..2048
 	if (d == nil || [d textureType] != 2u || [d pixelFormat] != 70u || [d mipmapLevelCount] != 1u || [d sampleCount] != 1u || [d depth] != 1u ||
 	    [d arrayLength] != 1u || [d width] < 1u || [d width] > N10_FR_MAX || [d height] < 1u || [d height] > N10_FR_MAX) {
@@ -123,6 +165,7 @@ N10_RESOURCE_METHODS
 	_n10w = [d width];
 	_n10h = [d height];
 	_n10usage = [d usage];
+	_n10format = 70u;
 	_n10stride = (_n10w * 4u + 63u) & ~(NSUInteger)63u;
 	if (!n10_bo_new([(N10MTLDevice *)device n10Conn], (_n10stride * _n10h + 4095u) & ~(NSUInteger)4095u, &_n10bo)) {
 		[self release];
@@ -138,12 +181,29 @@ N10_RESOURCE_METHODS
 - (NSUInteger)width { return _n10w; }
 - (NSUInteger)height { return _n10h; }
 - (NSUInteger)depth { return 1u; }
-- (NSUInteger)pixelFormat { return 70u; }
+- (NSUInteger)pixelFormat { return _n10format; }
 - (NSUInteger)textureType { return 2u; }
 - (NSUInteger)mipmapLevelCount { return 1u; }
 - (NSUInteger)sampleCount { return 1u; }
 - (NSUInteger)arrayLength { return 1u; }
 - (NSUInteger)usage { return _n10usage; }
+// the forms with a slice: a 2D texture has slice 0 only
+- (void)replaceRegion:(N10Region)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
+    bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image
+{
+	(void)image;
+	if (slice == 0u) {
+		[self replaceRegion:r mipmapLevel:level withBytes:bytes bytesPerRow:row];
+	}
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(N10Region)r
+    mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+{
+	(void)image;
+	if (slice == 0u) {
+		[self getBytes:bytes bytesPerRow:row fromRegion:r mipmapLevel:level];
+	}
+}
 
 - (BOOL)n10Inside:(N10Region)r level:(NSUInteger)level
 {
@@ -155,6 +215,10 @@ N10_RESOURCE_METHODS
 	if (![self n10Inside:r level:level]) {
 		return;
 	}
+	if (_n10g != NULL) {
+		(void)n10_lib.read(_n10g, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
+		return;
+	}
 	for (NSUInteger y = 0; y < r.h; y++) {
 		memcpy((uint8_t *)bytes + y * row, (const uint8_t *)_n10bo.map + (r.y + y) * _n10stride + r.x * 4u, r.w * 4u);
 	}
@@ -163,6 +227,10 @@ N10_RESOURCE_METHODS
 - (void)replaceRegion:(N10Region)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row
 {
 	if (![self n10Inside:r level:level]) {
+		return;
+	}
+	if (_n10g != NULL) {
+		(void)n10_lib.write(_n10g, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
 		return;
 	}
 	for (NSUInteger y = 0; y < r.h; y++) {

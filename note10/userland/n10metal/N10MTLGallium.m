@@ -1,36 +1,78 @@
-// v676 (GPU design 50): render pipelines and draws over Mesa's gallium driver in n10mesa.dylib (n10g.h). N10Metal keeps its own buffers: a
-// pass hands their CPU pointers to the library, which uploads them, draws and copies the target's pixels back. Off until +n10Gallium.
+// v676 / v678 (GPU design 50, 54): Metal objects over Mesa's gallium driver in n10mesa.dylib (n10g.h). Buffers, textures, samplers and
+// pipelines live in the library; a render encoder records its draws and the command buffer runs them as one pass. Off until +n10Gallium.
 #import "N10Metal.h"
 #include <dlfcn.h>
-
-#include "n10g.h"
+#include <stdio.h>
 
 #define N10MESA_PATH "/System/Library/Extensions/N10Metal.bundle/n10mesa.dylib"
+#define N10_DRAWS_MAX 4096u
 
 BOOL n10_gallium;
-static int (*g_render)(struct n10g_draw *d);
-static void *(*g_pipeline)(const void *vbc, size_t vlen, const void *fbc, size_t flen, char *why, size_t cap);
+struct n10_gallium_api n10_lib;
+
+static void (*n10_say)(const char *line);        // +n10SetSay: (the test tool); nil = nothing is printed
+static uint32_t n10_drew, n10_skipped, n10_jobs, n10_faults, n10_pipelines;
+
+static void n10_count(uint32_t *at, uint32_t by)
+{
+	(void)__atomic_add_fetch(at, by, __ATOMIC_RELAXED);
+}
 
 @interface N10PipeAttachment : NSObject
 - (NSUInteger)pixelFormat;
 - (BOOL)isBlendingEnabled;
+- (NSUInteger)rgbBlendOperation;
+- (NSUInteger)alphaBlendOperation;
+- (NSUInteger)sourceRGBBlendFactor;
+- (NSUInteger)destinationRGBBlendFactor;
+- (NSUInteger)sourceAlphaBlendFactor;
+- (NSUInteger)destinationAlphaBlendFactor;
+- (NSUInteger)writeMask;
 @end
 @interface N10PipeArray : NSObject
 - (N10PipeAttachment *)objectAtIndexedSubscript:(NSUInteger)i;
+@end
+@interface N10VertexEntry : NSObject
+- (NSUInteger)format;
+- (NSUInteger)offset;
+- (NSUInteger)bufferIndex;
+- (NSUInteger)stride;
+- (NSUInteger)stepFunction;
+- (NSUInteger)stepRate;
+@end
+@interface N10VertexArray : NSObject
+- (N10VertexEntry *)objectAtIndexedSubscript:(NSUInteger)i;
+@end
+@interface N10VertexDesc : NSObject
+- (N10VertexArray *)attributes;
+- (N10VertexArray *)layouts;
 @end
 @interface N10PipeDesc : NSObject
 - (id)vertexFunction;
 - (id)fragmentFunction;
 - (N10PipeArray *)colorAttachments;
+- (N10VertexDesc *)vertexDescriptor;
 @end
 @interface N10Function : NSObject
 - (NSData *)bitcodeData;
+@end
+@interface N10SamplerDesc : NSObject
+- (NSUInteger)minFilter;
+- (NSUInteger)magFilter;
+- (NSUInteger)mipFilter;
+- (NSUInteger)sAddressMode;
+- (NSUInteger)tAddressMode;
+- (NSUInteger)rAddressMode;
+- (BOOL)normalizedCoordinates;
+- (float)lodMinClamp;
+- (float)lodMaxClamp;
 @end
 
 @interface N10MTLPipeline : NSObject {
 @public
 	void *pipe;
 	id dev;
+	uint32_t number;
 }
 - (id)device;
 @end
@@ -43,175 +85,392 @@ static void *(*g_pipeline)(const void *vbc, size_t vlen, const void *fbc, size_t
 - (NSString *)label { return nil; }
 - (void)dealloc
 {
-	[dev release];              // the driver's shader objects live as long as the process
+	if (pipe != NULL) {
+		n10_lib.release(pipe);
+	}
+	[dev release];
 	[super dealloc];
 }
 @end
 
-// the state of one encoder, and (a copy of it) the pass of one draw
+@interface N10MTLSampler : NSObject {
+@public
+	void *sampler;
+	id dev;
+}
+- (id)device;
+@end
+@implementation N10MTLSampler
++ (void)load
+{
+	n10_add_protocol(self, "MTLSamplerState");
+}
+- (id)device { return dev; }
+- (NSString *)label { return nil; }
+- (void)dealloc
+{
+	if (sampler != NULL) {
+		n10_lib.release(sampler);
+	}
+	[dev release];
+	[super dealloc];
+}
+@end
+
+// one render pass: the draws as the library takes them, and what they refer to
 @interface N10GPass : NSObject {
 @public
-	id texture, pipeline, vbuf[N10G_SLOTS], fbuf[N10G_SLOTS];
-	NSUInteger voff[N10G_SLOTS], foff[N10G_SLOTS], start, count;
-	uint32_t load, color;
+	id texture;
+	NSMutableData *draws;           // struct n10g_draw
+	NSMutableArray *keep;
+	uint32_t load;
+	float clear[4];
 }
-- (N10GPass *)snapshot;
 @end
 @implementation N10GPass
-- (N10GPass *)snapshot
-{
-	N10GPass *p = [[N10GPass alloc] init];
-
-	p->texture = [texture retain];
-	p->pipeline = [pipeline retain];
-	for (uint32_t i = 0; i < N10G_SLOTS; i++) {
-		p->vbuf[i] = [vbuf[i] retain];
-		p->fbuf[i] = [fbuf[i] retain];
-		p->voff[i] = voff[i];
-		p->foff[i] = foff[i];
-	}
-	p->start = start;
-	p->count = count;
-	p->load = load;
-	p->color = color;
-	return p;
-}
 - (void)dealloc
 {
 	[texture release];
+	[draws release];
+	[keep release];
+	[super dealloc];
+}
+@end
+
+// what an encoder has bound: N10MTLBuffer or NSData (set...Bytes) per buffer slot
+@interface N10GState : NSObject {
+@public
+	N10GPass *pass;
+	id pipeline, vbuf[N10G_SLOTS], fbuf[N10G_SLOTS], vtex[N10G_SLOTS], ftex[N10G_SLOTS], vsmp[N10G_SLOTS], fsmp[N10G_SLOTS];
+	NSUInteger voff[N10G_SLOTS], foff[N10G_SLOTS];
+	uint32_t has_viewport, has_scissor, ended;
+	float viewport[6];
+	uint32_t scissor[4];
+}
+@end
+@implementation N10GState
+- (void)dealloc
+{
+	[pass release];
 	[pipeline release];
 	for (uint32_t i = 0; i < N10G_SLOTS; i++) {
 		[vbuf[i] release];
 		[fbuf[i] release];
+		[vtex[i] release];
+		[ftex[i] release];
+		[vsmp[i] release];
+		[fsmp[i] release];
 	}
 	[super dealloc];
 }
 @end
 
-// one op of a command buffer: a clear (op->clear 1) or a draw (2); 0 = done, else the job status (255 = not submitted)
-uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
+static void n10_keep_in(id *slot, id value)
 {
-	N10GPass *p = op->clear == 2u ? (N10GPass *)op->texture : nil;
-	N10MTLTexture *t = (N10MTLTexture *)(p != nil ? p->texture : op->texture);
-	const uint32_t color = p != nil ? p->color : op->color;
-	struct n10g_draw d;
-
-	memset(&d, 0, sizeof(d));
-	d.width = (uint32_t)[t width];
-	d.height = (uint32_t)[t height];
-	d.stride = (uint32_t)[t n10Stride];
-	d.pixels = [t n10Map];
-	d.load = p != nil ? p->load : 0u;
-	for (uint32_t c = 0; c < 4u; c++) {
-		d.clear[c] = (float)(color >> (8u * c) & 0xffu) / 255.0f;
-	}
-	if (p != nil) {
-		d.pipeline = ((N10MTLPipeline *)p->pipeline)->pipe;
-		for (uint32_t i = 0; i < N10G_SLOTS; i++) {
-			N10MTLBuffer *v = (N10MTLBuffer *)p->vbuf[i], *f = (N10MTLBuffer *)p->fbuf[i];
-
-			if (v != nil && p->voff[i] < [v length]) {
-				d.vbuf[i].data = (const uint8_t *)[v contents] + p->voff[i];
-				d.vbuf[i].bytes = (uint32_t)([v length] - p->voff[i]);
-			}
-			if (f != nil && p->foff[i] < [f length]) {
-				d.fbuf[i].data = (const uint8_t *)[f contents] + p->foff[i];
-				d.fbuf[i].bytes = (uint32_t)([f length] - p->foff[i]);
-			}
-		}
-		d.start = (uint32_t)p->start;
-		d.count = (uint32_t)p->count;
-	}
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	const int rc = g_render(&d);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	r[1] = d.jobs;
-	return rc == 0 ? N10_ST_DONE : d.status != N10_ST_DONE && d.status != ~0u ? d.status : 255u;
+	[value retain];
+	[*slot release];
+	*slot = value;
 }
 
-@interface N10MTLRenderEncoder (N10Gallium)
-- (N10GPass *)n10State;
-@end
+// one pass of a command buffer (op->clear 2); 0 = done, else the job status (255 = not submitted)
+uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
+{
+	N10GPass *p = (N10GPass *)op->texture;
+	N10MTLTexture *t = (N10MTLTexture *)p->texture;
+	struct n10g_pass g;
+
+	memset(&g, 0, sizeof(g));
+	g.target = [t n10Object];
+	g.load = p->load;
+	memcpy(g.clear, p->clear, sizeof(g.clear));
+	g.draws = (const struct n10g_draw *)[p->draws bytes];
+	g.ndraws = (uint32_t)([p->draws length] / sizeof(struct n10g_draw));
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	const int rc = n10_lib.pass(&g);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	r[1] = g.jobs;
+	n10_count(&n10_jobs, g.jobs);
+	if (rc != 0) {
+		n10_count(&n10_faults, 1u);
+		n10_count(&n10_skipped, g.ndraws);
+		return g.status != N10_ST_DONE && g.status != ~0u ? g.status : 255u;
+	}
+	n10_count(&n10_drew, g.ndraws - g.refused);
+	n10_count(&n10_skipped, g.refused);
+	return N10_ST_DONE;
+}
+
 @interface N10MTLCommandBuffer (N10Gallium)
 - (BOOL)n10AddPass:(id)pass;
 @end
-
 @implementation N10MTLCommandBuffer (N10Gallium)
 - (BOOL)n10AddPass:(id)pass
 {
-	if (_n10ops >= N10_OPS) {
+	N10Op op = { 2u, 0u, 0u, 0u, pass };
+
+	if (![self n10Add:&op]) {
 		return NO;
 	}
-	_n10op[_n10ops++] = (N10Op){ 2u, 0u, 0u, 0u, [pass retain] };
+	[pass retain];
 	return YES;
 }
 @end
 
 @implementation N10MTLRenderEncoder (N10Gallium)
-- (N10GPass *)n10State
+- (N10GState *)n10State
 {
 	if (_n10state == nil) {
-		N10GPass *s = [[N10GPass alloc] init];
+		N10GState *s = [[N10GState alloc] init];
+		N10GPass *p = [[N10GPass alloc] init];
+		const N10Color c = _n10clear;
 
-		s->texture = [_n10tex retain];
-		s->load = _n10load == 2u /* MTLLoadActionClear */ ? 0u : 1u;
-		s->color = _n10color;
+		p->texture = [_n10tex retain];
+		p->draws = [[NSMutableData alloc] init];
+		p->keep = [[NSMutableArray alloc] init];
+		p->load = _n10load == 2u /* MTLLoadActionClear */ ? 0u : 1u;
+		p->clear[0] = (float)c.r;
+		p->clear[1] = (float)c.g;
+		p->clear[2] = (float)c.b;
+		p->clear[3] = (float)c.a;
+		s->pass = p;
 		_n10state = s;
 	}
-	return (N10GPass *)_n10state;
+	return (N10GState *)_n10state;
+}
+
+// called by endEncoding
+- (void)n10EndPass
+{
+	N10GState *s = [self n10State];
+
+	if (s->ended || ![s->pass->texture isKindOfClass:[N10MTLTexture class]]) {
+		return;
+	}
+	s->ended = 1u;
+	if ([s->pass->draws length] != 0 || s->pass->load == 0u) {
+		if (![(N10MTLCommandBuffer *)_n10cb n10AddPass:s->pass]) {
+			n10_count(&n10_skipped, (uint32_t)([s->pass->draws length] / sizeof(struct n10g_draw)));
+		}
+	}
 }
 
 - (void)n10SetRenderPipelineState:(id)pipeline
 {
-	N10GPass *s = [self n10State];
+	N10GState *s = [self n10State];
 
-	if ([pipeline isKindOfClass:[N10MTLPipeline class]]) {
-		[pipeline retain];
-		[s->pipeline release];
-		s->pipeline = pipeline;
+	n10_keep_in(&s->pipeline, [pipeline isKindOfClass:[N10MTLPipeline class]] ? pipeline : nil);
+}
+
+#define N10_SET_BUFFER(name, bufs, offs) \
+- (void)name##Buffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index \
+{ \
+	N10GState *s = [self n10State]; \
+	if (index < N10G_SLOTS) { \
+		n10_keep_in(&s->bufs[index], [buffer isKindOfClass:[N10MTLBuffer class]] ? buffer : nil); \
+		s->offs[index] = offset; \
+	} \
+} \
+- (void)name##BufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index \
+{ \
+	N10GState *s = [self n10State]; \
+	if (index < N10G_SLOTS) { \
+		s->offs[index] = offset; \
+	} \
+} \
+- (void)name##Bytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index \
+{ \
+	N10GState *s = [self n10State]; \
+	if (index < N10G_SLOTS) { \
+		n10_keep_in(&s->bufs[index], bytes != NULL && length != 0 && length <= 65536u ? [NSData dataWithBytes:bytes length:length] : nil); \
+		s->offs[index] = 0; \
+	} \
+}
+N10_SET_BUFFER(n10SetVertex, vbuf, voff)
+N10_SET_BUFFER(n10SetFragment, fbuf, foff)
+
+#define N10_SET_OBJECT(name, type, slots) \
+- (void)name:(id)object atIndex:(NSUInteger)index \
+{ \
+	N10GState *s = [self n10State]; \
+	if (index < N10G_SLOTS) { \
+		n10_keep_in(&s->slots[index], [object isKindOfClass:[type class]] ? object : nil); \
+	} \
+}
+N10_SET_OBJECT(n10SetVertexTexture, N10MTLTexture, vtex)
+N10_SET_OBJECT(n10SetFragmentTexture, N10MTLTexture, ftex)
+N10_SET_OBJECT(n10SetVertexSamplerState, N10MTLSampler, vsmp)
+N10_SET_OBJECT(n10SetFragmentSamplerState, N10MTLSampler, fsmp)
+
+- (void)n10SetViewport:(N10Viewport)v
+{
+	N10GState *s = [self n10State];
+	const double in[6] = { v.x, v.y, v.w, v.h, v.znear, v.zfar };
+
+	for (uint32_t i = 0; i < 6u; i++) {
+		if (!(in[i] >= -16384.0 && in[i] <= 16384.0)) {
+			return;
+		}
+		s->viewport[i] = (float)in[i];
+	}
+	s->has_viewport = 1u;
+}
+
+- (void)n10SetScissorRect:(N10Scissor)r
+{
+	N10GState *s = [self n10State];
+
+	s->scissor[0] = (uint32_t)(r.x > 16384u ? 16384u : r.x);
+	s->scissor[1] = (uint32_t)(r.y > 16384u ? 16384u : r.y);
+	s->scissor[2] = (uint32_t)(r.w > 16384u ? 16384u : r.w);
+	s->scissor[3] = (uint32_t)(r.h > 16384u ? 16384u : r.h);
+	s->has_scissor = 1u;
+}
+
+static void n10_bind(struct n10g_bind *out, id value, NSUInteger offset, NSMutableArray *keep)
+{
+	if (value == nil) {
+		return;
+	}
+	[keep addObject:value];
+	if ([value isKindOfClass:[N10MTLBuffer class]]) {
+		out->buffer = [(N10MTLBuffer *)value n10Object];
+		out->offset = offset > 0xffffffffu ? 0xffffffffu : (uint32_t)offset;
+	} else {
+		out->bytes = [(NSData *)value bytes];
+		out->length = (uint32_t)[(NSData *)value length];
 	}
 }
 
-- (void)n10SetVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+- (void)n10Draw:(struct n10g_draw *)d
 {
-	N10GPass *s = [self n10State];
+	N10GState *s = [self n10State];
+	NSMutableArray *keep = s->pass->keep;
+	char tex[64] = "", buf[96] = "";
+	size_t nt = 0, nb = 0;
 
-	if (index < N10G_SLOTS && (buffer == nil || [buffer isKindOfClass:[N10MTLBuffer class]])) {
-		[buffer retain];
-		[s->vbuf[index] release];
-		s->vbuf[index] = buffer;
-		s->voff[index] = offset;
+	if (s->pipeline == nil || ![s->pass->texture isKindOfClass:[N10MTLTexture class]] ||
+	    [s->pass->draws length] / sizeof(*d) >= N10_DRAWS_MAX) {
+		n10_count(&n10_skipped, 1u);
+		return;
+	}
+	N10MTLPipeline *p = (N10MTLPipeline *)s->pipeline;
+
+	[keep addObject:p];
+	d->pipeline = p->pipe;
+	for (uint32_t i = 0; i < N10G_SLOTS; i++) {
+		n10_bind(&d->vbuf[i], s->vbuf[i], s->voff[i], keep);
+		n10_bind(&d->fbuf[i], s->fbuf[i], s->foff[i], keep);
+		if (s->vtex[i] != nil) {
+			[keep addObject:s->vtex[i]];
+			d->vtex[i] = [(N10MTLTexture *)s->vtex[i] n10Object];
+		}
+		if (s->ftex[i] != nil) {
+			[keep addObject:s->ftex[i]];
+			d->ftex[i] = [(N10MTLTexture *)s->ftex[i] n10Object];
+		}
+		if (s->vsmp[i] != nil) {
+			[keep addObject:s->vsmp[i]];
+			d->vsmp[i] = ((N10MTLSampler *)s->vsmp[i])->sampler;
+		}
+		if (s->fsmp[i] != nil) {
+			[keep addObject:s->fsmp[i]];
+			d->fsmp[i] = ((N10MTLSampler *)s->fsmp[i])->sampler;
+		}
+		if (n10_say != NULL) {
+			if (s->ftex[i] != nil && nt < sizeof(tex) - 8) {
+				nt += (size_t)snprintf(tex + nt, sizeof(tex) - nt, "%u,", i);
+			}
+			if (s->vbuf[i] != nil && nb < sizeof(buf) - 16) {
+				nb += (size_t)snprintf(buf + nb, sizeof(buf) - nb, "v%u@%u,", i, (uint32_t)s->voff[i]);
+			}
+			if (s->fbuf[i] != nil && nb < sizeof(buf) - 16) {
+				nb += (size_t)snprintf(buf + nb, sizeof(buf) - nb, "f%u@%u,", i, (uint32_t)s->foff[i]);
+			}
+		}
+	}
+	d->has_viewport = s->has_viewport;
+	d->has_scissor = s->has_scissor;
+	memcpy(d->viewport, s->viewport, sizeof(d->viewport));
+	memcpy(d->scissor, s->scissor, sizeof(d->scissor));
+	[s->pass->draws appendBytes:d length:sizeof(*d)];
+	if (n10_say != NULL) {
+		char line[200];
+
+		(void)snprintf(line, sizeof(line), "N678D p=%u n=%u ix=%u sc=%u,%u,%u,%u t=%s b=%s", p->number, d->count, d->index_size,
+		    d->scissor[0], d->scissor[1], d->scissor[2], d->scissor[3], tex, buf);
+		line[119] = 0;
+		n10_say(line);
 	}
 }
 
-- (void)n10SetFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+static uint32_t n10_u32(NSUInteger v)
 {
-	N10GPass *s = [self n10State];
+	return v > 0xffffffffu ? 0xffffffffu : (uint32_t)v;
+}
 
-	if (index < N10G_SLOTS && (buffer == nil || [buffer isKindOfClass:[N10MTLBuffer class]])) {
-		[buffer retain];
-		[s->fbuf[index] release];
-		s->fbuf[index] = buffer;
-		s->foff[index] = offset;
-	}
+- (void)n10DrawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
+    instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
+{
+	struct n10g_draw d;
+
+	memset(&d, 0, sizeof(d));
+	d.primitive = n10_u32(type);
+	d.start = n10_u32(start);
+	d.count = n10_u32(count);
+	d.instances = n10_u32(instances);
+	d.base_instance = n10_u32(base);
+	[self n10Draw:&d];
+}
+
+- (void)n10DrawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+{
+	[self n10DrawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:0];
 }
 
 - (void)n10DrawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
 {
-	N10GPass *s = [self n10State], *p;
+	[self n10DrawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];
+}
 
-	if (type != 3u /* MTLPrimitiveTypeTriangle */ || s->pipeline == nil || ![s->texture isKindOfClass:[N10MTLTexture class]]) {
+- (void)n10DrawIndexed:(NSUInteger)type indexCount:(NSUInteger)count indexType:(NSUInteger)indexType indexBuffer:(id)buffer
+    indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances baseVertex:(NSInteger)vertex baseInstance:(NSUInteger)base
+{
+	struct n10g_draw d;
+
+	if (![buffer isKindOfClass:[N10MTLBuffer class]] || indexType > 1u || vertex > 0x7fffffff || vertex < -0x7fffffff) {
+		n10_count(&n10_skipped, 1u);
 		return;
 	}
-	s->start = start;
-	s->count = count;
-	p = [s snapshot];
-	if ([(N10MTLCommandBuffer *)_n10cb n10AddPass:p]) {
-		_n10draws++;
-		s->load = 1u;           // a second draw keeps what the first one made
-	}
-	[p release];
+	memset(&d, 0, sizeof(d));
+	d.primitive = n10_u32(type);
+	d.count = n10_u32(count);
+	d.instances = n10_u32(instances);
+	d.base_instance = n10_u32(base);
+	d.base_vertex = (int32_t)vertex;
+	d.index = [(N10MTLBuffer *)buffer n10Object];
+	d.index_size = indexType == 0u ? 2u : 4u;
+	d.index_offset = n10_u32(offset);
+	[[self n10State]->pass->keep addObject:buffer];
+	[self n10Draw:&d];
 }
+
+- (void)n10DrawIndexedPrimitives:(NSUInteger)type indexCount:(NSUInteger)count indexType:(NSUInteger)indexType indexBuffer:(id)buffer
+    indexBufferOffset:(NSUInteger)offset
+{
+	[self n10DrawIndexed:type indexCount:count indexType:indexType indexBuffer:buffer indexBufferOffset:offset instanceCount:1
+	    baseVertex:0 baseInstance:0];
+}
+
+- (void)n10DrawIndexedPrimitives:(NSUInteger)type indexCount:(NSUInteger)count indexType:(NSUInteger)indexType indexBuffer:(id)buffer
+    indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
+{
+	[self n10DrawIndexed:type indexCount:count indexType:indexType indexBuffer:buffer indexBufferOffset:offset instanceCount:instances
+	    baseVertex:0 baseInstance:0];
+}
+
+// labels and debug groups carry nothing
+- (void)n10Ignore:(id)text { (void)text; }
+- (void)n10Nothing {}
 @end
 
 @implementation N10MTLDevice (N10Gallium)
@@ -220,13 +479,44 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 	N10PipeDesc *d = (N10PipeDesc *)descriptor;
 	N10PipeAttachment *a = [[d colorAttachments] objectAtIndexedSubscript:0];
 	NSData *v = [(N10Function *)[d vertexFunction] bitcodeData], *f = [(N10Function *)[d fragmentFunction] bitcodeData];
+	N10VertexDesc *vd = [d vertexDescriptor];
+	struct n10g_pipeline_desc g;
 	char why[128] = "no bitcode";
 	void *pipe = NULL;
 
-	if ([a pixelFormat] != 70u || [a isBlendingEnabled]) {
-		(void)strlcpy(why, "format or blending", sizeof(why));
-	} else if ([v length] != 0 && [f length] != 0) {
-		pipe = g_pipeline([v bytes], [v length], [f bytes], [f length], why, sizeof(why));
+	memset(&g, 0, sizeof(g));
+	g.format = (uint32_t)[a pixelFormat];
+	g.write_mask = (uint32_t)[a writeMask];
+	g.blend = [a isBlendingEnabled] ? 1u : 0u;
+	g.rgb_op = (uint32_t)[a rgbBlendOperation];
+	g.alpha_op = (uint32_t)[a alphaBlendOperation];
+	g.src_rgb = (uint32_t)[a sourceRGBBlendFactor];
+	g.dst_rgb = (uint32_t)[a destinationRGBBlendFactor];
+	g.src_alpha = (uint32_t)[a sourceAlphaBlendFactor];
+	g.dst_alpha = (uint32_t)[a destinationAlphaBlendFactor];
+	for (NSUInteger i = 0; vd != nil && i < 31u && g.nattr < N10G_SLOTS; i++) {
+		N10VertexEntry *e = [[vd attributes] objectAtIndexedSubscript:i];
+
+		if ([e format] == 0u) {
+			continue;
+		}
+		N10VertexEntry *l = [[vd layouts] objectAtIndexedSubscript:[e bufferIndex]];
+		struct n10g_attribute *out = &g.attr[g.nattr++];
+
+		out->location = (uint32_t)i;
+		out->format = (uint32_t)[e format];
+		out->offset = (uint32_t)[e offset];
+		out->buffer = (uint32_t)[e bufferIndex];
+		out->stride = (uint32_t)[l stride];
+		out->step = (uint32_t)[l stepFunction];
+		out->rate = (uint32_t)[l stepRate];
+	}
+	if ([v length] != 0 && [f length] != 0) {
+		g.vbc = [v bytes];
+		g.vlen = [v length];
+		g.fbc = [f bytes];
+		g.flen = [f length];
+		pipe = n10_lib.pipeline(&g, why, sizeof(why));
 	}
 	if (pipe == NULL) {
 		if (error != NULL) {
@@ -238,31 +528,99 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 
 	p->pipe = pipe;
 	p->dev = [self retain];
+	p->number = __atomic_add_fetch(&n10_pipelines, 1u, __ATOMIC_RELAXED);
 	if (error != NULL) {
 		*error = nil;
 	}
 	return p;
 }
 
-// adds the pipeline and draw methods (without this call the classes answer as before)
+- (id)n10NewSamplerStateWithDescriptor:(id)descriptor
+{
+	N10SamplerDesc *d = (N10SamplerDesc *)descriptor;
+	const struct n10g_sampler_desc g = {
+		(uint32_t)[d minFilter], (uint32_t)[d magFilter], (uint32_t)[d mipFilter],
+		(uint32_t)[d sAddressMode], (uint32_t)[d tAddressMode], (uint32_t)[d rAddressMode],
+		[d normalizedCoordinates] ? 0u : 1u, [d lodMinClamp], [d lodMaxClamp],
+	};
+	void *sampler = n10_lib.sampler(&g);
+
+	if (sampler == NULL) {
+		return nil;
+	}
+	N10MTLSampler *s = [[N10MTLSampler alloc] init];
+
+	s->sampler = sampler;
+	s->dev = [self retain];
+	return s;
+}
+
+// drew, skipped, jobs, failed passes: since the process started
++ (void)n10Counts:(uint32_t *)out
+{
+	out[0] = __atomic_load_n(&n10_drew, __ATOMIC_RELAXED);
+	out[1] = __atomic_load_n(&n10_skipped, __ATOMIC_RELAXED);
+	out[2] = __atomic_load_n(&n10_jobs, __ATOMIC_RELAXED);
+	out[3] = __atomic_load_n(&n10_faults, __ATOMIC_RELAXED);
+}
+
++ (void)n10SetSay:(void *)say
+{
+	*(void **)&n10_say = say;
+}
+
+// adds the pipeline, sampler and draw methods (without this call the classes answer as before)
 + (BOOL)n10Gallium
 {
 	static const struct { const char *cls, *sel, *impl, *types; } add[] = {
+#define ENC(sel, impl, types) { "N10MTLRenderEncoder", sel, impl, types }
 		{ "N10MTLDevice", "newRenderPipelineStateWithDescriptor:error:", "n10NewRenderPipelineStateWithDescriptor:error:", "@@:@^@" },
-		{ "N10MTLRenderEncoder", "setRenderPipelineState:", "n10SetRenderPipelineState:", "v@:@" },
-		{ "N10MTLRenderEncoder", "setVertexBuffer:offset:atIndex:", "n10SetVertexBuffer:offset:atIndex:", "v@:@QQ" },
-		{ "N10MTLRenderEncoder", "setFragmentBuffer:offset:atIndex:", "n10SetFragmentBuffer:offset:atIndex:", "v@:@QQ" },
-		{ "N10MTLRenderEncoder", "drawPrimitives:vertexStart:vertexCount:", "n10DrawPrimitives:vertexStart:vertexCount:", "v@:QQQ" },
+		{ "N10MTLDevice", "newSamplerStateWithDescriptor:", "n10NewSamplerStateWithDescriptor:", "@@:@" },
+		ENC("setRenderPipelineState:", "n10SetRenderPipelineState:", "v@:@"),
+		ENC("setVertexBuffer:offset:atIndex:", "n10SetVertexBuffer:offset:atIndex:", "v@:@QQ"),
+		ENC("setFragmentBuffer:offset:atIndex:", "n10SetFragmentBuffer:offset:atIndex:", "v@:@QQ"),
+		ENC("setVertexBufferOffset:atIndex:", "n10SetVertexBufferOffset:atIndex:", "v@:QQ"),
+		ENC("setFragmentBufferOffset:atIndex:", "n10SetFragmentBufferOffset:atIndex:", "v@:QQ"),
+		ENC("setVertexBytes:length:atIndex:", "n10SetVertexBytes:length:atIndex:", "v@:^vQQ"),
+		ENC("setFragmentBytes:length:atIndex:", "n10SetFragmentBytes:length:atIndex:", "v@:^vQQ"),
+		ENC("setVertexTexture:atIndex:", "n10SetVertexTexture:atIndex:", "v@:@Q"),
+		ENC("setFragmentTexture:atIndex:", "n10SetFragmentTexture:atIndex:", "v@:@Q"),
+		ENC("setVertexSamplerState:atIndex:", "n10SetVertexSamplerState:atIndex:", "v@:@Q"),
+		ENC("setFragmentSamplerState:atIndex:", "n10SetFragmentSamplerState:atIndex:", "v@:@Q"),
+		ENC("setViewport:", "n10SetViewport:", "v@:{?=dddddd}"),
+		ENC("setScissorRect:", "n10SetScissorRect:", "v@:{?=QQQQ}"),
+		ENC("drawPrimitives:vertexStart:vertexCount:", "n10DrawPrimitives:vertexStart:vertexCount:", "v@:QQQ"),
+		ENC("drawPrimitives:vertexStart:vertexCount:instanceCount:", "n10DrawPrimitives:vertexStart:vertexCount:instanceCount:", "v@:QQQQ"),
+		ENC("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+		    "n10DrawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", "v@:QQQQQ"),
+		ENC("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+		    "n10DrawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", "v@:QQQ@Q"),
+		ENC("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+		    "n10DrawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", "v@:QQQ@QQ"),
+		ENC("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+		    "n10DrawIndexed:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", "v@:QQQ@QQqQ"),
+		ENC("setLabel:", "n10Ignore:", "v@:@"),
+		ENC("pushDebugGroup:", "n10Ignore:", "v@:@"),
+		ENC("insertDebugSignpost:", "n10Ignore:", "v@:@"),
+		ENC("popDebugGroup", "n10Nothing", "v@:"),
+#undef ENC
+	};
+	static const struct { const char *name; void **at; } need[] = {
+		{ "n10g_buffer", (void **)&n10_lib.buffer }, { "n10g_texture", (void **)&n10_lib.texture },
+		{ "n10g_write", (void **)&n10_lib.write }, { "n10g_read", (void **)&n10_lib.read },
+		{ "n10g_sampler", (void **)&n10_lib.sampler }, { "n10g_pipeline", (void **)&n10_lib.pipeline },
+		{ "n10g_release", (void **)&n10_lib.release }, { "n10g_pass", (void **)&n10_lib.pass },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 
 	if (lib == NULL) {
 		return NO;
 	}
-	*(void **)&g_render = dlsym(lib, "n10g_render");
-	*(void **)&g_pipeline = dlsym(lib, "n10g_pipeline");
-	if (g_render == NULL || g_pipeline == NULL) {
-		return NO;
+	for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+		*need[i].at = dlsym(lib, need[i].name);
+		if (*need[i].at == NULL) {
+			return NO;
+		}
 	}
 	for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); i++) {
 		Class c = objc_getClass(add[i].cls);

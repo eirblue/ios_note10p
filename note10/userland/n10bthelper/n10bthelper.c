@@ -736,10 +736,10 @@ int main(int argc, char **argv)
 		return n10gpu_m();
 	}
 	if (argc > 1 && strcmp(argv[1], "gpug") == 0) {                  /* v676: gallium draws (GPU design 50, part B) */
-		return n10gpu_g();
+		return n10gpu_g(argc > 2 ? (uint32_t)atoi(argv[2]) : 0u);
 	}
 	if (argc > 1 && strcmp(argv[1], "gpuc") == 0) {                  /* v676: the first Metal draw (parts C1, C2) */
-		return n10gpu_c();
+		return n10gpu_c(argc > 2 ? (uint32_t)atoi(argv[2]) : 2u);
 	}
 	if (create == NULL) {
 		say("xpc_connection_create_mach_service missing", 1, NULL);

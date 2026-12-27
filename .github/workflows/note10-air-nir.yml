@@ -1,4 +1,4 @@
-name: Note10 Metal bitcode to NIR (R3a, our own shader, no device; does not gate a build)
+name: Note10 Metal bitcode to NIR and pictures (R3a / R3b, our own shaders, no device; gate for the Metal parts on the device)
 on:
   workflow_dispatch:
 permissions:
@@ -18,6 +18,10 @@ jobs:
           python3 note10/userland/n10air/n10mlib.py out/n10tri.metallib out
           test -s out/n10_vs.bc
           test -s out/n10_fs.bc
+          # v678: the functions of the device's Metal parts (design 54.3 C), as the device's metallib has them
+          mkdir -p out/r3b
+          xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10metal/n10c2.metal -o out/r3b/n10c2.metallib
+          python3 note10/userland/n10air/n10mlib.py out/r3b/n10c2.metallib out/r3b
       - uses: actions/upload-artifact@v4
         with:
           name: n10-air-bitcode
@@ -51,6 +55,17 @@ jobs:
         run: |
           for f in n10_vs n10_fs; do "$RUNNER_TEMP/w/b/src/panfrost/n10air" "air/$f.bc" 2> "air/$f.nir.txt" | tee -a air/result.txt || true; cat "air/$f.nir.txt"; done
           test "$(grep -c '^AIR ' air/result.txt)" = 2
+      - name: Build the picture check (softpipe, panfrost, no-op shim)
+        run: sh note10/userland/n10gallium/build_r3b.sh "$RUNNER_TEMP/r"
+      - name: The Metal parts on softpipe against their expected pictures (gate)
+        run: |
+          "$RUNNER_TEMP/r/r3b/src/n10r3b" air/r3b 2>&1 | tee air/r3b.txt
+          grep -qx 'R3b sum fail=0' air/r3b.txt
+      - name: The same pipelines compiled for the Mali (gate)
+        run: |
+          env LD_PRELOAD="$RUNNER_TEMP/r/r3b/src/panfrost/drm-shim/libpanfrost_noop_drm_shim.so" PAN_GPU_ID=7211 N10_R3B=drm \
+            "$RUNNER_TEMP/r/r3b/src/n10r3b" air/r3b translate 2>&1 | tee air/r3b-mali.txt
+          grep -qx 'R3b sum fail=0' air/r3b-mali.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

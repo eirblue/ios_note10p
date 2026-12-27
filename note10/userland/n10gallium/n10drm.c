@@ -122,6 +122,15 @@ uint32_t n10_drm_live(void)
     return n;
 }
 
+uint64_t n10_drm_bytes(void)
+{
+    uint64_t n = 0;
+
+    for (unsigned i = 0; i < N10_BOS; i++)
+        n += bos[i].live ? bos[i].bytes : 0;
+    return n;
+}
+
 int drmCloseBufferHandle(int fd, uint32_t handle)
 {
     int i = idx(handle);

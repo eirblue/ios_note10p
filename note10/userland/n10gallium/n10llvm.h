@@ -17,15 +17,27 @@ typedef struct LLVMOpaqueUse *LLVMUseRef;
 typedef struct LLVMOpaqueTargetData *LLVMTargetDataRef;
 
 typedef enum {
-    LLVMRet = 1, LLVMFAdd = 9, LLVMFSub = 11, LLVMFMul = 13, LLVMFDiv = 16, LLVMLoad = 27, LLVMGetElementPtr = 29, LLVMZExt = 31,
-    LLVMSExt = 32, LLVMBitCast = 41, LLVMCall = 45, LLVMExtractElement = 50, LLVMInsertElement = 51, LLVMShuffleVector = 52,
-    LLVMInsertValue = 54, LLVMFNeg = 66
+    LLVMRet = 1, LLVMBr = 2, LLVMSwitch = 3, LLVMUnreachable = 7, LLVMAdd = 8, LLVMFAdd = 9, LLVMSub = 10, LLVMFSub = 11, LLVMMul = 12,
+    LLVMFMul = 13, LLVMUDiv = 14, LLVMSDiv = 15, LLVMFDiv = 16, LLVMURem = 17, LLVMSRem = 18, LLVMFRem = 19, LLVMShl = 20, LLVMLShr = 21,
+    LLVMAShr = 22, LLVMAnd = 23, LLVMOr = 24, LLVMXor = 25, LLVMLoad = 27, LLVMGetElementPtr = 29, LLVMTrunc = 30, LLVMZExt = 31,
+    LLVMSExt = 32, LLVMFPToUI = 33, LLVMFPToSI = 34, LLVMUIToFP = 35, LLVMSIToFP = 36, LLVMFPTrunc = 37, LLVMFPExt = 38,
+    LLVMBitCast = 41, LLVMICmp = 42, LLVMFCmp = 43, LLVMPHI = 44, LLVMCall = 45, LLVMSelect = 46, LLVMExtractElement = 50,
+    LLVMInsertElement = 51, LLVMShuffleVector = 52, LLVMExtractValue = 53, LLVMInsertValue = 54, LLVMFNeg = 66
 } LLVMOpcode;
 
 typedef enum {
-    LLVMFloatTypeKind = 2, LLVMIntegerTypeKind = 8, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11, LLVMPointerTypeKind = 12,
-    LLVMVectorTypeKind = 13
+    LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMIntegerTypeKind = 8, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11,
+    LLVMPointerTypeKind = 12, LLVMVectorTypeKind = 13
 } LLVMTypeKind;
+
+typedef enum {
+    LLVMIntEQ = 32, LLVMIntNE, LLVMIntUGT, LLVMIntUGE, LLVMIntULT, LLVMIntULE, LLVMIntSGT, LLVMIntSGE, LLVMIntSLT, LLVMIntSLE
+} LLVMIntPredicate;
+
+typedef enum {
+    LLVMRealPredicateFalse, LLVMRealOEQ, LLVMRealOGT, LLVMRealOGE, LLVMRealOLT, LLVMRealOLE, LLVMRealONE, LLVMRealORD, LLVMRealUNO,
+    LLVMRealUEQ, LLVMRealUGT, LLVMRealUGE, LLVMRealULT, LLVMRealULE, LLVMRealUNE, LLVMRealPredicateTrue
+} LLVMRealPredicate;
 
 #define N10_LLVM(X) \
     X(LLVMContextCreate, LLVMContextRef, (void)) \
@@ -76,7 +88,17 @@ typedef enum {
     X(LLVMGetFirstInstruction, LLVMValueRef, (LLVMBasicBlockRef)) \
     X(LLVMGetNextInstruction, LLVMValueRef, (LLVMValueRef)) \
     X(LLVMGetFirstGlobal, LLVMValueRef, (LLVMModuleRef)) \
-    X(LLVMGetNextGlobal, LLVMValueRef, (LLVMValueRef))
+    X(LLVMGetNextGlobal, LLVMValueRef, (LLVMValueRef)) \
+    X(LLVMGetICmpPredicate, LLVMIntPredicate, (LLVMValueRef)) \
+    X(LLVMGetFCmpPredicate, LLVMRealPredicate, (LLVMValueRef)) \
+    X(LLVMGetBasicBlockTerminator, LLVMValueRef, (LLVMBasicBlockRef)) \
+    X(LLVMGetNumSuccessors, unsigned, (LLVMValueRef)) \
+    X(LLVMGetSuccessor, LLVMBasicBlockRef, (LLVMValueRef, unsigned)) \
+    X(LLVMIsConditional, LLVMBool, (LLVMValueRef)) \
+    X(LLVMGetCondition, LLVMValueRef, (LLVMValueRef)) \
+    X(LLVMCountIncoming, unsigned, (LLVMValueRef)) \
+    X(LLVMGetIncomingValue, LLVMValueRef, (LLVMValueRef, unsigned)) \
+    X(LLVMGetIncomingBlock, LLVMBasicBlockRef, (LLVMValueRef, unsigned))
 
 #define N10_LLVM_DECL(name, ret, args) static ret (*name) args;
 N10_LLVM(N10_LLVM_DECL)

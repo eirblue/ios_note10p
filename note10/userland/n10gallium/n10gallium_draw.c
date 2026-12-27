@@ -34,8 +34,9 @@
 #define CHECK(x) do { if (!(x)) { printf("G2 FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #endif
 
-enum scene { S_CLEAR, S_TRI, S_VARY, S_TEX, S_BLEND, S_DEPTH, SCENES };
-static const char *const names[SCENES] = { "clear", "tri", "vary", "tex", "blend", "depth" };
+/* the first REF_SCENES have reference tables; v678 (54.3 B7) adds computed texture coordinates and two textures in one shader */
+enum scene { S_CLEAR, S_TRI, S_VARY, S_TEX, S_BLEND, S_DEPTH, REF_SCENES, S_TEX2 = REF_SCENES, S_TWOTEX, SCENES };
+static const char *const names[SCENES] = { "clear", "tri", "vary", "tex", "blend", "depth", "tex2", "two" };
 
 static const float T0[] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f };
 static const float T1[] = { -0.25f, -0.5f, 0.75f, -0.5f, 0.25f, 0.5f };
@@ -43,7 +44,44 @@ static const float Q[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
 static const float COLOURS[] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 
 /* what the two stages pass on: nothing (a constant colour), the colour attribute, or a texture coordinate */
-enum look { L_FLAT, L_COLOUR, L_TEXTURE };
+enum look { L_FLAT, L_COLOUR, L_TEXTURE, L_COMPUTED, L_TWO };
+
+/* v678 (53.1): panfrost sizes the texture and sampler tables by textures_used, which nir_shader_gather_info leaves empty for texture
+ * instructions with plain indices. Returns the number of slots. */
+static unsigned n10_textures_used(nir_shader *nir)
+{
+    unsigned n = 0;
+
+    nir_foreach_function_impl(impl, nir)
+        nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+                if (instr->type == nir_instr_type_tex) {
+                    const nir_tex_instr *tex = nir_instr_as_tex(instr);
+                    n = MAX3(n, tex->texture_index + 1, tex->sampler_index + 1);
+                }
+    for (unsigned i = 0; i < n; i++) {
+        BITSET_SET(nir->info.textures_used, i);
+        BITSET_SET(nir->info.samplers_used, i);
+    }
+    return n;
+}
+
+static nir_def *sample_at(nir_builder *b, unsigned unit, nir_def *coord)
+{
+    nir_variable *s = nir_variable_create(b->shader, nir_var_uniform,
+                                          glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t");
+    s->data.binding = unit;
+    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+    tex->op = nir_texop_tex;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->dest_type = nir_type_float32;
+    tex->coord_components = 2;
+    tex->texture_index = tex->sampler_index = unit;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(b, &tex->instr);
+    return &tex->def;
+}
 
 static nir_variable *var(nir_builder *b, nir_variable_mode mode, unsigned n, unsigned slot)
 {
@@ -85,24 +123,20 @@ static void *shader(struct pipe_context *ctx, gl_shader_stage stage, enum look l
             out = nir_load_var(&b, in);
         }
         if (look == L_TEXTURE) {
-            nir_variable *s = nir_variable_create(nir, nir_var_uniform,
-                                                  glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t");
-            s->data.binding = 0;
-            nir_tex_instr *tex = nir_tex_instr_create(nir, 1);
-            tex->op = nir_texop_tex;
-            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-            tex->dest_type = nir_type_float32;
-            tex->coord_components = 2;
-            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, out, 2));
-            nir_def_init(&tex->instr, &tex->def, 4, 32);
-            nir_builder_instr_insert(&b, &tex->instr);
-            out = &tex->def;
+            out = sample_at(&b, 0, nir_trim_vector(&b, out, 2));
+        } else if (look == L_COMPUTED) {
+            out = sample_at(&b, 0, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_trim_vector(&b, out, 2), 0.5), 0.25));
+        } else if (look == L_TWO) {
+            nir_def *coord = nir_trim_vector(&b, out, 2);
+            nir_def *t0 = sample_at(&b, 0, coord), *t1 = sample_at(&b, 1, coord);
+            out = nir_vec4(&b, nir_channel(&b, t0, 0), nir_channel(&b, t0, 1), nir_channel(&b, t1, 2), nir_channel(&b, t1, 3));
         }
         nir_store_var(&b, var(&b, nir_var_shader_out, 4, FRAG_RESULT_DATA0), out, 0xf);
     }
     nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
     nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, stage);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    (void)n10_textures_used(nir);
     /* what the GL state tracker sets after lowering uniforms: block 0, if any, is the pushable one (panfrost asserts it) */
     nir->info.first_ubo_is_default_ubo = true;
 
@@ -164,10 +198,13 @@ static void draw(struct pipe_context *ctx, enum scene scene, unsigned frames, ui
 {
     struct pipe_screen *screen = ctx->screen;
     struct pipe_resource *target = texture(screen, PIPE_FORMAT_R8G8B8A8_UNORM, SIZE, PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR);
-    struct pipe_resource *depth = NULL, *ramp = NULL, *pos[2] = { NULL, NULL }, *col = NULL;
-    struct pipe_sampler_view *view = NULL;
+    struct pipe_resource *depth = NULL, *ramp[2] = { NULL, NULL }, *pos[2] = { NULL, NULL }, *col = NULL;
+    struct pipe_sampler_view *view[2] = { NULL, NULL };
     void *sampler = NULL, *vs[2] = { NULL, NULL }, *fs[2] = { NULL, NULL };
-    const enum look look = scene == S_VARY ? L_COLOUR : scene == S_TEX ? L_TEXTURE : L_FLAT;
+    const enum look look = scene == S_VARY ? L_COLOUR : scene == S_TEX ? L_TEXTURE : scene == S_TEX2 ? L_COMPUTED
+                           : scene == S_TWOTEX ? L_TWO : L_FLAT;
+    const int textured = look == L_TEXTURE || look == L_COMPUTED || look == L_TWO;
+    const unsigned units = !textured ? 0 : look == L_TWO ? 2 : 1;
     const unsigned draws = scene == S_CLEAR ? 0 : scene == S_DEPTH ? 2 : 1;
 
     struct pipe_surface st, *colour, *zs = NULL;
@@ -249,7 +286,7 @@ static void draw(struct pipe_context *ctx, enum scene scene, unsigned frames, ui
 
         ve_cso = ctx->create_vertex_elements_state(ctx, scene == S_VARY ? 2 : 1, ve);
         ctx->bind_vertex_elements_state(ctx, ve_cso);
-        pos[0] = scene == S_TEX ? vertices(ctx, Q, sizeof(Q)) : vertices(ctx, T0, sizeof(T0));
+        pos[0] = textured ? vertices(ctx, Q, sizeof(Q)) : vertices(ctx, T0, sizeof(T0));
         if (scene == S_VARY)
             col = vertices(ctx, COLOURS, sizeof(COLOURS));
         vs[0] = shader(ctx, MESA_SHADER_VERTEX, look, scene == S_DEPTH ? znear : z0);
@@ -260,33 +297,34 @@ static void draw(struct pipe_context *ctx, enum scene scene, unsigned frames, ui
             fs[1] = shader(ctx, MESA_SHADER_FRAGMENT, look, red);
         }
     }
-    if (scene == S_TEX) {
-        /* 16 x 16, texel (x, y) = (16x, 16y, 255 - 16x, 255), nearest, clamped */
-        static uint8_t texels[16 * 16 * 4];
+    if (units) {
+        /* 16 x 16, nearest, clamped. Unit 0: texel (x, y) = (16x, 16y, 255 - 16x, 255); unit 1: (0, 0, 16x, 255 - 16y) */
+        static uint8_t texels[2][16 * 16 * 4];
         for (int y = 0; y < 16; y++)
             for (int x = 0; x < 16; x++) {
-                uint8_t *p = texels + (y * 16 + x) * 4;
-                p[0] = x * 16;
-                p[1] = y * 16;
-                p[2] = 255 - x * 16;
-                p[3] = 255;
+                const uint8_t first[4] = { x * 16, y * 16, 255 - x * 16, 255 }, second[4] = { 0, 0, x * 16, 255 - y * 16 };
+                memcpy(texels[0] + (y * 16 + x) * 4, first, 4);
+                memcpy(texels[1] + (y * 16 + x) * 4, second, 4);
             }
-        ramp = texture(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 16, PIPE_BIND_SAMPLER_VIEW);
         struct pipe_box box;
         u_box_2d(0, 0, 16, 16, &box);
-        ctx->texture_subdata(ctx, ramp, 0, PIPE_MAP_WRITE, &box, texels, 16 * 4, 0);
-        struct pipe_sampler_view vt;
-        u_sampler_view_default_template(&vt, ramp, ramp->format);
-        view = ctx->create_sampler_view(ctx, ramp, &vt);
-        CHECK(view);
-        ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 1, 0, false, &view);
+        for (unsigned u = 0; u < units; u++) {
+            ramp[u] = texture(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 16, PIPE_BIND_SAMPLER_VIEW);
+            ctx->texture_subdata(ctx, ramp[u], 0, PIPE_MAP_WRITE, &box, texels[u], 16 * 4, 0);
+            struct pipe_sampler_view vt;
+            u_sampler_view_default_template(&vt, ramp[u], ramp[u]->format);
+            view[u] = ctx->create_sampler_view(ctx, ramp[u], &vt);
+            CHECK(view[u]);
+        }
+        ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, units, 0, false, view);
         struct pipe_sampler_state s;
         memset(&s, 0, sizeof(s));
         s.wrap_s = s.wrap_t = s.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
         s.min_img_filter = s.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
         s.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
         sampler = ctx->create_sampler_state(ctx, &s);
-        ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+        void *both[2] = { sampler, sampler };
+        ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, units, both);
     }
 
     for (unsigned f = 0; f < frames; f++) {
@@ -297,7 +335,7 @@ static void draw(struct pipe_context *ctx, enum scene scene, unsigned frames, ui
             ctx->bind_vs_state(ctx, vs[d]);
             ctx->bind_fs_state(ctx, fs[d]);
             bind_vertices(ctx, pos[d], col);
-            util_draw_arrays(ctx, scene == S_TEX ? MESA_PRIM_TRIANGLE_STRIP : MESA_PRIM_TRIANGLES, 0, scene == S_TEX ? 4 : 3);
+            util_draw_arrays(ctx, textured ? MESA_PRIM_TRIANGLE_STRIP : MESA_PRIM_TRIANGLES, 0, textured ? 4 : 3);
         }
         finish_frame(ctx);
 
@@ -327,11 +365,12 @@ static void draw(struct pipe_context *ctx, enum scene scene, unsigned frames, ui
         ctx->delete_vertex_elements_state(ctx, ve_cso);
     }
     if (sampler) {
-        void *none = NULL;
-        ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 1, &none);
+        void *none[2] = { NULL, NULL };
+        ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, units, none);
         ctx->delete_sampler_state(ctx, sampler);
-        ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 0, 1, false, NULL);
-        pipe_sampler_view_reference(&view, NULL);
+        ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 0, units, false, NULL);
+        for (unsigned u = 0; u < units; u++)
+            pipe_sampler_view_reference(&view[u], NULL);
     }
     ctx->bind_blend_state(ctx, NULL);
     ctx->bind_depth_stencil_alpha_state(ctx, NULL);
@@ -344,7 +383,8 @@ static void draw(struct pipe_context *ctx, enum scene scene, unsigned frames, ui
     pipe_surface_reference(&colour, NULL);
     pipe_surface_reference(&zs, NULL);
     pipe_resource_reference(&col, NULL);
-    pipe_resource_reference(&ramp, NULL);
+    pipe_resource_reference(&ramp[0], NULL);
+    pipe_resource_reference(&ramp[1], NULL);
     pipe_resource_reference(&depth, NULL);
     pipe_resource_reference(&target, NULL);
 }
@@ -375,6 +415,26 @@ static unsigned wrong(const struct n10_cap_scene *s, const uint32_t *pixels)
             }
         }
     return bad + (SIZE * SIZE - at);
+}
+
+/* tex2 and two textures: the expected pixel is computed (row 0 is y = -1 here) */
+static unsigned wrong_extra(enum scene scene, const uint32_t *pixels)
+{
+    unsigned bad = 0;
+    for (unsigned y = 0; y < SIZE; y++)
+        for (unsigned x = 0; x < SIZE; x++) {
+            const unsigned tx = scene == S_TEX2 ? 4 + (x >> 3) : x >> 2, ty = scene == S_TEX2 ? 4 + (y >> 3) : y >> 2;
+            const uint32_t blue = scene == S_TEX2 ? 255 - 16 * tx : 16 * tx, alpha = scene == S_TEX2 ? 255 : 255 - 16 * ty;
+            const uint32_t want = 16 * tx | 16 * ty << 8 | blue << 16 | alpha << 24;
+            for (int c = 0; c < 32; c += 8) {
+                int d = (int)(pixels[y * SIZE + x] >> c & 0xff) - (int)(want >> c & 0xff);
+                if (d > 1 || -d > 1) {
+                    bad++;
+                    break;
+                }
+            }
+        }
+    return bad;
 }
 
 #ifndef N10_DEVICE
@@ -413,7 +473,8 @@ int main(int argc, char **argv)
     if (sw)
         screen = softpipe_create_screen(null_sw_create());
 #endif
-    setenv("PAN_MESA_DEBUG", "linear,noafbc,nocrc,nocache", 1);
+    /* N10_TRACE: panfrost's own decode of what it submits (the CI check of the texture and sampler counts) */
+    setenv("PAN_MESA_DEBUG", getenv("N10_TRACE") ? "linear,noafbc,nocrc,nocache,trace" : "linear,noafbc,nocrc,nocache", 1);
     glsl_type_singleton_init_or_ref();
     if (!screen) {
         CHECK(fd >= 0);
@@ -431,7 +492,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < SCENES; i++) {
         const uint32_t before = n10_drm_jobs;
         draw(ctx, i, 1, pixels);
-        const uint32_t jobs = n10_drm_jobs - before, want = reference(names[i])->njob;
+        /* the two new scenes have no captured reference: as many jobs as tex */
+        const uint32_t jobs = n10_drm_jobs - before, want = reference(i < REF_SCENES ? names[i] : "tex")->njob;
         printf("G2 %s st=%u jobs=%u/%u bo=%u kb=%u\n", names[i], n10_drm_last_status, jobs, want, mock_live,
                (unsigned)(mock_bytes >> 10));
         failed += jobs != want || n10_drm_last_status;
@@ -443,7 +505,13 @@ int main(int argc, char **argv)
     failed += n10_drm_jobs - before != REPEATS * reference("tri")->njob || mock_live > live + 1;
 #else
     if (sw) {
-        for (int i = 0; i < SCENES; i++) {
+        for (int i = REF_SCENES; i < SCENES; i++) {
+            draw(ctx, i, 1, pixels);
+            const unsigned bad = wrong_extra(i, pixels[0]);
+            printf("G2 %s px=%u/%u\n", names[i], SIZE * SIZE - bad, SIZE * SIZE);
+            failed += bad != 0;
+        }
+        for (int i = 0; i < REF_SCENES; i++) {
             const struct n10_cap_scene *s = reference(names[i]);
             draw(ctx, i, 1, pixels);
             const unsigned bad = wrong(s, pixels[0]);

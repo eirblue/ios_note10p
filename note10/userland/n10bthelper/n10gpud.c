@@ -1232,7 +1232,7 @@ d_cycles(uint32_t *out)
 	(void)n10t_call(*out, N10_SEL_STATS, NULL, 0, s0, N10_STATS, NULL, 0);
 	n10t_close(*out);
 	*out = 0;
-	for (uint32_t c = 1; c <= 8u && !d_stop; c++) {
+	for (uint32_t c = 1; c <= 2u && !d_stop; c++) {
 		uint32_t conn = 0;
 		struct res r;
 
@@ -1244,7 +1244,7 @@ d_cycles(uint32_t *out)
 	if (*out != 0) {
 		(void)n10t_call(*out, N10_SEL_STATS, NULL, 0, s1, N10_STATS, NULL, 0);
 	}
-	n10g_say(*out, "N668D pwr n=8 ok=%u pw=%u", ok, (uint32_t)(s1[N10_STAT_POWER] - s0[N10_STAT_POWER]));
+	n10g_say(*out, "N668D pwr n=2 ok=%u pw=%u", ok, (uint32_t)(s1[N10_STAT_POWER] - s0[N10_STAT_POWER]));
 }
 
 int

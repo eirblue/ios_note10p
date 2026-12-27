@@ -16,3 +16,77 @@ fragment float4 n10c2_fs(Out in [[stage_in]])
 {
     return float4(in.color.zyx * 0.5f + 0.25f, in.color.a);
 }
+
+// v678 (GPU design 54.3): the Metal parts C3..C10. The host check (R3b) translates these same functions.
+fragment float4 n10c_fs(Out in [[stage_in]])
+{
+    return in.color;
+}
+
+// C3: the vertex descriptor's attributes
+struct Attributes { float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; };
+
+vertex Out n10c3_vs(Attributes in [[stage_in]])
+{
+    Out o;
+    o.position = in.position;
+    o.color = in.color;
+    return o;
+}
+
+// C5, C6: the texture over the whole target
+struct Uv { float4 position [[position]]; float2 uv; };
+
+vertex Uv n10c5_vs(uint vid [[vertex_id]], constant float4 *pos [[buffer(0)]])
+{
+    Uv o;
+    o.position = pos[vid];
+    o.uv = float2((pos[vid].x + 1.0f) * 0.5f, (1.0f - pos[vid].y) * 0.5f);
+    return o;
+}
+
+fragment float4 n10c5_fs(Uv in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])
+{
+    return t.sample(s, in.uv);
+}
+
+// C6: half values, a branch, a switch, mix, clamp, fwidth
+fragment half4 n10c6_fs(Uv in [[stage_in]], texture2d<half> t [[texture(0)]], sampler s [[sampler(0)]])
+{
+    half4 c = t.sample(s, in.uv);
+    half2 p = half2(in.position.xy) / 64.0h;
+    half r, g;
+
+    if (in.position.x < 32.0f) {
+        r = mix(p.x, c.r, 0.5h);
+    } else {
+        r = clamp(p.y * 2.0h - 0.5h, 0.0h, 1.0h);
+    }
+    switch (int(in.position.y) >> 4) {
+    case 0: g = 0.25h; break;
+    case 1: g = 0.5h; break;
+    case 2: g = c.g; break;
+    default: g = 0.75h; break;
+    }
+    half b = saturate(fwidth(half(in.uv.x)) * 8.0h);
+    return half4(r, g, b, 1.0h);
+}
+
+// C10: what the translator refuses: a loop, the bits of a half
+fragment float4 n10c_loop_fs(Out in [[stage_in]], constant uint *count [[buffer(0)]])
+{
+    float a = in.color.x;
+
+    for (uint i = 0; i < count[0]; i++) {
+        a = a * 0.5f + in.color.y;
+    }
+    return float4(a, 0.0f, 0.0f, 1.0f);
+}
+
+fragment float4 n10c_bits_fs(Out in [[stage_in]])
+{
+    half h = half(in.color.x);
+    ushort u = as_type<ushort>(h);
+
+    return float4(float(u) / 65535.0f, 0.0f, 0.0f, 1.0f);
+}

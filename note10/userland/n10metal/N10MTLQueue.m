@@ -76,21 +76,38 @@
 
 - (id)device { return _n10dev; }
 
+- (BOOL)n10Add:(const N10Op *)op
+{
+	if (_n10ops == _n10room) {
+		const uint32_t room = _n10room != 0u ? _n10room * 2u : 8u;
+		N10Op *grown = room <= N10_OPS_MAX ? realloc(_n10op, room * sizeof(*grown)) : NULL;
+
+		if (grown == NULL) {
+			_n10drop = YES;
+			return NO;
+		}
+		_n10op = grown;
+		_n10room = room;
+	}
+	_n10op[_n10ops++] = *op;
+	return YES;
+}
+
 - (BOOL)n10AddJob:(uint64_t)address slot:(uint32_t)slot
 {
-	if (_n10ops >= N10_OPS) {
-		return NO;
-	}
-	_n10op[_n10ops++] = (N10Op){ 0u, slot, 0u, address, nil };
-	return YES;
+	const N10Op op = { 0u, slot, 0u, address, nil };
+
+	return [self n10Add:&op];
 }
 
 - (BOOL)n10AddClear:(id)texture color:(uint32_t)color
 {
-	if (_n10ops >= N10_OPS) {
+	const N10Op op = { 1u, 0u, color, 0u, texture };
+
+	if (![self n10Add:&op]) {
 		return NO;
 	}
-	_n10op[_n10ops++] = (N10Op){ 1u, 0u, color, 0u, [texture retain] };
+	[texture retain];
 	return YES;
 }
 
@@ -121,6 +138,9 @@
 
 - (NSError *)n10Run
 {
+	if (_n10drop) {
+		return [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:8 userInfo:nil];
+	}
 	for (uint32_t i = 0; i < _n10ops; i++) {
 		const N10Op *op = &_n10op[i];
 		uint64_t r[4] = { 0, 0, 0, 0 };
@@ -156,8 +176,13 @@
 	for (uint32_t i = 0; i < _n10ops; i++) {
 		[_n10op[i].texture release];
 	}
+	free(_n10op);
 	[super dealloc];
 }
+@end
+
+@interface N10MTLRenderEncoder (N10Gallium)
+- (void)n10EndPass;
 @end
 
 @implementation N10MTLRenderEncoder
@@ -182,6 +207,7 @@ static uint32_t n10_channel(double v)
 		_n10cb = [buffer retain];
 		_n10tex = [[a texture] retain];
 		_n10load = [a loadAction];
+		_n10clear = c;
 		_n10color = n10_channel(c.r) | n10_channel(c.g) << 8 | n10_channel(c.b) << 16 | n10_channel(c.a) << 24;
 	}
 	return self;
@@ -189,7 +215,11 @@ static uint32_t n10_channel(double v)
 
 - (void)endEncoding
 {
-	if (_n10draws == 0u && [_n10tex isKindOfClass:[N10MTLTexture class]] && _n10load == 2u /* MTLLoadActionClear */) {
+	if (n10_gallium) {
+		[self n10EndPass];
+		return;
+	}
+	if ([_n10tex isKindOfClass:[N10MTLTexture class]] && _n10load == 2u /* MTLLoadActionClear */) {
 		(void)[_n10cb n10AddClear:_n10tex color:_n10color];
 	}
 }

@@ -7,7 +7,8 @@ cd "$1"
 curl -fsSLO https://archive.mesa3d.org/mesa-25.0.7.tar.xz
 echo '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  mesa-25.0.7.tar.xz' | sha256sum -c -
 tar xf mesa-25.0.7.tar.xz
-cp "$here/n10air.c" mesa-25.0.7/src/panfrost/
+cp "$here/n10air.c" "$here/n10air.h" "$here/../n10gallium/n10g.h" mesa-25.0.7/src/panfrost/
+sh "$here/deriv.sh" mesa-25.0.7 mesa-25.0.7/src/panfrost/n10deriv.h
 # -Dtools=panfrost would also enter src/panfrost/tools, which needs libpanfrost_dep (not built without a driver)
 pm=mesa-25.0.7/src/panfrost/meson.build
 test "$(grep -c "^ *subdir('tools')\$" "$pm")" = 1

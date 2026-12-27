@@ -566,12 +566,48 @@ x8_part(void)
 	}
 }
 
+/* job and MMU faults of the service since boot */
+static uint32_t
+faults(void)
+{
+	uint64_t st[N10_STATS] = { 0 };
+	uint32_t conn = n10t_open();
+
+	if (conn != 0) {
+		(void)stats(conn, st);
+		n10t_close(conn);
+	}
+	return (uint32_t)(st[N10_STAT_JOBFAULT] + st[N10_STAT_MMUFAULT]);
+}
+
+/* v678 (design 54.3): parts first..last of one mode, each in its own child; a fault ends only its child. *bad counts the children that
+ * faulted or died; after three the remaining ones are not run. */
+static void
+each_part(char tag, const char *mode_arg, uint32_t first, uint32_t last, uint64_t want, uint32_t *bad)
+{
+	for (uint32_t i = first; i <= last; i++) {
+		char num[12];
+		const char *const argv[] = { "n10bthelper", mode_arg, num, NULL };
+		const uint32_t before = faults();
+		int code = 0, r;
+
+		if (*bad >= 3u) {
+			say(0, "N678%c stop at %u", tag, i);
+			return;
+		}
+		(void)snprintf(num, sizeof(num), "%u", i);
+		r = part(tag, argv, &code);
+		*bad += r != N10T_EXIT || code != 0 || faults() != before ? 1u : 0u;
+		settle(want);
+	}
+}
+
 /* "n10bthelper gpu": waits for the service, takes the run token of this boot, runs the ladders */
 int
 n10gpu_test(void)
 {
 	uint64_t t0 = n10t_now_ms(), token = 0, p3 = 0, want = 0;
-	uint32_t conn, first = 1, rep;
+	uint32_t conn, first = 1, rep, bad = 0;
 
 	for (;;) {
 		conn = n10t_open();
@@ -617,16 +653,9 @@ n10gpu_test(void)
 	settle(want);
 	round_t(4, want);
 	settle(want);
-	/* v676 (GPU design 50): B gallium draws, C1 / C2 the first Metal draw, then D = X8 (last: it may stop the GPU) */
-	{
-		static const char *const b[] = { "n10bthelper", "gpug", NULL }, *const c[] = { "n10bthelper", "gpuc", NULL };
-		int code = 0;
-
-		(void)part('G', b, &code);
-		settle(want);
-		(void)part('C', c, &code);
-		settle(want);
-	}
+	/* v678 (design 54.3): B gallium draws, C the Metal parts, then D = X8 (last: it may stop the GPU) */
+	each_part('G', "gpug", 0u, 8u, want, &bad);
+	each_part('C', "gpuc", 2u, 10u, want, &bad);
 	x8_part();
 	settle(want);
 	n10t_mark(21);
@@ -636,11 +665,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=676 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=678 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=676 open");
+		say(0, "N668T end v=678 open");
 	}
 	return 0;
 }

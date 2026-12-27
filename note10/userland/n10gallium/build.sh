@@ -19,7 +19,8 @@ if [ ! -d mesa-25.0.7 ]; then
   cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" \
      "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
   cp "$here/n10g.c" "$here/n10g.h" "$here/n10llvm.h" "$here/n10gallium_draw.c" "$here/../n10bthelper/n10_gpu_caps.h" \
-     "$here/../n10air/n10air.c" "$here/../n10mesa/n10mesa_probe.c" mesa-25.0.7/src/n10/
+     "$here/../n10air/n10air.c" "$here/../n10air/n10air.h" "$here/../n10mesa/n10mesa_probe.c" mesa-25.0.7/src/n10/
+  sh "$here/../n10air/deriv.sh" mesa-25.0.7 mesa-25.0.7/src/n10/n10deriv.h
   # the three changes of GPU design 42: map, unmap, tiler heap of 16 MiB (N10_BO_MAX); each must match exactly once
   python3 - <<'PY'
 for path, old, new in (

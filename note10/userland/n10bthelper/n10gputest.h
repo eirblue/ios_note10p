@@ -14,8 +14,8 @@ int n10gpu_probe_llvm(void);            /* "n10bthelper gpup" (not run by the te
 int n10gpu_load(uint32_t start);        /* "n10bthelper gpul <start>" (ladder L); 0 = L5 passed */
 int n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs);      /* "n10bthelper gpux <start> <last> <how> [stubs]" (n10gpux.m) */
 int n10gpu_m(void);                     /* "n10bthelper gpum" (v674, n10gpum.c) */
-int n10gpu_g(void);                     /* "n10bthelper gpug" (v676, n10gpug.c) */
-int n10gpu_c(void);                     /* "n10bthelper gpuc" (v676, n10gpuc.m) */
+int n10gpu_g(uint32_t part);            /* "n10bthelper gpug <0..8>" (v678, design 54.3 B; n10gpug.c) */
+int n10gpu_c(uint32_t part);            /* "n10bthelper gpuc <2..10>" (v678, design 54.3 C; n10gpuc.m; 2 = C1 and C2) */
 
 int n10gpu_d(uint32_t first, uint32_t last);    /* "n10bthelper gpud <first> <last>" (ladder D, n10gpud.c; v673: design 38.6) */
 uint32_t n10gpu_d_scenes(void);

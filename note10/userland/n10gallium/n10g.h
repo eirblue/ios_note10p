@@ -1,29 +1,76 @@
-/* v676 (GPU design 50): the C interface of n10mesa.dylib that N10Metal and n10bthelper use (Mesa's panfrost gallium driver over our GPU
- * service, and the AIR translator). Every call runs on its own 8 MiB thread, one at a time. */
+/* v676 / v678 (GPU design 50, 54.1): the C interface of n10mesa.dylib that N10Metal and n10bthelper use (Mesa's panfrost gallium driver
+ * over our GPU service, and the AIR translator). Persistent buffers, textures, samplers and pipelines that live in Mesa; a pass is one
+ * render pass with all its draws. Every call runs on its own 8 MiB thread, one at a time. Formats, factors, filters and the other numbers
+ * are Metal's. */
 #ifndef N10G_H
 #define N10G_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define N10G_SLOTS 4u
+#define N10G_SLOTS 16u              /* buffers, textures and samplers per stage, vertex attributes */
 
 typedef void (*n10g_say_fn)(const char *line);
 
+/* mapped persistent and coherent; *contents stays valid until release */
+void *n10g_buffer(size_t bytes, void **contents);
+/* 2D, one level; format = MTLPixelFormat 70, 80, 81, 115, 10 or 30 */
+void *n10g_texture(uint32_t format, uint32_t width, uint32_t height);
+int n10g_write(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);        /* 0 = done */
+int n10g_read(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
+
+struct n10g_sampler_desc {
+    uint32_t min_filter, mag_filter, mip_filter;        /* MTLSamplerMinMagFilter / MipFilter */
+    uint32_t s, t, r;                                   /* MTLSamplerAddressMode */
+    uint32_t unnormalized;
+    float lod_min, lod_max;
+};
+void *n10g_sampler(const struct n10g_sampler_desc *d);
+
+struct n10g_attribute { uint32_t location, format, offset, buffer, stride, step, rate; };    /* format = MTLVertexFormat */
+struct n10g_pipeline_desc {
+    const void *vbc, *fbc;                              /* AIR bitcode */
+    size_t vlen, flen;
+    uint32_t format, write_mask;                        /* colour attachment 0 */
+    uint32_t blend, rgb_op, alpha_op, src_rgb, dst_rgb, src_alpha, dst_alpha;
+    uint32_t nattr;                                     /* the vertex descriptor */
+    struct n10g_attribute attr[N10G_SLOTS];
+};
+void *n10g_pipeline(const struct n10g_pipeline_desc *d, char *why, size_t cap);
+
+void n10g_release(void *object);                        /* any of the four */
+
+/* a buffer object, or bytes copied by the caller (setVertexBytes); both NULL = nothing bound */
+struct n10g_bind { void *buffer; const void *bytes; uint32_t offset, length; };
+
 struct n10g_draw {
-    uint32_t width, height, stride;             /* the target: RGBA8 rows at pixels, row 0 = the top */
-    void *pixels;
-    uint32_t load;                              /* 0 = start from clear[], 1 = from the pixels */
-    float clear[4];
-    void *pipeline;                             /* NULL = no draw */
-    struct { const void *data; uint32_t bytes; } vbuf[N10G_SLOTS], fbuf[N10G_SLOTS];    /* by Metal buffer index */
-    uint32_t start, count;                      /* a triangle list */
-    uint32_t jobs, status;                      /* out: GPU jobs of this call, the last job's status (1 = done) */
+    void *pipeline;
+    uint32_t primitive, start, count, instances, base_instance;       /* MTLPrimitiveType; indexed: count indices */
+    int32_t base_vertex;
+    void *index;                                        /* buffer object, NULL = not indexed */
+    uint32_t index_size, index_offset;                  /* 2 or 4; bytes */
+    struct n10g_bind vbuf[N10G_SLOTS], fbuf[N10G_SLOTS];        /* by Metal index */
+    void *vtex[N10G_SLOTS], *ftex[N10G_SLOTS], *vsmp[N10G_SLOTS], *fsmp[N10G_SLOTS];
+    uint32_t has_viewport, has_scissor;
+    float viewport[6];                                  /* x, y, width, height, znear, zfar */
+    uint32_t scissor[4];                                /* x, y, width, height */
 };
 
-/* 0 = done; each returns at once when the GPU failed earlier in this process */
-int n10g_probe(n10g_say_fn say);                /* part B: the gallium scenes against the reference tables; returns the failures */
-void *n10g_pipeline(const void *vbc, size_t vlen, const void *fbc, size_t flen, char *why, size_t cap);
-int n10g_render(struct n10g_draw *d);
-void n10g_survey(const void *bc, size_t len, const char *name, n10g_say_fn say);        /* what a function needs from the translator */
+struct n10g_pass {
+    void *target;                                       /* texture object */
+    uint32_t load;                                      /* 0 = clear to clear[], 1 = keep the content */
+    float clear[4];
+    const struct n10g_draw *draws;
+    uint32_t ndraws;
+    uint32_t jobs, status, refused;                     /* out: GPU jobs, the last job's status (1 = done), draws not made */
+};
+/* 0 = done; returns at once when the GPU failed earlier in this process */
+int n10g_pass(struct n10g_pass *p);
+
+void n10g_stats(uint32_t *buffers, uint64_t *bytes);    /* GPU buffers this process holds */
+
+/* part B, one part per process: 0..5 the gallium scenes, 6 tex2, 7 two textures, 8 the repeats; returns the failures */
+int n10g_probe(int part, n10g_say_fn say);
+/* one function of a pipeline: what it needs from the translator (vertex first, so the names link) */
+void n10g_survey(const void *bc, size_t len, const char *name, n10g_say_fn say);
 #endif

@@ -1,0 +1,149 @@
+/* v678 (GPU design 54.3 C): the data of the Metal parts and the pictures they must make, shared by the device (n10gpuc.m, Metal calls)
+ * and the host check (n10gallium/n10r3b.c, the same draws through n10g.h on softpipe). 64 x 64, row 0 = the first row in memory, pixels
+ * as little-endian RGBA8 words. All values are our own. */
+#ifndef N10C_SCENES_H
+#define N10C_SCENES_H
+
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#define CS_SIZE 64u
+#define CS_DATA static const __attribute__((unused))
+enum cs_scene { CS_INDEXED, CS_BLEND, CS_NEAREST, CS_LINEAR, CS_RAMP, CS_HALF, CS_LOAD, CS_SCENES };
+
+struct cs_vertex { float pos[4]; uint8_t color[4]; };          /* stride 20 */
+
+/* C3: a quad over NDC -0.5..0.5 (pixels 16..47), cut at x = 40 by the scissor */
+CS_DATA struct cs_vertex cs_corner[4] = {
+    { { -0.5f, -0.5f, 0, 1 }, { 255, 128, 0, 255 } }, { { 0.5f, -0.5f, 0, 1 }, { 255, 128, 0, 255 } },
+    { { -0.5f, 0.5f, 0, 1 }, { 255, 128, 0, 255 } }, { { 0.5f, 0.5f, 0, 1 }, { 255, 128, 0, 255 } },
+};
+CS_DATA uint16_t cs_index16[6] = { 0, 1, 2, 2, 1, 3 };
+CS_DATA uint32_t cs_index32[6] = { 0, 1, 2, 2, 1, 3 };
+
+/* triangle strips of four float4 positions */
+CS_DATA float cs_middle[16] = { -0.5f, -0.5f, 0, 1, 0.5f, -0.5f, 0, 1, -0.5f, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1 };
+CS_DATA float cs_full[16] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1 };
+CS_DATA float cs_left[16] = { -1, -1, 0, 1, 0, -1, 0, 1, -1, 1, 0, 1, 0, 1, 0, 1 };
+CS_DATA float cs_right[16] = { 0, -1, 0, 1, 1, -1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1 };
+CS_DATA float cs_red[16] = { 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1 };
+CS_DATA float cs_green[16] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+/* C4: premultiplied colours with alpha 128/255 */
+#define CS_A (64.0f / 255.0f)
+#define CS_H (128.0f / 255.0f)
+CS_DATA float cs_glass_red[16] = { CS_A, 0, 0, CS_H, CS_A, 0, 0, CS_H, CS_A, 0, 0, CS_H, CS_A, 0, 0, CS_H };
+CS_DATA float cs_glass_green[16] = { 0, CS_A, 0, CS_H, 0, CS_A, 0, CS_H, 0, CS_A, 0, CS_H, 0, CS_A, 0, CS_H };
+
+static inline uint32_t cs_rgba(unsigned r, unsigned g, unsigned b, unsigned a)
+{
+    return r | g << 8 | b << 16 | (uint32_t)a << 24;
+}
+
+/* 4 x 4: texel (i, j) = (60i, 60j, 30(i + j), 255), stored as RGBA8 or BGRA8 */
+static inline void cs_texels4(uint8_t out[64], int bgra)
+{
+    for (unsigned j = 0; j < 4; j++)
+        for (unsigned i = 0; i < 4; i++) {
+            uint8_t *p = out + (j * 4 + i) * 4;
+            p[bgra ? 2 : 0] = (uint8_t)(60 * i);
+            p[1] = (uint8_t)(60 * j);
+            p[bgra ? 0 : 2] = (uint8_t)(30 * (i + j));
+            p[3] = 255;
+        }
+}
+
+/* 2 x 2 for linear filtering: red, green / blue, white */
+CS_DATA uint8_t cs_texels2[16] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
+
+/* a half float of v (0 or a normal number up to 1) */
+static inline uint16_t cs_half(float v)
+{
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    if (v <= 0.0f)
+        return 0;
+    u += 0x1000u;                       /* round to the nearest */
+    return (uint16_t)((((u >> 23) - 112u) << 10) | ((u >> 13) & 0x3ffu));
+}
+
+/* 256 x 1 RGBA16Float: red = i / 255 */
+static inline void cs_ramp(uint16_t out[256 * 4])
+{
+    for (unsigned i = 0; i < 256; i++) {
+        out[4 * i] = cs_half((float)i / 255.0f);
+        out[4 * i + 1] = 0;
+        out[4 * i + 2] = 0;
+        out[4 * i + 3] = cs_half(1.0f);
+    }
+}
+
+static inline uint32_t cs_byte(float v)
+{
+    return (uint32_t)(v <= 0.0f ? 0.0f : v >= 1.0f ? 255.0f : v * 255.0f + 0.5f);
+}
+
+static inline uint32_t cs_want(enum cs_scene scene, unsigned x, unsigned y)
+{
+    const uint32_t blue = 0xffff0000u;
+    const int middle = x >= 16 && x < 48 && y >= 16 && y < 48;
+
+    switch (scene) {
+    case CS_INDEXED:
+        return middle && x < 40 ? cs_rgba(255, 128, 0, 255) : blue;
+    case CS_BLEND:                      /* over (51, 102, 153): red everywhere in the quad, then green where x < 32 */
+        return !middle ? cs_rgba(51, 102, 153, 255) : x < 32 ? cs_rgba(45, 89, 38, 255) : cs_rgba(89, 51, 76, 255);
+    case CS_NEAREST:
+        return cs_rgba(60 * (x / 16), 60 * (y / 16), 30 * (x / 16 + y / 16), 255);
+    case CS_LINEAR: {
+        const float s = ((float)x + 0.5f) / 32.0f - 0.5f, t = ((float)y + 0.5f) / 32.0f - 0.5f;
+        const float fx = s < 0 ? 0 : s > 1 ? 1 : s, fy = t < 0 ? 0 : t > 1 ? 1 : t;
+        uint32_t out = 0;
+        for (unsigned c = 0; c < 4; c++) {
+            const float top = (1 - fx) * cs_texels2[c] + fx * cs_texels2[4 + c];
+            const float bottom = (1 - fx) * cs_texels2[8 + c] + fx * cs_texels2[12 + c];
+            out |= cs_byte(((1 - fy) * top + fy * bottom) / 255.0f) << (8 * c);
+        }
+        return out;
+    }
+    case CS_RAMP:
+        return cs_rgba(4 * x + 2 > 255 ? 255 : 4 * x + 2, 0, 0, 255);
+    case CS_HALF: {
+        const float px = ((float)x + 0.5f) / 64.0f, py = ((float)y + 0.5f) / 64.0f;
+        const float cr = 60.0f * (x / 16) / 255.0f, cg = 60.0f * (y / 16) / 255.0f;
+        const float r = x < 32 ? (px + cr) / 2.0f : 2.0f * py - 0.5f;
+        const float g = y < 16 ? 0.25f : y < 32 ? 0.5f : y < 48 ? cg : 0.75f;
+        return cs_rgba(cs_byte(r), cs_byte(g), cs_byte(0.125f), 255);
+    }
+    case CS_LOAD:                       /* C7: red drew the left half, green (the same buffer, changed) the right */
+        return x < 32 ? cs_rgba(64, 64, 191, 255) : cs_rgba(64, 191, 64, 255);
+    default:
+        return 0;
+    }
+}
+
+static inline unsigned cs_tolerance(enum cs_scene scene)
+{
+    return scene == CS_HALF ? 2u : scene == CS_INDEXED ? 0u : 1u;
+}
+
+/* pixels of the picture that are not within the tolerance */
+static inline unsigned cs_bad(enum cs_scene scene, const uint32_t *px)
+{
+    const int tol = (int)cs_tolerance(scene);
+    unsigned bad = 0;
+
+    for (unsigned y = 0; y < CS_SIZE; y++)
+        for (unsigned x = 0; x < CS_SIZE; x++) {
+            const uint32_t got = px[y * CS_SIZE + x], want = cs_want(scene, x, y);
+            for (unsigned c = 0; c < 32; c += 8) {
+                const int d = (int)(got >> c & 0xff) - (int)(want >> c & 0xff);
+                if (d > tol || -d > tol) {
+                    bad++;
+                    break;
+                }
+            }
+        }
+    return bad;
+}
+#endif
