@@ -610,6 +610,7 @@ static uint32_t n10_u32(NSUInteger v)
 		{ "n10g_write", (void **)&n10_lib.write }, { "n10g_read", (void **)&n10_lib.read },
 		{ "n10g_sampler", (void **)&n10_lib.sampler }, { "n10g_pipeline", (void **)&n10_lib.pipeline },
 		{ "n10g_release", (void **)&n10_lib.release }, { "n10g_pass", (void **)&n10_lib.pass },
+		{ "n10g_surface", (void **)&n10_lib.surface },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 

@@ -1,16 +1,19 @@
 /* n10k on the host: buffers are plain memory, jobs end at once and draw nothing. Register values: the census of GPU design 16
- * (as n10gpucap/n10cap.c). */
+ * (as n10gpucap/n10cap.c). v679 (design 58.7): handles and bytes as the kernel counts them: a freed handle comes back only after the next job
+ * (or when a create finds no handle or no room), N10_BOS handles, N10_CLIENT_MAX bytes; one create can be made to fail; surfaces. */
 #include <stdlib.h>
+#include <string.h>
 #include "n10_gpu_abi.h"
 #include "n10k.h"
 
-static struct { void *p; uint64_t bytes; } bo[N10_BOS];
-static uint64_t next_va = 0x2000000;
+static struct { void *p; uint64_t bytes; int parked; } bo[N10_BOS];
+static uint64_t next_va = 0x2000000, held;      /* held: live and parked bytes */
 uint32_t mock_status = N10_ST_DONE, mock_fail_map, mock_unmaps, mock_frees, mock_slot;
 uint64_t mock_freed;
 /* buffers held now and the most at once, for n10gallium_draw */
 uint32_t mock_live, mock_peak;
 uint64_t mock_bytes, mock_peak_bytes;
+uint32_t mock_fail_create, mock_creates, mock_submits, mock_syncs;      /* mock_fail_create: the mock_creates'th create fails */
 
 static const struct { uint32_t off, v; } regs[] = {
     { 0x0, 0x72110000 }, { 0x4, 0x07120206 }, { 0x8, 0 }, { 0xc, 0x809 }, { 0x10, 0x301 }, { 0x14, 0x2830 }, { 0x18, 0xff },
@@ -24,10 +27,47 @@ int n10k_open(void)
     return 0;
 }
 
+static void reap(void)
+{
+    for (unsigned i = 0; i < N10_BOS; i++)
+        if (bo[i].parked) {
+            free(bo[i].p);
+            bo[i].p = NULL;
+            bo[i].parked = 0;
+            held -= bo[i].bytes;
+        }
+}
+
+/* a handle for size bytes, -1 = no handle or no room (parked ones are given back first, as the kernel flushes for them) */
+static int take(uint64_t size)
+{
+    const uint64_t bytes = (size + 4095) & ~4095ull;
+
+    if (++mock_creates == mock_fail_create)
+        return -1;
+    for (int again = 0; again < 2; again++) {
+        for (unsigned i = 0; i < N10_BOS && held + bytes <= N10_CLIENT_MAX; i++)
+            if (!bo[i].p) {
+                if (!(bo[i].p = calloc(1, bytes)))
+                    return -1;
+                bo[i].bytes = bytes;
+                held += bytes;
+                if (++mock_live > mock_peak)
+                    mock_peak = mock_live;
+                if ((mock_bytes += bytes) > mock_peak_bytes)
+                    mock_peak_bytes = mock_bytes;
+                return (int)i;
+            }
+        reap();
+    }
+    return -1;
+}
+
 int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout)
 {
+    int h;
+
     (void)nin;
-    (void)nout;
     switch (sel) {
     case N10_SEL_PARAM:
         for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
@@ -37,41 +77,50 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
             }
         return -1;
     case N10_SEL_BO_CREATE:
-        if (!in[0] || in[0] > N10_BO_MAX)
+        if (!in[0] || in[0] > N10_BO_MAX || (h = take(in[0])) < 0)
             return -1;
-        for (unsigned i = 0; i < N10_BOS; i++)
-            if (!bo[i].p) {
-                bo[i].bytes = (in[0] + 4095) & ~4095ull;
-                if (!(bo[i].p = calloc(1, bo[i].bytes)))
-                    return -1;
-                out[0] = i;
-                out[1] = next_va;
-                next_va += bo[i].bytes;
-                if (++mock_live > mock_peak)
-                    mock_peak = mock_live;
-                if ((mock_bytes += bo[i].bytes) > mock_peak_bytes)
-                    mock_peak_bytes = mock_bytes;
-                return 0;
-            }
-        return -1;
+        out[0] = (uint64_t)h;
+        out[1] = next_va;
+        next_va += bo[h].bytes;
+        return 0;
     case N10_SEL_BO_FREE:
-        if (in[0] >= N10_BOS || !bo[in[0]].p)
+        if (in[0] >= N10_BOS || !bo[in[0]].p || bo[in[0]].parked)
             return -1;
-        free(bo[in[0]].p);
-        bo[in[0]].p = NULL;
+        bo[in[0]].parked = 1;
         mock_frees++;
         mock_live--;
         mock_bytes -= bo[in[0]].bytes;
         mock_freed = in[0];
         return 0;
     case N10_SEL_SUBMIT:
+        reap();
         mock_slot = (uint32_t)in[1];
+        mock_submits++;
         out[0] = 1;
         return 0;
     case N10_SEL_WAIT:
         out[0] = mock_status;
         out[1] = out[2] = out[3] = 0;
         return 0;
+    case N10_SEL_STATS:
+        memset(out, 0, nout * sizeof(out[0]));
+        for (unsigned i = 0; i < N10_BOS; i++) {
+            out[N10_STAT_LIVE] += bo[i].p && !bo[i].parked;
+            out[N10_STAT_PARKED] += bo[i].p && bo[i].parked;
+        }
+        return 0;
+    case N10_SEL_SURF_IMPORT:           /* surface n: 64 x 64, 4 bytes a pixel; only 1 to 99 exist */
+        if (!in[0] || in[0] > 99 || in[1] || (h = take(64 * 256)) < 0)
+            return -1;
+        out[0] = (uint64_t)h;
+        out[1] = next_va;
+        out[2] = 256;
+        out[3] = bo[h].bytes;
+        next_va += bo[h].bytes;
+        return 0;
+    case N10_SEL_SURF_SYNC:
+        mock_syncs++;
+        return in[0] < N10_BOS && bo[in[0]].p && !bo[in[0]].parked && (in[1] == 1 || in[1] == 2) ? 0 : -1;
     default:
         return -1;
     }

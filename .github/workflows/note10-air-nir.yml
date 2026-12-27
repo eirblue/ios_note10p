@@ -22,6 +22,10 @@ jobs:
           mkdir -p out/r3b
           xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10metal/n10c2.metal -o out/r3b/n10c2.metallib
           python3 note10/userland/n10air/n10mlib.py out/r3b/n10c2.metallib out/r3b
+          # v679 (GPU design 58.3): the constexpr sampler constants, one per setting
+          mkdir -p out/smp
+          xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10air/n10smp.metal -o out/smp/n10smp.metallib
+          python3 note10/userland/n10air/n10mlib.py out/smp/n10smp.metallib out/smp
       - uses: actions/upload-artifact@v4
         with:
           name: n10-air-bitcode
@@ -49,6 +53,11 @@ jobs:
       - name: Text form (our own shader)
         run: |
           for f in n10_vs n10_fs; do /usr/lib/llvm-14/bin/llvm-dis "air/$f.bc" -o "air/$f.ll"; cat "air/$f.ll"; done
+      - name: Constant sampler table (our own shaders)
+        run: |
+          for f in air/smp/*.bc; do
+            echo "$(basename "$f" .bc) $(/usr/lib/llvm-14/bin/llvm-dis "$f" -o - | grep -oE '^@[^ ]*sampler[^ ]* = .* i64 -?[0-9]+' | awk '{print $NF}' | xargs -r printf '0x%x ')"
+          done | tee air/sampler-table.txt
       - name: Build
         run: sh note10/userland/n10air/build.sh "$RUNNER_TEMP/w"
       - name: Translate and compile (gate, valid NIR and a binary for both)

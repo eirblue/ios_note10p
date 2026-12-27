@@ -46,6 +46,15 @@ int n10_drm_open(void);
 extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines */
 uint32_t n10_drm_live(void);                             /* buffers this process holds */
 uint64_t n10_drm_bytes(void);                            /* their sizes */
+/* v679 (GPU design 58.2 / 58.5) */
+extern uint32_t n10_drm_nomem;
+extern uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
+long long n10_drm_lseek(int fd, long long offset, int whence);
+int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
+void n10_drm_import_end(uint32_t handle);
+int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
+extern uint32_t n10_drm_creates;
+int n10_drm_kstats(uint64_t *s);
 
 #ifdef __cplusplus
 }

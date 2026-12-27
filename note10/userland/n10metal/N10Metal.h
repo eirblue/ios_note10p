@@ -4,6 +4,7 @@
 #define N10METAL_H
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <objc/runtime.h>
@@ -40,6 +41,7 @@ struct n10_gallium_api {
 	void *(*pipeline)(const struct n10g_pipeline_desc *d, char *why, size_t cap);
 	void (*release)(void *object);
 	int (*pass)(struct n10g_pass *p);
+	void *(*surface)(uint32_t id, uint32_t format, uint32_t width, uint32_t height);      // v679
 };
 extern struct n10_gallium_api n10_lib;
 
@@ -126,9 +128,11 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	N10BO _n10bo;
 	NSUInteger _n10w, _n10h, _n10stride, _n10usage, _n10format;
 	void *_n10g;				// the library's object (gallium only)
+	IOSurfaceRef _n10surf;			// v679: the texture is over this surface (retained)
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
+- (instancetype)initWithDevice:(id)device descriptor:(id)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (uint64_t)n10Address;
 - (NSUInteger)n10Stride;
 - (NSUInteger)width;

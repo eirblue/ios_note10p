@@ -10,7 +10,7 @@
 
 #define CS_SIZE 64u
 #define CS_DATA static const __attribute__((unused))
-enum cs_scene { CS_INDEXED, CS_BLEND, CS_NEAREST, CS_LINEAR, CS_RAMP, CS_HALF, CS_LOAD, CS_SCENES };
+enum cs_scene { CS_INDEXED, CS_BLEND, CS_NEAREST, CS_LINEAR, CS_RAMP, CS_HALF, CS_LOAD, CS_SAMPLERS, CS_SCENES };
 
 struct cs_vertex { float pos[4]; uint8_t color[4]; };          /* stride 20 */
 
@@ -117,6 +117,22 @@ static inline uint32_t cs_want(enum cs_scene scene, unsigned x, unsigned y)
     }
     case CS_LOAD:                       /* C7: red drew the left half, green (the same buffer, changed) the right */
         return x < 32 ? cs_rgba(64, 64, 191, 255) : cs_rgba(64, 191, 64, 255);
+    case CS_SAMPLERS: {                 /* C6b: cs_texels2 over uv -0.5..1.5 in each quarter */
+        const int repeat = x >= 32, linear = y >= 32;
+        const float s = 2.0f * (((float)(x % 32) + 0.5f) / 16.0f - 0.5f) - (linear ? 0.5f : 0.0f);
+        const float t = 2.0f * (((float)(y % 32) + 0.5f) / 16.0f - 0.5f) - (linear ? 0.5f : 0.0f);
+        const int i = (int)floorf(s), j = (int)floorf(t);
+        const float fx = linear ? s - (float)i : 0.0f, fy = linear ? t - (float)j : 0.0f;
+        const int i0 = repeat ? (i & 1) : i < 0 ? 0 : i > 1 ? 1 : i, i1 = repeat ? ((i + 1) & 1) : i + 1 < 0 ? 0 : i + 1 > 1 ? 1 : i + 1;
+        const int j0 = repeat ? (j & 1) : j < 0 ? 0 : j > 1 ? 1 : j, j1 = repeat ? ((j + 1) & 1) : j + 1 < 0 ? 0 : j + 1 > 1 ? 1 : j + 1;
+        uint32_t out = 0;
+        for (unsigned c = 0; c < 4; c++) {
+            const float top = (1 - fx) * cs_texels2[j0 * 8 + i0 * 4 + c] + fx * cs_texels2[j0 * 8 + i1 * 4 + c];
+            const float bottom = (1 - fx) * cs_texels2[j1 * 8 + i0 * 4 + c] + fx * cs_texels2[j1 * 8 + i1 * 4 + c];
+            out |= cs_byte(((1 - fy) * top + fy * bottom) / 255.0f) << (8 * c);
+        }
+        return out;
+    }
     default:
         return 0;
     }
@@ -124,7 +140,7 @@ static inline uint32_t cs_want(enum cs_scene scene, unsigned x, unsigned y)
 
 static inline unsigned cs_tolerance(enum cs_scene scene)
 {
-    return scene == CS_HALF ? 2u : scene == CS_INDEXED ? 0u : 1u;
+    return scene == CS_HALF || scene == CS_SAMPLERS ? 2u : scene == CS_INDEXED ? 0u : 1u;
 }
 
 /* pixels of the picture that are not within the tolerance */

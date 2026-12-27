@@ -16,6 +16,9 @@ typedef void (*n10g_say_fn)(const char *line);
 void *n10g_buffer(size_t bytes, void **contents);
 /* 2D, one level; format = MTLPixelFormat 70, 80, 81, 115, 10 or 30 */
 void *n10g_texture(uint32_t format, uint32_t width, uint32_t height);
+/* v679 (design 58.5): a texture over the memory of the IOSurface with this id, mapped in this process; formats 70, 80, 81, 115. n10g_write and
+ * n10g_read refuse it: the CPU uses IOSurfaceLock. A pass cleans the caches around the GPU's use. */
+void *n10g_surface(uint32_t surface, uint32_t format, uint32_t width, uint32_t height);
 int n10g_write(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);        /* 0 = done */
 int n10g_read(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
 
@@ -68,6 +71,8 @@ struct n10g_pass {
 int n10g_pass(struct n10g_pass *p);
 
 void n10g_stats(uint32_t *buffers, uint64_t *bytes);    /* GPU buffers this process holds */
+/* v679: the kernel's counts for the library's connection (live, parked handles, table pages) and the buffers made so far; 0 = done */
+int n10g_kstats(uint64_t out[4]);
 
 /* part B, one part per process: 0..5 the gallium scenes, 6 tex2, 7 two textures, 8 the repeats; returns the failures */
 int n10g_probe(int part, n10g_say_fn say);

@@ -78,6 +78,10 @@ jobs:
           sh note10/userland/n10gallium/build_draw.sh "$RUNNER_TEMP/w" mac
           "$RUNNER_TEMP/w/mac/src/n10gallium_draw_mock" n10 | tee draw-mock.txt
           grep -qx 'G2 sum fail=0' draw-mock.txt
+          # v679 (GPU design 58.7): the libdrm stand-in: limits, no job after a failed create, imported surfaces
+          ninja -C "$RUNNER_TEMP/w/mac" src/n10gallium_drmtest
+          "$RUNNER_TEMP/w/mac/src/n10gallium_drmtest" | tee drm-mock.txt
+          grep -qx 'D1 sum fail=0' drm-mock.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

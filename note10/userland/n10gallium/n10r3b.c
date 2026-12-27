@@ -145,14 +145,14 @@ int main(int argc, char **argv)
     dir = argv[1];
 
     struct n10g_pipeline_desc d2 = desc("n10c2_vs", "n10c2_fs"), d3 = desc("n10c3_vs", "n10c_fs"), d4 = desc("n10c2_vs", "n10c_fs"),
-                              d5 = desc("n10c5_vs", "n10c5_fs"), d6 = desc("n10c5_vs", "n10c6_fs");
+                              d5 = desc("n10c5_vs", "n10c5_fs"), d6 = desc("n10c5_vs", "n10c6_fs"), d6b = desc("n10c5_vs", "n10c6b_fs");
     d3.nattr = 2;
     d3.attr[0] = (struct n10g_attribute){ 0, 31, 0, 0, 20, 1, 1 };     /* float4 */
     d3.attr[1] = (struct n10g_attribute){ 1, 9, 16, 0, 20, 1, 1 };     /* uchar4 normalized */
     d4.blend = 1;
     d4.dst_rgb = d4.dst_alpha = 5;                                      /* one, one minus source alpha */
     void *p2 = pipeline(&d2, "c2"), *p3 = pipeline(&d3, "c3"), *p4 = pipeline(&d4, "c4"), *p5 = pipeline(&d5, "c5"),
-         *p6 = pipeline(&d6, "c6");
+         *p6 = pipeline(&d6, "c6"), *p6b = pipeline(&d6b, "c6b");
 
     if (argc > 2) {
         printf("R3b sum fail=%u\n", failed);
@@ -218,6 +218,12 @@ int main(int argc, char **argv)
     six.fsmp[0] = snear;
     run(target, 0, blue, &six, 1, "c6");
     judge(target, CS_HALF, "c6");
+
+    /* C6b: four constant samplers */
+    struct n10g_draw sixb = quad(p6b, full, NULL);
+    sixb.ftex[0] = t2;
+    run(target, 0, blue, &sixb, 1, "c6b");
+    judge(target, CS_SAMPLERS, "c6b");
 
     /* C7: the buffer changed between two passes, the second keeps the content and takes its positions as bytes */
     void *colors;

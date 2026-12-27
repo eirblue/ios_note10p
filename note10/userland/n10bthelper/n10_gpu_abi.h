@@ -6,7 +6,7 @@
 #define N10_GPU_ABI_H
 
 #define N10_GPU_SERVICE         "IOAcceleratorES"
-#define N10_GPU_ABI_VERSION     1u
+#define N10_GPU_ABI_VERSION     2u      /* v679, GPU design 58.1 / 58.5 */
 
 #define N10_SEL_PARAM           0u      /* in id; out value */
 #define N10_SEL_BO_CREATE       1u      /* in bytes, flags, address hint or 0; out handle, GPU address */
@@ -19,7 +19,11 @@
 #define N10_SEL_STATS           8u      /* out N10_STATS values */
 #define N10_SEL_TUNE            9u      /* v671 (0333), GPU design 34.3: in tune word; out the tune word in force */
 #define N10_SEL_PERF            10u     /* v671, GPU design 34.4: in GPU address of 8192 bytes, or 0 = off; out 1 = on */
-#define N10_SEL_COUNT           11u
+#define N10_SEL_SURF_IMPORT     11u     /* v679, design 58.5: in surface id, flags 0; out handle, GPU address, bytes per row, bytes */
+#define N10_SEL_SURF_SYNC       12u     /* in handle, N10_SURF_*: CPU cache clean and invalidate over the surface range */
+#define N10_SEL_COUNT           13u
+#define N10_SURF_BEFORE_GPU     1u
+#define N10_SURF_AFTER_GPU      2u
 
 /* the tune word (0 = boot default: replaced by N10_TUNE_DEFAULT when the service starts, v673) */
 #define N10_TUNE_DEFAULT        0x00000003u     /* v673: share 3 for client buffers */
@@ -55,13 +59,13 @@
 #define N10_BO_NOEXEC           1u
 
 #define N10_CLIENTS             4u
-#define N10_BOS                 128u            /* per client */
+#define N10_BOS                 256u            /* per client */
 #define N10_QUEUE               16u             /* unfinished jobs per client */
 #define N10_BO_MAX              0x1000000u      /* 16 MiB */
-#define N10_CLIENT_MAX          0x2000000u      /* 32 MiB */
-#define N10_TOTAL_MAX           0x4000000u      /* 64 MiB */
+#define N10_CLIENT_MAX          0x6000000u      /* 96 MiB */
+#define N10_TOTAL_MAX           0x8000000u      /* 128 MiB */
 #define N10_LOG_MAX             120u
-#define N10_STATS               12u
+#define N10_STATS               15u
 /* STATS order */
 #define N10_STAT_DONE           0u
 #define N10_STAT_JOBFAULT       1u
@@ -75,5 +79,8 @@
 #define N10_STAT_LATE           9u
 #define N10_STAT_POWER          10u             /* power cycles (power-offs) */
 #define N10_STAT_STORM          11u
+#define N10_STAT_LIVE           12u             /* v679: handles of the calling client that are live, parked; its table pages */
+#define N10_STAT_PARKED         13u
+#define N10_STAT_TABLES         14u
 
 #endif /* N10_GPU_ABI_H */

@@ -16,7 +16,7 @@ if [ ! -d mesa-25.0.7 ]; then
   tar xf mesa-25.0.7.tar.xz
   cp "$here/xf86drm.h" mesa-25.0.7/include/
   mkdir mesa-25.0.7/src/n10
-  cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" \
+  cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" "$here/n10drmtest.c" \
      "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
   cp "$here/n10g.c" "$here/n10g.h" "$here/n10llvm.h" "$here/n10gallium_draw.c" "$here/../n10bthelper/n10_gpu_caps.h" \
      "$here/../n10air/n10air.c" "$here/../n10air/n10air.h" "$here/../n10mesa/n10mesa_probe.c" mesa-25.0.7/src/n10/
@@ -25,6 +25,8 @@ if [ ! -d mesa-25.0.7 ]; then
   python3 - <<'PY'
 for path, old, new in (
     ('src/panfrost/lib/kmod/pan_kmod.h', 'os_mmap(', 'n10_drm_mmap('),
+    # v679 (GPU design 58.5): the size of an imported surface; the declaration goes where the function is first used
+    ('src/panfrost/lib/kmod/pan_kmod.c', 'size_t size = lseek(fd, 0, SEEK_END);', 'extern long long n10_drm_lseek(int, long long, int);\n      size_t size = n10_drm_lseek(fd, 0, SEEK_END);'),
     ('src/gallium/drivers/panfrost/pan_bo.c', 'os_munmap(', 'n10_drm_unmap('),
     ('src/gallium/drivers/panfrost/pan_device.c', '128 * 1024 * 1024, PAN_BO_INVISIBLE', '16 * 1024 * 1024, PAN_BO_INVISIBLE'),
 ):
@@ -42,6 +44,8 @@ n10_args = {
   'build_by_default' : false,
 }
 executable('n10gallium_mock', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_mock.c'), kwargs : n10_args)
+# v679 (GPU design 58.7): the stand-in alone over the mock kernel
+executable('n10gallium_drmtest', files('n10/n10drmtest.c', 'n10/n10drm.c', 'n10/n10k_mock.c'), kwargs : n10_args)
 if host_machine.system() == 'darwin'
   executable('n10gallium_probe', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
              link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'], kwargs : n10_args)

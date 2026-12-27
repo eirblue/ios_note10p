@@ -65,6 +65,14 @@ struct value {
 static struct value values[MAX_VALUES];
 static unsigned nvalues;
 static uint32_t units;              /* texture slots that are sampled */
+static uint32_t argument_samplers;  /* v679: sampler indices taken by arguments */
+static struct n10air_samplers constants;
+static uint64_t constant_value[N10AIR_SLOTS];
+
+const struct n10air_samplers *n10air_constexpr(void)
+{
+    return &constants;
+}
 static nir_builder b;
 static LLVMTargetDataRef layout;
 
@@ -424,6 +432,39 @@ static nir_def *int_to_float(nir_def *d, unsigned from, int s)
     return s ? nir_i2f32(&b, sx(d, from)) : nir_u2f32(&b, d);
 }
 
+/*
+ * v679 (GPU design 58.3): a constant sampler: a global with an i64 state, maybe behind casts or a load. Bits 0-8: address mode s, t, r (1 clamp
+ * to edge, 2 repeat), 9-10 mag, 11-12 min filter (1 linear); the rest must be the defaults seen (no mip filter, no compare, normalized
+ * coordinates). Anything else stops with the value; the pictures of R3b check the meaning. Returns the sampler unit.
+ */
+static unsigned constant_sampler(LLVMValueRef v, unsigned texture)
+{
+    while (LLVMIsAConstantExpr(v) || (LLVMIsAInstruction(v) && (LLVMGetInstructionOpcode(v) == LLVMBitCast ||
+           LLVMGetInstructionOpcode(v) == LLVMAddrSpaceCast || LLVMGetInstructionOpcode(v) == LLVMLoad)))
+        v = LLVMGetOperand(v, 0);
+    LLVMValueRef init = LLVMIsAGlobalVariable(v) ? LLVMGetInitializer(v) : NULL;
+    if (!init || !LLVMIsAConstantInt(init))
+        stop("sample: the sampler is not an argument or a constant");
+    const unsigned long long x = LLVMConstIntGetZExtValue(init);
+    const unsigned s = x & 7, t = x >> 3 & 7, r = x >> 6 & 7, mag = x >> 9 & 3, min = x >> 11 & 3;
+    if ((x & ~0x1fffull) != 0x807bff0000080000ull || s < 1 || s > 2 || t < 1 || t > 2 || r < 1 || r > 2 || mag > 1 || min > 1)
+        stop("sample: constant sampler 0x%llx", x);
+    for (unsigned i = 0; i < constants.n; i++)
+        if (constant_value[i] == x)
+            return constants.smp[i].unit;
+    uint32_t used = argument_samplers;
+    for (unsigned i = 0; i < constants.n; i++)
+        used |= 1u << constants.smp[i].unit;
+    unsigned unit = 0;
+    while (unit < N10AIR_SLOTS && used >> unit & 1u)
+        unit++;
+    if (unit == N10AIR_SLOTS || constants.n == N10AIR_SLOTS)
+        stop("sample: too many samplers");
+    constant_value[constants.n] = x;
+    constants.smp[constants.n++] = (struct n10air_sampler){ unit, s, t, r, mag, min, texture };
+    return unit;
+}
+
 static nir_def *sample(LLVMValueRef inst, unsigned nargs)
 {
     struct value *t = nargs >= 3 ? find(LLVMGetOperand(inst, 0)) : NULL, *s = nargs >= 3 ? find(LLVMGetOperand(inst, 1)) : NULL;
@@ -431,8 +472,9 @@ static nir_def *sample(LLVMValueRef inst, unsigned nargs)
         stop("sample: the texture is not an argument");
     if (t->index == NULL_TEXTURE)
         return nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
-    if (!s || s->kind != V_SMP)
-        stop("sample: the sampler is not an argument (constant sampler)");
+    if (s && s->kind != V_SMP)
+        stop("sample: the sampler is not an argument or a constant");
+    const unsigned smp = s ? (unsigned)s->index : constant_sampler(LLVMGetOperand(inst, 1), (unsigned)t->index);
     nir_def *coord = vec_of(LLVMGetOperand(inst, 2)), *extra = NULL;
     if (coord->num_components != 2)
         stop("sample: coordinate of %u", coord->num_components);
@@ -466,7 +508,7 @@ static nir_def *sample(LLVMValueRef inst, unsigned nargs)
     tex->coord_components = 2;
     units |= 1u << t->index;
     tex->texture_index = t->index;
-    tex->sampler_index = s->index;
+    tex->sampler_index = smp;
     tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
     if (extra)
         tex->src[1] = nir_tex_src_for_ssa(level ? nir_tex_src_lod : nir_tex_src_bias, extra);
@@ -679,6 +721,8 @@ static void instruction(LLVMValueRef inst)
         return;
     case LLVMBitCast: {
         struct value *s = find(LLVMGetOperand(inst, 0));
+        if (!s && LLVMIsAGlobalVariable(LLVMGetOperand(inst, 0)))
+            return;                     /* v679: a cast of a constant sampler; sample() follows it */
         if (s && s->kind != V_DEF) {
             const struct value copy = *s;
             struct value *x = add(inst);
@@ -998,6 +1042,8 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage,
             struct value *x = add(p);
             x->kind = kind[4] == 't' ? V_TEX : V_SMP;
             x->index = (int)at;
+            if (x->kind == V_SMP)
+                argument_samplers |= 1u << at;
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.vertex_id")) {
             define(p, nir_load_vertex_id(&b));
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.instance_id")) {
@@ -1006,7 +1052,8 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage,
             nir_variable *var = io_var(nir_var_shader_in, LLVMTypeOf(p), VERT_ATTRIB_GENERIC0 + location(a, n), "attr");
             define(p, nir_load_var(&b, var));
         } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.position")) {
-            define(p, nir_load_frag_coord(&b));
+            /* v679 (design 57.2): this GPU gives the integer pixel; Metal's position is at the pixel centre */
+            define(p, nir_fadd(&b, nir_load_frag_coord(&b), nir_imm_vec4(&b, 0.5f, 0.5f, 0.0f, 0.0f)));
         } else if (input) {
             if (link) {                 /* the same name = the same slot as the vertex output */
                 const char *name = str(a[2]);
@@ -1101,6 +1148,8 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
 
     nvalues = 0;
     units = 0;
+    argument_samplers = 0;
+    constants.n = 0;
     b = nir_builder_init_simple_shader(stage, options(data, stage), "%s", fname);
     if (stage == MESA_SHADER_VERTEX && link)
         link->n = 0;

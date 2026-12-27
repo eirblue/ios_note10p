@@ -39,7 +39,7 @@ jobs:
           objs=$(find "$RUNNER_TEMP/g/ios/src/n10gallium_lib.p" -name '*.o' | sort)
           test "$(echo "$objs" | wc -l | tr -d ' ')" = 5
           mkdir -p n10metal-out
-          printf '%s\n' _n10g_buffer _n10g_pass _n10g_pipeline _n10g_probe _n10g_read _n10g_release _n10g_sampler _n10g_stats _n10g_survey _n10g_texture _n10g_write _n10mesa_probe_run > exports.txt
+          printf '%s\n' _n10g_buffer _n10g_kstats _n10g_pass _n10g_pipeline _n10g_probe _n10g_read _n10g_release _n10g_sampler _n10g_stats _n10g_surface _n10g_survey _n10g_texture _n10g_write _n10mesa_probe_run > exports.txt
           xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 -miphoneos-version-min=16.0 -Wl,-dead_strip -Wl,-x -Wl,-exported_symbols_list,exports.txt -install_name /System/Library/Extensions/N10Metal.bundle/n10mesa.dylib -o n10metal-out/n10mesa.dylib $objs "$RUNNER_TEMP/libn10mesa.a" -framework IOKit -framework CoreFoundation
           codesign -s - n10metal-out/n10mesa.dylib
           nm -gU n10metal-out/n10mesa.dylib
@@ -65,9 +65,9 @@ jobs:
       - name: Build, ad-hoc sign, hash
         working-directory: note10/userland/n10bthelper
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -I ../n10gallium -o n10bthelper n10bthelper.c n10gputest.c n10gpud.c n10gpux.m n10gpum.c n10gpug.c n10gpuc.m -framework IOKit -framework CoreFoundation -framework Foundation -lobjc
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -I ../n10gallium -o n10bthelper n10bthelper.c n10gputest.c n10gpud.c n10gpux.m n10gpum.c n10gpug.c n10gpuc.m -framework IOSurface -framework IOKit -framework CoreFoundation -framework Foundation -lobjc
           mkdir -p n10metal-out          # sign the bare file: no bundle seal directory is installed
-          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -fno-objc-arc -bundle -I . -I ../n10gallium -o n10metal-out/N10Metal ../n10metal/N10MTLGallium.m ../n10metal/N10Metal.m ../n10metal/N10MTLQueue.m ../n10metal/N10MTLResource.m ../n10metal/N10Transport.c -framework Foundation -framework IOKit -framework Metal -Wl,-U,'_OBJC_CLASS_$__MTLDevice' -Wl,-U,'_OBJC_METACLASS_$__MTLDevice' -Wl,-U,'_OBJC_CLASS_$__MTLCommandQueue' -Wl,-U,'_OBJC_METACLASS_$__MTLCommandQueue' -Wl,-U,'_OBJC_CLASS_$__MTLCommandBuffer' -Wl,-U,'_OBJC_METACLASS_$__MTLCommandBuffer' -Wl,-U,'_OBJC_CLASS_$__MTLResource' -Wl,-U,'_OBJC_METACLASS_$__MTLResource'
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -Os -Wall -Werror -fno-objc-arc -bundle -I . -I ../n10gallium -o n10metal-out/N10Metal ../n10metal/N10MTLGallium.m ../n10metal/N10Metal.m ../n10metal/N10MTLQueue.m ../n10metal/N10MTLResource.m ../n10metal/N10Transport.c -framework Foundation -framework IOKit -framework IOSurface -framework Metal -Wl,-U,'_OBJC_CLASS_$__MTLDevice' -Wl,-U,'_OBJC_METACLASS_$__MTLDevice' -Wl,-U,'_OBJC_CLASS_$__MTLCommandQueue' -Wl,-U,'_OBJC_METACLASS_$__MTLCommandQueue' -Wl,-U,'_OBJC_CLASS_$__MTLCommandBuffer' -Wl,-U,'_OBJC_METACLASS_$__MTLCommandBuffer' -Wl,-U,'_OBJC_CLASS_$__MTLResource' -Wl,-U,'_OBJC_METACLASS_$__MTLResource'
           cp ../n10metal/Info.plist n10metal-out/Info.plist
           codesign -s - n10metal-out/N10Metal
           file n10metal-out/N10Metal

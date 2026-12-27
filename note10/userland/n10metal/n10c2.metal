@@ -72,6 +72,21 @@ fragment half4 n10c6_fs(Uv in [[stage_in]], texture2d<half> t [[texture(0)]], sa
     return half4(r, g, b, 1.0h);
 }
 
+// v679 (GPU design 58.3), C6b: four constant samplers over uv -0.5..1.5, one per quarter: clamp and repeat, nearest (top) and linear
+fragment float4 n10c6b_fs(Uv in [[stage_in]], texture2d<float> t [[texture(0)]])
+{
+    constexpr sampler clamp_nearest(address::clamp_to_edge, filter::nearest);
+    constexpr sampler repeat_nearest(address::repeat, filter::nearest);
+    constexpr sampler clamp_linear(address::clamp_to_edge, filter::linear);
+    constexpr sampler repeat_linear(address::repeat, filter::linear);
+    float x = in.position.x, y = in.position.y;
+    float2 uv = float2((x < 32.0f ? x : x - 32.0f) / 16.0f - 0.5f, (y < 32.0f ? y : y - 32.0f) / 16.0f - 0.5f);
+    float4 a = t.sample(clamp_nearest, uv), b = t.sample(repeat_nearest, uv);
+    float4 c = t.sample(clamp_linear, uv), d = t.sample(repeat_linear, uv);
+
+    return y < 32.0f ? (x < 32.0f ? a : b) : (x < 32.0f ? c : d);
+}
+
 // C10: what the translator refuses: a loop, the bits of a half
 fragment float4 n10c_loop_fs(Out in [[stage_in]], constant uint *count [[buffer(0)]])
 {

@@ -654,9 +654,22 @@ n10gpu_test(void)
 	round_t(4, want);
 	settle(want);
 	/* v678 (design 54.3): B gallium draws, C the Metal parts, then D = X8 (last: it may stop the GPU) */
-	each_part('G', "gpug", 0u, 8u, want, &bad);
-	each_part('C', "gpuc", 2u, 10u, want, &bad);
-	x8_part();
+	/* v679 (design 58.6): K (the service's buffers), B (= G), C, S, X8; K failing leaves out everything after B */
+	{
+		uint32_t kbad = 0;
+
+		each_part('K', "gpuc", 11u, 13u, want, &kbad);
+		bad += kbad;
+		each_part('G', "gpug", 0u, 8u, want, &bad);
+		if (kbad == 0u) {
+			each_part('C', "gpuc", 2u, 10u, want, &bad);
+			each_part('C', "gpuc", 14u, 15u, want, &bad);
+			each_part('S', "gpuc", 16u, 19u, want, &bad);
+			x8_part();
+		} else {
+			say(0, "N679T K failed: no C, S, X8");
+		}
+	}
 	settle(want);
 	n10t_mark(21);
 	conn = n10t_open();
@@ -665,11 +678,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=678 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=679 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=678 open");
+		say(0, "N668T end v=679 open");
 	}
 	return 0;
 }

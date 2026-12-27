@@ -67,6 +67,7 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 	- (void)removeAllDebugMarkers {} \
 	- (void)dealloc \
 	{ \
+		[self n10Drop]; \
 		if (_n10g != NULL) { \
 			n10_lib.release(_n10g); \
 			[(N10MTLDevice *)_n10dev n10Account:-(int64_t)_n10bo.bytes]; \
@@ -113,6 +114,7 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 	return self;
 }
 
+- (void)n10Drop {}
 - (NSUInteger)length { return _n10len; }
 - (void *)contents { return _n10bo.map; }
 - (uint64_t)gpuAddress { return _n10bo.va; }
@@ -175,6 +177,71 @@ N10_RESOURCE_METHODS
 	return self;
 }
 
+/*
+ * v679 (GPU design 58.5): a texture over an IOSurface: 2D, one level, plane 0, 70 / 80 / 81 / 115, the surface's size. The GPU reads and writes
+ * the surface's own memory; the CPU reaches it with IOSurfaceLock. A pass cleans the caches (n10mesa.dylib).
+ */
+- (instancetype)initWithDevice:(id)device descriptor:(id)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane
+{
+	N10TexDesc *d = (N10TexDesc *)descriptor;
+
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	_n10dev = [device retain];
+	const NSUInteger f = d != nil ? [d pixelFormat] : 0u;
+
+	if (d != nil && surface != NULL && plane == 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u &&
+	    [d depth] == 1u && [d arrayLength] == 1u && [d width] == IOSurfaceGetWidth(surface) && [d height] == IOSurfaceGetHeight(surface)) {
+		_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)[d width], (uint32_t)[d height]);
+	}
+	if (_n10g == NULL) {
+		NSLog(@"N10Metal: surface texture refused: format %lu plane %lu", (unsigned long)f, (unsigned long)plane);
+		[self release];
+		return nil;
+	}
+	_n10surf = (IOSurfaceRef)CFRetain(surface);
+	_n10w = [d width];
+	_n10h = [d height];
+	_n10usage = [d usage];
+	_n10format = f;
+	_n10stride = IOSurfaceGetBytesPerRow(surface);
+	_n10bo.bytes = _n10stride * _n10h;
+	[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
+	return self;
+}
+
+- (void)n10Drop
+{
+	if (_n10surf != NULL) {
+		CFRelease(_n10surf);
+		_n10surf = NULL;
+	}
+}
+
+- (IOSurfaceRef)iosurface { return _n10surf; }
+- (NSUInteger)iosurfacePlane { return 0u; }
+
+// the CPU side of a surface texture: rows between the region and the caller's memory, under the surface's lock
+- (void)n10Surface:(N10Region)r bytes:(uint8_t *)bytes row:(NSUInteger)row write:(BOOL)write
+{
+	const NSUInteger bpp = _n10format == 115u ? 8u : 4u;
+	const uint32_t how = write ? 0u : kIOSurfaceLockReadOnly;
+
+	if (IOSurfaceLock(_n10surf, how, NULL) != 0) {
+		return;
+	}
+	uint8_t *base = IOSurfaceGetBaseAddress(_n10surf);
+
+	for (NSUInteger y = 0; base != NULL && y < r.h; y++) {
+		uint8_t *at = base + (r.y + y) * _n10stride + r.x * bpp;
+
+		memcpy(write ? at : bytes + y * row, write ? bytes + y * row : at, r.w * bpp);
+	}
+	(void)IOSurfaceUnlock(_n10surf, how, NULL);
+}
+
 - (uint64_t)n10Address { return _n10bo.va; }
 - (void *)n10Map { return _n10bo.map; }
 - (NSUInteger)n10Stride { return _n10stride; }
@@ -215,6 +282,10 @@ N10_RESOURCE_METHODS
 	if (![self n10Inside:r level:level]) {
 		return;
 	}
+	if (_n10surf != NULL) {
+		[self n10Surface:r bytes:bytes row:row write:NO];
+		return;
+	}
 	if (_n10g != NULL) {
 		(void)n10_lib.read(_n10g, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
 		return;
@@ -227,6 +298,10 @@ N10_RESOURCE_METHODS
 - (void)replaceRegion:(N10Region)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row
 {
 	if (![self n10Inside:r level:level]) {
+		return;
+	}
+	if (_n10surf != NULL) {
+		[self n10Surface:r bytes:(uint8_t *)bytes row:row write:YES];
 		return;
 	}
 	if (_n10g != NULL) {

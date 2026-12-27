@@ -14,8 +14,16 @@
 #define WAIT_MS 5000u
 
 /* one entry per kernel handle. No lock: entries are written only by the owner of the handle the kernel gave out. */
-static struct { uint64_t va, bytes; void *map; int live; } bos[N10_BOS];
+static struct { uint64_t va, bytes; void *map; int live; uint32_t surface; } bos[N10_BOS];    /* surface: v679, an imported IOSurface id */
 uint32_t n10_drm_jobs, n10_drm_last_status;
+/* v679 (GPU design 58.2): a buffer could not be made. It stays: Mesa goes on after a failed allocation, so no job is started after one */
+uint32_t n10_drm_nomem;
+uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
+uint32_t n10_drm_creates;
+
+#define SURF_FD     0x4e310000u     /* design 58.5: the "fd" of an imported surface, its id in the low half */
+static uint32_t pending;            /* the handle + 1 of the import in progress; calls are serialized by the library's lock */
+static int consumed;
 
 static int err(int e)
 {
@@ -87,11 +95,21 @@ static int create_bo(struct drm_panfrost_create_bo *c)
     /* the heap flag has no meaning here: our buffers are backed in full */
     uint64_t in[3] = { c->size, c->flags & PANFROST_BO_NOEXEC ? N10_BO_NOEXEC : 0, 0 }, out[2] = { 0, 0 };
 
-    if (n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS)
+    if (n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS) {
+        uint64_t st[N10_STATS] = { 0 };
+
+        (void)n10k_call(N10_SEL_STATS, NULL, 0, st, N10_STATS);
+        n10_drm_nomem = 1;
+        n10_drm_nomem_asked = c->size;
+        n10_drm_nomem_live = st[N10_STAT_LIVE];
+        n10_drm_nomem_parked = st[N10_STAT_PARKED];
         return err(ENOMEM);
+    }
+    n10_drm_creates++;
     bos[out[0]].va = out[1];
     bos[out[0]].bytes = c->size;
     bos[out[0]].map = NULL;
+    bos[out[0]].surface = 0;
     bos[out[0]].live = 1;
     c->handle = (uint32_t)out[0] + 1;
     c->offset = out[1];
@@ -102,6 +120,8 @@ static int submit(const struct drm_panfrost_submit *s)
 {
     uint64_t in[2] = { s->jc, s->requirements & PANFROST_JD_REQ_FS ? 0 : 1 }, id = 0, wait[2], r[4] = { N10_ST_PENDING, 0, 0, 0 };
 
+    if (n10_drm_nomem)
+        return err(ENOMEM);
     if (n10k_call(N10_SEL_SUBMIT, in, 2, &id, 1))
         return err(EIO);
     n10_drm_jobs++;
@@ -111,6 +131,12 @@ static int submit(const struct drm_panfrost_submit *s)
         return err(EIO);
     n10_drm_last_status = (uint32_t)r[0];
     return r[0] == N10_ST_DONE ? 0 : err(EIO);
+}
+
+/* this connection's N10_SEL_STATS */
+int n10_drm_kstats(uint64_t *s)
+{
+    return n10k_call(N10_SEL_STATS, NULL, 0, s, N10_STATS);
 }
 
 uint32_t n10_drm_live(void)
@@ -141,6 +167,8 @@ int drmCloseBufferHandle(int fd, uint32_t handle)
         return err(EINVAL);
     if (bos[i].map)
         n10k_unmap((uint32_t)i, bos[i].map);
+    if (pending == handle)
+        pending = 0;
     bos[i].map = NULL;
     bos[i].live = 0;        /* before the kernel call: after it the handle may be given out again */
     return n10k_call(N10_SEL_BO_FREE, &in, 1, NULL, 0) ? err(EIO) : 0;
@@ -199,7 +227,8 @@ void *n10_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, uint6
     (void)flags;
     (void)fd;
     /* Mesa maps whole buffers, once */
-    if (i < 0 || (uint32_t)offset || length > bos[i].bytes || bos[i].map) {
+    /* v679: a surface is reached through IOSurface only */
+    if (i < 0 || (uint32_t)offset || length > bos[i].bytes || bos[i].map || bos[i].surface) {
         errno = EINVAL;
         return MAP_FAILED;
     }
@@ -252,12 +281,70 @@ int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
     return err(ENOSYS);                 /* until surfaces (U5) */
 }
 
+/* is prime_fd the private number of the surface being imported? */
+static int importing(int prime_fd)
+{
+    return pending && ((uint32_t)prime_fd & 0xffff0000u) == SURF_FD && bos[pending - 1].surface == ((uint32_t)prime_fd & 0xffffu);
+}
+
+/* v679 (design 58.5): Mesa asks this (twice) for the fd it was given; only the private pattern of the pending import is known */
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
     (void)fd;
-    (void)prime_fd;
-    (void)handle;
-    return err(ENOSYS);
+    if (!importing(prime_fd))
+        return err(ENOSYS);
+    *handle = pending;
+    consumed = 1;
+    return 0;
+}
+
+/* pan_kmod asks the size of an imported buffer with lseek (build.sh sends that one call here) */
+long long n10_drm_lseek(int fd, long long offset, int whence)
+{
+    return importing(fd) ? (long long)bos[pending - 1].bytes : (long long)lseek(fd, offset, whence);
+}
+
+/*
+ * The kernel maps the IOSurface's memory for the GPU; 0 = done: *handle is Mesa's, *bpr the surface's bytes per row, *fd the number to give
+ * Mesa. Until n10_drm_import_end the handle is the caller's.
+ */
+int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd)
+{
+    uint64_t in[2] = { surface, 0 }, out[4] = { 0, 0, 0, 0 };
+
+    if (!surface || surface > 0xffffu || n10k_call(N10_SEL_SURF_IMPORT, in, 2, out, 4) || out[0] >= N10_BOS)
+        return err(EINVAL);
+    bos[out[0]].va = out[1];
+    bos[out[0]].bytes = out[3];
+    bos[out[0]].map = NULL;
+    bos[out[0]].surface = surface;
+    bos[out[0]].live = 1;
+    pending = (uint32_t)out[0] + 1;
+    consumed = 0;
+    *handle = pending;
+    *bpr = (uint32_t)out[2];
+    *bytes = out[3];
+    *fd = (int)(SURF_FD | surface);
+    return 0;
+}
+
+/* a handle Mesa never took is closed here */
+void n10_drm_import_end(uint32_t handle)
+{
+    const int unused = pending == handle && !consumed;
+
+    pending = 0;
+    if (unused)
+        (void)drmCloseBufferHandle(-1, handle);
+}
+
+/* dir: N10_SURF_BEFORE_GPU or N10_SURF_AFTER_GPU */
+int n10_drm_surf_sync(uint32_t handle, uint32_t dir)
+{
+    const int i = idx(handle);
+    uint64_t in[2] = { (uint64_t)i, dir };
+
+    return i < 0 || !bos[i].surface || n10k_call(N10_SEL_SURF_SYNC, in, 2, NULL, 0) ? err(EIO) : 0;
 }
 
 /* syncobjs: always signalled, because SUBMIT waits */

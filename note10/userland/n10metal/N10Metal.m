@@ -125,7 +125,10 @@ void n10_add_protocol(Class cls, const char *name)
 - (id)newIndirectCommandBufferWithDescriptor:(id)d maxCommandCount:(NSUInteger)n options:(NSUInteger)o { (void)d; (void)n; (void)o; return nil; }
 - (id)newSamplerStateWithDescriptor:(id)d { (void)d; return nil; }
 - (id)newTextureWithDescriptor:(id)descriptor { return [[N10MTLTexture alloc] initWithDevice:self descriptor:descriptor]; }
-- (id)newTextureWithDescriptor:(id)d iosurface:(struct __IOSurface *)s plane:(NSUInteger)p { (void)d; (void)s; (void)p; return nil; }
+- (id)newTextureWithDescriptor:(id)d iosurface:(struct __IOSurface *)s plane:(NSUInteger)p	// v679: with the gallium driver only
+{
+	return n10_gallium ? [[N10MTLTexture alloc] initWithDevice:self descriptor:d surface:s plane:p] : nil;
+}
 - (NSUInteger)recommendedMaxWorkingSetSize { return N10_CLIENT_MAX; }
 - (uint64_t)registryID { return _n10rid; }
 - (N10Size)sparseTileSizeWithTextureType:(NSUInteger)type pixelFormat:(NSUInteger)format sampleCount:(NSUInteger)samples

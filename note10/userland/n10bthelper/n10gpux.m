@@ -803,6 +803,13 @@ x8_frame(uint32_t f, const uint32_t *px, const uint32_t before[4], uint32_t forw
 	    right && skip == 0 && flt == 0 ? 1u : 0u, px[4u * 64u + 4u], px[17u * 64u + 17u], px[32u * 64u + 32u], px[47u * 64u + 32u], dir);
 }
 
+/* v679 (design 58.4): no implicit animation: a change shows in the next frame as it is */
+static void
+x8_still(Class cat)
+{
+	((void (*)(id, SEL, BOOL))objc_msgSend)((id)cat, sel_registerName("setDisableActions:"), YES);
+}
+
 /*
  * v673 (GPU design 38.7): three more frames with the renderer of X8, each with its own sublayer: rounded and half transparent, an image, a
  * gradient. Each is announced first, so a death loses nothing already printed.
@@ -835,7 +842,14 @@ x8_more(uint32_t conn, id r, id root, id<MTLTexture> tex, void *qc, void *cg)
 		uint32_t before[4];
 		const uint32_t forwarded = x8_skip;
 
+		if (f == 4u) {          /* v679 (design 58.4): what f1..f3 did, before the frame that may stop the process */
+			uint32_t all[4];
+
+			x8_counts(all);
+			x8_text("N679X8 sum3 drew=%u skip=%u jobs=%u flt=%u", all[0], all[1] + x8_skip, all[2], all[3]);
+		}
 		x8_text("N668X8 f%u", f);
+		x8_still(CAT);
 		x8_counts(before);
 		if (f < 4u) {
 			sub = [[CAL alloc] init];
@@ -865,6 +879,7 @@ x8_more(uint32_t conn, id r, id root, id<MTLTexture> tex, void *qc, void *cg)
 		}
 		prev = sub;
 		((void (*)(id, SEL, id))objc_msgSend)(root, sel_registerName("addSublayer:"), sub);
+		((void (*)(id, SEL))objc_msgSend)(sub, sel_registerName("removeAllAnimations"));
 		((void (*)(id, SEL))objc_msgSend)((id)CAT, sel_registerName("flush"));
 		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s0, N10_STATS, NULL, 0);
 		((void (*)(id, SEL, double, const void *))objc_msgSend)(r, sel_registerName("beginFrameAtTime:timeStamp:"), now(), NULL);
@@ -970,7 +985,9 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 
 			if (colour != NULL) {
 				layer = [[CAL alloc] init];
-				((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setBounds:"), bounds);
+				x8_still(CAT);
+				/* v679: setFrame also places it (position was left at 0,0: three quarters of the root were outside the target) */
+				((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), bounds);
 				((void (*)(id, SEL, void *))objc_msgSend)(layer, sel_registerName("setBackgroundColor:"), colour(1.0, 0.0, 0.0, 1.0));
 				x8_text("N668X8 a1");
 				((void (*)(id, SEL, id))objc_msgSend)(r, sel_registerName("setLayer:"), layer);

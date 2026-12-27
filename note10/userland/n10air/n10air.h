@@ -9,6 +9,10 @@
 #define N10AIR_VARYINGS 16u
 
 struct nir_shader;
+/* v679 (GPU design 58.3): the constant samplers of the last translated function; unit = the sampler unit its code uses */
+struct n10air_sampler { uint8_t unit, s, t, r, mag, min, texture; };     /* texture: the first one it is used with */
+struct n10air_samplers { unsigned n; struct n10air_sampler smp[N10AIR_SLOTS]; };
+const struct n10air_samplers *n10air_constexpr(void);
 struct pipe_screen;
 
 /* the vertex outputs' names; the fragment inputs take the slot of the same name */

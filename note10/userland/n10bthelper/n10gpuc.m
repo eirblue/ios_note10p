@@ -5,6 +5,7 @@
  * action Load, setVertexBytes; 8 create / draw / release rounds; 9 speed; 10 C2 again after two refused shaders.
  */
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -12,9 +13,11 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "n10_gpu_abi.h"
+#include "n10_gpu_job.h"
 #include "n10gputest.h"
 #include "n10c_scenes.h"
 #include "n10c2_metallib.h"             /* n10c2_metallib[], n10c2_metallib_len: made by the workflow from n10c2.metal */
@@ -38,6 +41,7 @@ static id<MTLLibrary> c_lib;
 static id<MTLTexture> c_target;
 static void (*c_stats)(uint32_t *buffers, uint64_t *bytes);
 static uint32_t c_px[4096];
+static int (*c_kstats)(uint64_t out[4]);       /* v679: live, parked, table pages, buffers made (the library's connection) */
 
 static uint32_t
 c_done_jobs(uint32_t conn)
@@ -422,9 +426,13 @@ c_rounds(void)
 	}
 	for (i = 0; i < C_ROUNDS && n10t_now_ms() - t0 < 40000u; i++) {
 		good += c_round() ? 1u : 0u;
-		if (i % 100u == 99u && c_stats != NULL) {
+		if (i % 25u == 24u && c_stats != NULL && c_kstats != NULL) {
+			uint64_t k[4] = { 0 };
+
 			c_stats(&after, &bytes1);
-			n10g_say(c_conn, "N678C8 at=%u ok=%u bo=%u kb=%u", i + 1u, good, after, (uint32_t)(bytes1 >> 10));
+			(void)c_kstats(k);
+			n10g_say(c_conn, "N679C8 at=%u ok=%u bo=%u kb=%u live=%u parked=%u tables=%u", i + 1u, good, after, (uint32_t)(bytes1 >> 10),
+			    (uint32_t)k[0], (uint32_t)k[1], (uint32_t)k[2]);
 		}
 	}
 	if (c_stats != NULL) {
@@ -435,7 +443,8 @@ c_rounds(void)
 	    good, i, before, after, (uint32_t)(bytes0 >> 10), (uint32_t)(bytes1 >> 10), (uint32_t)(n10t_now_ms() - t0));
 }
 
-/* C9: 1024 x 1024, 30 frames each of a clear, an opaque quad, a blended textured quad */
+/* v679: C9: 1024 x 1024, 300 frames each, then 60 blended at 1125 x 2436; part 15 is the same with the buffer cache.
+ * C9 (v678): 1024 x 1024, 30 frames each of a clear, an opaque quad, a blended textured quad */
 static void
 c_speed(void)
 {
@@ -445,24 +454,34 @@ c_speed(void)
 	uint8_t rgba[64];
 	id<MTLTexture> t4;
 	id<MTLSamplerState> linear = c_sampler(MTLSamplerMinMagFilterLinear);
-	uint32_t ms[3] = { 0, 0, 0 }, bad = 0;
+	uint32_t bad = 0;
 	uint64_t start = n10t_now_ms();
+
+	id<MTLTexture> panel = c_texture(MTLPixelFormatRGBA8Unorm, 1125, 2436, NULL, 0);
+	uint64_t k0[4] = { 0 }, k1[4] = { 0 };
+	uint32_t done[4] = { 0, 0, 0, 0 }, total[4] = { 0, 0, 0, 0 };
 
 	cs_texels4(rgba, 0);
 	t4 = c_texture(MTLPixelFormatRGBA8Unorm, 4, 4, rgba, 16);
 	blended = c_pipeline(@"n10c5_vs", @"n10c5_fs", 2);
 	if (opaque != nil && blended != nil && big != nil && t4 != nil) {
-		for (uint32_t kind = 0; kind < 3u; kind++) {
+		if (c_kstats != NULL) {
+			(void)c_kstats(k0);
+		}
+		for (uint32_t kind = 0; kind < 4u; kind++) {
 			uint64_t t0 = n10t_now_ms();
+			const uint32_t frames = kind == 3u ? 60u : 300u;
+			const uint64_t until = 11000u * (kind + 1u);    /* each kind its share of the child's time */
 
-			for (uint32_t f = 0; f < 30u && n10t_now_ms() - start < 45000u; f++) {
+			for (uint32_t f = 0; f < frames && n10t_now_ms() - start < until; f++, done[kind]++) {
 				@autoreleasepool {
 					id<MTLCommandBuffer> cb = [c_q commandBuffer];
-					id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(big, MTLLoadActionClear, 0, 0, 1)];
+					id<MTLRenderCommandEncoder> enc =
+					    [cb renderCommandEncoderWithDescriptor:c_pass(kind == 3u ? panel : big, MTLLoadActionClear, 0, 0, 1)];
 
 					if (kind == 1u) {
 						c_strip(enc, opaque, pos, col);
-					} else if (kind == 2u) {
+					} else if (kind >= 2u) {
 						[enc setFragmentTexture:t4 atIndex:0];
 						[enc setFragmentSamplerState:linear atIndex:0];
 						c_strip(enc, blended, pos, nil);
@@ -471,12 +490,20 @@ c_speed(void)
 					bad += [cb status] != MTLCommandBufferStatusCompleted ? 1u : 0u;
 				}
 			}
-			ms[kind] = (uint32_t)(n10t_now_ms() - t0);
+			total[kind] = (uint32_t)(n10t_now_ms() - t0);
 		}
-		n10g_say(c_conn, "N678C9 bad=%u ms30 clear=%u quad=%u blend=%u", bad, ms[0], ms[1], ms[2]);
+		if (c_kstats != NULL) {
+			(void)c_kstats(k1);
+		}
+		const uint32_t all = done[0] + done[1] + done[2] + done[3];
+
+		n10g_say(c_conn, "N679C9 cache=%u bad=%u frames=%u/%u/%u/%u ms=%u/%u/%u/%u made100=%u live=%u parked=%u tables=%u", c_part == 15u ? 1u : 0u,
+		    bad, done[0], done[1], done[2], done[3], total[0], total[1], total[2], total[3], all ? (uint32_t)((k1[3] - k0[3]) * 100u / all) : 0u,
+		    (uint32_t)k1[0], (uint32_t)k1[1], (uint32_t)k1[2]);
 	}
 	[t4 release];
 	[big release];
+	[panel release];
 	[pos release];
 	[col release];
 	[linear release];
@@ -496,6 +523,409 @@ c_refused(void)
 	c_first(0);
 }
 
+/* ---- v679 (GPU design 58.6): K, the service's buffers without Mesa, on the test's own connection ---- */
+struct k_bo { uint32_t h; uint64_t va; uint8_t *p; };
+
+static int
+k_new(uint32_t bytes, uint64_t hint, struct k_bo *b)
+{
+	uint64_t in[3] = { bytes, 0, hint }, out[2] = { 0, 0 };
+
+	memset(b, 0, sizeof(*b));
+	if (n10t_call(c_conn, N10_SEL_BO_CREATE, in, 3, out, 2, NULL, 0) != 0) {
+		return 0;
+	}
+	b->h = (uint32_t)out[0];
+	b->va = out[1];
+	return 1;
+}
+
+static int
+k_free(const struct k_bo *b)
+{
+	uint64_t h = b->h;
+
+	return n10t_call(c_conn, N10_SEL_BO_FREE, &h, 1, NULL, 0, NULL, 0) == 0;
+}
+
+/* the job at job->va on slot 1; 1 = done */
+static int
+k_run(const struct k_bo *job)
+{
+	uint64_t in[2] = { job->va, 1u }, id = 0, w[2], r[4] = { 0, 0, 0, 0 };
+
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (n10t_call(c_conn, N10_SEL_SUBMIT, in, 2, &id, 1, NULL, 0) != 0) {
+		return 0;
+	}
+	w[0] = id;
+	w[1] = 2000u;
+	if (n10t_call(c_conn, N10_SEL_WAIT, w, 2, r, 4, NULL, 0) != 0) {
+		return 0;
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return r[0] == N10_ST_DONE;
+}
+
+static int
+k_null(const struct k_bo *job)
+{
+	n10_job_null((uint32_t *)(void *)job->p, 1u, 0u);
+	return k_run(job);
+}
+
+static void
+k_stats(uint64_t s[N10_STATS])
+{
+	memset(s, 0, N10_STATS * sizeof(s[0]));
+	(void)n10t_call(c_conn, N10_SEL_STATS, NULL, 0, s, N10_STATS, NULL, 0);
+}
+
+static int
+n10gpu_k(uint32_t part)
+{
+	struct k_bo job, a, b, canary;
+	uint64_t s[N10_STATS], t0 = n10t_now_ms();
+	uint32_t good = 0, n = 0;
+	static struct k_bo many[200];
+	int ok = 0;
+
+	if (!k_new(0x4000u, 0, &job) || (job.p = n10t_map(c_conn, job.h, 0x4000u)) == NULL) {
+		n10g_say(c_conn, "N679K%u ok=0 nobuffer", part - 10u);
+		return 1;
+	}
+	if (part == 11u) {                      /* K1: 2000 rounds: two buffers, a job, two frees */
+		uint64_t tables = 0;
+
+		for (n = 0; n < 2000u && n10t_now_ms() - t0 < 45000u; n++) {
+			if (!k_new(0x10000u, 0, &a) || !k_new(0x10000u, 0, &b) || !k_null(&job) || !k_free(&a) || !k_free(&b)) {
+				break;
+			}
+			if (n == 1500u) {
+				k_stats(s);
+				tables = s[N10_STAT_TABLES];
+			}
+		}
+		k_stats(s);
+		ok = n == 2000u && s[N10_STAT_PARKED] <= 4u && s[N10_STAT_TABLES] == tables;
+		good = n;
+	} else if (part == 12u) {               /* K2: 200 frees without a job, then 200 creates */
+		for (uint32_t r = 0; r < 2u; r++) {
+			for (n = 0; n < 200u && k_new(0x1000u, 0, &many[n]); n++) {
+				good++;
+			}
+			for (uint32_t i = 0; i < n && r == 0u; i++) {
+				(void)k_free(&many[i]);
+			}
+		}
+		k_stats(s);
+		ok = good == 400u && k_null(&job);
+	} else {                                /* K3: the same addresses again: the second write must land in the new buffer */
+		if (k_new(0x10000u, 0, &a) && k_new(0x10000u, 0, &canary) && (a.p = n10t_map(c_conn, a.h, 0x10000u)) != NULL &&
+		    (canary.p = n10t_map(c_conn, canary.h, 0x10000u)) != NULL) {
+			*(volatile uint64_t *)(void *)canary.p = 0x1111111111111111ull;
+			n10_job_write((uint32_t *)(void *)job.p, 1u, 0u, a.va, 7u /* IMM64 */, 0x2222222222222222ull);
+			good += k_run(&job) && *(volatile uint64_t *)(void *)a.p == 0x2222222222222222ull ? 1u : 0u;
+			(void)k_free(&a);
+			good += k_null(&job) ? 1u : 0u;         /* the flush before it lets the range go */
+			if (k_new(0x10000u, a.va, &b) && b.va == a.va && (b.p = n10t_map(c_conn, b.h, 0x10000u)) != NULL) {
+				*(volatile uint64_t *)(void *)b.p = 0u;
+				n10_job_write((uint32_t *)(void *)job.p, 1u, 0u, b.va, 7u, 0x3333333333333333ull);
+				good += k_run(&job) && *(volatile uint64_t *)(void *)b.p == 0x3333333333333333ull ? 1u : 0u;
+			}
+			good += *(volatile uint64_t *)(void *)canary.p == 0x1111111111111111ull ? 1u : 0u;
+		}
+		k_stats(s);
+		ok = good == 4u;
+	}
+	n10g_say(c_conn, "N679K%u ok=%d n=%u live=%u parked=%u tables=%u rst=%u flt=%u/%u ms=%u", part - 10u, ok, good, (uint32_t)s[N10_STAT_LIVE],
+	    (uint32_t)s[N10_STAT_PARKED], (uint32_t)s[N10_STAT_TABLES], (uint32_t)s[N10_STAT_RESETS], (uint32_t)s[N10_STAT_JOBFAULT],
+	    (uint32_t)s[N10_STAT_MMUFAULT], (uint32_t)(n10t_now_ms() - t0));
+	return ok ? 0 : 1;
+}
+
+/* C6b: four constant samplers of the metallib */
+static void
+c_constant(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6b_fs", 0);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLTexture> t2 = c_texture(MTLPixelFormatRGBA8Unorm, 2, 2, cs_texels2, 8);
+
+	if (ps != nil && t2 != nil) {
+		id<MTLCommandBuffer> cb = [c_q commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 0)];
+
+		[enc setFragmentTexture:t2 atIndex:0];
+		c_strip(enc, ps, full, nil);
+		c_finish(cb, enc);
+		c_judge("samplers", CS_SAMPLERS, cb);
+	}
+	[t2 release];
+	[full release];
+	[(id)ps release];
+}
+
+/* ---- v679: S, textures over IOSurfaces ---- */
+static IOSurfaceRef
+s_new(size_t w, size_t h)
+{
+	NSDictionary *p = @{ (id)kIOSurfaceWidth : @(w), (id)kIOSurfaceHeight : @(h), (id)kIOSurfaceBytesPerElement : @4,
+	    (id)kIOSurfaceBytesPerRow : @((w * 4u + 63u) & ~(size_t)63u), (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') };
+
+	return IOSurfaceCreate((CFDictionaryRef)p);
+}
+
+/* the caller owns it */
+static id<MTLTexture>
+s_texture(IOSurfaceRef s)
+{
+	MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+	id<MTLTexture> t;
+
+	[td setTextureType:MTLTextureType2D];
+	[td setPixelFormat:MTLPixelFormatBGRA8Unorm];
+	[td setWidth:IOSurfaceGetWidth(s)];
+	[td setHeight:IOSurfaceGetHeight(s)];
+	[td setUsage:MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead];
+	t = [c_dev newTextureWithDescriptor:td iosurface:s plane:0];
+	[td release];
+	return t;
+}
+
+/* pixels of the 64 x 64 surface equal to want, read by the CPU under the lock */
+static uint32_t
+s_count(IOSurfaceRef s, uint32_t want)
+{
+	uint32_t n = 0;
+
+	if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) {
+		return 0;
+	}
+	const uint8_t *base = IOSurfaceGetBaseAddress(s);
+	const size_t row = IOSurfaceGetBytesPerRow(s);
+
+	for (uint32_t y = 0; base != NULL && y < 64u; y++) {
+		for (uint32_t x = 0; x < 64u; x++) {
+			n += ((const uint32_t *)(const void *)(base + y * row))[x] == want ? 1u : 0u;
+		}
+	}
+	(void)IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+	return n;
+}
+
+static void
+s_cpu(IOSurfaceRef s, uint32_t v)
+{
+	if (IOSurfaceLock(s, 0, NULL) != 0) {
+		return;
+	}
+	uint8_t *base = IOSurfaceGetBaseAddress(s);
+	const size_t row = IOSurfaceGetBytesPerRow(s);
+
+	for (uint32_t y = 0; base != NULL && y < 64u; y++) {
+		for (uint32_t x = 0; x < 64u; x++) {
+			((uint32_t *)(void *)(base + y * row))[x] = v;
+		}
+	}
+	(void)IOSurfaceUnlock(s, 0, NULL);
+}
+
+static int
+s_clear(id<MTLTexture> t, double r, double g, double b)
+{
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+
+	c_finish(cb, [cb renderCommandEncoderWithDescriptor:c_pass(t, MTLLoadActionClear, r, g, b)]);
+	return [cb status] == MTLCommandBufferStatusCompleted;
+}
+
+/* raw: 1 = the kernel refuses this id */
+static int
+s_refused(uint64_t id)
+{
+	uint64_t in[2] = { id, 0 }, out[4];
+
+	return n10t_call(c_conn, N10_SEL_SURF_IMPORT, in, 2, out, 4, NULL, 0) != 0;
+}
+
+/* S1 import, clear, CPU read; S2 a surface nobody has, 0 and a planar one are refused */
+static void
+s_import(void)
+{
+	IOSurfaceRef s = s_new(64, 64);
+	NSDictionary *plane0 = @{ (id)kIOSurfacePlaneWidth : @64, (id)kIOSurfacePlaneHeight : @64, (id)kIOSurfacePlaneBytesPerElement : @1,
+	    (id)kIOSurfacePlaneBytesPerRow : @64, (id)kIOSurfacePlaneOffset : @0 };
+	NSDictionary *plane1 = @{ (id)kIOSurfacePlaneWidth : @32, (id)kIOSurfacePlaneHeight : @32, (id)kIOSurfacePlaneBytesPerElement : @2,
+	    (id)kIOSurfacePlaneBytesPerRow : @64, (id)kIOSurfacePlaneOffset : @4096 };
+	IOSurfaceRef planar = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @64, (id)kIOSurfaceHeight : @64,
+	    (id)kIOSurfacePixelFormat : @((uint32_t)'420v'), (id)kIOSurfaceAllocSize : @8192, (id)kIOSurfacePlaneInfo : @[ plane0, plane1 ] });
+	id<MTLTexture> t = s != NULL ? s_texture(s) : nil;
+
+	if (t != nil) {
+		s_cpu(s, 0x5a5a5a5au);
+		const int done = s_clear(t, 0x11 / 255.0, 0x22 / 255.0, 0x33 / 255.0);
+		const uint32_t n = s_count(s, 0xff112233u);
+
+		n10g_say(c_conn, "N679S1 ok=%u px=%u/4096 row=%u", done && n == 4096u ? 1u : 0u, n, (uint32_t)IOSurfaceGetBytesPerRow(s));
+	} else {
+		n10g_say(c_conn, "N679S1 ok=0 surface=%u texture=0", s != NULL ? 1u : 0u);
+	}
+	n10g_say(c_conn, "N679S2 none=%u zero=%u planar=%d", s_refused(0xfff0u) ? 1u : 0u, s_refused(0u) ? 1u : 0u,
+	    planar != NULL ? s_refused(IOSurfaceGetID(planar)) : -1);
+	[t release];
+	if (s != NULL) {
+		CFRelease(s);
+	}
+	if (planar != NULL) {
+		CFRelease(planar);
+	}
+}
+
+/* S3: draw into X, sample X into the target; the CPU writes X, sample again */
+static void
+s_sample(void)
+{
+	IOSurfaceRef s = s_new(64, 64);
+	id<MTLTexture> t = s != NULL ? s_texture(s) : nil;
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
+	uint32_t n[2] = { 0, 0 };
+
+	for (uint32_t i = 0; i < 2u && t != nil && ps != nil; i++) {
+		if (i == 0u) {
+			(void)s_clear(t, 1.0, 0.0, 0.0);
+		} else {
+			s_cpu(s, 0xff00ff00u);          /* BGRA: green */
+		}
+		id<MTLCommandBuffer> cb = [c_q commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 1)];
+
+		[enc setFragmentTexture:t atIndex:0];
+		[enc setFragmentSamplerState:near atIndex:0];
+		c_strip(enc, ps, full, nil);
+		c_finish(cb, enc);
+		c_read();
+		for (uint32_t k = 0; k < 4096u; k++) {
+			n[i] += c_px[k] == (i == 0u ? 0xff0000ffu : 0xff00ff00u) ? 1u : 0u;     /* the target is RGBA */
+		}
+	}
+	n10g_say(c_conn, "N679S3 ok=%u drawn=%u/4096 written=%u/4096", n[0] == 4096u && n[1] == 4096u ? 1u : 0u, n[0], n[1]);
+	[t release];
+	[full release];
+	[near release];
+	[(id)ps release];
+	if (s != NULL) {
+		CFRelease(s);
+	}
+}
+
+/* S4: 200 rounds; the surface is released before the texture */
+static void
+s_rounds(void)
+{
+	uint64_t k0[4] = { 0 }, k1[4] = { 0 }, t0 = n10t_now_ms();
+	uint32_t i, good = 0;
+
+	for (i = 0; i <= 200u && n10t_now_ms() - t0 < 45000u; i++) {
+		@autoreleasepool {
+			IOSurfaceRef s = s_new(64, 64);
+			id<MTLTexture> t = s != NULL ? s_texture(s) : nil;
+
+			if (t != nil) {
+				const int done = s_clear(t, 0.0, 0.0, 1.0);
+
+				good += i != 0u && done && s_count(s, 0xff0000ffu) == 4096u ? 1u : 0u;
+			}
+			if (s != NULL) {
+				CFRelease(s);
+			}
+			[t release];
+		}
+		if (i == 0u && c_kstats != NULL) {
+			(void)c_kstats(k0);
+		}
+	}
+	if (c_kstats != NULL) {
+		(void)c_kstats(k1);
+	}
+	n10g_say(c_conn, "N679S4 ok=%u rounds=%u live=%u->%u parked=%u->%u tables=%u->%u", good == 200u && k1[0] <= k0[0] + 2u ? 1u : 0u, good,
+	    (uint32_t)k0[0], (uint32_t)k1[0], (uint32_t)k0[1], (uint32_t)k1[1], (uint32_t)k0[2], (uint32_t)k1[2]);
+}
+
+/* S5: an off screen surface of the panel's size: clear, quad, blend, 60 frames each */
+static void
+s_panel(void)
+{
+	IOSurfaceRef s = s_new(1125, 2436);
+	id<MTLTexture> t = s != NULL ? s_texture(s) : nil;
+	id<MTLRenderPipelineState> opaque = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0), blended = c_pipeline(@"n10c2_vs", @"n10c_fs", 2);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full)), red = c_buffer(cs_red, sizeof(cs_red)),
+	    glass = c_buffer(cs_glass_green, sizeof(cs_glass_green));
+	uint32_t ms[3] = { 0, 0, 0 }, done[3] = { 0, 0, 0 }, bad = 0;
+	uint64_t start = n10t_now_ms();
+
+	for (uint32_t kind = 0; kind < 3u && t != nil && opaque != nil && blended != nil; kind++) {
+		uint64_t t0 = n10t_now_ms();
+
+		for (uint32_t f = 0; f < 60u && n10t_now_ms() - start < 15000u * (kind + 1u); f++, done[kind]++) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [c_q commandBuffer];
+				id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(t, MTLLoadActionClear, 0, 0, 1)];
+
+				if (kind == 1u) {
+					c_strip(enc, opaque, full, red);
+				} else if (kind == 2u) {
+					c_strip(enc, blended, full, glass);
+				}
+				c_finish(cb, enc);
+				bad += [cb status] != MTLCommandBufferStatusCompleted ? 1u : 0u;
+			}
+		}
+		ms[kind] = (uint32_t)(n10t_now_ms() - t0);
+	}
+	/* the CPU fills the surface (dirty lines), the GPU draws over all of it, the CPU counts: n10c2_fs of red is B 191, G 64, R 64 */
+	uint32_t px = 0;
+
+	if (t != nil && opaque != nil && IOSurfaceLock(s, 0, NULL) == 0) {
+		memset(IOSurfaceGetBaseAddress(s), 0x5a, IOSurfaceGetBytesPerRow(s) * 2436u);
+		(void)IOSurfaceUnlock(s, 0, NULL);
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [c_q commandBuffer];
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(t, MTLLoadActionClear, 0, 0, 1)];
+
+			c_strip(enc, opaque, full, red);
+			c_finish(cb, enc);
+			bad += [cb status] != MTLCommandBufferStatusCompleted ? 1u : 0u;
+		}
+		if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0) {
+			const uint8_t *base = IOSurfaceGetBaseAddress(s);
+			const size_t row = IOSurfaceGetBytesPerRow(s);
+
+			for (uint32_t y = 0; base != NULL && y < 2436u; y++) {
+				const uint8_t *q = base + y * row;
+
+				for (uint32_t x = 0; x < 1125u; x++, q += 4) {
+					px += abs(q[0] - 191) <= 2 && abs(q[1] - 64) <= 2 && abs(q[2] - 64) <= 2 && q[3] == 255 ? 1u : 0u;
+				}
+			}
+			(void)IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+		}
+	}
+	n10g_say(c_conn, "N679S5 ok=%u px=%u/2740500 bad=%u row=%u frames=%u/%u/%u ms=%u/%u/%u", bad == 0u && px == 2740500u ? 1u : 0u, px, bad,
+	    s != NULL ? (uint32_t)IOSurfaceGetBytesPerRow(s) : 0u, done[0], done[1], done[2], ms[0], ms[1], ms[2]);
+	[t release];
+	[full release];
+	[red release];
+	[glass release];
+	[(id)opaque release];
+	[(id)blended release];
+	if (s != NULL) {
+		CFRelease(s);
+	}
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -506,6 +936,18 @@ n10gpu_c(uint32_t part)
 	c_conn = conn;
 	c_part = part;
 	n10e_step(1);
+	if (part >= 11u && part <= 13u) {       /* v679: K needs only the service */
+		const int r = conn != 0 ? n10gpu_k(part) : 1;
+
+		n10e_step(3);
+		if (conn != 0) {
+			n10t_close(conn);
+		}
+		return r;
+	}
+	if (part == 15u) {
+		(void)setenv("N10_BOCACHE", "1", 1);
+	}
 	@autoreleasepool {
 		void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
 		Class cls;
@@ -529,6 +971,7 @@ n10gpu_c(uint32_t part)
 
 			if (mesa != NULL) {
 				*(void **)&c_stats = dlsym(mesa, "n10g_stats");
+				*(void **)&c_kstats = dlsym(mesa, "n10g_kstats");
 			}
 			c_q = [c_dev newCommandQueue];
 			c_target = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0);
@@ -549,6 +992,12 @@ n10gpu_c(uint32_t part)
 			case 8: c_rounds(); break;
 			case 9: c_speed(); break;
 			case 10: c_refused(); break;
+			case 14: c_constant(); break;
+			case 15: c_speed(); break;
+			case 16: s_import(); break;
+			case 17: s_sample(); break;
+			case 18: s_rounds(); break;
+			case 19: s_panel(); break;
 			default: break;
 			}
 		}

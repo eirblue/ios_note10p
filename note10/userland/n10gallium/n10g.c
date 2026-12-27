@@ -16,6 +16,8 @@ static void die(int line)
     snprintf(text, sizeof(text), "N678G die line=%d", line);
     if (sayer)
         sayer(text);
+    else
+        fprintf(stderr, "%s\n", text);     /* v679: descriptor 2 reaches the ring in every child */
     _exit(80);
 }
 #define CHECK(x) do { if (!(x)) die(__LINE__); } while (0)
@@ -24,6 +26,10 @@ static void die(int line)
 #include "n10_gpu_abi.h"
 #include "n10air.h"
 #include "util/format/u_format.h"
+#ifndef N10_HOSTSW
+#include "frontend/winsys_handle.h"
+#include "drm-uapi/drm_fourcc.h"
+#endif
 #ifdef N10_HOSTSW
 #include "gallium/drivers/softpipe/sp_public.h"
 #include "gallium/winsys/sw/null/null_sw_winsys.h"
@@ -39,6 +45,42 @@ uint64_t n10_drm_bytes(void);
 static struct pipe_screen *gpu;
 static struct pipe_context *gctx;
 static int failed_before;
+#ifndef N10_HOSTSW
+/* the libdrm stand-in (n10drm.c) */
+extern uint32_t n10_drm_nomem;
+extern uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
+extern uint64_t n10_drm_bytes(void);
+int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
+void n10_drm_import_end(uint32_t handle);
+int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
+
+static void note(const char *text)
+{
+    if (sayer)
+        sayer(text);
+    else
+        fprintf(stderr, "%s\n", text);
+}
+
+/* GPU design 58.2: before a pass the stand-in must have 16 free handles and 1 MiB, else the pass fails before the first Mesa call */
+static int no_room(void)
+{
+    static int said;
+    char text[96];
+    const uint32_t live = n10_drm_live();
+
+    if (!n10_drm_nomem && !failed_before && live + 16u <= N10_BOS && n10_drm_bytes() + (1u << 20) <= N10_CLIENT_MAX)
+        return 0;
+    if (!said++) {
+        snprintf(text, sizeof(text), "N679G pass refused: %s live=%u asked=%llu kernel live=%llu parked=%llu",
+                 failed_before ? "the GPU failed earlier" : n10_drm_nomem ? "no memory" : "no room", live,
+                 (unsigned long long)n10_drm_nomem_asked, (unsigned long long)n10_drm_nomem_live,
+                 (unsigned long long)n10_drm_nomem_parked);
+        note(text);
+    }
+    return 1;
+}
+#endif
 #ifdef N10_HOSTSW
 static int software;                /* softpipe, not panfrost */
 #endif
@@ -67,7 +109,8 @@ static int up(void)
 #endif
     if (fd < 0)
         return -1;
-    setenv("PAN_MESA_DEBUG", "linear,noafbc,nocrc,nocache", 1);
+    /* v679 (design 58.2): the driver's buffer cache is switched per child, to be measured both ways */
+    setenv("PAN_MESA_DEBUG", getenv("N10_BOCACHE") ? "linear,noafbc,nocrc" : "linear,noafbc,nocrc,nocache", 1);
     glsl_type_singleton_init_or_ref();
     driParseOptionInfo(&info, options, ARRAY_SIZE(options));
     const struct pipe_screen_config config = { .options = &cache, .options_info = &info };
@@ -169,12 +212,19 @@ __attribute__((visibility("default"))) int n10g_probe(int part, n10g_say_fn say)
 enum { K_BUFFER = 0x4e31, K_TEXTURE, K_SAMPLER, K_PIPELINE };
 
 struct buffer { uint32_t kind; struct pipe_resource *r; struct pipe_transfer *t; uint8_t *map; size_t bytes; };
-struct texture { uint32_t kind, width, height, bpp; struct pipe_resource *r; struct pipe_sampler_view *view; };
+struct texture {
+    uint32_t kind, width, height, bpp;
+    uint32_t surface;                   /* v679: the stand-in's handle of an imported IOSurface, else 0 */
+    struct pipe_resource *r;
+    struct pipe_sampler_view *view;
+};
 struct sampler { uint32_t kind; void *cso; };
 struct pipeline {
     uint32_t kind;
     void *vs, *fs, *blend, *ve;
     uint32_t ubos[2], textures[2];      /* per stage: the buffers read as constants; texture and sampler slots */
+    void *constant[2][N10G_SLOTS];      /* v679: the shader's constant samplers by unit */
+    uint8_t constant_texture[2][N10G_SLOTS];
     uint32_t nvb, vb_metal[N10G_SLOTS]; /* vertex buffer slot -> Metal buffer index */
     uint32_t nattr;
     struct { uint32_t slot, offset, stride, size, step, rate; } attr[N10G_SLOTS];
@@ -309,7 +359,7 @@ static void *copy_run(void *arg)
     struct texture *t = c->t;
     struct pipe_box box;
 
-    if (!t || t->kind != K_TEXTURE || !c->data || !c->w || !c->h || c->x >= t->width || c->y >= t->height ||
+    if (!t || t->kind != K_TEXTURE || t->surface || !c->data || !c->w || !c->h || c->x >= t->width || c->y >= t->height ||
         c->w > t->width - c->x || c->h > t->height - c->y || c->row < (size_t)c->w * t->bpp)
         return NULL;
     u_box_2d(c->x, c->y, c->w, c->h, &box);
@@ -447,6 +497,7 @@ static bool position_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
     /* Metal's position and the Mali's: row 0 at the top. nir_to_tgsi takes the unset default as lower left and softpipe
      * then counts y from the bottom. */
     b->shader->info.fs.origin_upper_left = true;
+    b->shader->info.fs.pixel_center_integer = true;  /* v679: integers, as the Mali gives them; the translator adds 0.5 */
     return true;
 }
 #endif
@@ -516,6 +567,19 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     nir->info.first_ubo_is_default_ubo = true;     /* panfrost asserts it; block 0 (Metal buffer 0) is the pushable one */
     p->textures[f] = n10_textures_used(nir);
+    const struct n10air_samplers *cs = n10air_constexpr();
+    for (unsigned i = 0; i < cs->n; i++) {
+        static const unsigned mode[] = { 0, 0, 2 };         /* 1 clamp to edge, 2 repeat -> MTLSamplerAddressMode 0, 2 */
+        const struct n10air_sampler *x = &cs->smp[i];
+        const struct n10g_sampler_desc sd = { .min_filter = x->min, .mag_filter = x->mag, .s = mode[x->s], .t = mode[x->t],
+                                              .r = mode[x->r], .lod_max = 16.0f };
+        p->constant_texture[f][x->unit] = x->texture;
+        if (!(p->constant[f][x->unit] = sampler_cso(&sd))) {
+            snprintf(c->why, c->cap, "constant sampler refused by the driver");
+            ralloc_free(nir);
+            return NULL;
+        }
+    }
     p->ubos[f] = ubo_mask(nir);
     if (!f) {
         struct pipe_vertex_element ve[N10G_SLOTS];
@@ -581,6 +645,10 @@ static void pipeline_free(struct pipeline *p)
         gctx->delete_vertex_elements_state(gctx, p->ve);
     if (p->blend)
         gctx->delete_blend_state(gctx, p->blend);
+    for (unsigned s = 0; s < 2; s++)
+        for (unsigned i = 0; i < N10G_SLOTS; i++)
+            if (p->constant[s][i])
+                gctx->delete_sampler_state(gctx, p->constant[s][i]);
     free(p);
 }
 
@@ -725,11 +793,13 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
         for (unsigned i = 0; i < n; i++) {
             struct texture *t = s ? d->ftex[i] : d->vtex[i];
             const struct sampler *m = s ? d->fsmp[i] : d->vsmp[i];
+            if (!t && p->constant[s][i])            /* v679: softpipe samples the unit's own texture */
+                t = s ? d->ftex[p->constant_texture[s][i]] : d->vtex[p->constant_texture[s][i]];
             if (!t)
                 t = ps.blank;
             if (t->kind != K_TEXTURE || t == ps.target || (m && m->kind != K_SAMPLER) || !(views[i] = view_of(t)))
                 return -1;
-            samplers[i] = m ? m->cso : ps.plain;
+            samplers[i] = p->constant[s][i] ? p->constant[s][i] : m ? m->cso : ps.plain;
         }
         gctx->set_sampler_views(gctx, stage, 0, n, 0, false, views);
         gctx->bind_sampler_states(gctx, stage, 0, n, samplers);
@@ -908,14 +978,108 @@ static void unbind(void)
 
 struct pass_call { struct n10g_pass *p; int result; };
 
+#ifndef N10_HOSTSW
+/* v679 (design 58.5): CPU caches of the pass's surfaces: the target and every sampled one, before the GPU reads or writes */
+static void sync_one(const void *texture, uint32_t dir)
+{
+    const struct texture *t = texture;
+
+    if (t && t->kind == K_TEXTURE && t->surface)
+        (void)n10_drm_surf_sync(t->surface, dir);
+}
+
+static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
+{
+    sync_one(p->target, dir);
+    for (uint32_t i = 0; i < p->ndraws; i++)
+        for (unsigned s = 0; s < N10G_SLOTS; s++) {
+            sync_one(p->draws[i].vtex[s], dir);
+            sync_one(p->draws[i].ftex[s], dir);
+        }
+}
+
+/* ---- v679 (design 58.5): a texture over an IOSurface's memory ---- */
+
+static void *surface_run(void *arg)
+{
+    struct make_call *c = arg;
+    struct texture *o;
+    struct pipe_resource t;
+    struct winsys_handle wh;
+    uint32_t bpp = 0, handle = 0, bpr = 0;
+    uint64_t bytes = 0;
+    int fd = -1;
+    char text[96];
+    const enum pipe_format f = format_of(c->format, &bpp);
+
+    if ((c->format != 70 && c->format != 80 && c->format != 81 && c->format != 115) || !c->width || !c->height ||
+        c->width > 4096 || c->height > 4096 || up() || !(o = calloc(1, sizeof(*o))))
+        return NULL;
+    if (n10_drm_import((uint32_t)c->bytes, &handle, &bpr, &bytes, &fd)) {
+        note("N679G surface import refused by the kernel");
+        free(o);
+        return NULL;
+    }
+    /* a linear render target of this GPU needs a stride of a multiple of 64 */
+    if ((bpr & 63u) || bpr < c->width * bpp || (uint64_t)bpr * c->height > bytes) {
+        snprintf(text, sizeof(text), "N679G surface refused: row=%u bytes=%llu for %ux%u", bpr, (unsigned long long)bytes, c->width, c->height);
+        note(text);
+    } else {
+        memset(&t, 0, sizeof(t));
+        t.target = PIPE_TEXTURE_2D;
+        t.format = f;
+        t.width0 = c->width;
+        t.height0 = c->height;
+        t.depth0 = 1;
+        t.array_size = 1;
+        t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+        memset(&wh, 0, sizeof(wh));
+        wh.type = WINSYS_HANDLE_TYPE_FD;
+        wh.handle = (unsigned)fd;
+        wh.stride = bpr;
+        wh.modifier = DRM_FORMAT_MOD_LINEAR;
+        o->r = gpu->resource_from_handle(gpu, &t, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+    }
+    n10_drm_import_end(handle);
+    if (!o->r) {
+        free(o);
+        return NULL;
+    }
+    o->kind = K_TEXTURE;
+    o->width = c->width;
+    o->height = c->height;
+    o->bpp = bpp;
+    o->surface = handle;
+    c->result = o;
+    return NULL;
+}
+#endif
+
+__attribute__((visibility("default"))) void *n10g_surface(uint32_t surface, uint32_t format, uint32_t width, uint32_t height)
+{
+#ifdef N10_HOSTSW
+    (void)surface; (void)format; (void)width; (void)height;
+    return NULL;
+#else
+    struct make_call c = { .bytes = surface, .format = format, .width = width, .height = height };
+
+    return on_thread(surface_run, &c) ? NULL : c.result;
+#endif
+}
+
 static void *pass_run(void *arg)
 {
     struct pass_call *c = arg;
     struct n10g_pass *p = c->p;
     static const struct n10g_sampler_desc plain = { .s = 0, .lod_max = 16.0f };
 
+#ifdef N10_HOSTSW
     if (failed_before || up())
         return NULL;
+#else
+    if (up() || no_room())
+        return NULL;
+#endif
     ps.target = p->target;
     if (!ps.target || ps.target->kind != K_TEXTURE)
         return NULL;
@@ -963,6 +1127,9 @@ static void *pass_run(void *arg)
 
     const uint32_t before = n10_drm_jobs;
     n10_drm_last_status = N10_ST_DONE;
+#ifndef N10_HOSTSW
+    sync_surfaces(p, N10_SURF_BEFORE_GPU);
+#endif
     if (!p->load) {
         const union pipe_color_union back = { .f = { p->clear[0], p->clear[1], p->clear[2], p->clear[3] } };
         gctx->clear(gctx, PIPE_CLEAR_COLOR0, NULL, &back, 1.0, 0);
@@ -973,6 +1140,14 @@ static void *pass_run(void *arg)
     p->jobs = n10_drm_jobs - before;
     p->status = n10_drm_last_status;
     failed_before = p->status != N10_ST_DONE;
+#ifndef N10_HOSTSW
+    if (ps.target->surface)
+        (void)n10_drm_surf_sync(ps.target->surface, N10_SURF_AFTER_GPU);
+    if (no_room() && n10_drm_nomem) {   /* an allocation failed inside this pass: whatever was drawn is not the picture */
+        failed_before = 1;
+        p->status = ~0u;
+    }
+#endif
 
     unbind();
     gctx->bind_depth_stencil_alpha_state(gctx, NULL);
@@ -994,6 +1169,23 @@ __attribute__((visibility("default"))) int n10g_pass(struct n10g_pass *p)
     p->status = ~0u;
     p->refused = 0;
     return on_thread(pass_run, &c) ? -1 : c.result;
+}
+
+__attribute__((visibility("default"))) int n10g_kstats(uint64_t out[4])
+{
+#ifdef N10_HOSTSW
+    memset(out, 0, 4 * sizeof(out[0]));
+    return -1;
+#else
+    uint64_t s[N10_STATS] = { 0 };
+    const int r = n10_drm_kstats(s);
+
+    out[0] = s[N10_STAT_LIVE];
+    out[1] = s[N10_STAT_PARKED];
+    out[2] = s[N10_STAT_TABLES];
+    out[3] = n10_drm_creates;
+    return r;
+#endif
 }
 
 __attribute__((visibility("default"))) void n10g_stats(uint32_t *buffers, uint64_t *bytes)
