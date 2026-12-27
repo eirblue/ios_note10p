@@ -505,15 +505,20 @@ int main(int argc, char **argv)
     failed += n10_drm_jobs - before != REPEATS * reference("tri")->njob || mock_live > live + 1;
 #else
     if (sw) {
-        for (int i = REF_SCENES; i < SCENES; i++) {
-            draw(ctx, i, 1, pixels);
-            const unsigned bad = wrong_extra(i, pixels[0]);
-            printf("G2 %s px=%u/%u\n", names[i], SIZE * SIZE - bad, SIZE * SIZE);
-            failed += bad != 0;
-        }
-        for (int i = 0; i < REF_SCENES; i++) {
+        /* each scene in its own softpipe context: with one context the textured reference scene failed after the
+         * two-texture scene (CI run of 142ecd1) */
+        for (int i = 0; i < SCENES; i++) {
+            struct pipe_context *one = screen->context_create(screen, NULL, 0);
+            CHECK(one);
+            draw(one, i, 1, pixels);
+            one->destroy(one);
+            if (i >= REF_SCENES) {
+                const unsigned bad = wrong_extra(i, pixels[0]);
+                printf("G2 %s px=%u/%u\n", names[i], SIZE * SIZE - bad, SIZE * SIZE);
+                failed += bad != 0;
+                continue;
+            }
             const struct n10_cap_scene *s = reference(names[i]);
-            draw(ctx, i, 1, pixels);
             const unsigned bad = wrong(s, pixels[0]);
             char meta[32];
             const int n = snprintf(meta, sizeof(meta), "%d %d %d 0\n", SIZE, SIZE, s->tol);
