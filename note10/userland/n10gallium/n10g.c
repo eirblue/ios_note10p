@@ -444,6 +444,9 @@ static bool position_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
     }
     b->cursor = nir_before_instr(&in->instr);
     nir_def_replace(&in->def, nir_load_var(b, *pos));
+    /* Metal's position and the Mali's: row 0 at the top. nir_to_tgsi takes the unset default as lower left and softpipe
+     * then counts y from the bottom. */
+    b->shader->info.fs.origin_upper_left = true;
     return true;
 }
 #endif
