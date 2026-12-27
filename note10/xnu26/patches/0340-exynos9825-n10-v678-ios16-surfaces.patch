@@ -5841,7 +5841,7 @@ index a7e3f29..2f9e47a 100644
  			bcopy(&ctl_info, data, sizeof(ctl_info));
  		}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8c5292c..4a645ca 100644
+index 8c5292c..eff4e6e 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -477,7 +477,111 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
@@ -5975,7 +5975,7 @@ index 8c5292c..4a645ca 100644
 +		n531_web_trace("N531E pid=%d ppid=%d %.88s", proc_getpid(p), p->p_ppid,
 +		    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
 +	}
-+	if (!imgp->ip_strings || strstr(imgp->ip_strings + strlen(EXECUTABLE_KEY), "/xpcproxy") == NULL) {  /* v678: log room */
++	if (!imgp->ip_strings || strnstr(imgp->ip_strings + strlen(EXECUTABLE_KEY), "/xpcproxy", MAXPATHLEN) == NULL) {  /* v678: log room */
 +		n10_dsslog_trace("N376E pid=%d ppid=%d %.96s", proc_getpid(p), p->p_ppid,
 +		    imgp->ip_strings ? imgp->ip_strings + strlen(EXECUTABLE_KEY) : "?");
 +	}
@@ -6201,7 +6201,7 @@ index 8c5292c..4a645ca 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..ac89651 100644
+index 54cf480..3f42b04 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -6311,7 +6311,7 @@ index 54cf480..ac89651 100644
 +			return;
 +		}
 +	}
-+	if (__atomic_load_n(&count, __ATOMIC_RELAXED) >= N678_PROCS && strstr(p->p_comm, "Notes") == NULL) {
++	if (__atomic_load_n(&count, __ATOMIC_RELAXED) >= N678_PROCS && strnstr(p->p_comm, "Notes", sizeof(p->p_comm)) == NULL) {
 +		return;
 +	}
 +	slot = __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
@@ -13088,7 +13088,7 @@ index c3df3f6..55246cc 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..8144ac2 100644
+index 499bbd6..6c3895f 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -33709,7 +33709,7 @@ index 499bbd6..8144ac2 100644
 -static struct n10_cgrid n10_c_k[4];                     /* v486: K1 .. K3 printed, slot 4 = F2 scan (kept, not printed) */
 -static uint32_t n481_kh[4], n481_ks[4], n481_khave[4];
 -#endif
-+static_assert(N678_RH == N651_H / 2u && N651_STRIDE == 3u * (N651_W / 2u) && N609_STRIDE == 3u * (2u * N648_PW) && 2u * N648_PH == N609_ROWS, "n678 sizes");
++static_assert(N678_RH == N651_H / 2u && N651_STRIDE == 3u * (N651_W / 2u) && N609_STRIDE == 3u * (2u * N648_PW) && 4u * N648_PH == N609_ROWS, "n678 sizes");
 +static_assert(N651_STRIDE == N648_SMAX && 2u * (N651_W / 4u) <= N10_FB_WIDTH && N648_Y0 + 2u * (N651_H / 4u) <= N10_FB_HEIGHT && (N651_W / 4u) * (N651_H / 4u) <= N648_PW * N648_PH,
 +    "n652 rear picture inside the canvas and the n648 buffers");
  
