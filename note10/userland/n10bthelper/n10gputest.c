@@ -560,7 +560,7 @@ x8_part(void)
 	const char *argv[] = { "n10bthelper", "gpux", "8", "8", "1", NULL, NULL };
 	int code = 0, r = part('X', argv, &code);
 
-	if ((r == N10T_EXIT && code == 64 + 9) || r == N10T_SIGNAL || r == N10T_TIMEOUT) {
+	if ((r == N10T_EXIT && (code == 64 + 9 || code == 81 /* v676: X8's 3 s stop */)) || r == N10T_SIGNAL || r == N10T_TIMEOUT) {
 		argv[5] = "1";
 		(void)part('X', argv, &code);
 	}
@@ -613,11 +613,22 @@ n10gpu_test(void)
 		(void)part('M', argv, &code);
 	}
 	settle(want);
-	x8_part();
-	settle(want);
 	(void)ladder("gpud", 'D', rep + 18u, rep + 18u, 0u, 60000u);
 	settle(want);
 	round_t(4, want);
+	settle(want);
+	/* v676 (GPU design 50): B gallium draws, C1 / C2 the first Metal draw, then D = X8 (last: it may stop the GPU) */
+	{
+		static const char *const b[] = { "n10bthelper", "gpug", NULL }, *const c[] = { "n10bthelper", "gpuc", NULL };
+		int code = 0;
+
+		(void)part('G', b, &code);
+		settle(want);
+		(void)part('C', c, &code);
+		settle(want);
+	}
+	x8_part();
+	settle(want);
 	n10t_mark(21);
 	conn = n10t_open();
 	if (conn != 0) {
@@ -625,11 +636,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=674 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=676 jobs=%u flt=%u/%u rst=%u pw=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER]);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=674 open");
+		say(0, "N668T end v=676 open");
 	}
 	return 0;
 }

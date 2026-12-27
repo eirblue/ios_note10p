@@ -735,6 +735,12 @@ int main(int argc, char **argv)
 	if (argc > 1 && strcmp(argv[1], "gpum") == 0) {                  /* v674: Mesa's compiler (design 43.4) */
 		return n10gpu_m();
 	}
+	if (argc > 1 && strcmp(argv[1], "gpug") == 0) {                  /* v676: gallium draws (GPU design 50, part B) */
+		return n10gpu_g();
+	}
+	if (argc > 1 && strcmp(argv[1], "gpuc") == 0) {                  /* v676: the first Metal draw (parts C1, C2) */
+		return n10gpu_c();
+	}
 	if (create == NULL) {
 		say("xpc_connection_create_mach_service missing", 1, NULL);
 		return 1;

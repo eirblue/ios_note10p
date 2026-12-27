@@ -13,15 +13,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef N10_DEVICE
+/* v676: the same translator in n10mesa.dylib, over the device's libLLVM; stops return to the caller instead of ending the process */
+#include <setjmp.h>
+#include "n10llvm.h"
+#include "n10g.h"
+#include "pipe/p_screen.h"
+#else
 #include <llvm-c/BitReader.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Target.h>
 #include <llvm/Config/llvm-config.h>
+#endif
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "panfrost/compiler/bifrost_compile.h"
 
-#if LLVM_VERSION_MAJOR > 14
+#if !defined(N10_DEVICE) && LLVM_VERSION_MAJOR > 14
 #error "typed pointers needed: build with LLVM 14 or older"
 #endif
 
@@ -42,6 +50,26 @@ static unsigned nvalues;
 static nir_builder b;
 static LLVMTargetDataRef layout;
 
+#ifdef N10_DEVICE
+static jmp_buf escape;
+static char stopped[160];
+
+static void stop(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(stopped, sizeof(stopped), fmt, ap);
+    va_end(ap);
+    longjmp(escape, 1);
+}
+
+/* no instruction text: it may be the system's code */
+static void stop_at(const char *why, LLVMValueRef v)
+{
+    (void)v;
+    stop("%s", why);
+}
+#else
 static void stop(const char *fmt, ...)
 {
     va_list ap;
@@ -57,6 +85,7 @@ static void stop_at(const char *why, LLVMValueRef v)
 {
     stop("%s: %s", why, LLVMPrintValueToString(v));
 }
+#endif
 
 static struct value *add(LLVMValueRef v)
 {
@@ -87,7 +116,11 @@ static unsigned components(LLVMTypeRef t)
     }
     if (n > 4 || !(LLVMGetTypeKind(t) == LLVMFloatTypeKind ||
                    (LLVMGetTypeKind(t) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(t) == 32)))
+#ifdef N10_DEVICE
+        stop("type kind %d", (int)LLVMGetTypeKind(t));
+#else
         stop("type %s", LLVMPrintTypeToString(t));
+#endif
     return n;
 }
 
@@ -134,7 +167,21 @@ static unsigned const_index(LLVMValueRef v, unsigned below, LLVMValueRef inst)
 /* -1 = undefined lane */
 static int shuffle_mask(LLVMValueRef inst, unsigned i)
 {
-#if LLVM_VERSION_MAJOR >= 11
+#ifdef N10_DEVICE
+    if (LLVMGetNumOperands(inst) < 3) {
+        if (!LLVMGetMaskValue || !LLVMGetUndefMaskElem)
+            stop("shuffle mask");
+        int n = LLVMGetMaskValue(inst, i);
+        return n == LLVMGetUndefMaskElem() ? -1 : n;
+    }
+    LLVMValueRef mask = LLVMGetOperand(inst, 2);
+    if (LLVMIsUndef(mask))
+        return -1;
+    if (LLVMIsAConstantAggregateZero(mask))
+        return 0;
+    LLVMValueRef e = LLVMIsAConstantDataVector(mask) ? LLVMGetElementAsConstant(mask, i) : LLVMGetOperand(mask, i);
+    return LLVMIsUndef(e) ? -1 : (int)LLVMConstIntGetZExtValue(e);
+#elif LLVM_VERSION_MAJOR >= 11
     int m = LLVMGetMaskValue(inst, i);
     return m == LLVMGetUndefMaskElem() ? -1 : m;
 #else
@@ -371,7 +418,9 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage)
             nir_variable *var = io_var(nir_var_shader_in, LLVMTypeOf(p), VARYING_SLOT_VAR0 + slot, "vary");
             var->data.interpolation = has(a, n, "air.flat") >= 0 ? INTERP_MODE_FLAT
                                     : has(a, n, "air.no_perspective") >= 0 ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+#ifndef N10_DEVICE
             fprintf(stderr, "n10air: input %u = %s\n", slot, str(a[2]));
+#endif
             nir_def *d = nir_load_var(&b, var);
             add(p)->def = d;
         } else {
@@ -403,7 +452,9 @@ static void outputs(LLVMValueRef ret, LLVMValueRef list, gl_shader_stage stage)
         if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.position")) {
             slot = VARYING_SLOT_POS;
         } else if (stage == MESA_SHADER_VERTEX && !strcmp(kind, "air.vertex_output")) {
+#ifndef N10_DEVICE
             fprintf(stderr, "n10air: output %u = %s\n", varying, str(o[1]));
+#endif
             slot = VARYING_SLOT_VAR0 + varying++;
         } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.render_target")) {
             slot = FRAG_RESULT_DATA0 + (unsigned)LLVMConstIntGetZExtValue(o[1]);
@@ -415,6 +466,193 @@ static void outputs(LLVMValueRef ret, LLVMValueRef list, gl_shader_stage stage)
             stop_at("output never written", ret);
         nir_store_var(&b, io_var(nir_var_shader_out, is_struct ? LLVMStructGetTypeAtIndex(type, i) : type, slot, "out"), d, BITFIELD_MASK(d->num_components));
     }
+}
+
+typedef const nir_shader_compiler_options *(*options_fn)(void *data, gl_shader_stage stage);
+
+/* one module (one vertex or fragment function) -> NIR, inputs and outputs numbered, nothing compiled yet */
+static nir_shader *translate(LLVMModuleRef module, options_fn options, void *data, const char **name_out)
+{
+    layout = LLVMGetModuleDataLayout(module);
+
+    gl_shader_stage stage = MESA_SHADER_VERTEX;
+    const char *name = "air.vertex";
+    if (!LLVMGetNamedMetadataNumOperands(module, name)) {
+        stage = MESA_SHADER_FRAGMENT;
+        name = "air.fragment";
+    }
+    if (LLVMGetNamedMetadataNumOperands(module, name) != 1)
+        stop("not one vertex or fragment function");
+    LLVMValueRef entry, e[8];
+    LLVMGetNamedMetadataOperands(module, name, &entry);
+    if (node(entry, e, 8) < 3 || !e[0] || !LLVMIsAFunction(e[0]))
+        stop("entry metadata");
+    LLVMValueRef fn = e[0];
+    size_t len;
+    const char *fname = LLVMGetValueName2(fn, &len);
+
+    nvalues = 0;
+    b = nir_builder_init_simple_shader(stage, options(data, stage), "%s", fname);
+    LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn);
+    if (!block || LLVMGetNextBasicBlock(block))
+        stop("control flow");
+    arguments(fn, e[2], stage);
+    LLVMValueRef inst = LLVMGetFirstInstruction(block);
+    for (; inst && LLVMGetInstructionOpcode(inst) != LLVMRet; inst = LLVMGetNextInstruction(inst))
+        instruction(inst);
+    if (!inst)
+        stop("no ret");
+    outputs(inst, e[1], stage);
+
+    nir_shader *nir = b.shader;
+    nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
+    nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, stage);
+    nir_validate_shader(nir, "n10air");
+
+    if (name_out)
+        *name_out = fname;
+    return nir;
+}
+
+#ifdef N10_DEVICE
+static const nir_shader_compiler_options *screen_options(void *data, gl_shader_stage stage)
+{
+    struct pipe_screen *screen = data;
+    return screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, stage);
+}
+
+static LLVMModuleRef parse(const void *bc, size_t len, LLVMContextRef *context)
+{
+    const char *missing = n10llvm_load();
+    LLVMModuleRef module = NULL;
+
+    if (missing)
+        stop("no %s", missing);
+    *context = LLVMContextCreate();
+    LLVMMemoryBufferRef buffer = LLVMCreateMemoryBufferWithMemoryRangeCopy(bc, len, "f");
+    if (LLVMParseBitcodeInContext2(*context, buffer, &module))
+        stop("not bitcode");
+    LLVMDisposeMemoryBuffer(buffer);
+    return module;
+}
+
+/* NULL = stopped, the reason in why. The NIR is the caller's (ralloc). */
+nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, char *why, size_t cap);
+nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, char *why, size_t cap)
+{
+    static LLVMContextRef context;
+    static LLVMModuleRef module;
+    static nir_shader *nir;
+
+    context = NULL;
+    module = NULL;
+    nir = NULL;
+    if (setjmp(escape)) {
+        snprintf(why, cap, "%s", stopped);
+        return NULL;
+    }
+    module = parse(bc, len, &context);
+    nir = translate(module, screen_options, screen, NULL);
+    LLVMDisposeModule(module);
+    LLVMContextDispose(context);
+    return nir;
+}
+
+/* GPU design 50.3 items 1 and 2: blocks, MTL_FC_INIT globals still read, and every instruction or call that the translator does not take.
+ * Names and counts only; no instruction text. */
+void n10air_survey(const void *bc, size_t len, const char *name, n10g_say_fn say);
+void n10air_survey(const void *bc, size_t len, const char *name, n10g_say_fn say)
+{
+    static const char *const kinds[] = { "air.vertex", "air.fragment", "air.kernel" };
+    static struct { char what[40]; unsigned n; } tally[24];
+    static LLVMContextRef context;
+    static LLVMModuleRef module;
+    char line[112];
+    unsigned ntally = 0, blocks = 0, insts = 0, bad = 0, fc = 0, fcused = 0, generic = 0;
+
+    if (setjmp(escape)) {
+        snprintf(line, sizeof(line), "N676S %.24s stop %.60s", name, stopped);
+        say(line);
+        return;
+    }
+    module = parse(bc, len, &context);
+    for (LLVMValueRef g = LLVMGetFirstGlobal(module); g; g = LLVMGetNextGlobal(g)) {
+        size_t n = 0;
+        const char *s = LLVMGetValueName2(g, &n);
+        if (n >= 11 && !strncmp(s, "MTL_FC_INIT", 11)) {
+            fc++;
+            fcused += LLVMGetFirstUse(g) != NULL;
+            generic += strstr(s, "generic") != NULL && LLVMGetFirstUse(g) != NULL;
+        }
+    }
+    for (unsigned k = 0; k < 3; k++) {
+        LLVMValueRef entry[1], e[8];
+        if (LLVMGetNamedMetadataNumOperands(module, kinds[k]) != 1)
+            continue;
+        LLVMGetNamedMetadataOperands(module, kinds[k], entry);
+        if (node(entry[0], e, 8) < 1 || !e[0] || !LLVMIsAFunction(e[0]))
+            continue;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(e[0]); bb; bb = LLVMGetNextBasicBlock(bb)) {
+            blocks++;
+            for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i)) {
+                const LLVMOpcode op = LLVMGetInstructionOpcode(i);
+                char what[40];
+                unsigned t = 0;
+
+                insts++;
+                if (op == LLVMRet || op == LLVMGetElementPtr || op == LLVMBitCast || op == LLVMLoad || op == LLVMFAdd || op == LLVMFSub ||
+                    op == LLVMFMul || op == LLVMFDiv || op == LLVMFNeg || op == LLVMZExt || op == LLVMSExt || op == LLVMExtractElement ||
+                    op == LLVMInsertElement || op == LLVMShuffleVector || op == LLVMInsertValue)
+                    continue;
+                if (op == LLVMCall) {
+                    size_t n = 0;
+                    const char *s = LLVMGetValueName2(LLVMGetCalledValue(i), &n);
+                    if (n > 4 && (!strncmp(s, "air.", 4) || !strncmp(s, "llvm.", 5)))
+                        snprintf(what, sizeof(what), "%.*s", (int)(n > 36 ? 36 : n), s);
+                    else
+                        snprintf(what, sizeof(what), "call");
+                } else {
+                    snprintf(what, sizeof(what), "op%d", (int)op);
+                }
+                bad++;
+                while (t < ntally && strcmp(tally[t].what, what))
+                    t++;
+                if (t == ntally && ntally < 24) {
+                    memcpy(tally[t].what, what, sizeof(what));
+                    tally[t].n = 0;
+                    ntally++;
+                }
+                if (t < ntally)
+                    tally[t].n++;
+            }
+        }
+    }
+    snprintf(line, sizeof(line), "N676S %.24s bytes=%u blk=%u ins=%u fc=%u/%u gen=%u bad=%u", name, (unsigned)len, blocks, insts, fcused, fc,
+             generic, bad);
+    say(line);
+    size_t at = 0;
+    for (unsigned t = 0; t < ntally; t++) {
+        char one[48];
+        const int n = snprintf(one, sizeof(one), " %s:%u", tally[t].what, tally[t].n);
+        if (at && at + (size_t)n >= 100) {
+            say(line);
+            at = 0;
+        }
+        if (!at)
+            at = (size_t)snprintf(line, sizeof(line), "N676S  ");
+        at += (size_t)snprintf(line + at, sizeof(line) - at, "%s", one);
+    }
+    if (at)
+        say(line);
+    LLVMDisposeModule(module);
+    LLVMContextDispose(context);
+}
+#else
+static const nir_shader_compiler_options *host_options(void *data, gl_shader_stage stage)
+{
+    (void)data;
+    (void)stage;
+    return &bifrost_nir_options_v6;
 }
 
 /* the driver's part for the system values: a 64 x 64 viewport (as n10mesa_probe.c) and no base vertex (the vertex
@@ -454,41 +692,10 @@ int main(int argc, char **argv)
         stop("%s", message);
     if (LLVMParseBitcodeInContext2(context, buffer, &module))
         stop("not bitcode: %s", argv[1]);
-    layout = LLVMGetModuleDataLayout(module);
-
-    gl_shader_stage stage = MESA_SHADER_VERTEX;
-    const char *name = "air.vertex";
-    if (!LLVMGetNamedMetadataNumOperands(module, name)) {
-        stage = MESA_SHADER_FRAGMENT;
-        name = "air.fragment";
-    }
-    if (LLVMGetNamedMetadataNumOperands(module, name) != 1)
-        stop("not one vertex or fragment function");
-    LLVMValueRef entry, e[8];
-    LLVMGetNamedMetadataOperands(module, name, &entry);
-    if (node(entry, e, 8) < 3 || !e[0] || !LLVMIsAFunction(e[0]))
-        stop("entry metadata");
-    LLVMValueRef fn = e[0];
-    size_t len;
-    const char *fname = LLVMGetValueName2(fn, &len);
-
     glsl_type_singleton_init_or_ref();
-    b = nir_builder_init_simple_shader(stage, &bifrost_nir_options_v6, "%s", fname);
-    LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn);
-    if (!block || LLVMGetNextBasicBlock(block))
-        stop("control flow");
-    arguments(fn, e[2], stage);
-    LLVMValueRef inst = LLVMGetFirstInstruction(block);
-    for (; inst && LLVMGetInstructionOpcode(inst) != LLVMRet; inst = LLVMGetNextInstruction(inst))
-        instruction(inst);
-    if (!inst)
-        stop("no ret");
-    outputs(inst, e[1], stage);
-
-    nir_shader *nir = b.shader;
-    nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);
-    nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, stage);
-    nir_validate_shader(nir, "n10air");
+    const char *fname = "";
+    nir_shader *nir = translate(module, host_options, NULL, &fname);
+    gl_shader_stage stage = nir->info.stage;
     nir_print_shader(nir, stderr);
 
     bifrost_preprocess_nir(nir, GPU_ID);
@@ -514,3 +721,4 @@ int main(int argc, char **argv)
     LLVMContextDispose(context);
     return 0;
 }
+#endif

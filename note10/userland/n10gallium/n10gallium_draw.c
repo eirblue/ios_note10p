@@ -21,7 +21,7 @@
 #include "util/u_sampler.h"
 #include "util/xmlconfig.h"
 #include "gallium/drivers/panfrost/pan_public.h"
-#ifndef N10_STANDIN
+#if !defined(N10_STANDIN) && !defined(N10_DEVICE)
 #include "gallium/drivers/softpipe/sp_public.h"
 #include "gallium/winsys/sw/null/null_sw_winsys.h"
 #endif
@@ -30,7 +30,9 @@
 #define SIZE 64
 #define REPEATS 16
 
+#ifndef CHECK
 #define CHECK(x) do { if (!(x)) { printf("G2 FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+#endif
 
 enum scene { S_CLEAR, S_TRI, S_VARY, S_TEX, S_BLEND, S_DEPTH, SCENES };
 static const char *const names[SCENES] = { "clear", "tri", "vary", "tex", "blend", "depth" };
@@ -375,6 +377,7 @@ static unsigned wrong(const struct n10_cap_scene *s, const uint32_t *pixels)
     return bad + (SIZE * SIZE - at);
 }
 
+#ifndef N10_DEVICE
 static void save(const char *dir, const char *name, const char *ext, const void *data, size_t bytes)
 {
     char path[512];
@@ -384,11 +387,13 @@ static void save(const char *dir, const char *name, const char *ext, const void 
     CHECK(fwrite(data, 1, bytes, f) == bytes);
     CHECK(!fclose(f));
 }
+#endif
 #else
 extern uint32_t mock_live, mock_peak;
 extern uint64_t mock_bytes, mock_peak_bytes;
 #endif
 
+#ifndef N10_DEVICE     /* v676: n10g.c includes this file for the scenes and has its own entry */
 int main(int argc, char **argv)
 {
     static const driOptionDescription options[] = {
@@ -468,3 +473,4 @@ int main(int argc, char **argv)
     printf("G2 sum fail=%u\n", failed);
     return failed != 0;
 }
+#endif

@@ -133,6 +133,7 @@ N10_RESOURCE_METHODS
 }
 
 - (uint64_t)n10Address { return _n10bo.va; }
+- (void *)n10Map { return _n10bo.map; }
 - (NSUInteger)n10Stride { return _n10stride; }
 - (NSUInteger)width { return _n10w; }
 - (NSUInteger)height { return _n10h; }

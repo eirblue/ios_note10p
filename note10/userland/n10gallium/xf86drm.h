@@ -44,6 +44,7 @@ int n10_drm_unmap(void *addr, size_t length);
 /* ours: connects to the GPU service and returns the descriptor the screen owns, or -1 */
 int n10_drm_open(void);
 extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines */
+uint32_t n10_drm_live(void);                             /* buffers this process holds */
 
 #ifdef __cplusplus
 }

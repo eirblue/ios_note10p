@@ -83,6 +83,8 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	id _n10tex;
 	NSUInteger _n10load;
 	uint32_t _n10color;
+	id _n10state;				// v676: the pass state of N10MTLGallium.m (gallium only)
+	uint32_t _n10draws;
 }
 - (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer descriptor:(id)descriptor;
 - (void)endEncoding;
@@ -94,6 +96,7 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	NSUInteger _n10len;
 }
 - (instancetype)initWithDevice:(id)device length:(NSUInteger)length;
+- (NSUInteger)length;
 - (void *)contents;
 - (uint64_t)gpuAddress;
 @end
@@ -108,6 +111,12 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 - (NSUInteger)n10Stride;
 - (NSUInteger)width;
 - (NSUInteger)height;
+- (void *)n10Map;
 @end
+
+// v676 (GPU design 50): Mesa's gallium driver (n10mesa.dylib) instead of our own clear job and, with it, render pipelines and draws.
+// Off until +[N10MTLDevice n10Gallium] is called (the test tool); nothing else changes without it.
+extern BOOL n10_gallium;
+uint32_t n10_gallium_op(const N10Op *op, uint64_t *r);
 
 #endif

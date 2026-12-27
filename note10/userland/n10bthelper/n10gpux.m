@@ -364,6 +364,12 @@ static struct { Class cls; SEL sel; } x8_seen[X8_PAIRS];
 static Class x8_stub;
 static int x8_stubs;           /* v674 (design 43.5): the retry answers object returns with a stub */
 static IMP x8_new_texture;
+/* v676 (GPU design 50.3): per-function survey, function constants, skipped draws, the last command buffer, the 3 s stop */
+static void (*x8_survey)(const void *bc, size_t len, const char *name, void (*say)(const char *line));
+static uint32_t x8_skip, x8_progress, x8_done;
+static id<MTLCommandQueue> x8_queue;
+static char x8_surveyed[8][24];
+static uint32_t x8_nsurveyed, x8_consts;
 
 /* one line of the result text, written at once */
 static void
@@ -386,6 +392,132 @@ x8_text(const char *fmt, ...)
 		}
 	}
 	(void)n10t_call(x8_conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)n);
+	(void)__atomic_add_fetch(&x8_progress, 1u, __ATOMIC_RELAXED);
+}
+
+static void
+x8_line(const char *s)
+{
+	x8_text("%s", s);
+}
+
+/* each function once: what it needs from the translator (names and counts; never its code) */
+static void
+x8_function(id<MTLFunction> f)
+{
+	const char *name = [[f name] UTF8String];
+	uint32_t i;
+
+	if (x8_survey == NULL || name == NULL) {
+		return;
+	}
+	pthread_mutex_lock(&x8_lock);
+	for (i = 0; i < x8_nsurveyed && strncmp(x8_surveyed[i], name, sizeof(x8_surveyed[i]) - 1u) != 0; i++) {
+	}
+	int fresh = i == x8_nsurveyed && i < 8u;
+	if (fresh) {
+		(void)strlcpy(x8_surveyed[i], name, sizeof(x8_surveyed[i]));
+		x8_nsurveyed++;
+	}
+	pthread_mutex_unlock(&x8_lock);
+	if (fresh) {
+		NSData *bc = [(NSObject *)f respondsToSelector:@selector(bitcodeData)] ? [(NSObject *)f bitcodeData] : nil;
+
+		if ([bc length] != 0) {
+			x8_survey([bc bytes], [bc length], name, x8_line);
+		} else {
+			x8_text("N676S %.24s no bitcode", name);
+		}
+	}
+}
+
+/* the function constants CoreAnimation sets: name or index, type, and the value of the integer types */
+static IMP x8_const_at, x8_const_name;
+
+static void
+x8_const(const void *value, NSUInteger type, const char *name, NSUInteger index)
+{
+	long v = 0;
+	int has = value != NULL;
+
+	if (has && type == MTLDataTypeBool) {
+		v = *(const uint8_t *)value;
+	} else if (has && (type == MTLDataTypeChar || type == MTLDataTypeUChar)) {
+		v = *(const int8_t *)value;
+	} else if (has && (type == MTLDataTypeShort || type == MTLDataTypeUShort)) {
+		v = *(const int16_t *)value;
+	} else if (has && (type == MTLDataTypeInt || type == MTLDataTypeUInt)) {
+		v = *(const int32_t *)value;
+	} else {
+		has = 0;
+	}
+	if (__atomic_add_fetch(&x8_consts, 1u, __ATOMIC_RELAXED) > 32u) {
+		return;
+	}
+	if (name != NULL) {
+		x8_text("N676K %.40s t=%u v=%ld%s", name, (unsigned)type, v, has ? "" : "?");
+	} else {
+		x8_text("N676K #%u t=%u v=%ld%s", (unsigned)index, (unsigned)type, v, has ? "" : "?");
+	}
+}
+
+static void
+x8_set_at(id self, SEL cmd, const void *value, NSUInteger type, NSUInteger index)
+{
+	x8_const(value, type, NULL, index);
+	((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))x8_const_at)(self, cmd, value, type, index);
+}
+
+static void
+x8_set_name(id self, SEL cmd, const void *value, NSUInteger type, NSString *name)
+{
+	x8_const(value, type, [name UTF8String], 0);
+	((void (*)(id, SEL, const void *, NSUInteger, id))x8_const_name)(self, cmd, value, type, name);
+}
+
+static void
+x8_constants_install(void)
+{
+	Class c = objc_getClass("MTLFunctionConstantValues");
+	Method at = c != Nil ? class_getInstanceMethod(c, sel_registerName("setConstantValue:type:atIndex:")) : NULL;
+	Method named = c != Nil ? class_getInstanceMethod(c, sel_registerName("setConstantValue:type:withName:")) : NULL;
+
+	if (at != NULL) {
+		x8_const_at = method_setImplementation(at, (IMP)x8_set_at);
+	}
+	if (named != NULL) {
+		x8_const_name = method_setImplementation(named, (IMP)x8_set_name);
+	}
+}
+
+/* everything committed to the queue before this is done when it returns */
+static void
+x8_drain(void)
+{
+	id<MTLCommandBuffer> cb = [x8_queue commandBuffer];
+
+	[cb commit];
+	[cb waitUntilCompleted];
+}
+
+/* GPU design 50.5: no line for 3 s ends the step */
+static void *
+x8_watch(void *arg)
+{
+	uint32_t seen = 0, still = 0;
+
+	(void)arg;
+	while (__atomic_load_n(&x8_done, __ATOMIC_RELAXED) == 0 && still < 30u) {
+		n10t_sleep_ms(100);
+		uint32_t now = __atomic_load_n(&x8_progress, __ATOMIC_RELAXED);
+		still = now == seen ? still + 1u : 0u;
+		seen = now;
+	}
+	if (__atomic_load_n(&x8_done, __ATOMIC_RELAXED) == 0) {
+		x8_text("N668X8 stall 3s");
+		_exit(81);
+	}
+	return NULL;
 }
 
 static char
@@ -465,6 +597,9 @@ x8_forward(id self, SEL cmd, NSInvocation *inv)
 			[inv setReturnValue:&stub];
 		}
 	}
+	if (strncmp(sel_getName(sel), "drawPrimitives", 14) == 0 || strncmp(sel_getName(sel), "drawIndexedPrimitives", 21) == 0) {
+		(void)__atomic_add_fetch(&x8_skip, 1u, __ATOMIC_RELAXED);
+	}
 	pthread_mutex_lock(&x8_lock);
 	x8_all++;
 	for (i = 0; i < x8_distinct && i < X8_PAIRS && (x8_seen[i].cls != cls || x8_seen[i].sel != sel); i++) {
@@ -495,6 +630,8 @@ x8_pipeline(MTLRenderPipelineDescriptor *d)
 	    [[d.fragmentFunction name] UTF8String] ?: "-", (unsigned)c.pixelFormat, c.blendingEnabled ? 1u : 0u, (unsigned)c.sourceRGBBlendFactor,
 	    (unsigned)c.destinationRGBBlendFactor, (unsigned)c.sourceAlphaBlendFactor, (unsigned)c.destinationAlphaBlendFactor, (unsigned)c.writeMask,
 	    (unsigned)d.depthAttachmentPixelFormat, (unsigned)d.rasterSampleCount, d.vertexDescriptor != nil ? 1u : 0u);
+	x8_function(d.vertexFunction);
+	x8_function(d.fragmentFunction);
 }
 
 static id
@@ -687,6 +824,7 @@ x8_more(uint32_t conn, id r, id root, id<MTLTexture> tex, void *qc, void *cg)
 		((void (*)(id, SEL, CGRect))objc_msgSend)(r, sel_registerName("addUpdateRect:"), bounds);
 		((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("render"));
 		((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("endFrame"));
+		x8_drain();
 		memset(px, 0, sizeof(px));
 		[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
 		for (uint32_t i = 0; i < 4096u; i++) {
@@ -716,6 +854,19 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		Class CAR, CAL, CAT;
 
 		x8_text("N668X8 b0");
+		x8_queue = q;
+		{
+			void *mesa = dlopen("/System/Library/Extensions/N10Metal.bundle/n10mesa.dylib", RTLD_NOW);
+			pthread_t watch;
+
+			if (mesa != NULL) {
+				*(void **)&x8_survey = dlsym(mesa, "n10g_survey");
+			}
+			x8_constants_install();
+			if (pthread_create(&watch, NULL, x8_watch, NULL) == 0) {
+				(void)pthread_detach(watch);
+			}
+		}
 		if (first_ok && x8_install()) {
 			b |= 1u;
 		}
@@ -796,6 +947,8 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		if (b & 16u) {
 			static uint32_t px[4096];
 
+			x8_drain();
+
 			memset(px, 0, sizeof(px));
 			[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
 			first = px[0];
@@ -818,9 +971,11 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		if (r != nil && layer != nil && (b & 16u) && qc != NULL && cg != NULL) {
 			x8_more(conn, r, layer, tex, qc, cg);
 		}
+		x8_text("N676X8 drew=0 skip=%u pipes=%u fn=%u const=%u survey=%u", x8_skip, x8_pipes, x8_nsurveyed, x8_consts, x8_survey != NULL ? 1u : 0u);
 		[layer release];
 		[tex release];
 	}
+	__atomic_store_n(&x8_done, 1u, __ATOMIC_RELAXED);
 	return b;
 }
 

@@ -113,6 +113,15 @@ static int submit(const struct drm_panfrost_submit *s)
     return r[0] == N10_ST_DONE ? 0 : err(EIO);
 }
 
+uint32_t n10_drm_live(void)
+{
+    uint32_t n = 0;
+
+    for (unsigned i = 0; i < N10_BOS; i++)
+        n += bos[i].live != 0;
+    return n;
+}
+
 int drmCloseBufferHandle(int fd, uint32_t handle)
 {
     int i = idx(handle);

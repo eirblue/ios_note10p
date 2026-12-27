@@ -1,6 +1,7 @@
 #!/bin/sh
 # R2b (GPU design 35.2 / 42): Mesa 25.0.7 with the panfrost gallium driver over our libdrm stand-in.
-# usage: build.sh <work dir> <build name> <mock|probe> [extra meson setup arguments]
+# usage: build.sh <work dir> <build name> <mock|probe|lib> [extra meson setup arguments]
+# lib (v676): the objects of n10mesa.dylib (R2b's probe, the gallium interface n10g.c and the AIR translator), darwin only.
 # mock: host build whose kernel is memory (n10k_mock.c); probe: the device's IOKit transport (n10k_iokit.c).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,6 +18,8 @@ if [ ! -d mesa-25.0.7 ]; then
   mkdir mesa-25.0.7/src/n10
   cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" \
      "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
+  cp "$here/n10g.c" "$here/n10g.h" "$here/n10llvm.h" "$here/n10gallium_draw.c" "$here/../n10bthelper/n10_gpu_caps.h" \
+     "$here/../n10air/n10air.c" "$here/../n10mesa/n10mesa_probe.c" mesa-25.0.7/src/n10/
   # the three changes of GPU design 42: map, unmap, tiler heap of 16 MiB (N10_BO_MAX); each must match exactly once
   python3 - <<'PY'
 for path, old, new in (
@@ -40,6 +43,10 @@ n10_args = {
 executable('n10gallium_mock', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_mock.c'), kwargs : n10_args)
 if host_machine.system() == 'darwin'
   executable('n10gallium_probe', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
+             link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'], kwargs : n10_args)
+  # v676: built only for its objects (the workflow links them into the dylib); n10mesa_probe.c has the main
+  executable('n10gallium_lib', files('n10/n10g.c', 'n10/n10air.c', 'n10/n10mesa_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
+             c_args : ['-DN10_DEVICE', no_override_init_args],
              link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'], kwargs : n10_args)
 endif
 MESON

@@ -128,6 +128,8 @@
 
 		if (op->clear == 0u) {
 			st = [self n10Submit:op->address slot:op->slot result:r];
+		} else if (n10_gallium) {
+			st = n10_gallium_op(op, r);
 		} else {
 			N10MTLTexture *t = (N10MTLTexture *)op->texture;
 			N10MTLBuffer *page = [[N10MTLBuffer alloc] initWithDevice:_n10dev length:4096u];
@@ -187,13 +189,14 @@ static uint32_t n10_channel(double v)
 
 - (void)endEncoding
 {
-	if ([_n10tex isKindOfClass:[N10MTLTexture class]] && _n10load == 2u /* MTLLoadActionClear */) {
+	if (_n10draws == 0u && [_n10tex isKindOfClass:[N10MTLTexture class]] && _n10load == 2u /* MTLLoadActionClear */) {
 		(void)[_n10cb n10AddClear:_n10tex color:_n10color];
 	}
 }
 
 - (void)dealloc
 {
+	[_n10state release];
 	[_n10tex release];
 	[_n10cb release];
 	[super dealloc];
