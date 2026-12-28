@@ -1347,7 +1347,10 @@ c_calls(void)
 		[(id<N10C30>)cb setProtectionOptions:1];
 		answers += [(id<N10C30>)cb protectionOptions] == 1u ? 1u : 0u;
 		[(id<N10C30>)cb setProtectionOptions:0];
-		answers += [cb blitCommandEncoder] == nil ? 1u : 0u;
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];    /* v686: v685 added the blit encoder; ended before the render one */
+
+		answers += blit != nil ? 1u : 0u;
+		[blit endEncoding];
 		step = 4;
 		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 1)];
 

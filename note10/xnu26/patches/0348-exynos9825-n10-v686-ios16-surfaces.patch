@@ -13368,7 +13368,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..f8a2552 100644
+index 499bbd6..cf13582 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -15330,7 +15330,7 @@ index 499bbd6..f8a2552 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,4805 +4026,19456 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,4805 +4026,19453 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -32446,6 +32446,9 @@ index 499bbd6..f8a2552 100644
 -
 -	if ((e1 & 7u) == 2u) {                          /* 1 MiB section */
 -		return ((uint64_t)(e1 & ~0xffffu) << 4) | (iova & 0xfffffu);
+-	}
+-	if ((e1 & 7u) != 1u) {
+-		return 0;
 +	n641_noclk = 1u;
 +	n616_ph = 4u;
 +	N548_LOG("N641P pass26\n");
@@ -32467,7 +32470,8 @@ index 499bbd6..f8a2552 100644
 +		}
 +		n608_csi_off();
  	}
--	if ((e1 & 7u) != 1u) {
+-	uint64_t l2 = (uint64_t)(e1 & ~0x3fu) << 4;
+-	if (l2 < gDramBase || l2 - gDramBase >= gDramSize) {
 -		return 0;
 +	n609_done = 0;                                          /* the DMA path runs again in the 100 MHz pass */
 +	n616_ph = 0;
@@ -32507,9 +32511,9 @@ index 499bbd6..f8a2552 100644
 +		}
 +		n608_csi_off();
  	}
--	uint64_t l2 = (uint64_t)(e1 & ~0x3fu) << 4;
--	if (l2 < gDramBase || l2 - gDramBase >= gDramSize) {
--		return 0;
+-	uint32_t e2 = ml_phys_read_word_64(l2 + 4ull * ((iova >> 12) & 0xffu));
+-	if ((e2 & 3u) == 2u) {                          /* 4 KiB page */
+-		return ((uint64_t)(e2 & ~0xffu) << 4) | (iova & 0xfffu);
 +	n642_div = 3u;
 +	n616_ph = 0;
 +	n617_z("cam200");
@@ -32531,23 +32535,24 @@ index 499bbd6..f8a2552 100644
 +	if (!n597_xfer(h, 0, &val, &is, false)) {
 +		return false;
  	}
--	uint32_t e2 = ml_phys_read_word_64(l2 + 4ull * ((iova >> 12) & 0xffu));
--	if ((e2 & 3u) == 2u) {                          /* 4 KiB page */
--		return ((uint64_t)(e2 & ~0xffu) << 4) | (iova & 0xfffu);
+-	if ((e2 & 3u) == 1u) {                          /* 64 KiB page */
+-		return ((uint64_t)(e2 & ~0xfffu) << 4) | (iova & 0xffffu);
 +	val = 0;
 +	if (!n597_xfer(h, 1, &val, &is, false)) {
 +		return false;
  	}
--	if ((e2 & 3u) == 1u) {                          /* 64 KiB page */
--		return ((uint64_t)(e2 & ~0xfffu) << 4) | (iova & 0xffffu);
+-	return 0;
 +	*out = val;
 +	return true;
-+}
-+
+ }
+ 
+-static bool
+-n10_disp_outside(uint64_t pa, uint64_t len, uint64_t base, uint64_t size)
 +/* the last 16-bit write to reg of the global, mode and MIPI tables; 0x10000 = none */
 +static uint32_t
 +n643_stock(const uint32_t sec[8], uint32_t reg)
-+{
+ {
+-	return pa + len <= base || base + size <= pa;
 +	uint32_t k, i, at, n, v = 0x10000u;
 +
 +	for (k = 0; k < 3u; k++) {
@@ -32558,18 +32563,17 @@ index 499bbd6..f8a2552 100644
 +				v = n604_u16(at + 4u + 4u * i + 2u);
 +			}
 +		}
- 	}
--	return 0;
++	}
 +	return v;
  }
  
 -static bool
--n10_disp_outside(uint64_t pa, uint64_t len, uint64_t base, uint64_t size)
+-n10_disp_in_dram(uint64_t pa, uint64_t len)
 +/* x of the first pixel of line y that is neither 0 nor 3FF (1824 = none), as n641_c */
 +static uint32_t
 +n643_first(uint32_t y, uint32_t *val)
  {
--	return pa + len <= base || base + size <= pa;
+-	return pa >= gDramBase && len <= gDramSize && pa - gDramBase <= gDramSize - len;
 +	const uint8_t *row = n609_va + (uint64_t)y * N609_STRIDE;
 +	uint32_t i, p12;
 +
@@ -32586,23 +32590,11 @@ index 499bbd6..f8a2552 100644
 +	return i;
  }
  
--static bool
--n10_disp_in_dram(uint64_t pa, uint64_t len)
-+static void
-+n643_c(void)
- {
--	return pa >= gDramBase && len <= gDramSize && pa - gDramBase <= gDramSize - len;
-+	uint32_t v0, v1, x0 = n643_first(684u, &v0), x1 = n643_first(N609_ROWS - 1u, &v1);
-+
-+	N548_LOG("N643C ph=%u x=%u %u v=%x %x\n", n616_ph, x0, x1, v0, v1);
- }
- 
 -/* v400: 0 when the XNU page holding PA p may be written, else 1 fault, 2 dram, 3 xnu_ram, 4 reserved. */
 -static uint32_t
 -n10_disp_page_bad(uint64_t p)
-+/* q = 1: half rate, q = 2: quarter rate */
 +static void
-+n643_pass(vm_offset_t h, const uint32_t sec[8], uint32_t q)
++n643_c(void)
  {
 -	if (p == 0) {
 -		return 1;
@@ -32610,6 +32602,15 @@ index 499bbd6..f8a2552 100644
 -	p &= ~(uint64_t)(PAGE_SIZE - 1);
 -	if (!n10_disp_in_dram(p, PAGE_SIZE)) {
 -		return 2;
++	uint32_t v0, v1, x0 = n643_first(684u, &v0), x1 = n643_first(N609_ROWS - 1u, &v1);
++
++	N548_LOG("N643C ph=%u x=%u %u v=%x %x\n", n616_ph, x0, x1, v0, v1);
++}
++
++/* q = 1: half rate, q = 2: quarter rate */
++static void
++n643_pass(vm_offset_t h, const uint32_t sec[8], uint32_t q)
++{
 +	uint32_t s310 = n643_stock(sec, 0x0310u), s312 = n643_stock(sec, 0x0312u), w312 = q == 2u ? N643_312Q : s312;
 +	uint32_t at = sec[q == 2u ? 7u : 6u], p310 = 0, p312 = 0, r310 = 0, r312 = 0;
 +	bool ok, wrote = false;
@@ -33498,6 +33499,7 @@ index 499bbd6..f8a2552 100644
 +	n685_two = 0;
 +	n685_one = 1u;
 +	n685_vchk = 0;
++	N548_LOG("N685E one buffer\n");
 +}
  
 -	if (m == 1u) {
@@ -33617,13 +33619,9 @@ index 499bbd6..f8a2552 100644
 +				seen[0] = ta;
 +				seen[1] = tb;
 +			}
-+			if (bi == 2u) {
-+				if (frames == 0u) {             /* no new buffer from the start */
-+					n685_one_buffer(vc);
-+					continue;
-+				}
-+				late++;
-+				break;
++			if (bi == 2u) {                         /* no new buffer: a dead stream still ends in the one-buffer wait */
++				n685_one_buffer(vc);
++				continue;
 +			}
 +			n685_src = bi == 0u ? n609_va : n685_vb;
 +			ptr = (N550_R(vc, 0x90u) >> 2) & 31u;
@@ -38555,7 +38553,7 @@ index 499bbd6..f8a2552 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +23565,17 @@ n10_disp_final(void)
+@@ -7455,6 +23562,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -38573,7 +38571,7 @@ index 499bbd6..f8a2552 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +23719,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +23716,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -38591,7 +38589,7 @@ index 499bbd6..f8a2552 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +23764,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +23761,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -38605,7 +38603,7 @@ index 499bbd6..f8a2552 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +23783,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +23780,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -38614,7 +38612,7 @@ index 499bbd6..f8a2552 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +23826,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +23823,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -38647,7 +38645,7 @@ index 499bbd6..f8a2552 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +23860,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +23857,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -38655,7 +38653,7 @@ index 499bbd6..f8a2552 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +23878,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +23875,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -38680,7 +38678,7 @@ index 499bbd6..f8a2552 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +23932,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +23929,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
