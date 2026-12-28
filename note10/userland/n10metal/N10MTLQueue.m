@@ -7,6 +7,9 @@
 - (id)texture;
 - (NSUInteger)loadAction;
 - (N10Color)clearColor;
+- (NSUInteger)level;
+- (NSUInteger)slice;
+- (id)resolveTexture;
 @end
 @interface N10RPArray : NSObject
 - (N10RPAttachment *)objectAtIndexedSubscript:(NSUInteger)i;
@@ -142,11 +145,11 @@
 - (void)setProtectionOptions:(NSUInteger)options { _n10protect = options; }
 - (NSUInteger)protectionOptions { return _n10protect; }
 
-// v684: no blit encoder yet; QuartzCore logs it and leaves the step out
+// v685 (gpu-port 83.3): with Mesa's driver only
 - (id)blitCommandEncoder
 {
 	(void)__atomic_add_fetch(&n10_blits, 1u, __ATOMIC_RELAXED);
-	return nil;
+	return n10_gallium ? [[[N10MTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease] : nil;
 }
 
 - (id)renderCommandEncoderWithDescriptor:(id)descriptor
@@ -253,6 +256,15 @@ static uint32_t n10_channel(double v)
 			_n10more[i] = [[m texture] retain];
 			_n10moreload[i] = [m loadAction];
 			_n10moreclear[i] = [m clearColor];
+		}
+		for (uint32_t i = 0; i < 3u && n10_gallium; i++) {      // v685 (gpu-port 83.2 item 6): level and slice
+			N10RPAttachment *m = [[(N10RPDesc *)descriptor colorAttachments] objectAtIndexedSubscript:i];
+
+			if ([m texture] == nil) {
+				continue;
+			}
+			_n10level[i] = [m level] > 31u ? 31u : (uint32_t)[m level];
+			_n10refuse |= [m slice] != 0u || [m resolveTexture] != nil;
 		}
 		_n10color = n10_channel(c.r) | n10_channel(c.g) << 8 | n10_channel(c.b) << 16 | n10_channel(c.a) << 24;
 	}

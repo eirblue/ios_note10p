@@ -194,4 +194,114 @@ static inline unsigned cs_bad(enum cs_scene scene, const uint32_t *px)
         }
     return bad;
 }
+/*
+ * v685 (gpu-port 83.5): C33 mip levels and C34 copies, for formats 80 (BGRA8) and 43 (BGR5A1). A texture of CS33_W x CS33_H with all
+ * CS33_LEVELS levels. A level colour is 4 bits: R, G, B, A, each nothing or full. The pattern has four colours in every 2 x 2 block, so
+ * every generated level is their mean (127.5, and 15.5 of 31, per colour; alpha full).
+ */
+#define CS33_W          776u
+#define CS33_H          24u
+#define CS33_LEVELS     10u
+
+static inline uint32_t cs33_side(uint32_t side, uint32_t level)
+{
+    return side >> level ? side >> level : 1u;
+}
+
+/* one texel as the format stores it, from 0..255 (80) or 0..31 (43) */
+static inline void cs33_put(void *data, uint32_t format, uint32_t i, unsigned r, unsigned g, unsigned b, unsigned a)
+{
+    if (format == 43u)
+        ((uint16_t *)data)[i] = (uint16_t)(b | g << 5 | r << 10 | (a ? 0x8000u : 0u));
+    else
+        ((uint32_t *)data)[i] = cs_rgba(b, g, r, a);        /* BGRA bytes */
+}
+
+static inline void cs33_colour(void *data, uint32_t format, uint32_t n, uint32_t bits)
+{
+    const unsigned full = format == 43u ? 31u : 255u;
+
+    for (uint32_t i = 0; i < n; i++)
+        cs33_put(data, format, i, bits & 1u ? full : 0, bits & 2u ? full : 0, bits & 4u ? full : 0, bits & 8u ? full : 0);
+}
+
+/* the texels that are not that colour */
+static inline uint32_t cs33_colour_bad(const void *data, uint32_t format, uint32_t n, uint32_t bits)
+{
+    uint32_t want = 0, bad = 0;
+
+    cs33_colour(&want, format, 1, bits);
+    for (uint32_t i = 0; i < n; i++)
+        bad += format == 43u ? ((const uint16_t *)data)[i] != *(const uint16_t *)(const void *)&want : ((const uint32_t *)data)[i] != want;
+    return bad;
+}
+
+/* what a draw that samples such a level puts into an RGBA8 target */
+static inline uint32_t cs33_seen(uint32_t bits)
+{
+    return cs_rgba(bits & 1u ? 255 : 0, bits & 2u ? 255 : 0, bits & 4u ? 255 : 0, bits & 8u ? 255 : 0);
+}
+
+static inline void cs33_pattern(void *data, uint32_t format)
+{
+    const unsigned full = format == 43u ? 31u : 255u;
+
+    for (uint32_t y = 0; y < CS33_H; y++)
+        for (uint32_t x = 0; x < CS33_W; x++)
+            cs33_put(data, format, y * CS33_W + x, x & 1u ? full : 0, y & 1u ? full : 0, (x ^ y) & 1u ? full : 0, full);
+}
+
+/* the texels of a generated level that are not the mean: within 2 of 255, within one step of 31 */
+static inline uint32_t cs33_mean_bad(const void *data, uint32_t format, uint32_t n)
+{
+    uint32_t bad = 0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        if (format == 43u) {
+            const uint32_t v = ((const uint16_t *)data)[i];
+            int off = (v & 0x8000u) == 0;
+
+            for (unsigned c = 0; c < 15; c += 5)
+                off |= (v >> c & 31u) < 15u || (v >> c & 31u) > 16u;
+            bad += off != 0;
+        } else {
+            const uint32_t v = ((const uint32_t *)data)[i];
+            int off = v >> 24 < 253u;
+
+            for (unsigned c = 0; c < 24; c += 8)
+                off |= (v >> c & 255u) < 126u || (v >> c & 255u) > 130u;
+            bad += off != 0;
+        }
+    }
+    return bad;
+}
+
+/* C34: a word that names its place, for a 4 byte format */
+static inline uint32_t cs34_word(uint32_t x, uint32_t y, uint32_t seed)
+{
+    return 0xff000000u | seed << 16 | y << 8 | x;
+}
+
+static inline void cs34_fill(uint32_t *px, uint32_t w, uint32_t h, uint32_t seed)
+{
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            px[y * w + x] = cs34_word(x, y, seed);
+}
+
+/* the texels of a w x h picture that are wrong: inside the copied rectangle the source's words from (sx, sy), outside its own */
+static inline uint32_t cs34_bad(const uint32_t *px, uint32_t w, uint32_t h, uint32_t dx, uint32_t dy, uint32_t cw, uint32_t ch,
+                                uint32_t sx, uint32_t sy, uint32_t source_seed, uint32_t own_seed)
+{
+    uint32_t bad = 0;
+
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const int in = x >= dx && x < dx + cw && y >= dy && y < dy + ch;
+
+            bad += px[y * w + x] != (in ? cs34_word(sx + x - dx, sy + y - dy, source_seed) : cs34_word(x, y, own_seed));
+        }
+    return bad;
+}
+
 #endif

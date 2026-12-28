@@ -15,13 +15,31 @@ static uint64_t n10_sw_start, n10_sw_since;     // ms; since != 0 while a comman
 static uint32_t n10_sw_slow, n10_sw_imports, n10_sw_fault, n10_sw_runs;
 static uint64_t n10_sw_total, n10_sw_first[3];
 uint32_t n10_blits;
+static uint64_t n10_later;                      // v685: (ms of the first refused item) << 8 | its reason
+#define N10_SW_WINDOW 200u
+static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
+static uint32_t n10_t_each[N10_SW_WINDOW], n10_t_n;
 
-static uint64_t n10_sw_ms(void)
+// v685 (gpu-port 83.1): one connection per process, never closed: the kernel admits one in backboardd, and Mesa's driver uses it too
+static pthread_mutex_t n10_conn_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t n10_conn;
+
+uint32_t n10_connection(void)
+{
+	return __atomic_load_n(&n10_conn, __ATOMIC_ACQUIRE);
+}
+
+static uint64_t n10_sw_us(void)
 {
 	mach_timebase_info_data_t tb;
 
 	(void)mach_timebase_info(&tb);
-	return mach_absolute_time() * tb.numer / tb.denom / 1000000u;
+	return mach_absolute_time() * tb.numer / tb.denom / 1000u;
+}
+
+static uint64_t n10_sw_ms(void)
+{
+	return n10_sw_us() / 1000u;
 }
 
 // to descriptor 2: the kernel takes lines that begin with "N6" from backboardd while the switch is on (200 at most)
@@ -57,7 +75,34 @@ void n10_sw_bad(uint32_t reason)
 	(void)n10_sw_op(4u, reason);
 }
 
-// bad(4): a command buffer that runs for more than 2 s
+// 3 = live
+static uint64_t n10_sw_state(void)
+{
+	const uint64_t in[2] = { 3u, 0u };
+	uint64_t out[7] = { 0 };
+
+	return n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 7) == 0 ? out[0] : 0u;
+}
+
+/*
+ * v685 (gpu-port 83.4): reasons 1 (pipeline refused), 10 (texture refused) and 11 (blit refused). In shadow the run goes on for 15 s and
+ * lists what else is refused, then the switch stops with the first reason; live stops at once.
+ */
+void n10_sw_later(uint32_t reason)
+{
+	uint64_t none = 0;
+
+	if (!n10_bb) {
+		return;
+	}
+	if (n10_sw_state() == 3u) {
+		n10_sw_bad(reason);
+		return;
+	}
+	(void)__atomic_compare_exchange_n(&n10_later, &none, n10_sw_ms() << 8 | (reason & 0xffu), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+// bad(4): a command buffer that runs for more than 2 s; v685: the end of the 15 s after a refused item
 static void *n10_sw_watch(void *arg)
 {
 	(void)arg;
@@ -67,6 +112,12 @@ static void *n10_sw_watch(void *arg)
 
 		if (since != 0 && n10_sw_ms() - since > 2000u) {
 			n10_sw_bad(4u);
+			return NULL;
+		}
+		const uint64_t later = __atomic_load_n(&n10_later, __ATOMIC_ACQUIRE);
+
+		if (later != 0 && n10_sw_ms() - (later >> 8) >= 15000u) {
+			n10_sw_bad((uint32_t)(later & 0xffu));
 			return NULL;
 		}
 	}
@@ -92,6 +143,7 @@ void n10_sw_tex_refused(unsigned long format, unsigned long width, unsigned long
 		(void)snprintf(b, sizeof(b), "N681B tex refused f=%lu %lux%lu mips=%lu type=%lu use=%lu", format, width, height, mips, type, usage);
 		n10_sw_note(b);
 	}
+	n10_sw_later(10u);
 }
 
 /*
@@ -131,7 +183,7 @@ static void n10_miss_forward(id self, SEL cmd, NSInvocation *inv)
 {
 	static const struct { const char *name; char c; } k[] = { { "N10MTLDevice", 'D' }, { "N10MTLCommandQueue", 'Q' },
 		{ "N10MTLCommandBuffer", 'C' }, { "N10MTLRenderEncoder", 'E' }, { "N10MTLBuffer", 'B' }, { "N10MTLTexture", 'T' },
-		{ "N10MTLSampler", 'S' }, { "N10MTLPipeline", 'P' } };
+		{ "N10MTLSampler", 'S' }, { "N10MTLPipeline", 'P' }, { "N10MTLBlitEncoder", 'L' } };
 	const Class cls = object_getClass(self);
 	const SEL sel = [inv selector];
 	const char *name = sel_getName(sel);
@@ -170,10 +222,7 @@ static void n10_miss_forward(id self, SEL cmd, NSInvocation *inv)
 	(void)snprintf(line, sizeof(line), "N681B miss %c %.90s", letter, name);
 	n10_sw_note(line);
 
-	const uint64_t in[2] = { 3u, 0u };
-	uint64_t out[7] = { 0 };
-
-	if (n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 7) == 0 && out[0] == 3u /* live */) {
+	if (n10_sw_state() == 3u /* live */) {
 		n10_sw_bad(9u);
 	}
 }
@@ -181,7 +230,7 @@ static void n10_miss_forward(id self, SEL cmd, NSInvocation *inv)
 static void n10_stand_ins(void)
 {
 	static const char *const names[] = { "N10MTLDevice", "N10MTLCommandQueue", "N10MTLCommandBuffer", "N10MTLRenderEncoder",
-		"N10MTLBuffer", "N10MTLTexture", "N10MTLSampler", "N10MTLPipeline" };
+		"N10MTLBuffer", "N10MTLTexture", "N10MTLSampler", "N10MTLPipeline", "N10MTLBlitEncoder" };
 
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		Class c = objc_getClass(names[i]);
@@ -258,6 +307,10 @@ void n10_sw_run_begin(void)
 			fault();
 		}
 	}
+	if (n10_lib.times != NULL) {
+		n10_lib.times(n10_t_lib);
+	}
+	n10_t_us = n10_sw_us();
 	__atomic_store_n(&n10_sw_since, n10_sw_ms(), __ATOMIC_RELEASE);
 }
 
@@ -276,12 +329,38 @@ void n10_sw_run_end(int failed)
 	if (run <= 3u) {
 		n10_sw_first[run - 1u] = ms;
 	}
-	if (run == 3u || run % 200u == 0u) {
-		char b[128];
+	// v685 (84.2 item 4): the pass, cache sync and CPU parts of each command buffer, in us; one queue at a time is assumed, this is a measure only
+	const uint64_t us = n10_sw_us() - n10_t_us;
+	uint64_t lib[2] = { n10_t_lib[0], n10_t_lib[1] };
 
-		(void)snprintf(b, sizeof(b), "N681B t n=%u ms=%llu first=%llu/%llu/%llu blit=%u", run, n10_sw_total / run, n10_sw_first[0], n10_sw_first[1],
-		    n10_sw_first[2], __atomic_load_n(&n10_blits, __ATOMIC_RELAXED));
+	if (n10_lib.times != NULL) {
+		n10_lib.times(lib);
+	}
+	const uint64_t pass = (lib[0] - n10_t_lib[0]) / 1000u, sync = (lib[1] - n10_t_lib[1]) / 1000u;
+
+	n10_t_sum[0] += pass;
+	n10_t_sum[1] += sync;
+	n10_t_sum[2] += us > pass + sync ? us - pass - sync : 0u;
+	n10_t_each[n10_t_n++ % N10_SW_WINDOW] = us > 0xffffffffu ? 0xffffffffu : (uint32_t)us;
+	if (run == 3u || run % 200u == 0u) {
+		const uint32_t n = n10_t_n < N10_SW_WINDOW ? n10_t_n : N10_SW_WINDOW;
+		uint32_t sorted[N10_SW_WINDOW];
+		char b[148];
+
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t j = i, v = n10_t_each[i];
+
+			for (; j > 0 && sorted[j - 1u] > v; j--) {
+				sorted[j] = sorted[j - 1u];
+			}
+			sorted[j] = v;
+		}
+		(void)snprintf(b, sizeof(b), "N681B t n=%u ms=%llu first=%llu/%llu/%llu blit=%u pass=%llu sync=%llu cpu=%llu p90=%u max=%u",
+		    run, n10_sw_total / run, n10_sw_first[0], n10_sw_first[1], n10_sw_first[2], __atomic_load_n(&n10_blits, __ATOMIC_RELAXED),
+		    n10_t_sum[0] / n10_t_n, n10_t_sum[1] / n10_t_n, n10_t_sum[2] / n10_t_n, sorted[(n * 9u - 1u) / 10u], sorted[n - 1u]);
 		n10_sw_note(b);
+		n10_t_sum[0] = n10_t_sum[1] = n10_t_sum[2] = 0;
+		n10_t_n = 0;
 	}
 	if (failed) {
 		n10_sw_bad(2u);
@@ -363,7 +442,17 @@ void n10_add_protocol(Class cls, const char *name)
 	}
 	(void)IOObjectRetain(port);
 	_n10port = port;
-	if (n10m_open(port, &_n10conn) != 0) {
+	(void)pthread_mutex_lock(&n10_conn_lock);              // v685 (83.1): every device of the process takes the same one
+	if (n10_conn == 0) {
+		uint32_t c = 0;
+
+		if (n10m_open(port, &c) == 0) {
+			__atomic_store_n(&n10_conn, c, __ATOMIC_RELEASE);
+		}
+	}
+	_n10conn = n10_conn;
+	(void)pthread_mutex_unlock(&n10_conn_lock);
+	if (_n10conn == 0) {
 		[self release];
 		return nil;
 	}
@@ -372,8 +461,13 @@ void n10_add_protocol(Class cls, const char *name)
 		return nil;
 	}
 	(void)IORegistryEntryGetRegistryEntryID(port, &_n10rid);
+	if (n10_gallium) {                                  // v685: the library was loaded before this device
+		(void)n10_lib.connect(_n10conn);
+	}
 	if (strcmp(getprogname(), "backboardd") == 0) {     // v681: Mesa's driver at once; without it the switch stops
-		n10_sw_init(_n10conn);
+		if (!n10_bb) {
+			n10_sw_init(_n10conn);
+		}
 		if (![N10MTLDevice n10Gallium]) {
 			n10_sw_bad(7u);
 			[self release];
@@ -385,9 +479,6 @@ void n10_add_protocol(Class cls, const char *name)
 
 - (void)dealloc
 {
-	if (_n10conn != 0) {
-		n10m_close(_n10conn);
-	}
 	if (_n10port != 0) {
 		(void)IOObjectRelease(_n10port);
 	}

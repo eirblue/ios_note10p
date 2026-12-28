@@ -14,6 +14,20 @@ extern kern_return_t IOConnectMapMemory64(mach_port_t connect, uint32_t type, ta
 extern kern_return_t IOConnectUnmapMemory64(mach_port_t connect, uint32_t type, task_port_t task, mach_vm_address_t at);
 
 static mach_port_t conn;
+static uint32_t opens;
+
+/* v685 (gpu-port 83.1): the bundle's connection; the kernel admits one per process */
+int n10k_adopt(uint32_t c)
+{
+    if (!conn)
+        conn = c;
+    return conn == c ? 0 : -1;
+}
+
+uint32_t n10k_opens(void)
+{
+    return opens;
+}
 
 int n10k_open(void)
 {
@@ -29,6 +43,7 @@ int n10k_open(void)
     if (kr)
         return -1;
     conn = c;
+    opens++;
     return 0;
 }
 

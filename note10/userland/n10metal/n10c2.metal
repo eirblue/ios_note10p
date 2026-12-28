@@ -50,6 +50,12 @@ fragment float4 n10c5_fs(Uv in [[stage_in]], texture2d<float> t [[texture(0)]], 
     return t.sample(s, in.uv);
 }
 
+// v685 (gpu-port 83.5, C33): one level of the texture, by number
+fragment float4 n10c33_fs(Uv in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float *lod [[buffer(0)]])
+{
+    return t.sample(s, in.uv, level(lod[0]));
+}
+
 // C6: half values, a branch, a switch, mix, clamp, fwidth
 fragment half4 n10c6_fs(Uv in [[stage_in]], texture2d<half> t [[texture(0)]], sampler s [[sampler(0)]])
 {

@@ -27,6 +27,17 @@ int n10k_open(void)
     return 0;
 }
 
+int n10k_adopt(uint32_t c)
+{
+    (void)c;
+    return 0;
+}
+
+uint32_t n10k_opens(void)
+{
+    return 0;
+}
+
 static void reap(void)
 {
     for (unsigned i = 0; i < N10_BOS; i++)

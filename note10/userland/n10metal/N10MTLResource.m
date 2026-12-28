@@ -145,12 +145,13 @@ N10_RESOURCE_METHODS
 	_n10dev = [device retain];
 	if (n10_gallium) {
 		const NSUInteger f = d != nil ? [d pixelFormat] : 0u;
-		const NSUInteger bpp = f == 115u ? 8u : f == 10u || f == 1u ? 1u : f == 30u ? 2u : 4u;
+		const NSUInteger bpp = f == 115u ? 8u : f == 10u || f == 1u ? 1u : f == 30u || f == 43u ? 2u : 4u;
+		const NSUInteger levels = d != nil ? [d mipmapLevelCount] : 0u;
 
-		// 2D, one level, one sample, depth 1, one slice; the library knows the formats
-		if (d != nil && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u && [d depth] == 1u &&
+		// 2D, one sample, depth 1, one slice; v685 (gpu-port 83.2): mip levels. The library knows the formats and the number of levels
+		if (d != nil && [d textureType] == 2u && levels >= 1u && levels <= 13u && [d sampleCount] == 1u && [d depth] == 1u &&
 		    [d arrayLength] == 1u && [d width] >= 1u && [d width] <= 4096u && [d height] >= 1u && [d height] <= 4096u) {
-			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)[d width], (uint32_t)[d height]);
+			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)[d width], (uint32_t)[d height], (uint32_t)levels);
 		}
 		if (_n10g == NULL) {
 			NSLog(@"N10Metal: texture refused: type %lu format %lu", (unsigned long)[d textureType], (unsigned long)f);
@@ -163,7 +164,12 @@ N10_RESOURCE_METHODS
 		_n10h = [d height];
 		_n10usage = [d usage];
 		_n10format = f;
-		_n10bo.bytes = _n10w * _n10h * bpp;
+		_n10levels = levels;
+		for (NSUInteger l = 0; l < levels; l++) {
+			const NSUInteger lw = _n10w >> l, lh = _n10h >> l;
+
+			_n10bo.bytes += (lw != 0u ? lw : 1u) * (lh != 0u ? lh : 1u) * bpp;
+		}
 		[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
 		return self;
 	}
@@ -177,6 +183,7 @@ N10_RESOURCE_METHODS
 	_n10h = [d height];
 	_n10usage = [d usage];
 	_n10format = 70u;
+	_n10levels = 1u;
 	_n10stride = (_n10w * 4u + 63u) & ~(NSUInteger)63u;
 	if (!n10_bo_new([(N10MTLDevice *)device n10Conn], (_n10stride * _n10h + 4095u) & ~(NSUInteger)4095u, &_n10bo)) {
 		[self release];
@@ -219,6 +226,7 @@ N10_RESOURCE_METHODS
 	_n10h = [d height];
 	_n10usage = [d usage];
 	_n10format = f;
+	_n10levels = 1u;
 	_n10stride = IOSurfaceGetBytesPerRow(surface);
 	n10_sw_surface((uint32_t)f, (uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)_n10stride);
 	_n10bo.bytes = _n10stride * _n10h;
@@ -251,6 +259,7 @@ N10_RESOURCE_METHODS
 	_n10h = [parent height];
 	_n10usage = [parent usage];
 	_n10format = format;
+	_n10levels = [parent mipmapLevelCount];
 	_n10stride = [parent n10Stride];
 	_n10surf = [parent iosurface] != NULL ? (IOSurfaceRef)CFRetain([parent iosurface]) : NULL;
 	return self;
@@ -307,7 +316,7 @@ N10_RESOURCE_METHODS
 - (NSUInteger)depth { return 1u; }
 - (NSUInteger)pixelFormat { return _n10format; }
 - (NSUInteger)textureType { return 2u; }
-- (NSUInteger)mipmapLevelCount { return 1u; }
+- (NSUInteger)mipmapLevelCount { return _n10levels; }
 - (NSUInteger)sampleCount { return 1u; }
 - (NSUInteger)arrayLength { return 1u; }
 - (NSUInteger)usage { return _n10usage; }
@@ -331,7 +340,12 @@ N10_RESOURCE_METHODS
 
 - (BOOL)n10Inside:(N10Region)r level:(NSUInteger)level
 {
-	return level == 0u && r.z == 0u && r.d == 1u && r.x <= _n10w && r.w <= _n10w - r.x && r.y <= _n10h && r.h <= _n10h - r.y;
+	if (level >= _n10levels) {
+		return NO;
+	}
+	const NSUInteger w = _n10w >> level != 0u ? _n10w >> level : 1u, h = _n10h >> level != 0u ? _n10h >> level : 1u;
+
+	return r.z == 0u && r.d == 1u && r.x <= w && r.w <= w - r.x && r.y <= h && r.h <= h - r.y;
 }
 
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(N10Region)r mipmapLevel:(NSUInteger)level
@@ -344,7 +358,7 @@ N10_RESOURCE_METHODS
 		return;
 	}
 	if (_n10g != NULL) {
-		(void)n10_lib.read(_n10g, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
+		(void)n10_lib.read(_n10g, (uint32_t)level, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
 		return;
 	}
 	for (NSUInteger y = 0; y < r.h; y++) {
@@ -362,7 +376,7 @@ N10_RESOURCE_METHODS
 		return;
 	}
 	if (_n10g != NULL) {
-		(void)n10_lib.write(_n10g, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
+		(void)n10_lib.write(_n10g, (uint32_t)level, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.w, (uint32_t)r.h, bytes, row);
 		return;
 	}
 	for (NSUInteger y = 0; y < r.h; y++) {

@@ -136,6 +136,7 @@ void n10_missed_draw(void) { n10_count(&n10_skipped, 1u); }
 	NSMutableArray *keep;
 	uint32_t load[N10G_TARGETS];
 	float clear[N10G_TARGETS][4];
+	uint32_t level[N10G_TARGETS];   // v685
 }
 - (BOOL)n10HasTarget;
 @end
@@ -195,12 +196,180 @@ static void n10_keep_in(id *slot, id value)
 	*slot = value;
 }
 
-// one pass of a command buffer (op->clear 2); 0 = done, else the job status (255 = not submitted)
+@interface N10MTLCommandBuffer (N10Gallium)
+- (BOOL)n10AddPass:(id)pass;
+- (BOOL)n10AddBlit:(id)blit;
+@end
+
+/*
+ * v685 (gpu-port 83.3): one recorded blit: 0 = mipmaps of a, 1 = copy from a to b, 2 = bytes from buffer a to buffer b. Refused = the call is not
+ * allowed (bad(11) after the listing time); the GPU failing is an error of the command buffer.
+ */
+@interface N10BlitOp : NSObject {
+@public
+	uint32_t kind, slevel, sx, sy, w, h, dlevel, dx, dy;
+	NSUInteger from, to, length;
+	id a, b;
+}
+@end
+@implementation N10BlitOp
+- (void)dealloc
+{
+	[a release];
+	[b release];
+	[super dealloc];
+}
+@end
+
+static void n10_blit_refused(const char *what)
+{
+	static uint32_t told;
+	char line[96];
+
+	n10_count(&n10_skipped, 1u);                    // the step is left out
+	(void)snprintf(line, sizeof(line), "N681B blit refused %s", what);
+	if (__atomic_add_fetch(&told, 1u, __ATOMIC_RELAXED) <= 16u) {
+		if (n10_bb) {
+			n10_sw_note(line);
+		} else {
+			n10_note(line);
+		}
+	}
+	n10_sw_later(11u);
+}
+
+uint32_t n10_blit_op(id blit)
+{
+	N10BlitOp *o = (N10BlitOp *)blit;
+	int rc = 0;
+
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (o->kind == 0u) {
+		rc = n10_lib.mipmaps([(N10MTLTexture *)o->a n10Object]);
+	} else if (o->kind == 1u) {
+		rc = n10_lib.copy([(N10MTLTexture *)o->a n10Object], o->slevel, o->sx, o->sy, o->w, o->h, [(N10MTLTexture *)o->b n10Object],
+		    o->dlevel, o->dx, o->dy);
+	} else {
+		const NSUInteger have = [(N10MTLBuffer *)o->a length], room = [(N10MTLBuffer *)o->b length];
+
+		if (o->from > have || o->length > have - o->from || o->to > room || o->length > room - o->to) {
+			rc = -1;
+		} else {
+			memmove((uint8_t *)[(N10MTLBuffer *)o->b contents] + o->to, (const uint8_t *)[(N10MTLBuffer *)o->a contents] + o->from, o->length);
+		}
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (rc == -1) {
+		n10_blit_refused(o->kind == 0u ? "mipmaps" : o->kind == 1u ? "copy" : "bytes");
+		return N10_ST_DONE;
+	}
+	if (rc != 0) {
+		n10_count(&n10_faults, 1u);
+		return 255u;
+	}
+	return N10_ST_DONE;
+}
+
+@implementation N10MTLBlitEncoder
++ (void)load
+{
+	n10_add_protocol(self, "MTLBlitCommandEncoder");
+}
+
+- (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer
+{
+	self = [super init];
+	if (self != nil) {
+		_n10cb = [buffer retain];
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[_n10cb release];
+	[super dealloc];
+}
+
+// a texture that was refused is nil or not ours: the step is left out
+- (void)generateMipmapsForTexture:(id)texture
+{
+	if (![texture isKindOfClass:[N10MTLTexture class]]) {
+		return;
+	}
+	N10BlitOp *o = [[N10BlitOp alloc] init];
+
+	o->a = [texture retain];
+	(void)[_n10cb n10AddBlit:o];
+	[o release];
+}
+
+- (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sslice sourceLevel:(NSUInteger)slevel sourceOrigin:(N10Origin)from
+    sourceSize:(N10Size)size toTexture:(id)target destinationSlice:(NSUInteger)dslice destinationLevel:(NSUInteger)dlevel
+    destinationOrigin:(N10Origin)to
+{
+	if (![source isKindOfClass:[N10MTLTexture class]] || ![target isKindOfClass:[N10MTLTexture class]]) {
+		return;
+	}
+	if (sslice != 0u || dslice != 0u || from.z != 0u || to.z != 0u || size.d != 1u || slevel > 31u || dlevel > 31u || from.x > 16384u ||
+	    from.y > 16384u || to.x > 16384u || to.y > 16384u || size.w > 16384u || size.h > 16384u) {
+		n10_blit_refused("slice or depth");
+		return;
+	}
+	N10BlitOp *o = [[N10BlitOp alloc] init];
+
+	o->kind = 1u;
+	o->a = [source retain];
+	o->b = [target retain];
+	o->slevel = (uint32_t)slevel;
+	o->sx = (uint32_t)from.x;
+	o->sy = (uint32_t)from.y;
+	o->w = (uint32_t)size.w;
+	o->h = (uint32_t)size.h;
+	o->dlevel = (uint32_t)dlevel;
+	o->dx = (uint32_t)to.x;
+	o->dy = (uint32_t)to.y;
+	(void)[_n10cb n10AddBlit:o];
+	[o release];
+}
+
+- (void)copyFromBuffer:(id)source sourceOffset:(NSUInteger)from toBuffer:(id)target destinationOffset:(NSUInteger)to size:(NSUInteger)length
+{
+	if (![source isKindOfClass:[N10MTLBuffer class]] || ![target isKindOfClass:[N10MTLBuffer class]]) {
+		return;
+	}
+	N10BlitOp *o = [[N10BlitOp alloc] init];
+
+	o->kind = 2u;
+	o->a = [source retain];
+	o->b = [target retain];
+	o->from = from;
+	o->to = to;
+	o->length = length;
+	(void)[_n10cb n10AddBlit:o];
+	[o release];
+}
+
+- (void)endEncoding {}
+- (id)device { return [_n10cb device]; }
+- (NSString *)label { return nil; }
+- (void)setLabel:(NSString *)label { (void)label; }
+- (void)pushDebugGroup:(NSString *)group { (void)group; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)text { (void)text; }
+- (void)setProtectionOptions:(NSUInteger)options { _n10protect = options; }
+- (NSUInteger)protectionOptions { return _n10protect; }
+@end
+
+// one pass of a command buffer (op->clear 2), v685: or one blit (3); 0 = done, else the job status (255 = not submitted)
 uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 {
 	N10GPass *p = (N10GPass *)op->texture;
 	struct n10g_pass g;
 
+	if (op->clear == 3u) {
+		return n10_blit_op(op->texture);
+	}
 	memset(&g, 0, sizeof(g));
 	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
 		if ([p->textures[i] isKindOfClass:[N10MTLTexture class]]) {
@@ -209,6 +378,7 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 	}
 	memcpy(g.load, p->load, sizeof(g.load));
 	memcpy(g.clear, p->clear, sizeof(g.clear));
+	memcpy(g.level, p->level, sizeof(g.level));
 	g.draws = (const struct n10g_draw *)[p->draws bytes];
 	g.ndraws = (uint32_t)([p->draws length] / sizeof(struct n10g_draw));
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -226,9 +396,6 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 	return N10_ST_DONE;
 }
 
-@interface N10MTLCommandBuffer (N10Gallium)
-- (BOOL)n10AddPass:(id)pass;
-@end
 @implementation N10MTLCommandBuffer (N10Gallium)
 - (BOOL)n10AddPass:(id)pass
 {
@@ -238,6 +405,16 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 		return NO;
 	}
 	[pass retain];
+	return YES;
+}
+- (BOOL)n10AddBlit:(id)blit
+{
+	N10Op op = { 3u, 0u, 0u, 0u, blit };
+
+	if (![self n10Add:&op]) {
+		return NO;
+	}
+	[blit retain];
 	return YES;
 }
 @end
@@ -254,6 +431,7 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 			const N10Color c = i == 0u ? _n10clear : _n10moreclear[i - 1u];
 
 			p->textures[i] = [(i == 0u ? _n10tex : _n10more[i - 1u]) retain];
+			p->level[i] = _n10level[i];
 			p->load[i] = (i == 0u ? _n10load : _n10moreload[i - 1u]) == 2u /* MTLLoadActionClear */ ? 0u : 1u;
 			p->clear[i][0] = (float)c.r;
 			p->clear[i][1] = (float)c.g;
@@ -275,6 +453,15 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 		return;
 	}
 	s->ended = 1u;
+	if (_n10refuse) {                       // v685 (83.2 item 6)
+		static uint32_t told;
+
+		if (__atomic_add_fetch(&told, 1u, __ATOMIC_RELAXED) <= 8u) {
+			(n10_bb ? n10_sw_note : n10_note)("N681B pass refused: slice or resolve");
+		}
+		n10_count(&n10_skipped, (uint32_t)([s->pass->draws length] / sizeof(struct n10g_draw)));
+		return;
+	}
 	BOOL clears = NO;
 
 	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
@@ -557,6 +744,25 @@ static void n10_state_note(uint32_t bit, const char *what)
 - (void)n10Nothing {}
 @end
 
+static int n10_pipe_new(uint64_t pair)
+{
+	static uint64_t seen[24];
+	static uint32_t n;
+
+	for (uint32_t i = 0; i < 24u; i++) {
+		uint64_t none = 0;
+
+		if (__atomic_compare_exchange_n(&seen[i], &none, pair, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			(void)__atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED);
+			return 1;
+		}
+		if (none == pair) {
+			return 0;
+		}
+	}
+	return 0;
+}
+
 @implementation N10MTLDevice (N10Gallium)
 - (id)n10NewRenderPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error
 {
@@ -617,8 +823,10 @@ static void n10_state_note(uint32_t bit, const char *what)
 			fc = (fc ^ ((const uint8_t *)[f bytes])[i]) * 16777619u;
 		}
 		(void)snprintf(line, sizeof(line), "N681B pipe v=%08x f=%08x %.60s", vc, fc, why);
-		n10_sw_note(line);
-		n10_sw_bad(1u);
+		if (n10_pipe_new((uint64_t)vc << 32 | fc)) {       // v685 (83.4 item 3): at most 24, each pair once
+			n10_sw_note(line);
+		}
+		n10_sw_later(1u);
 	} else if (pipe == NULL) {
 		if (error != NULL) {
 			*error = [NSError errorWithDomain:@"N10Metal" code:2 userInfo:@{ NSLocalizedDescriptionKey : @(why) }];
@@ -663,6 +871,12 @@ static void n10_state_note(uint32_t bit, const char *what)
 	out[1] = __atomic_load_n(&n10_skipped, __ATOMIC_RELAXED);
 	out[2] = __atomic_load_n(&n10_jobs, __ATOMIC_RELAXED);
 	out[3] = __atomic_load_n(&n10_faults, __ATOMIC_RELAXED);
+}
+
+// v685: how often a blit encoder was asked for
++ (uint32_t)n10Blits
+{
+	return __atomic_load_n(&n10_blits, __ATOMIC_RELAXED);
 }
 
 + (void)n10SetSay:(void *)say
@@ -712,6 +926,8 @@ static void n10_state_note(uint32_t bit, const char *what)
 		{ "n10g_sampler", (void **)&n10_lib.sampler }, { "n10g_pipeline", (void **)&n10_lib.pipeline },
 		{ "n10g_release", (void **)&n10_lib.release }, { "n10g_pass", (void **)&n10_lib.pass },
 		{ "n10g_surface", (void **)&n10_lib.surface }, { "n10g_view", (void **)&n10_lib.view },
+		{ "n10g_mipmaps", (void **)&n10_lib.mipmaps }, { "n10g_copy", (void **)&n10_lib.copy },
+		{ "n10g_connect", (void **)&n10_lib.connect }, { "n10g_times", (void **)&n10_lib.times },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 
@@ -723,6 +939,12 @@ static void n10_state_note(uint32_t bit, const char *what)
 		if (*need[i].at == NULL) {
 			return NO;
 		}
+	}
+	// v685 (gpu-port 83.1): the library uses the bundle's connection; before any other call into it
+	if (n10_connection() != 0 && n10_lib.connect(n10_connection()) != 0) {
+		(n10_bb ? n10_sw_note : n10_note)("N681B connect failed");
+		n10_sw_bad(12u);
+		return NO;
 	}
 	void (*set_say)(void (*say)(const char *line)) = (void (*)(void (*)(const char *)))dlsym(lib, "n10g_set_say");
 	if (set_say != NULL) {

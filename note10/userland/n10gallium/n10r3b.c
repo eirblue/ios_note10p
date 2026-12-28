@@ -114,7 +114,7 @@ static void judge(void *target, enum cs_scene scene, const char *what)
 {
     static uint32_t px[CS_SIZE * CS_SIZE];
 
-    if (n10g_read(target, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4)) {
+    if (n10g_read(target, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4)) {
         printf("R3b FAIL read %s\n", what);
         failed++;
         return;
@@ -161,7 +161,7 @@ static void halves(void *target, uint32_t l, uint32_t r, const char *what)
 {
     static uint32_t px[CS_SIZE * CS_SIZE];
 
-    if (n10g_read(target, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4)) {
+    if (n10g_read(target, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4)) {
         printf("R3b FAIL read %s\n", what);
         failed++;
         return;
@@ -177,13 +177,164 @@ static const uint32_t two[3] = { 70, 70, 0 }, full[3] = { 15, 15, 0 }, only1[3] 
 
 static void *texture(uint32_t format, uint32_t w, uint32_t h, const void *data, size_t row)
 {
-    void *t = n10g_texture(format, w, h);
+    void *t = n10g_texture(format, w, h, 1);
 
-    if (!t || (data && n10g_write(t, 0, 0, w, h, data, row))) {
+    if (!t || (data && n10g_write(t, 0, 0, 0, w, h, data, row))) {
         printf("R3b FAIL texture %u\n", format);
         exit(1);
     }
     return t;
+}
+
+/* v685 (gpu-port 83.5): C33 (a) to (d) and C34 without surfaces, the calls n10gpuc.m makes through Metal */
+static uint32_t level_px[CS33_W * CS33_H];
+
+/* the texels of level k that are wrong; bits < 0: a generated level */
+static uint32_t level_bad(void *t, uint32_t format, uint32_t k, int bits)
+{
+    const uint32_t w = cs33_side(CS33_W, k), h = cs33_side(CS33_H, k), bytes = format == 43 ? 2 : 4;
+
+    memset(level_px, 0x5a, sizeof(level_px));
+    if (n10g_read(t, k, 0, 0, w, h, level_px, w * bytes))
+        return w * h;
+    return bits < 0 ? cs33_mean_bad(level_px, format, w * h) : cs33_colour_bad(level_px, format, w * h, (uint32_t)bits);
+}
+
+/* one draw of a full quad into level k of a texture; returns CS_SIZE when the pass failed */
+static uint32_t level_pass(void *t, uint32_t k, const struct n10g_draw *one)
+{
+    struct n10g_pass p;
+
+    memset(&p, 0, sizeof(p));
+    p.target[0] = t;
+    p.level[0] = k;
+    p.draws = one;
+    p.ndraws = 1;
+    return n10g_pass(&p) || p.refused ? CS_SIZE : 0;
+}
+
+static void levels_check(uint32_t format, void *target, void *positions)
+{
+    const uint32_t bytes = format == 43 ? 2 : 4;
+    static uint32_t px[CS_SIZE * CS_SIZE], data[CS33_W * CS33_H];
+    static const float zero[4] = { 0, 0, 0, 0 };
+    void *t = n10g_texture(format, CS33_W, CS33_H, CS33_LEVELS), *m = n10g_texture(format, CS33_W, CS33_H, CS33_LEVELS),
+         *d = n10g_texture(format, CS33_W, CS33_H, CS33_LEVELS);
+    struct n10g_pipeline_desc pd = desc("n10c5_vs", "n10c33_fs"), pf = desc("n10c2_vs", "n10c_fs");
+
+    pf.colour[0].format = format;
+    void *sample = pipeline(&pd, "c33 sample"), *fill = pipeline(&pf, "c33 fill");
+    pd.colour[0].format = format;
+    void *down = pipeline(&pd, "c33 down");
+    const struct n10g_sampler_desc nearest = { .mip_filter = 1, .lod_max = 16 },
+                                   linear = { .min_filter = 1, .mag_filter = 1, .mip_filter = 1, .lod_max = 16 };
+    void *snear = n10g_sampler(&nearest), *slinear = n10g_sampler(&linear);
+    uint32_t a = 0, b = 0, c = 0, dd = 0, red = 0;
+    float lod;
+
+    if (!t || !m || !d || !sample || !fill || !down || !snear || !slinear || n10g_texture(format, CS33_W, CS33_H, CS33_LEVELS + 1)) {
+        printf("R3b FAIL c33-%u objects\n", format);
+        failed++;
+        return;
+    }
+    /* (a) written by the CPU, sampled by level */
+    for (uint32_t k = 0; k < CS33_LEVELS; k++) {
+        const uint32_t w = cs33_side(CS33_W, k), h = cs33_side(CS33_H, k);
+
+        cs33_colour(data, format, w * h, k + 1);
+        if (n10g_write(t, k, 0, 0, w, h, data, w * bytes))
+            a += CS_SIZE;
+    }
+    for (uint32_t k = 0; k < CS33_LEVELS; k++) {
+        struct n10g_draw one = quad(sample, positions, NULL);
+
+        lod = (float)k;
+        one.ftex[0] = t;
+        one.fsmp[0] = snear;
+        one.fbuf[0].bytes = &lod;
+        one.fbuf[0].length = sizeof(lod);
+        run(target, 0, zero, &one, 1, "c33a");
+        if (n10g_read(target, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+            a += CS_SIZE * CS_SIZE;
+        else
+            for (uint32_t i = 0; i < CS_SIZE * CS_SIZE; i++)
+                a += px[i] != cs33_seen(k + 1);
+    }
+    /* (b) a pass into each level */
+    for (uint32_t k = 0; k < CS33_LEVELS; k++) {
+        const uint32_t bits = CS33_LEVELS - k;
+        float colour[16];
+        struct n10g_draw one = quad(fill, positions, NULL);
+
+        for (unsigned i = 0; i < 16; i++)
+            colour[i] = (float)(bits >> (i & 3) & 1);
+        one.vbuf[1].bytes = colour;
+        one.vbuf[1].length = sizeof(colour);
+        b += level_pass(t, k, &one);
+        b += level_bad(t, format, k, (int)bits);
+        if (k == 1)
+            red = format == 43 ? level_px[0] & 0xffffu : level_px[0];
+    }
+    /* (c) generated levels */
+    cs33_pattern(data, format);
+    if (n10g_write(m, 0, 0, 0, CS33_W, CS33_H, data, CS33_W * bytes) || n10g_mipmaps(m))
+        c += CS_SIZE;
+    for (uint32_t k = 1; k < CS33_LEVELS; k++)
+        c += level_bad(m, format, k, -1);
+    /* (d) level k drawn from level k - 1 of the same texture */
+    if (n10g_write(d, 0, 0, 0, CS33_W, CS33_H, data, CS33_W * bytes))
+        dd += CS_SIZE;
+    for (uint32_t k = 1; k < CS33_LEVELS; k++) {
+        struct n10g_draw one = quad(down, positions, NULL);
+
+        lod = (float)(k - 1);
+        one.ftex[0] = d;
+        one.fsmp[0] = slinear;
+        one.fbuf[0].bytes = &lod;
+        one.fbuf[0].length = sizeof(lod);
+        dd += level_pass(d, k, &one);
+        dd += level_bad(d, format, k, -1);
+    }
+    printf("R3b c33-%u a=%u b=%u c=%u d=%u red=%08x\n", format, a, b, c, dd, red);
+    failed += a || b || c || dd || (format == 43 && red != 0xfc00);
+    n10g_release(t);
+    n10g_release(m);
+    n10g_release(d);
+}
+
+static void copies_check(void)
+{
+    static uint32_t px[64 * 64];
+    void *s = n10g_texture(80, 64, 64, 3), *d = n10g_texture(80, 64, 64, 3), *other = n10g_texture(70, 64, 64, 1);
+    uint32_t bad = 0;
+
+    if (!s || !d || !other) {
+        puts("R3b FAIL c34 objects");
+        failed++;
+        return;
+    }
+    cs34_fill(px, 64, 64, 1);
+    bad += n10g_write(s, 0, 0, 0, 64, 64, px, 256) != 0;
+    cs34_fill(px, 32, 32, 2);
+    bad += n10g_write(s, 1, 0, 0, 32, 32, px, 128) != 0;
+    cs34_fill(px, 64, 64, 3);
+    bad += n10g_write(d, 0, 0, 0, 64, 64, px, 256) != 0;
+    cs34_fill(px, 16, 16, 4);
+    bad += n10g_write(d, 2, 0, 0, 16, 16, px, 64) != 0;
+    bad += n10g_copy(s, 1, 4, 6, 20, 10, d, 0, 30, 40) != 0;
+    bad += n10g_copy(s, 0, 10, 12, 8, 8, d, 2, 4, 4) != 0;
+    /* refused: two formats, outside the level */
+    bad += n10g_copy(s, 0, 0, 0, 8, 8, other, 0, 0, 0) != -1;
+    bad += n10g_copy(s, 0, 0, 0, 8, 8, d, 2, 12, 0) != -1;
+    bad += n10g_read(d, 0, 0, 0, 64, 64, px, 256) != 0;
+    bad += cs34_bad(px, 64, 64, 30, 40, 20, 10, 4, 6, 2, 3);
+    bad += n10g_read(d, 2, 0, 0, 16, 16, px, 64) != 0;
+    bad += cs34_bad(px, 16, 16, 4, 4, 8, 8, 10, 12, 1, 4);
+    printf("R3b c34 bad=%u\n", bad);
+    failed += bad != 0;
+    n10g_release(s);
+    n10g_release(d);
+    n10g_release(other);
 }
 
 int main(int argc, char **argv)
@@ -232,12 +383,18 @@ int main(int argc, char **argv)
         pipeline(&d24b, "c24b");
         pipeline(&d25, "c25");
         pipeline(&d29, "c29");
+        const struct n10g_pipeline_desc d33 = desc("n10c5_vs", "n10c33_fs");
+        pipeline(&d33, "c33");
         printf("R3b sum fail=%u\n", failed);
         return failed != 0;
     }
     void *target = texture(70, CS_SIZE, CS_SIZE, NULL, 0);
     if (failed)
         goto refused;
+
+    levels_check(80, target, buffer(cs_full, sizeof(cs_full)));
+    levels_check(43, target, buffer(cs_full, sizeof(cs_full)));
+    copies_check();
 
     /* C3 */
     void *corner = buffer(cs_corner, sizeof(cs_corner));
@@ -345,7 +502,7 @@ int main(int argc, char **argv)
         targets_pass(ac, adds, 2, "c24a");
         static float cv[CS_SIZE * CS_SIZE];
         unsigned bad = 0;
-        if (n10g_read(c, 0, 0, CS_SIZE, CS_SIZE, cv, CS_SIZE * 4))
+        if (n10g_read(c, 0, 0, 0, CS_SIZE, CS_SIZE, cv, CS_SIZE * 4))
             bad = CS_SIZE * CS_SIZE;
         else
             for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++) {
@@ -361,7 +518,7 @@ int main(int argc, char **argv)
         static uint32_t green[CS_SIZE * CS_SIZE];
         for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
             green[i] = 0xff00ff00u;
-        if (n10g_write(b, 0, 0, CS_SIZE, CS_SIZE, green, CS_SIZE * 4))
+        if (n10g_write(b, 0, 0, 0, CS_SIZE, CS_SIZE, green, CS_SIZE * 4))
             failed++;
         targets_pass(ab, &d, 1, "mrt0");
         halves(a, CS_T_RED, CS_T_RED, "mrt0-0");
@@ -387,7 +544,7 @@ int main(int argc, char **argv)
         run(swapped, 0, blue, &d, 1, "fmt80");
         static uint32_t x70[CS_SIZE * CS_SIZE], x80[CS_SIZE * CS_SIZE];
         unsigned bad = CS_SIZE * CS_SIZE;
-        if (!n10g_read(rgba, 0, 0, CS_SIZE, CS_SIZE, x70, CS_SIZE * 4) && !n10g_read(swapped, 0, 0, CS_SIZE, CS_SIZE, x80, CS_SIZE * 4)) {
+        if (!n10g_read(rgba, 0, 0, 0, CS_SIZE, CS_SIZE, x70, CS_SIZE * 4) && !n10g_read(swapped, 0, 0, 0, CS_SIZE, CS_SIZE, x80, CS_SIZE * 4)) {
             bad = 0;
             for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
                 bad += x80[i] != ((x70[i] & 0xff00ff00u) | (x70[i] & 0xffu) << 16 | (x70[i] >> 16 & 0xffu));
@@ -422,7 +579,7 @@ int main(int argc, char **argv)
             five.fsmp[0] = snear;
             five.ftex[0] = srgb;
             run(into, 0, blue, &five, 1, "view 81");
-            if (!n10g_read(into, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+            if (!n10g_read(into, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
                 for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++) {          /* sRGB 128 is linear 55 */
                     const int r = (int)(px[i] & 0xff);
                     near += r >= 54 && r <= 56 && (px[i] & 0xffffff00u) == 0xff00ff00u;
@@ -430,7 +587,7 @@ int main(int argc, char **argv)
             n10g_release(red8);             /* the view holds the memory */
             five.ftex[0] = alpha;
             run(into, 0, blue, &five, 1, "view 1");
-            if (!n10g_read(into, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+            if (!n10g_read(into, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
                 for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
                     exact += px[i] == cs_rgba(0, 0, 0, ramp8[i]);
         }

@@ -15,15 +15,24 @@ typedef void (*n10g_say_fn)(const char *line);
 
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);
-/* 2D, one level; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1 or 30 */
-void *n10g_texture(uint32_t format, uint32_t width, uint32_t height);
+/* 2D with 1..floor(log2(max side))+1 levels; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1, 30 or 43 */
+void *n10g_texture(uint32_t format, uint32_t width, uint32_t height, uint32_t levels);
 /* v684 (gpu-port 79.1 item 4): the same memory with another format (the same one, 80/81, 70/71, 10/1), else NULL; n10g_release frees it */
 void *n10g_view(void *texture, uint32_t format);
 /* v679 (design 58.5): a texture over the memory of the IOSurface with this id, mapped in this process; formats 70, 80, 81, 115. n10g_write and
  * n10g_read refuse it: the CPU uses IOSurfaceLock. A pass cleans the caches around the GPU's use. */
 void *n10g_surface(uint32_t surface, uint32_t format, uint32_t width, uint32_t height);
-int n10g_write(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);        /* 0 = done */
-int n10g_read(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
+/* one level; its size is max(1, width >> level) x max(1, height >> level) */
+int n10g_write(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);  /* 0 = done */
+int n10g_read(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
+/* v685 (gpu-port 83.3): run at once, outside a pass; 0 = done, -1 = refused, -2 = the GPU failed. All levels from level 0; a copy
+ * needs one format on both sides. */
+int n10g_mipmaps(void *texture);
+int n10g_copy(void *source, uint32_t source_level, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, void *target, uint32_t target_level,
+    uint32_t dx, uint32_t dy);
+/* v685 (83.1): use this IOUserClient connection, before any other call; -1 = the library has another one already */
+int n10g_connect(uint32_t connection);
+uint32_t n10g_opens(void);              /* the connections the library opened itself */
 
 struct n10g_sampler_desc {
     uint32_t min_filter, mag_filter, mip_filter;        /* MTLSamplerMinMagFilter / MipFilter */
@@ -67,6 +76,7 @@ struct n10g_pass {
     void *target[N10G_TARGETS];                         /* texture objects by attachment, NULL = none; all of one size */
     uint32_t load[N10G_TARGETS];                        /* 0 = clear to clear[], 1 = keep the content */
     float clear[N10G_TARGETS][4];
+    uint32_t level[N10G_TARGETS];                       /* v685: the level drawn into; the pass has that level's size */
     const struct n10g_draw *draws;
     uint32_t ndraws;
     uint32_t jobs, status, refused;                     /* out: GPU jobs, the last job's status (1 = done), draws not made */

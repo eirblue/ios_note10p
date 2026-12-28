@@ -375,6 +375,17 @@ static IMP x8_new_pipeline;            /* N10Metal's own newRenderPipelineStateW
 static Class x8_device_class;           /* for +n10Counts: (NULL: N10Metal has no gallium) */
 /* v684 (gpu-port 79.3): X10, CARenderer without our queue and without stand-ins; the other parts fail (rc 74) when they needed one */
 static int x10_own, x8_hack;
+/* v685 (gpu-port 83.5): X11, an image at a third of its size with a trilinear filter; 1 = that frame was right, with a blit encoder asked for */
+static int x11_ok;
+
+static uint32_t
+x11_blits(void)
+{
+	const SEL sel = sel_registerName("n10Blits");
+
+	return x8_device_class != Nil && class_getClassMethod(x8_device_class, sel) != NULL ?
+	    ((uint32_t (*)(id, SEL))objc_msgSend)((id)x8_device_class, sel) : 0u;
+}
 
 /* one line of the result text, written at once */
 static void
@@ -829,6 +840,18 @@ x8_expected(uint32_t f, const uint32_t *px, uint32_t *dir)
 	uint32_t bad = 0, green = 0, blue = 0, up = 0, down = 0;
 
 	*dir = 0;
+	if (f == 11u) {         /* v685 (X11): the mean of the image's green and blue, within 8, inside the layer */
+		static const uint32_t at[3] = { 20u * 64u + 20u, 32u * 64u + 32u, 44u * 64u + 44u };
+
+		for (uint32_t i = 0; i < 3u; i++) {
+			for (int c = 0; c < 32; c += 8) {
+				const int d = (int)(px[at[i]] >> c & 0xffu) - (int)(0xff808000u >> c & 0xffu);
+
+				bad += d > 8 || d < -8 ? 1u : 0u;
+			}
+		}
+		return bad == 0;
+	}
 	if (f == 5u) {  /* v683 (75.1 item 7): green inside the round mask, the background at a corner of the layer outside it */
 		return x8_near(px[32u * 64u + 32u], 0xff00ff00u) && x8_near(px[17u * 64u + 17u], red);
 	}
@@ -914,8 +937,9 @@ x8_more(uint32_t conn, uint32_t want, uint32_t end, id r, id root, id<MTLTexture
 	    (void *(*)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, int))dlsym(cg, "CGImageCreate");
 	double (*now)(void) = (double (*)(void))dlsym(qc, "CACurrentMediaTime");
 	Class CAL = objc_getClass("CALayer"), CAG = objc_getClass("CAGradientLayer"), CAT = objc_getClass("CATransaction");
-	static uint32_t dots[64], px[4096];
+	static uint32_t dots[64], px[4096], fine[96 * 96];
 	id prev = nil;
+	uint32_t blits0 = 0;
 
 	if (colour == NULL || now == NULL || CAL == Nil || CAT == Nil) {
 		return;
@@ -955,6 +979,16 @@ x8_more(uint32_t conn, uint32_t want, uint32_t end, id r, id root, id<MTLTexture
 				((void (*)(id, SEL, double))objc_msgSend)(sub, sel_registerName("setCornerRadius:"), 16.0);
 				((void (*)(id, SEL, BOOL))objc_msgSend)(sub, sel_registerName("setMasksToBounds:"), YES);
 			}
+		} else if (f == 11u && space != NULL && provider != NULL && image != NULL) {
+			for (uint32_t i = 0; i < 96u * 96u; i++) {      /* single pixels of green and blue */
+				fine[i] = ((i ^ i / 96u) & 1u) != 0 ? 0xff00ff00u : 0xffff0000u;
+			}
+			void *img = image(96, 96, 8, 32, 384, space(), 1u /* premultiplied, alpha last */, provider(NULL, fine, sizeof(fine), NULL), NULL,
+			    false, 0);
+
+			blits0 = x11_blits();
+			((void (*)(id, SEL, id))objc_msgSend)(sub, sel_registerName("setContents:"), (id)img);
+			((void (*)(id, SEL, id))objc_msgSend)(sub, sel_registerName("setMinificationFilter:"), @"trilinear");
 		} else if (f == 4u) {
 			NSArray *two = [NSArray arrayWithObjects:(id)colour(0.0, 0.0, 1.0, 1.0), (id)colour(1.0, 1.0, 0.0, 1.0), nil];
 
@@ -1005,6 +1039,16 @@ x8_more(uint32_t conn, uint32_t want, uint32_t end, id r, id root, id<MTLTexture
 		n10g_say(conn, "N668X fr=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u", f, x8_distinct, x8_all, x8_ns, x8_pipes, x8_texs,
 		    (uint32_t)(s1[N10_STAT_DONE] - s0[N10_STAT_DONE]), px[32u * 64u + 32u], nz);
 		x8_frame(f, px, before, x8_skip - forwarded);
+		if (f == 11u) {
+			uint32_t now4[4], dir;
+
+			x8_counts(now4);
+			const uint32_t blits = x11_blits() - blits0, skip = now4[1] - before[1] + x8_skip - forwarded, flt = now4[3] - before[3];
+
+			x11_ok = x8_expected(f, px, &dir) && skip == 0 && flt == 0 && blits > 0;
+			x8_text("N685X11 ok=%u blits=%u skip=%u flt=%u c=%08x,%08x", x11_ok ? 1u : 0u, blits, skip, flt, px[20u * 64u + 20u],
+			    px[32u * 64u + 32u]);
+		}
 	}
 	[prev release];
 }
@@ -1181,7 +1225,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 	x8_conn = conn;
 	x8_frame_no = frame;
 	x8_detail_left = x8_stubs ? 0u : frame == 1u ? 1500u : frame == 9u ? 200u : 100u;
-	x10_own = frame == 10u;
+	x10_own = frame == 10u || frame == 11u;
 	@autoreleasepool {
 		id<MTLTexture> tex = nil;
 		id r = nil, layer = nil;
@@ -1336,7 +1380,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		    x8_ns, x8_pipes, x8_texs, jobs, first, nz, (uint32_t)(n10t_now_ms() - t0));
 		n10e_step(10);
 		if (r != nil && layer != nil && (b & 16u) && qc != NULL && cg != NULL && ((frame >= 2u && frame <= 8u) || x10_own)) {
-			x8_more(conn, x10_own ? 2u : frame, x10_own ? 6u : frame, r, layer, tex, qc, cg);
+			x8_more(conn, frame == 10u ? 2u : frame, frame == 10u ? 6u : frame, r, layer, tex, qc, cg);
 		}
 		{
 			uint32_t all[4];
@@ -1407,7 +1451,7 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 	}
 	if (start == 8u) {                      /* v671: step X8 and its own ring line; no restart. v680: last = the frame, 9 = X9 */
 		n10e_step(8);
-		if (last == 10u) {          /* v684: an exception of the renderer is the result */
+		if (last >= 10u) {          /* v684: an exception of the renderer is the result */
 			@try {
 				(void)x8_run(conn, dev, q, dev != nil && qok, pass, fail, t0, last);
 			} @catch (NSException *e) {
@@ -1602,6 +1646,9 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 			x8_text("N684X miss T pixelFormat");
 		}
 		rc = 74;
+	}
+	if (start == 8u && last == 11u && rc == 0 && !x11_ok) {      /* v685: X11 */
+		rc = 1;
 	}
 	if (conn != 0) {
 		n10t_close(conn);

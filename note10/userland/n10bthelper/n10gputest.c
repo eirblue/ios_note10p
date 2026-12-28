@@ -580,10 +580,12 @@ static const struct t_part t_plan[] = {
 	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 28 }, { 'C', "gpuc", 29 },
 	/* v684 (gpu-port 79.3): C30 the methods QuartzCore asks for, C31 texture views; C25..C27 (passed, code unchanged) are not run */
 	{ 'C', "gpuc", 30 }, { 'C', "gpuc", 31 },
+	/* v685 (gpu-port 83.5): C32 one connection per process, C33 mip levels, C34 copies; X11 a trilinear layer */
+	{ 'C', "gpuc", 32 }, { 'C', "gpuc", 33 }, { 'C', "gpuc", 34 },
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
 	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
 	{ 'C', "gpuc", 21 }, { 'C', "gpuc", 20 },               /* C12, C11 */
-	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 10 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
+	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 10 }, { 'X', "gpux", 11 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
 }, t_speed[] = { { 'C', "gpuc", 9 }, { 'C', "gpuc", 15 }, { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -603,14 +605,15 @@ faults(void)
 
 static uint32_t t_retries;
 
-/* v681 (design 67.2): the parts the arm needs, all with rc=0 in this boot: K1, C8, C9, recovery, S1-S5, X8 f1-f6, X9; v684: C30 and X10 */
+/* v681 (design 67.2): the parts the arm needs, all with rc=0 in this boot: K1, C8, C9, recovery, S1-S5, X8 f1-f6, X9; v684: C30 and X10; v685: C32..C34 and X11 */
 static const struct t_part sw_need[] = {
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 }, { 'S', "gpuc", 19 }, { 'K', "gpuc", 11 }, { 'C', "gpuc", 8 },
 	{ 'C', "gpuc", 9 }, { 'C', "gpuc", 21 }, { 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
 	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 9 }, { 'C', "gpuc", 30 }, { 'X', "gpux", 10 },
+	{ 'C', "gpuc", 32 }, { 'C', "gpuc", 33 }, { 'C', "gpuc", 34 }, { 'X', "gpux", 11 },
 };
 #define SW_S1_S5        0xfu
-#define SW_NEED         0x1ffffu
+#define SW_NEED         0x1fffffu
 static uint32_t t_good;
 /* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
 static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29 };
@@ -633,14 +636,14 @@ t_one(const struct t_part *p, uint64_t want)
 		return 0;
 	}
 	(void)snprintf(num, sizeof(num), "%u", p->num);
-	if (p->tag == 'X') {            /* "gpux 8 <frame> 1 [stubs]": one frame of X8, 9 = X9, 10 = X10 */
+	if (p->tag == 'X') {            /* "gpux 8 <frame> 1 [stubs]": one frame of X8, 9 = X9, 10 = X10, 11 = X11 */
 		argv[2] = "8";
 		argv[3] = num;
 		argv[4] = "1";
 	}
 	r = n10t_child(argv, 60000u, &code);
 	/* v674 (design 43.5): an X8 child that died in the renderer runs once more, with stubs. v680: three such runs at most (result text) */
-	if (p->tag == 'X' && p->num != 10u && t_retries < 3u && ((r == N10T_EXIT && (code == 64 + 9 || code == 81)) || r == N10T_SIGNAL || r == N10T_TIMEOUT)) {
+	if (p->tag == 'X' && p->num < 10u && t_retries < 3u && ((r == N10T_EXIT && (code == 64 + 9 || code == 81)) || r == N10T_SIGNAL || r == N10T_TIMEOUT)) {
 		t_retries++;
 		again = 1;                              /* v682 (71.3): the retry runs with stubs and mrt=0 and never counts for the arm */
 		argv[5] = "1";
@@ -1072,11 +1075,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=684 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=685 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=684 open");
+		say(0, "N668T end v=685 open");
 	}
 	sw_tests();
 	return 0;

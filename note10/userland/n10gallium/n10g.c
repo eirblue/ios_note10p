@@ -28,8 +28,10 @@ static void die(int line)
 #include "n10air.h"
 #include "util/format/u_format.h"
 #include "compiler/nir/nir_serialize.h"
+#include "util/u_gen_mipmap.h"
 #include "util/blob.h"
 #ifndef N10_HOSTSW
+#include "n10k.h"
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
 #endif
@@ -92,6 +94,19 @@ static int no_room(void)
 static int software;                /* softpipe, not panfrost */
 #endif
 
+/* v685 (83.4 item 4): the step of up() that failed, once */
+static int up_failed(const char *step)
+{
+    static int said;
+    char text[48];
+
+    if (!said++) {
+        snprintf(text, sizeof(text), "N681B up step=%s", step);
+        note(text);
+    }
+    return -1;
+}
+
 static int up(void)
 {
     static const driOptionDescription options[] = {
@@ -100,7 +115,7 @@ static int up(void)
     static driOptionCache info, cache;
 
     if (gpu)
-        return gctx ? 0 : -1;       /* v680: one screen; a lost context that could not be made again stays lost */
+        return gctx ? 0 : up_failed("context");     /* v680: one screen; a lost context that could not be made again stays lost */
 #ifdef N10_HOSTSW
     const char *host = getenv("N10_R3B");
     if (!host || strcmp(host, "drm")) {
@@ -115,7 +130,7 @@ static int up(void)
     const int fd = n10_drm_open();
 #endif
     if (fd < 0)
-        return -1;
+        return up_failed("open");
     /* v679 (design 58.2): the driver's buffer cache is switched per child, to be measured both ways */
     setenv("PAN_MESA_DEBUG", getenv("N10_BOCACHE") ? "linear,noafbc,nocrc" : "linear,noafbc,nocrc,nocache", 1);
     glsl_type_singleton_init_or_ref();
@@ -123,9 +138,9 @@ static int up(void)
     const struct pipe_screen_config config = { .options = &cache, .options_info = &info };
     gpu = panfrost_create_screen(fd, &config, NULL);
     if (!gpu)
-        return -1;
+        return up_failed("screen");
     gctx = gpu->context_create(gpu, NULL, 0);
-    return gctx ? 0 : -1;
+    return gctx ? 0 : up_failed("context");
 }
 
 /* ---- every call on its own 8 MiB thread, one at a time ---- */
@@ -246,6 +261,7 @@ struct texture {
     uint32_t width, height, bpp;
     uint32_t surface;                   /* v679: the stand-in's handle of an imported IOSurface, else 0 */
     uint32_t format;                    /* v682: MTLPixelFormat */
+    uint32_t levels;                    /* v685: mip levels of the resource */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -277,6 +293,7 @@ static enum pipe_format format_of(uint32_t mtl, uint32_t *bpp)
         { 115, PIPE_FORMAT_R16G16B16A16_FLOAT, 8 }, { 10, PIPE_FORMAT_R8_UNORM, 1 }, { 30, PIPE_FORMAT_R8G8_UNORM, 2 },
         { 55, PIPE_FORMAT_R32_FLOAT, 4 },       /* v682 (71.2 item 4): our own textures only */
         { 1, PIPE_FORMAT_A8_UNORM, 1 }, { 71, PIPE_FORMAT_R8G8B8A8_SRGB, 4 },       /* v684 (79.1 item 4) */
+        { 43, PIPE_FORMAT_B5G5R5A1_UNORM, 2 },     /* v685 (83.2): our own textures only */
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(t); i++)
@@ -313,7 +330,7 @@ static enum pipe_format object_format(const struct texture *t)
 
 struct make_call {
     size_t bytes;
-    uint32_t format, width, height;
+    uint32_t format, width, height, levels;
     const struct texture *of;           /* v684: the texture a view is of */
     const struct n10g_sampler_desc *sampler;
     void *result;
@@ -366,14 +383,15 @@ static uint32_t targets_used(void)
     return s && !strcmp(s, "0") ? 1u : N10G_TARGETS;
 }
 
-static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t height)
+static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
 {
     struct texture *o;
     struct pipe_resource t;
     uint32_t bpp = 0;
     const enum pipe_format f = format_of(format, &bpp);
 
-    if (f == PIPE_FORMAT_NONE || !width || !height || width > 4096 || height > 4096 || !(o = calloc(1, sizeof(*o))))
+    if (f == PIPE_FORMAT_NONE || !width || !height || width > 4096 || height > 4096 || !levels ||
+        levels > util_logbase2(MAX2(width, height)) + 1 || !(o = calloc(1, sizeof(*o))))
         return NULL;
     memset(&t, 0, sizeof(t));
     t.target = PIPE_TEXTURE_2D;
@@ -382,8 +400,10 @@ static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t hei
     t.height0 = height;
     t.depth0 = 1;
     t.array_size = 1;
+    t.last_level = levels - 1;
     t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
     o->kind = K_TEXTURE;
+    o->levels = levels;
     o->width = width;
     o->height = height;
     o->bpp = bpp;
@@ -402,13 +422,13 @@ static void *texture_run(void *arg)
     struct make_call *c = arg;
 
     if (!up())
-        c->result = texture_new(c->format, c->width, c->height);
+        c->result = texture_new(c->format, c->width, c->height, c->levels);
     return NULL;
 }
 
-__attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint32_t width, uint32_t height)
+__attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
 {
-    struct make_call c = { .format = format, .width = width, .height = height };
+    struct make_call c = { .format = format, .width = width, .height = height, .levels = levels };
 
     return on_thread(texture_run, &c) ? NULL : c.result;
 }
@@ -436,6 +456,7 @@ static void *view_run(void *arg)
     o->width = t->width;
     o->height = t->height;
     o->bpp = t->bpp;
+    o->levels = t->levels;
     o->surface = t->surface;
     o->format = c->format;
     pipe_resource_reference(&o->r, t->r);
@@ -451,7 +472,17 @@ __attribute__((visibility("default"))) void *n10g_view(void *texture, uint32_t f
     return on_thread(view_run, &c) ? NULL : c.result;
 }
 
-struct copy_call { struct texture *t; uint32_t x, y, w, h; void *data; size_t row; int write, result; };
+struct copy_call { struct texture *t; uint32_t level, x, y, w, h; void *data; size_t row; int write, result; };
+
+/* the region lies inside the level */
+static int inside(const struct texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    if (level >= t->levels || !w || !h)
+        return 0;
+    const uint32_t lw = u_minify(t->width, level), lh = u_minify(t->height, level);
+
+    return x < lw && y < lh && w <= lw - x && h <= lh - y;
+}
 
 static void *copy_run(void *arg)
 {
@@ -459,15 +490,15 @@ static void *copy_run(void *arg)
     struct texture *t = c->t;
     struct pipe_box box;
 
-    if (!t || t->kind != K_TEXTURE || t->surface || !c->data || !c->w || !c->h || c->x >= t->width || c->y >= t->height ||
-        c->w > t->width - c->x || c->h > t->height - c->y || c->row < (size_t)c->w * t->bpp)
+    if (!t || t->kind != K_TEXTURE || t->surface || !c->data || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
+        c->row < (size_t)c->w * t->bpp)
         return NULL;
     u_box_2d(c->x, c->y, c->w, c->h, &box);
     if (c->write) {
-        gctx->texture_subdata(gctx, t->r, 0, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
+        gctx->texture_subdata(gctx, t->r, c->level, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
     } else {
         struct pipe_transfer *transfer = NULL;
-        const uint8_t *map = gctx->texture_map(gctx, t->r, 0, PIPE_MAP_READ, &box, &transfer);
+        const uint8_t *map = gctx->texture_map(gctx, t->r, c->level, PIPE_MAP_READ, &box, &transfer);
         if (!map)
             return NULL;
         for (uint32_t y = 0; y < c->h; y++)
@@ -478,18 +509,18 @@ static void *copy_run(void *arg)
     return NULL;
 }
 
-__attribute__((visibility("default"))) int n10g_write(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data,
-                                                      size_t row)
+__attribute__((visibility("default"))) int n10g_write(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                                      const void *data, size_t row)
 {
-    struct copy_call c = { texture, x, y, w, h, (void *)data, row, 1, -1 };
+    struct copy_call c = { texture, level, x, y, w, h, (void *)data, row, 1, -1 };
 
     return on_thread(copy_run, &c) ? -1 : c.result;
 }
 
-__attribute__((visibility("default"))) int n10g_read(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data,
-                                                     size_t row)
+__attribute__((visibility("default"))) int n10g_read(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                                     void *data, size_t row)
 {
-    struct copy_call c = { texture, x, y, w, h, data, row, 0, -1 };
+    struct copy_call c = { texture, level, x, y, w, h, data, row, 0, -1 };
 
     return on_thread(copy_run, &c) ? -1 : c.result;
 }
@@ -931,6 +962,7 @@ __attribute__((visibility("default"))) void n10g_release(void *object)
 
 struct pass_state {
     struct texture *target[N10G_TARGETS];       /* v682: the pass's attachments, NULL = none */
+    uint32_t level[N10G_TARGETS];
     uint32_t width, height, used;               /* used = 1: N10_MRT=0 */
     struct texture *blank;              /* bound where a shader has a texture slot and the draw has none */
     void *plain;                        /* the same for samplers */
@@ -952,7 +984,7 @@ static struct pipe_sampler_view *view_of(struct texture *t)
 static int is_target(const struct texture *t)
 {
     for (unsigned i = 0; i < N10G_TARGETS; i++)         /* v684: a view of a target is the target's memory */
-        if (ps.target[i] && t->r == ps.target[i]->r)
+        if (ps.target[i] && t->r == ps.target[i]->r && t->levels == 1)     /* v685 (83.2): another level may be sampled */
             return 1;
     return 0;
 }
@@ -1326,6 +1358,7 @@ static void *surface_run(void *arg)
     o->width = c->width;
     o->height = c->height;
     o->bpp = bpp;
+    o->levels = 1;
     o->format = c->format;
     o->surface = handle;
     listed(o);              /* v681: n10g_release takes it off the list */
@@ -1375,12 +1408,19 @@ static void *pass_run(void *arg)
             continue;
         if (ps.target[t]->kind != K_TEXTURE)
             return NULL;
-        if (ps.width && (ps.target[t]->width != ps.width || ps.target[t]->height != ps.height)) {
+        ps.level[t] = p->level[t];
+        if (ps.level[t] >= ps.target[t]->levels) {
+            note("N685G pass refused: a level outside the texture");
+            return NULL;
+        }
+        const uint32_t w = u_minify(ps.target[t]->width, ps.level[t]), h = u_minify(ps.target[t]->height, ps.level[t]);
+
+        if (ps.width && (w != ps.width || h != ps.height)) {
             note("N682G pass refused: attachments of two sizes");
             return NULL;
         }
-        ps.width = ps.target[t]->width;
-        ps.height = ps.target[t]->height;
+        ps.width = w;
+        ps.height = h;
         count = t + 1;
     }
     if (!ps.width)
@@ -1395,7 +1435,7 @@ static void *pass_run(void *arg)
     if (!ps.blank) {
         static const uint32_t black[2] = { 0, 0 };
         struct pipe_box box;
-        ps.blank = texture_new(70, 1, 1);
+        ps.blank = texture_new(70, 1, 1, 1);
         ps.plain = sampler_cso(&plain);
         CHECK(ps.blank && ps.plain);
         u_box_2d(0, 0, 1, 1, &box);
@@ -1415,6 +1455,7 @@ static void *pass_run(void *arg)
             continue;
         memset(&st, 0, sizeof(st));
         st.format = object_format(ps.target[t]);
+        st.u.tex.level = ps.level[t];
         colour[t] = gctx->create_surface(gctx, ps.target[t]->r, &st);
         CHECK(colour[t]);
         fb.cbufs[t] = colour[t];
@@ -1501,6 +1542,117 @@ __attribute__((visibility("default"))) int n10g_pass(struct n10g_pass *p)
     p->status = ~0u;
     p->refused = 0;
     return on_thread(pass_run, &c) ? -1 : c.result;
+}
+
+/* ---- v685 (gpu-port 83.3): mip levels and copies, on the GPU, outside a pass ---- */
+
+struct blit_call {
+    struct texture *source, *target;
+    uint32_t slevel, sx, sy, w, h, dlevel, dx, dy;
+    int mipmaps, result;
+};
+
+static void *blit_run(void *arg)
+{
+    struct blit_call *c = arg;
+    struct texture *s = c->source, *d = c->target;
+
+    if (!d || d->kind != K_TEXTURE)
+        return NULL;
+    if (c->mipmaps) {
+        if (d->levels == 1) {
+            c->result = 0;
+            return NULL;
+        }
+        s = d;
+    } else if (!s || s->kind != K_TEXTURE || s->r->format != d->r->format || !inside(s, c->slevel, c->sx, c->sy, c->w, c->h) ||
+               !inside(d, c->dlevel, c->dx, c->dy, c->w, c->h)) {
+        note("N685G copy refused: formats or region");
+        return NULL;
+    }
+    c->result = -2;
+#ifdef N10_HOSTSW
+    if (failed_before || up())
+        return NULL;
+#else
+    if (up() || no_room())
+        return NULL;
+#endif
+    n10_drm_last_status = N10_ST_DONE;
+#ifndef N10_HOSTSW
+    sync_one(s, N10_SURF_BEFORE_GPU);
+    sync_one(d, N10_SURF_BEFORE_GPU);
+#endif
+    int made = 1;
+
+    if (c->mipmaps) {
+        const enum pipe_format f = object_format(d);
+
+        if (!gctx->generate_mipmap || !gctx->generate_mipmap(gctx, d->r, f, 0, d->levels - 1, 0, 0))
+            made = util_gen_mipmap(gctx, d->r, f, 0, d->levels - 1, 0, 0, PIPE_TEX_FILTER_LINEAR);
+    } else {
+        struct pipe_blit_info b;
+
+        memset(&b, 0, sizeof(b));
+        b.src.resource = s->r;
+        b.src.level = c->slevel;
+        b.src.format = s->r->format;
+        u_box_2d((int)c->sx, (int)c->sy, (int)c->w, (int)c->h, &b.src.box);
+        b.dst.resource = d->r;
+        b.dst.level = c->dlevel;
+        b.dst.format = d->r->format;
+        u_box_2d((int)c->dx, (int)c->dy, (int)c->w, (int)c->h, &b.dst.box);
+        b.mask = PIPE_MASK_RGBA;
+        b.filter = PIPE_TEX_FILTER_NEAREST;
+        gctx->blit(gctx, &b);
+    }
+    finish_frame(gctx);
+    failed_before = n10_drm_last_status != N10_ST_DONE;
+#ifndef N10_HOSTSW
+    sync_one(d, N10_SURF_AFTER_GPU);
+    if (no_room() && n10_drm_nomem)
+        failed_before = 1;
+#endif
+    if (failed_before) {
+        context_again();
+        return NULL;
+    }
+    c->result = made ? 0 : -1;
+    return NULL;
+}
+
+__attribute__((visibility("default"))) int n10g_mipmaps(void *texture)
+{
+    struct blit_call c = { .target = texture, .mipmaps = 1, .result = -1 };
+
+    return on_thread(blit_run, &c) ? -2 : c.result;
+}
+
+__attribute__((visibility("default"))) int n10g_copy(void *source, uint32_t source_level, uint32_t sx, uint32_t sy, uint32_t w,
+                                                     uint32_t h, void *target, uint32_t target_level, uint32_t dx, uint32_t dy)
+{
+    struct blit_call c = { source, target, source_level, sx, sy, w, h, target_level, dx, dy, 0, -1 };
+
+    return on_thread(blit_run, &c) ? -2 : c.result;
+}
+
+__attribute__((visibility("default"))) int n10g_connect(uint32_t connection)
+{
+#ifdef N10_HOSTSW
+    (void)connection;
+    return 0;
+#else
+    return n10k_adopt(connection);
+#endif
+}
+
+__attribute__((visibility("default"))) uint32_t n10g_opens(void)
+{
+#ifdef N10_HOSTSW
+    return 0;
+#else
+    return n10k_opens();
+#endif
 }
 
 __attribute__((visibility("default"))) void n10g_test_fault(void)

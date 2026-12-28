@@ -14,7 +14,7 @@ int main(void)
         }
         n10g_release(s);
     }
-    keep = n10g_texture(80, 64, 64);
+    keep = n10g_texture(80, 64, 64, 1);
     s = n10g_surface(6, 80, 64, 64);
     if (!keep || !s) {
         printf("S create refused\n");

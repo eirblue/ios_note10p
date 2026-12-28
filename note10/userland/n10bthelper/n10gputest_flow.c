@@ -171,12 +171,12 @@ main(void)
 		if (scenario == 1) {
 			CHECK(strstr(text, "part=K11 rc=1") != NULL);
 			CHECK(strstr(children, " gpuc:2 ") != NULL && strstr(children, " gpuc:16 ") != NULL && strstr(children, " gpux:4") != NULL);
-			CHECK(strstr(children, " gpuc:29") != NULL && strstr(text, "ran=28 planned=28") != NULL);
-			CHECK(strstr(children, " gpuc:30 gpuc:31 ") != NULL && strstr(children, " gpux:10 ") != NULL && strstr(children, " gpuc:25") == NULL);
+			CHECK(strstr(children, " gpuc:29") != NULL && strstr(text, "ran=32 planned=32") != NULL);
+			CHECK(strstr(children, " gpuc:30 gpuc:31 gpuc:32 gpuc:33 gpuc:34 ") != NULL && strstr(children, " gpux:10 gpux:11 ") != NULL && strstr(children, " gpuc:25") == NULL);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C2 rc=80") != NULL && strstr(children, " gpuc:8") != NULL);
 		} else if (scenario == 3) {
-			CHECK(strstr(text, "N668T left (time): S18 X1 ") != NULL && strstr(text, " X8") != NULL);
+			CHECK(strstr(text, "N668T left (time): C34 S16 ") != NULL && strstr(text, " X8") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
 		} else if (scenario == 5 || scenario == 7) {
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && sw_arms == 0 && sw_kills == 1);

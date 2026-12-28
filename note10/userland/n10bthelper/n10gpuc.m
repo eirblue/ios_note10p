@@ -3,6 +3,7 @@
  * process, with our own metallib (n10c2.metal). 2: C1 (a pass that only clears) and C2 (one triangle); 3 indexed quad with a vertex
  * descriptor and scissor; 4 blending; 5 textured quads; 6 half values and control flow; 7 a buffer changed between command buffers, load
  * action Load, setVertexBytes; 8 create / draw / release rounds; 9 speed; 10 C2 again after two refused shaders.
+ * v685 (gpu-port 83.5): 32 two devices, 33 mip levels, 34 blit copies.
  * v680 (design 62.4): 20 = C11, command buffers committed without waiting; 21 = C12, a right pass, a wanted fault, a right pass.
  */
 #import <Foundation/Foundation.h>
@@ -1464,6 +1465,299 @@ c_views(void)
 	[(id)ps release];
 }
 
+/* ---- v685 (gpu-port 83.5): C32 two devices, C33 mip levels, C34 copies ---- */
+
+/* C32: a second device of the process takes the same connection; the library opens none of its own */
+static void
+c_devices(void)
+{
+	Class cls = NSClassFromString(@"N10MTLDevice");
+	mach_port_t s = IOServiceGetMatchingService(0, IOServiceMatching(N10_GPU_SERVICE));
+	id<MTLDevice> first = c_dev, second = s != 0 ? (id<MTLDevice>)[(id<N10AcceleratorDevice>)[cls alloc] initWithAcceleratorPort:s] : nil;
+	id<MTLCommandQueue> first_q = c_q;
+	id<MTLLibrary> first_lib = c_lib;
+	uint32_t (*opens)(void) = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "n10g_opens");
+	uint32_t conn[2] = { 0, 0 }, opened = 99u, live = 0, right = 0;
+	uint64_t st[N10_STATS] = { 0 };
+	NSError *err = nil;
+
+	if (s != 0) {
+		(void)IOObjectRelease(s);
+	}
+	if (opens == NULL) {
+		void *mesa = dlopen(N10_BUNDLE "/n10mesa.dylib", RTLD_NOW);
+
+		opens = mesa != NULL ? (uint32_t (*)(void))dlsym(mesa, "n10g_opens") : NULL;
+	}
+	Ivar iv = class_getInstanceVariable(cls, "_n10conn");
+
+	if (second != nil && iv != NULL) {
+		conn[0] = *(const uint32_t *)(const void *)((const char *)(const void *)first + ivar_getOffset(iv));
+		conn[1] = *(const uint32_t *)(const void *)((const char *)(const void *)second + ivar_getOffset(iv));
+		dispatch_data_t data = dispatch_data_create(n10c2_metallib, n10c2_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+
+		c_dev = second;                 /* buffer, texture, pipeline and queue of the second device */
+		c_q = [second newCommandQueue];
+		c_lib = [second newLibraryWithData:data error:&err];
+		dispatch_release(data);
+		id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c_fs", 0, MTLPixelFormatRGBA8Unorm);
+		id<MTLTexture> t = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0);
+		id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full)), red = c_buffer(cs_red, sizeof(cs_red));
+
+		if (ps != nil && t != nil && c_q != nil) {
+			id<MTLCommandBuffer> cb = [c_q commandBuffer];
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(t, MTLLoadActionClear, 0, 0, 1)];
+
+			c_strip(enc, ps, full, red);
+			c_finish(cb, enc);
+			memset(c_px, 0, sizeof(c_px));
+			[t getBytes:c_px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+			for (uint32_t i = 0; i < 4096u; i++) {
+				right += c_px[i] == 0xff0000ffu ? 1u : 0u;
+			}
+			/* the bundle's connection: the library's objects are this client's */
+			if (n10t_call(conn[1], N10_SEL_STATS, NULL, 0, st, N10_STATS, NULL, 0) == 0) {
+				live = (uint32_t)st[N10_STAT_LIVE];
+			}
+		}
+		opened = opens != NULL ? opens() : 99u;
+		[full release];
+		[red release];
+		[t release];
+		[(id)ps release];
+		[c_lib release];
+		[c_q release];
+		c_dev = first;
+		c_q = first_q;
+		c_lib = first_lib;
+	}
+	n10g_say(c_conn, "N685C32 ok=%u same=%u opens=%u live=%u px=%u/4096",
+	    conn[0] != 0 && conn[0] == conn[1] && opened == 0 && live > 0 && right == 4096u ? 1u : 0u,
+	    conn[0] != 0 && conn[0] == conn[1] ? 1u : 0u, opened, live, right);
+	[second release];
+}
+
+/* the caller owns it */
+static id<MTLTexture>
+c_mips(MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger levels)
+{
+	MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+	id<MTLTexture> t;
+
+	[td setTextureType:MTLTextureType2D];
+	[td setPixelFormat:format];
+	[td setWidth:w];
+	[td setHeight:h];
+	[td setMipmapLevelCount:levels];
+	[td setStorageMode:MTLStorageModeShared];
+	[td setUsage:MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead];
+	t = [c_dev newTextureWithDescriptor:td];
+	[td release];
+	return t;
+}
+
+static void
+c_fill_level(id<MTLTexture> t, uint32_t k, uint32_t w, uint32_t h, const void *data, uint32_t bytes)
+{
+	[t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:k withBytes:data bytesPerRow:w * bytes];
+}
+
+static uint32_t c_level_px[CS33_W * CS33_H];
+
+/* the texels of level k that are wrong; bits < 0: a generated level */
+static uint32_t
+c_level_bad(id<MTLTexture> t, uint32_t format, uint32_t k, int bits)
+{
+	const uint32_t w = cs33_side(CS33_W, k), h = cs33_side(CS33_H, k), bytes = format == 43u ? 2u : 4u;
+
+	memset(c_level_px, 0x5a, sizeof(c_level_px));
+	[t getBytes:c_level_px bytesPerRow:w * bytes fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:k];
+	return bits < 0 ? cs33_mean_bad(c_level_px, format, w * h) : cs33_colour_bad(c_level_px, format, w * h, (uint32_t)bits);
+}
+
+/* clamped to one level, nearest between levels */
+static id<MTLSamplerState>
+c_level_sampler(MTLSamplerMinMagFilter filter)
+{
+	MTLSamplerDescriptor *d = [[NSClassFromString(@"MTLSamplerDescriptor") alloc] init];
+	id<MTLSamplerState> s;
+
+	d.minFilter = filter;
+	d.magFilter = filter;
+	d.mipFilter = MTLSamplerMipFilterNearest;
+	s = [c_dev newSamplerStateWithDescriptor:d];
+	[d release];
+	return s;
+}
+
+/* one draw of a full quad into level k of a texture; returns 0 when the command buffer completed */
+static uint32_t
+c_level_pass(id<MTLTexture> target, uint32_t k, id<MTLRenderPipelineState> ps, id<MTLBuffer> full, id<MTLBuffer> colour,
+    id<MTLTexture> source, id<MTLSamplerState> s, float lod)
+{
+	MTLRenderPassDescriptor *pd = c_pass(target, MTLLoadActionClear, 0, 0, 0);
+
+	pd.colorAttachments[0].level = k;
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pd];
+
+	if (source != nil) {
+		[enc setFragmentTexture:source atIndex:0];
+		[enc setFragmentSamplerState:s atIndex:0];
+		[enc setFragmentBytes:&lod length:sizeof(lod) atIndex:0];
+	}
+	c_strip(enc, ps, full, colour);
+	c_finish(cb, enc);
+	return [cb status] == MTLCommandBufferStatusCompleted ? 0u : CS_SIZE;
+}
+
+/* C33 for one format: levels written by the CPU and sampled; drawn into; generated; drawn each from the one before */
+static void
+c_levels_one(uint32_t format)
+{
+	const uint32_t bytes = format == 43u ? 2u : 4u;
+	static uint32_t data[CS33_W * CS33_H];
+	const MTLPixelFormat f = (MTLPixelFormat)format;
+	id<MTLTexture> t = c_mips(f, CS33_W, CS33_H, CS33_LEVELS), m = c_mips(f, CS33_W, CS33_H, CS33_LEVELS),
+	    d = c_mips(f, CS33_W, CS33_H, CS33_LEVELS);
+	id<MTLRenderPipelineState> sample = c_pipeline(@"n10c5_vs", @"n10c33_fs", 0, MTLPixelFormatRGBA8Unorm),
+	    fill = c_pipeline(@"n10c2_vs", @"n10c_fs", 0, f), down = c_pipeline(@"n10c5_vs", @"n10c33_fs", 0, f);
+	id<MTLSamplerState> near = c_level_sampler(MTLSamplerMinMagFilterNearest), linear = c_level_sampler(MTLSamplerMinMagFilterLinear);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	uint32_t a = 0, b = 0, c = 0, dd = 0, red = 0;
+	const int made = t != nil && m != nil && d != nil && sample != nil && fill != nil && down != nil && near != nil && linear != nil;
+
+	if (made) {
+		for (uint32_t k = 0; k < CS33_LEVELS; k++) {
+			const uint32_t w = cs33_side(CS33_W, k), h = cs33_side(CS33_H, k);
+
+			cs33_colour(data, format, w * h, k + 1u);
+			c_fill_level(t, k, w, h, data, bytes);
+		}
+		for (uint32_t k = 0; k < CS33_LEVELS; k++) {
+			a += c_level_pass(c_target, 0, sample, full, nil, t, near, (float)k);
+			c_read();
+			for (uint32_t i = 0; i < 4096u; i++) {
+				a += c_px[i] != cs33_seen(k + 1u) ? 1u : 0u;
+			}
+		}
+		for (uint32_t k = 0; k < CS33_LEVELS; k++) {
+			const uint32_t bits = CS33_LEVELS - k;
+			float colour[16];
+
+			for (uint32_t i = 0; i < 16u; i++) {
+				colour[i] = (float)(bits >> (i & 3u) & 1u);
+			}
+			id<MTLBuffer> col = c_buffer(colour, sizeof(colour));
+
+			b += c_level_pass(t, k, fill, full, col, nil, nil, 0);
+			b += c_level_bad(t, format, k, (int)bits);
+			if (k == 1u) {
+				red = format == 43u ? c_level_px[0] & 0xffffu : c_level_px[0];
+			}
+			[col release];
+		}
+		cs33_pattern(data, format);
+		c_fill_level(m, 0, CS33_W, CS33_H, data, bytes);
+		c_fill_level(d, 0, CS33_W, CS33_H, data, bytes);
+		id<MTLCommandBuffer> cb = [c_q commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+
+		[blit generateMipmapsForTexture:m];
+		[blit endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		c += blit != nil && [cb status] == MTLCommandBufferStatusCompleted ? 0u : CS_SIZE;
+		for (uint32_t k = 1; k < CS33_LEVELS; k++) {
+			c += c_level_bad(m, format, k, -1);
+		}
+		for (uint32_t k = 1; k < CS33_LEVELS; k++) {
+			dd += c_level_pass(d, k, down, full, nil, d, linear, (float)(k - 1u));
+			dd += c_level_bad(d, format, k, -1);
+		}
+	}
+	n10g_say(c_conn, "N685C33 ok=%u f=%u a=%u b=%u c=%u d=%u red=%08x",
+	    made && a == 0 && b == 0 && c == 0 && dd == 0 && (format != 43u || red == 0xfc00u) ? 1u : 0u, format, a, b, c, dd, red);
+	[t release];
+	[m release];
+	[d release];
+	[(id)sample release];
+	[(id)fill release];
+	[(id)down release];
+	[near release];
+	[linear release];
+	[full release];
+}
+
+static void
+c_blit_copy(id<MTLBlitCommandEncoder> blit, id<MTLTexture> from, NSUInteger slevel, NSUInteger sx, NSUInteger sy, NSUInteger w,
+    NSUInteger h, id<MTLTexture> to, NSUInteger dlevel, NSUInteger dx, NSUInteger dy)
+{
+	[blit copyFromTexture:from sourceSlice:0 sourceLevel:slevel sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
+	    toTexture:to destinationSlice:0 destinationLevel:dlevel destinationOrigin:MTLOriginMake(dx, dy, 0)];
+}
+
+/* C34: texture to texture, surface to texture, texture to surface: exact, nothing outside touched */
+static void
+c_copies(void)
+{
+	static uint32_t px[4096];
+	id<MTLTexture> s = c_mips(MTLPixelFormatBGRA8Unorm, 64, 64, 3), d = c_mips(MTLPixelFormatBGRA8Unorm, 64, 64, 3),
+	    from = c_mips(MTLPixelFormatBGRA8Unorm, 64, 64, 1);
+	IOSurfaceRef in = s_new(64, 64), out = s_new(64, 64);
+	id<MTLTexture> tin = in != NULL ? s_texture(in) : nil, tout = out != NULL ? s_texture(out) : nil;
+	uint32_t bad[3] = { 0, 0, 0 }, st = 0;
+	const int made = s != nil && d != nil && from != nil && tin != nil && tout != nil;
+
+	if (made) {
+		cs34_fill(px, 64, 64, 1);
+		c_fill_level(s, 0, 64, 64, px, 4);
+		cs34_fill(px, 32, 32, 2);
+		c_fill_level(s, 1, 32, 32, px, 4);
+		cs34_fill(px, 64, 64, 3);
+		c_fill_level(d, 0, 64, 64, px, 4);
+		c_fill_level(from, 0, 64, 64, px, 4);
+		cs34_fill(px, 16, 16, 4);
+		c_fill_level(d, 2, 16, 16, px, 4);
+		cs34_fill(px, 64, 64, 5);
+		c_fill_level(tin, 0, 64, 64, px, 4);
+		cs34_fill(px, 64, 64, 6);
+		c_fill_level(tout, 0, 64, 64, px, 4);
+		id<MTLCommandBuffer> cb = [c_q commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+
+		c_blit_copy(blit, s, 1, 4, 6, 20, 10, d, 0, 30, 40);
+		c_blit_copy(blit, s, 0, 10, 12, 8, 8, d, 2, 4, 4);
+		c_blit_copy(blit, tin, 0, 3, 5, 24, 16, from, 0, 8, 9);
+		c_blit_copy(blit, s, 0, 7, 2, 30, 20, tout, 0, 11, 13);
+		[blit endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		st = blit != nil ? (uint32_t)[cb status] : 0u;
+		[d getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+		bad[0] = cs34_bad(px, 64, 64, 30, 40, 20, 10, 4, 6, 2, 3);
+		[d getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:2];
+		bad[0] += cs34_bad(px, 16, 16, 4, 4, 8, 8, 10, 12, 1, 4);
+		[from getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+		bad[1] = cs34_bad(px, 64, 64, 8, 9, 24, 16, 3, 5, 5, 3);
+		[tout getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+		bad[2] = cs34_bad(px, 64, 64, 11, 13, 30, 20, 7, 2, 1, 6);
+	}
+	n10g_say(c_conn, "N685C34 ok=%u st=%u tt=%u st2=%u ts=%u", made && st == MTLCommandBufferStatusCompleted && bad[0] == 0 && bad[1] == 0 &&
+	    bad[2] == 0 ? 1u : 0u, st, bad[0], bad[1], bad[2]);
+	[tin release];
+	[tout release];
+	[s release];
+	[d release];
+	[from release];
+	if (in != NULL) {
+		CFRelease(in);
+	}
+	if (out != NULL) {
+		CFRelease(out);
+	}
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -1546,6 +1840,9 @@ n10gpu_c(uint32_t part)
 			case 22: case 23: case 24: case 25: case 26: case 27: case 28: case 29: c_targets(part); break;
 			case 30: c_calls(); break;
 			case 31: c_views(); break;
+			case 32: c_devices(); break;
+			case 33: c_levels_one(80u); c_levels_one(43u); break;
+			case 34: c_copies(); break;
 			default: break;
 			}
 		}

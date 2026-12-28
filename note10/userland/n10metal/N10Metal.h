@@ -26,6 +26,7 @@ void n10m_unmap(uint32_t conn, void *p);
 
 typedef struct { NSUInteger a, b; } N10Pair;                                     // MTLSizeAndAlign
 typedef struct { NSUInteger w, h, d; } N10Size;                                  // MTLSize
+typedef struct { NSUInteger x, y, z; } N10Origin;                                // MTLOrigin
 typedef struct { NSUInteger x, y, z, w, h, d; } N10Region;                       // MTLRegion
 typedef struct { double r, g, b, a; } N10Color;                                  // MTLClearColor
 typedef struct { double x, y, w, h, znear, zfar; } N10Viewport;                  // MTLViewport
@@ -34,15 +35,20 @@ typedef struct { NSUInteger x, y, w, h; } N10Scissor;                           
 // n10mesa.dylib's functions (n10g.h), filled by +[N10MTLDevice n10Gallium]
 struct n10_gallium_api {
 	void *(*buffer)(size_t bytes, void **contents);
-	void *(*texture)(uint32_t format, uint32_t width, uint32_t height);
-	int (*write)(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);
-	int (*read)(void *texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
+	void *(*texture)(uint32_t format, uint32_t width, uint32_t height, uint32_t levels);
+	int (*write)(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, size_t row);
+	int (*read)(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *data, size_t row);
 	void *(*sampler)(const struct n10g_sampler_desc *d);
 	void *(*pipeline)(const struct n10g_pipeline_desc *d, char *why, size_t cap);
 	void (*release)(void *object);
 	int (*pass)(struct n10g_pass *p);
 	void *(*surface)(uint32_t id, uint32_t format, uint32_t width, uint32_t height);      // v679
 	void *(*view)(void *texture, uint32_t format);                                        // v684
+	int (*mipmaps)(void *texture);                                                        // v685
+	int (*copy)(void *source, uint32_t slevel, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, void *target, uint32_t dlevel,
+	    uint32_t dx, uint32_t dy);
+	int (*connect)(uint32_t connection);
+	void (*times)(uint64_t out[2]);
 };
 extern struct n10_gallium_api n10_lib;
 
@@ -111,10 +117,21 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	id _n10more[2];				// v682 (gpu-port 71.2): colour attachments 1 and 2 (gallium only)
 	NSUInteger _n10moreload[2];
 	N10Color _n10moreclear[2];
+	uint32_t _n10level[3];			// v685 (gpu-port 83.2): the level drawn into, by attachment
+	BOOL _n10refuse;			// a slice or a resolve texture: the pass is not run
 }
 - (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer descriptor:(id)descriptor;
 - (void)endEncoding;
 @end
+
+// v685 (gpu-port 83.3): mip levels and copies; each call is an operation of the command buffer, run in order with the passes
+@interface N10MTLBlitEncoder : NSObject {
+	N10MTLCommandBuffer *_n10cb;
+	NSUInteger _n10protect;
+}
+- (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer;
+@end
+uint32_t n10_blit_op(id blit);			// N10_ST_DONE, else the command buffer fails
 
 @interface N10MTLBuffer : _MTLResource {
 	id _n10dev;
@@ -136,6 +153,7 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	void *_n10g;				// the library's object (gallium only)
 	IOSurfaceRef _n10surf;			// v679: the texture is over this surface (retained)
 	id _n10parent;				// v684: a view keeps the texture it is of
+	NSUInteger _n10levels;			// v685: mip levels
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
@@ -162,6 +180,8 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r);
 extern int n10_bb;                                              // 1 = this process is backboardd
 void n10_sw_init(uint32_t conn);
 void n10_sw_bad(uint32_t reason);
+void n10_sw_later(uint32_t reason);		// v685 (gpu-port 83.4): a refused item: in shadow the switch stops 15 s after the first
+uint32_t n10_connection(void);		// v685 (83.1): the process's one connection, 0 = none yet
 void n10_sw_note(const char *line);
 void n10_sw_run_begin(void);
 void n10_sw_run_end(int failed);
