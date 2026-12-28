@@ -17,6 +17,12 @@ typedef void (*n10g_say_fn)(const char *line);
 void *n10g_buffer(size_t bytes, void **contents);
 /* 2D with 1..floor(log2(max side))+1 levels; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1, 30, 43, 23, 25 or 105; height 0 = 1D (one level) */
 void *n10g_texture(uint32_t format, uint32_t width, uint32_t height, uint32_t levels);
+/* v689 (gpu-port 97.3): 3D, one level, read only, sides 1..64, formats 70, 71, 80, 81, 115; write3: image = bytes per slice (0 allowed for one) */
+void *n10g_texture3(uint32_t format, uint32_t width, uint32_t height, uint32_t depth);
+int n10g_write3(void *texture, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t depth, const void *data, size_t row,
+    size_t image);
+/* v689 (gpu-port 97.1), the calling thread's totals: lock ns, WAIT ns, BO_CREATE ns, buffers, bytes, compiles, compile ns */
+void n10g_slow(uint64_t out[7]);
 /* v684 (gpu-port 79.1 item 4): the same memory with another format (the same one, 80/81, 70/71, 10/1), else NULL; n10g_release frees it */
 void *n10g_view(void *texture, uint32_t format);
 /* v679 (design 58.5): a texture over the memory of the IOSurface with this id, mapped in this process; formats 70, 80, 81, 115. n10g_write and

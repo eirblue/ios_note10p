@@ -175,3 +175,26 @@ fragment Three n10c29_fs(Out in [[stage_in]], float cover [[color(2)]])
     o.c = 0.0f;
     return o;
 }
+
+// v689 (gpu-port 97.5, C38): a 3D texture at the depth z[0]
+fragment float4 n10c38_fs(Uv in [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float *z [[buffer(0)]])
+{
+    return t.sample(s, float3(in.uv, z[0]));
+}
+
+// v689 (C39): a shader pair that nothing else makes
+vertex Uv n10c39_vs(uint vid [[vertex_id]], constant float4 *pos [[buffer(0)]])
+{
+    Uv o;
+    o.position = pos[vid];
+    o.uv = pos[vid].yx * 0.5f + 0.5f;
+    return o;
+}
+
+fragment float4 n10c39_fs(Uv in [[stage_in]])
+{
+    float2 p = in.uv * 3.0f;
+    float a = fract(p.x * p.y + p.x), b = fract(p.y * 2.0f - p.x);
+
+    return float4(a, b, max(a, b) * 0.5f, 1.0f);
+}

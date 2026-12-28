@@ -14,6 +14,8 @@ struct nir_shader;
 struct n10air_sampler { uint8_t unit, s, t, r, mag, min, texture; };     /* texture: the first one it is used with */
 struct n10air_samplers { unsigned n; struct n10air_sampler smp[N10AIR_SLOTS]; };
 const struct n10air_samplers *n10air_constexpr(void);
+/* v689 (gpu-port 97.3): the units the last translated function samples as 3D (bit n) */
+uint32_t n10air_units3(void);
 struct pipe_screen;
 
 /* the vertex outputs' names; the fragment inputs take the slot of the same name.

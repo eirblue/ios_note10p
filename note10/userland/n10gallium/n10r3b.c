@@ -337,6 +337,58 @@ static void copies_check(void)
     n10g_release(other);
 }
 
+/* v689 (gpu-port 97.5): C38 (a), (b) and (c) over softpipe, the calls n10gpuc.m makes through Metal */
+static void volume_check(void *target, void *positions)
+{
+    static uint32_t bytes[16 * 16 * 16], px[CS_SIZE * CS_SIZE];
+    static uint16_t halves[16 * 16 * 16 * 4];
+    static const float zero[4] = { 1, 0, 0, 1 };
+    struct n10g_pipeline_desc pd = desc("n10c5_vs", "n10c38_fs");
+    void *sample = pipeline(&pd, "c38");
+    void *a = n10g_texture3(80, 16, 16, 16), *b = n10g_texture3(115, 16, 16, 32), *flat = texture(70, 16, 16, NULL, 0);
+    const struct n10g_sampler_desc nearest = { .lod_max = 16 }, linear = { .min_filter = 1, .mag_filter = 1, .lod_max = 16 },
+                                   wrap = { .r = 2, .lod_max = 16 };
+    void *snear = n10g_sampler(&nearest), *slinear = n10g_sampler(&linear), *swrap = n10g_sampler(&wrap);
+
+    if (!sample || !a || !b || !flat || !snear || !slinear || !swrap || n10g_texture3(80, 65, 1, 1)) {
+        puts("R3b FAIL c38 objects");
+        failed++;
+        return;
+    }
+    for (uint32_t i = 0; i < 16 * 16 * 16; i++)
+        bytes[i] = cs38_bgra(cs38_texel(i & 15, i >> 4 & 15, i >> 8));
+    if (n10g_write3(a, 0, 0, 0, 16, 16, 16, bytes, 64, 1024))
+        failed++;
+    for (uint32_t half = 0; half < 2; half++) {
+        for (uint32_t i = 0; i < 16 * 16 * 16; i++) {
+            const uint32_t v = cs38_texel(i & 15, i >> 4 & 15, (i >> 8) + 16 * half);
+            for (uint32_t c = 0; c < 4; c++)
+                halves[i * 4 + c] = cs38_half(v >> (8 * c) & 0xff);
+        }
+        if (n10g_write3(b, 0, 0, 16 * half, 16, 16, 16, halves, 128, 2048))
+            failed++;
+    }
+    const struct { void *t, *s; float z; unsigned d; int linear, repeat, black; } k[] = {
+        { a, snear, 5.5f / 16, 16, 0, 0, 0 }, { a, slinear, 6.0f / 16, 16, 1, 0, 0 }, { b, slinear, 16.0f / 32, 32, 1, 0, 0 },
+        { b, snear, 20.5f / 32, 32, 0, 0, 0 }, { NULL, snear, 0.5f, 16, 0, 0, 1 }, { flat, snear, 0.5f, 16, 0, 0, 1 },
+        { a, swrap, 1.0f + 2.5f / 16, 16, 0, 1, 0 }, { a, snear, 1.0f + 2.5f / 16, 16, 0, 0, 0 } };
+    for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        struct n10g_draw one = quad(sample, positions, NULL);
+        float z = k[i].z;
+
+        one.ftex[0] = k[i].t;
+        one.fsmp[0] = k[i].s;
+        one.fbuf[0].bytes = &z;
+        one.fbuf[0].length = sizeof(z);
+        run(target, 0, zero, &one, 1, "c38");
+        const unsigned bad = n10g_read(target, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4)
+                                 ? CS_SIZE * CS_SIZE
+                                 : cs38_bad(px, k[i].d, z, k[i].linear, k[i].repeat, k[i].black);
+        printf("R3b c38-%u bad=%u\n", i, bad);
+        failed += bad != 0;
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const float blue[4] = { 0, 0, 1, 1 }, back[4] = { 0.2f, 0.4f, 0.6f, 1 };
@@ -385,6 +437,9 @@ int main(int argc, char **argv)
         pipeline(&d29, "c29");
         const struct n10g_pipeline_desc d33 = desc("n10c5_vs", "n10c33_fs");
         pipeline(&d33, "c33");
+        const struct n10g_pipeline_desc d38 = desc("n10c5_vs", "n10c38_fs"), d39 = desc("n10c39_vs", "n10c39_fs");
+        pipeline(&d38, "c38");
+        pipeline(&d39, "c39");
         printf("R3b sum fail=%u\n", failed);
         return failed != 0;
     }
@@ -393,6 +448,7 @@ int main(int argc, char **argv)
         goto refused;
 
     levels_check(80, target, buffer(cs_full, sizeof(cs_full)));
+    volume_check(target, buffer(cs_full, sizeof(cs_full)));
     levels_check(43, target, buffer(cs_full, sizeof(cs_full)));
     copies_check();
 

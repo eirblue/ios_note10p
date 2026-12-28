@@ -49,6 +49,10 @@ struct n10_gallium_api {
 	    uint32_t dx, uint32_t dy);
 	int (*connect)(uint32_t connection);
 	void (*times)(uint64_t out[2]);
+	void *(*texture3)(uint32_t format, uint32_t width, uint32_t height, uint32_t depth);        // v689 (gpu-port 97.3)
+	int (*write3)(void *texture, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t depth, const void *data, size_t row,
+	    size_t image);
+	void (*slow)(uint64_t out[7]);                                                        // v689 (97.1)
 };
 extern struct n10_gallium_api n10_lib;
 
@@ -155,6 +159,7 @@ uint32_t n10_blit_op(id blit, uint64_t run);	// N10_ST_DONE, else the command bu
 	id _n10parent;				// v684: a view keeps the texture it is of
 	NSUInteger _n10levels;			// v685: mip levels
 	BOOL _n10type1;				// v687: a 1D texture (inside: 2D of one row)
+	NSUInteger _n10d;			// v689 (gpu-port 97.3): a 3D texture's depth, else 0
 	BOOL _n10copy;				// v688 (93.2): a surface that cannot be a direct image: a library texture, filled before a pass
 	NSUInteger _n10plane;
 	uint64_t _n10copied;			// the command buffer run it was filled for
@@ -187,7 +192,7 @@ extern uint64_t n10_cop_us, n10_cop_bytes;	// v688: copies of surfaces that are 
 extern int n10_bb;                                              // 1 = this process is backboardd
 void n10_sw_init(uint32_t conn);
 void n10_sw_bad(uint32_t reason);
-void n10_sw_later(uint32_t reason);		// v685 (gpu-port 83.4): a refused item: in shadow the switch stops 15 s after the first
+void n10_sw_later(uint32_t reason);		// v689 (gpu-port 97.2): a refused item is counted; no stop, in shadow and in live
 uint32_t n10_connection(void);		// v685 (83.1): the process's one connection, 0 = none yet
 void n10_sw_note(const char *line);
 void n10_sw_run_begin(void);

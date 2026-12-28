@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include "xf86drm.h"
 #include "drm-uapi/panfrost_drm.h"
@@ -21,6 +22,41 @@ uint32_t n10_drm_break_next;        /* v680 (C12): the next job goes to an unmap
 uint32_t n10_drm_nomem;
 uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
 uint32_t n10_drm_creates;
+
+/*
+ * v689 (gpu-port 97.1): where the time of the library's calls goes: WAIT ns, BO_CREATE ns, buffers made, their bytes, shader compiles, their ns.
+ * All calls are serialized by the library's lock.
+ */
+static uint64_t slow_v[6];
+static unsigned comp_depth;
+
+static uint64_t slow_ns(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+void n10_drm_slow(uint64_t out[6])
+{
+    memcpy(out, slow_v, sizeof(slow_v));
+}
+
+/* around a shader compile (the pipeline's and, patched into panfrost_shader_get, the one at a draw); only the outer one counts */
+unsigned long long n10_comp_begin(void)
+{
+    return comp_depth++ ? 0 : slow_ns();
+}
+
+void n10_comp_end(unsigned long long *from)
+{
+    comp_depth--;
+    if (*from) {
+        slow_v[4]++;
+        slow_v[5] += slow_ns() - *from;
+    }
+}
 
 #define SURF_FD     0x4e310000u     /* design 58.5: the "fd" of an imported surface, its id in the low half */
 static uint32_t pending;            /* the handle + 1 of the import in progress; calls are serialized by the library's lock */
@@ -96,7 +132,11 @@ static int create_bo(struct drm_panfrost_create_bo *c)
     /* the heap flag has no meaning here: our buffers are backed in full */
     uint64_t in[3] = { c->size, c->flags & PANFROST_BO_NOEXEC ? N10_BO_NOEXEC : 0, 0 }, out[2] = { 0, 0 };
 
-    if (n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS) {
+    const uint64_t t0 = slow_ns();
+    const int failed = n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS;
+
+    slow_v[1] += slow_ns() - t0;
+    if (failed) {
         uint64_t st[N10_STATS] = { 0 };
 
         (void)n10k_call(N10_SEL_STATS, NULL, 0, st, N10_STATS);
@@ -107,6 +147,8 @@ static int create_bo(struct drm_panfrost_create_bo *c)
         return err(ENOMEM);
     }
     n10_drm_creates++;
+    slow_v[2]++;
+    slow_v[3] += c->size;
     bos[out[0]].va = out[1];
     bos[out[0]].bytes = c->size;
     bos[out[0]].map = NULL;
@@ -132,7 +174,11 @@ static int submit(const struct drm_panfrost_submit *s)
     n10_drm_jobs++;
     wait[0] = id;
     wait[1] = WAIT_MS;
-    if (n10k_call(N10_SEL_WAIT, wait, 2, r, 4))
+    const uint64_t t0 = slow_ns();
+    const int failed = n10k_call(N10_SEL_WAIT, wait, 2, r, 4);
+
+    slow_v[0] += slow_ns() - t0;
+    if (failed)
         return err(EIO);
     n10_drm_last_status = (uint32_t)r[0];
     return r[0] == N10_ST_DONE ? 0 : err(EIO);

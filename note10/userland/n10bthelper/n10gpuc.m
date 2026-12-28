@@ -14,9 +14,11 @@
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "n10_gpu_abi.h"
 #include "n10_gpu_job.h"
@@ -1892,17 +1894,17 @@ c_copied(void)
 	[(id)ps release];
 }
 
-/* v688 C37: one display-size surface imported until the kernel refuses (at least 10 times, why=5), released, and the same again */
+/* v688 C37: one display-size surface imported until the kernel refuses (v689: at least 14 times, why=5), released, and the same again */
 static void
 c_limit(void)
 {
 	IOSurfaceRef s = s_new(1125, 2436);
-	uint64_t h[40], st[9] = { 0 };
+	uint64_t h[40], st[10] = { 0 };
 	const uint64_t status[2] = { 3u, 0u };
 	uint32_t n[2] = { 0, 0 }, why = 0, own[2] = { 0, 0 };
 
 	for (uint32_t round = 0; round < 2u && s != NULL; round++) {
-		(void)n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 9, NULL, 0);
+		(void)n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 10, NULL, 0);
 		if (round == 0u) {
 			own[0] = (uint32_t)(st[7] >> 40);
 		}
@@ -1915,23 +1917,175 @@ c_limit(void)
 			}
 			h[n[round]++] = out[0];
 		}
-		if (round == 0u && n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 9, NULL, 0) == 0) {
+		if (round == 0u && n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 10, NULL, 0) == 0) {
 			why = (uint32_t)(st[7] >> 32) & 0xffu;
 		}
 		for (uint32_t i = 0; i < n[round]; i++) {
 			(void)n10t_call(c_conn, N10_SEL_BO_FREE, &h[i], 1, NULL, 0, NULL, 0);
 		}
 	}
-	if (n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 9, NULL, 0) == 0) {
+	if (n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 10, NULL, 0) == 0) {
 		own[1] = (uint32_t)(st[7] >> 40);
 	}
-	const int enough = n[0] >= 10u;
+	const int enough = n[0] >= 14u;          /* v689 (97.4): 160 MiB of surfaces, 10976 KB each */
 
-	n10g_say(c_conn, "N688C37 ok=%u n=%u/%u why=%u own=%u->%u%s", enough && why == 5u && n[1] == n[0] && own[1] == own[0] ? 1u : 0u, n[0], n[1],
+	n10g_say(c_conn, "N689C37 ok=%u n=%u/%u why=%u own=%u->%u%s", enough && why == 5u && n[1] == n[0] && own[1] == own[0] ? 1u : 0u, n[0], n[1],
 	    why, own[0], own[1], enough ? "" : " LIMITED");
 	if (s != NULL) {
 		CFRelease(s);
 	}
+}
+
+/* v689 C38 (gpu-port 97.5): 3D textures: two formats, the upload in two parts, a missing or wrong texture on the unit, the address mode of r */
+static uint32_t
+c38_draw(id<MTLRenderPipelineState> ps, id<MTLBuffer> full, id<MTLTexture> t, id<MTLSamplerState> s, float z)
+{
+	id<MTLBuffer> at = c_buffer(&z, sizeof(z));
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 1, 0, 0)];
+
+	if (t != nil) {
+		[enc setFragmentTexture:t atIndex:0];
+	}
+	[enc setFragmentSamplerState:s atIndex:0];
+	[enc setFragmentBuffer:at offset:0 atIndex:0];
+	c_strip(enc, ps, full, nil);
+	c_finish(cb, enc);
+	c_read();
+	[at release];
+	return (uint32_t)[cb status];
+}
+
+static id<MTLTexture>
+c38_texture(MTLPixelFormat format, NSUInteger d)
+{
+	MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+	id<MTLTexture> t;
+
+	[td setTextureType:MTLTextureType3D];
+	[td setPixelFormat:format];
+	[td setWidth:16];
+	[td setHeight:16];
+	[td setDepth:d];
+	[td setUsage:MTLTextureUsageShaderRead];
+	t = [c_dev newTextureWithDescriptor:td];
+	[td release];
+	return t;
+}
+
+static void
+c_volume(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c38_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest), linear = c_sampler(MTLSamplerMinMagFilterLinear), wrap, held;
+	MTLSamplerDescriptor *sd = [[NSClassFromString(@"MTLSamplerDescriptor") alloc] init];
+	id<MTLTexture> a = c38_texture(MTLPixelFormatBGRA8Unorm, 16), b = c38_texture(MTLPixelFormatRGBA16Float, 32), flat;
+	static uint32_t bytes[16u * 16u * 16u];
+	static uint16_t halves[16u * 16u * 16u * 4u];
+	uint32_t ok[4] = { 0, 0, 0, 0 };
+
+	sd.rAddressMode = MTLSamplerAddressModeRepeat;
+	wrap = [c_dev newSamplerStateWithDescriptor:sd];
+	sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+	held = [c_dev newSamplerStateWithDescriptor:sd];
+	[sd release];
+	for (uint32_t i = 0; i < 16u * 16u * 16u; i++) {
+		bytes[i] = cs38_bgra(cs38_texel(i & 15u, i >> 4 & 15u, i >> 8));
+	}
+	[a replaceRegion:MTLRegionMake3D(0, 0, 0, 16, 16, 16) mipmapLevel:0 slice:0 withBytes:bytes bytesPerRow:64 bytesPerImage:1024];
+	for (uint32_t half = 0; half < 2u; half++) {            /* two uploads, at z = 0 and 16 */
+		for (uint32_t i = 0; i < 16u * 16u * 16u; i++) {
+			const uint32_t v = cs38_texel(i & 15u, i >> 4 & 15u, (i >> 8) + 16u * half);
+
+			for (uint32_t c = 0; c < 4u; c++) {
+				halves[i * 4u + c] = cs38_half(v >> (8u * c) & 0xffu);
+			}
+		}
+		[b replaceRegion:MTLRegionMake3D(0, 0, 16u * half, 16, 16, 16) mipmapLevel:0 slice:0 withBytes:halves bytesPerRow:128 bytesPerImage:2048];
+	}
+	flat = c_texture(MTLPixelFormatRGBA8Unorm, 16, 16, bytes, 64);
+	if (ps != nil && a != nil && b != nil && flat != nil) {
+		ok[0] = c38_draw(ps, full, a, near, 5.5f / 16.0f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 16, 5.5f / 16.0f, 0, 0, 0) == 0u;
+		ok[0] &= c38_draw(ps, full, a, linear, 6.0f / 16.0f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 16, 6.0f / 16.0f, 1, 0, 0) == 0u;
+		ok[1] = c38_draw(ps, full, b, linear, 16.0f / 32.0f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 32, 16.0f / 32.0f, 1, 0, 0) == 0u;
+		ok[1] &= c38_draw(ps, full, b, near, 20.5f / 32.0f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 32, 20.5f / 32.0f, 0, 0, 0) == 0u;
+		ok[2] = c38_draw(ps, full, nil, near, 0.5f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 16, 0.5f, 0, 0, 1) == 0u;
+		ok[2] &= c38_draw(ps, full, flat, near, 0.5f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 16, 0.5f, 0, 0, 1) == 0u;
+		ok[3] = c38_draw(ps, full, a, wrap, 1.0f + 2.5f / 16.0f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 16, 1.0f + 2.5f / 16.0f, 0, 1, 0) == 0u;
+		ok[3] &= c38_draw(ps, full, a, held, 1.0f + 2.5f / 16.0f) == MTLCommandBufferStatusCompleted && cs38_bad(c_px, 16, 1.0f + 2.5f / 16.0f, 0, 0, 0) == 0u;
+	}
+	n10g_say(c_conn, "N689C38 ok=%u a=%u b=%u c=%u d=%u", ok[0] & ok[1] & ok[2] & ok[3], ok[0], ok[1], ok[2], ok[3]);
+	[flat release];
+	[a release];
+	[b release];
+	[(id)wrap release];
+	[(id)held release];
+	[(id)near release];
+	[(id)linear release];
+	[full release];
+	[(id)ps release];
+}
+
+/* v689 C39: the parts of a slow command buffer add up while another thread makes pipelines */
+static uint32_t c39_stop;
+
+static void *
+c39_maker(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&c39_stop, __ATOMIC_ACQUIRE)) {
+		@autoreleasepool {
+			id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6_fs", 0, MTLPixelFormatRGBA8Unorm);
+
+			[(id)ps release];
+		}
+		usleep(200);
+	}
+	return NULL;
+}
+
+static void
+c_account(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c39_vs", @"n10c39_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLTexture> panel = c_texture(MTLPixelFormatRGBA8Unorm, 1125, 2436, NULL, 0);
+	void *bundle = dlopen(N10_BUNDLE "/N10Metal", RTLD_NOW);
+	const uint64_t *acct = bundle != NULL ? (const uint64_t *)dlsym(bundle, "n10_acct") : NULL;
+	uint64_t got[7] = { 0 }, most = 0;
+	uint32_t ran = 0, add = 0;
+	pthread_t t;
+
+	__atomic_store_n(&c39_stop, 0u, __ATOMIC_RELEASE);
+	if (ps != nil && full != nil && panel != nil && acct != NULL && pthread_create(&t, NULL, c39_maker, NULL) == 0) {
+		for (uint32_t k = 0; k < 8u; k++) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [c_q commandBuffer];
+				id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(panel, MTLLoadActionClear, 0, 0, 1)];
+
+				for (uint32_t i = 0; i < 12u; i++) {
+					c_strip(enc, ps, full, nil);
+				}
+				c_finish(cb, enc);
+				const uint64_t total = acct[0], sum = acct[1] + acct[2] + acct[3];
+
+				ran += [cb status] == MTLCommandBufferStatusCompleted ? 1u : 0u;
+				add += sum <= total + total / 10u && sum + total / 10u >= total && acct[4] + acct[5] + acct[6] <= acct[2] + total / 10u ? 1u : 0u;
+				if (acct[1] >= most) {
+					most = acct[1];
+					memcpy(got, acct, sizeof(got));
+				}
+			}
+		}
+		__atomic_store_n(&c39_stop, 1u, __ATOMIC_RELEASE);
+		(void)pthread_join(t, NULL);
+	}
+	n10g_say(c_conn, "N689C39 ok=%u ran=%u add=%u us=%llu lock=%llu pass=%llu sync=%llu gpu=%llu comp=%llu bo=%llu",
+	    ran == 8u && add == 8u && most >= 100u ? 1u : 0u, ran, add, got[0], got[1], got[2], got[3], got[4], got[5], got[6]);
+	[panel release];
+	[full release];
+	[(id)ps release];
 }
 
 int
@@ -2022,6 +2176,8 @@ n10gpu_c(uint32_t part)
 			case 35: c_ones(); break;
 			case 36: c_copied(); break;
 			case 37: c_limit(); break;
+			case 38: c_volume(); break;
+			case 39: c_account(); break;
 			default: break;
 			}
 		}

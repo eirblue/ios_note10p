@@ -1207,11 +1207,14 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 		const uint32_t all = (uint32_t)(total_us / drawn / 100u), pass = (uint32_t)((t1[0] - t0[0]) / drawn / 100000u),
 		    sync = (uint32_t)((t1[1] - t0[1]) / drawn / 100000u), ca = all > pass + sync ? all - pass - sync : 0u;
 
+		/* v689 (97.5): the mean of the frames after the first */
+		const uint32_t rest = drawn > 1u ? (uint32_t)((total_us - first[0]) / (drawn - 1u) / 100u) : 0u;
+
 		/* milliseconds per frame, one decimal */
-		x8_text("N680X9 ok=%u frames=%u ms=%u.%u ca=%u.%u pass=%u.%u sync=%u.%u max=%u first=%u/%u/%u drew=%u skip=%u flt=%u",
+		x8_text("N680X9 ok=%u frames=%u ms=%u.%u ca=%u.%u pass=%u.%u sync=%u.%u max=%u first=%u/%u/%u drew=%u skip=%u flt=%u rest=%u.%u",
 		    drawn > 3u && all < 330u && max_us <= 100000u && after[3] == before[3] ? 1u : 0u, drawn, all / 10u, all % 10u, ca / 10u, ca % 10u,
 		    pass / 10u, pass % 10u, sync / 10u, sync % 10u, (uint32_t)(max_us / 1000u), (uint32_t)(first[0] / 1000u),
-		    (uint32_t)(first[1] / 1000u), (uint32_t)(first[2] / 1000u), after[0] - before[0], after[1] - before[1], after[3] - before[3]);
+		    (uint32_t)(first[1] / 1000u), (uint32_t)(first[2] / 1000u), after[0] - before[0], after[1] - before[1], after[3] - before[3], rest / 10u, rest % 10u);
 	}
 }
 

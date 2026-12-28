@@ -1,7 +1,7 @@
 /* n10air <function.bc> (GPU design 44, R3a; v678 design 54.2): one AIR (Metal) function -> NIR -> Bifrost for GPU 0x7211.
  * Reads LLVM through LLVM-C. Supported: arguments described by the air.vertex / air.fragment metadata, acyclic control flow of at most
  * 64 blocks (flattened: every block gets a condition, phi = selection by edge condition), integer and float arithmetic and comparisons,
- * conversions, buffer loads, 2D texture sampling and the calls listed in call(). half is computed as float32; narrow integers are kept
+ * conversions, buffer loads, 2D and, v689, 3D texture sampling and the calls listed in call(). half is computed as float32; narrow integers are kept
  * zero extended in 32 bits. Anything else stops with a reason; nothing is guessed.
  *
  * The device's LLVM is Apple's and old: it has typed pointers and takes the shuffle mask as an operand. So the host is
@@ -65,9 +65,15 @@ struct value {
 static struct value values[MAX_VALUES];
 static unsigned nvalues;
 static uint32_t units;              /* texture slots that are sampled */
+static uint32_t units3;             /* v689 (gpu-port 97.3): those sampled as 3D */
 static uint32_t argument_samplers;  /* v679: sampler indices taken by arguments */
 static struct n10air_samplers constants;
 static uint64_t constant_value[N10AIR_SLOTS];
+
+uint32_t n10air_units3(void)
+{
+    return units3;
+}
 
 const struct n10air_samplers *n10air_constexpr(void)
 {
@@ -465,7 +471,7 @@ static unsigned constant_sampler(LLVMValueRef v, unsigned texture)
     return unit;
 }
 
-static nir_def *sample(LLVMValueRef inst, unsigned nargs)
+static nir_def *sample(LLVMValueRef inst, unsigned nargs, unsigned dims)
 {
     struct value *t = nargs >= 3 ? find(LLVMGetOperand(inst, 0)) : NULL, *s = nargs >= 3 ? find(LLVMGetOperand(inst, 1)) : NULL;
     if (!t || t->kind != V_TEX)
@@ -476,7 +482,7 @@ static nir_def *sample(LLVMValueRef inst, unsigned nargs)
         stop("sample: the sampler is not an argument or a constant");
     const unsigned smp = s ? (unsigned)s->index : constant_sampler(LLVMGetOperand(inst, 1), (unsigned)t->index);
     nir_def *coord = vec_of(LLVMGetOperand(inst, 2)), *extra = NULL;
-    if (coord->num_components != 2)
+    if (coord->num_components != dims)
         stop("sample: coordinate of %u", coord->num_components);
     /* after the coordinate: flags and offset; the first float is the bias, or the level when the flag before it is true */
     int flag = 0, level = 0, floats = 0;
@@ -503,10 +509,13 @@ static nir_def *sample(LLVMValueRef inst, unsigned nargs)
     }
     nir_tex_instr *tex = nir_tex_instr_create(b.shader, extra ? 2 : 1);
     tex->op = !extra ? nir_texop_tex : level ? nir_texop_txl : nir_texop_txb;
-    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->sampler_dim = dims == 3u ? GLSL_SAMPLER_DIM_3D : GLSL_SAMPLER_DIM_2D;
     tex->dest_type = nir_type_float32;
-    tex->coord_components = 2;
+    tex->coord_components = dims;
+    if (units >> t->index & 1u && (units3 >> t->index & 1u) != (dims == 3u))
+        stop("sample: unit %d as 2D and 3D", t->index);
     units |= 1u << t->index;
+    units3 |= (dims == 3u ? 1u : 0u) << t->index;
     tex->texture_index = t->index;
     tex->sampler_index = smp;
     tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
@@ -558,10 +567,10 @@ static void call(LLVMValueRef inst)
     const char *f = p.p[0];
     nir_def *a[3] = { NULL, NULL, NULL }, *d = NULL;
 
-    if (!strncmp(f, "sample_texture_2d", 17) && !f[17]) {
+    if ((!strncmp(f, "sample_texture_2d", 17) || !strncmp(f, "sample_texture_3d", 17)) && !f[17]) {
         if (p.p[1][0] != 'v' || !strchr(p.p[1], 'f'))
             stop("call %.80s", full);
-        d = sample(inst, nargs);
+        d = sample(inst, nargs, f[15] == '3' ? 3u : 2u);
         if (LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMStructTypeKind) {
             struct value *x = add(inst);
             x->kind = V_STRUCT;
@@ -1217,7 +1226,7 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
     const char *fname = LLVMGetValueName2(fn, &len);
 
     nvalues = 0;
-    units = 0;
+    units = units3 = 0;
     argument_samplers = 0;
     constants.n = 0;
     b = nir_builder_init_simple_shader(stage, options(data, stage), "%s", fname);
@@ -1235,7 +1244,8 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
     /* a sampler variable per unit, as the GL front end would declare (the TGSI path of the host check reads them) */
     u_foreach_bit(unit, units) {
         nir_variable *var = nir_variable_create(nir, nir_var_uniform,
-                                                glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t");
+                                                glsl_sampler_type(units3 >> unit & 1u ? GLSL_SAMPLER_DIM_3D : GLSL_SAMPLER_DIM_2D, false, false,
+                                                                  GLSL_TYPE_FLOAT), "t");
         var->data.binding = unit;
     }
     nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, stage);

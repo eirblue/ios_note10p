@@ -49,6 +49,14 @@ uint64_t n10_drm_bytes(void);
 
 static struct pipe_screen *gpu;
 static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cache work) and in the surfaces' cache work */
+/* v689 (gpu-port 97.1), the calling thread's own: lock wait ns, then what n10_drm_slow counts during its calls */
+static __thread uint64_t mine[7];
+static uint64_t now_ns(void);
+#ifndef N10_HOSTSW
+void n10_drm_slow(uint64_t out[6]);
+unsigned long long n10_comp_begin(void);
+void n10_comp_end(unsigned long long *from);
+#endif
 static int test_fault;                  /* v680 (C12, host test): the next pass gets a wanted fault */
 static struct pipe_context *gctx;
 static int failed_before;
@@ -152,7 +160,15 @@ static int on_thread(void *(*fn)(void *), void *arg)
     pthread_t t;
     int r = -1;
 
+    const uint64_t w0 = now_ns();
+
     pthread_mutex_lock(&lock);
+    mine[0] += now_ns() - w0;
+#ifndef N10_HOSTSW
+    uint64_t before[6], after[6];
+
+    n10_drm_slow(before);
+#endif
     if (!pthread_attr_init(&attr)) {
         if (!pthread_attr_setstacksize(&attr, 8u << 20) && !pthread_create(&t, &attr, fn, arg)) {
             pthread_join(t, NULL);
@@ -160,6 +176,11 @@ static int on_thread(void *(*fn)(void *), void *arg)
         }
         pthread_attr_destroy(&attr);
     }
+#ifndef N10_HOSTSW
+    n10_drm_slow(after);
+    for (unsigned i = 0; i < 6u; i++)
+        mine[i + 1u] += after[i] - before[i];
+#endif
     pthread_mutex_unlock(&lock);
     return r;
 }
@@ -262,6 +283,7 @@ struct texture {
     uint32_t surface;                   /* v679: the stand-in's handle of an imported IOSurface, else 0 */
     uint32_t format;                    /* v682: MTLPixelFormat */
     uint32_t levels;                    /* v685: mip levels of the resource */
+    uint32_t depth;                     /* v689 (gpu-port 97.3): a 3D texture's depth, else 0 */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -279,6 +301,7 @@ struct pipeline {
     struct n10g_sampler_desc constant_desc[2][N10G_SLOTS];
     uint32_t constants[2];
     uint32_t ubos[2], textures[2];      /* per stage: the buffers read as constants; texture and sampler slots */
+    uint32_t three[2];                  /* v689: the units sampled as 3D */
     void *constant[2][N10G_SLOTS];      /* v679: the shader's constant samplers by unit */
     uint8_t constant_texture[2][N10G_SLOTS];
     uint32_t nvb, vb_metal[N10G_SLOTS]; /* vertex buffer slot -> Metal buffer index */
@@ -440,6 +463,88 @@ __attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint3
     return on_thread(texture_run, &c) ? NULL : c.result;
 }
 
+/* v689 (gpu-port 97.3): a 3D texture: one level, read only, each side 1..64, formats 70, 71, 80, 81, 115 */
+static struct texture *texture3_new(uint32_t format, uint32_t width, uint32_t height, uint32_t depth)
+{
+    struct pipe_resource t;
+    struct texture *o;
+    uint32_t bpp = 0;
+    const enum pipe_format f = format_of(format, &bpp);
+
+    if ((format != 70 && format != 71 && format != 80 && format != 81 && format != 115) || !width || !height || !depth || width > 64 ||
+        height > 64 || depth > 64 || !(o = calloc(1, sizeof(*o))))
+        return NULL;
+    memset(&t, 0, sizeof(t));
+    t.target = PIPE_TEXTURE_3D;
+    t.format = f;
+    t.width0 = width;
+    t.height0 = height;
+    t.depth0 = depth;
+    t.array_size = 1;
+    t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR;
+    o->kind = K_TEXTURE;
+    o->levels = 1;
+    o->width = width;
+    o->height = height;
+    o->depth = depth;
+    o->bpp = bpp;
+    o->format = format;
+    o->r = gpu->resource_create(gpu, &t);
+    if (!o->r) {
+        free(o);
+        return NULL;
+    }
+    listed(o);
+    return o;
+}
+
+struct make3_call { uint32_t format, width, height, depth; void *result; };
+
+static void *texture3_run(void *arg)
+{
+    struct make3_call *c = arg;
+
+    if (!up())
+        c->result = texture3_new(c->format, c->width, c->height, c->depth);
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void *n10g_texture3(uint32_t format, uint32_t width, uint32_t height, uint32_t depth)
+{
+    struct make3_call c = { format, width, height, depth, NULL };
+
+    return on_thread(texture3_run, &c) ? NULL : c.result;
+}
+
+struct copy3_call { struct texture *t; uint32_t x, y, z, w, h, d; const void *data; size_t row, image; int result; };
+
+static void *copy3_run(void *arg)
+{
+    struct copy3_call *c = arg;
+    struct texture *t = c->t;
+    struct pipe_box box;
+
+    if (!t || t->kind != K_TEXTURE || !t->depth || !c->data || !c->w || !c->h || !c->d || c->x >= t->width || c->w > t->width - c->x ||
+        c->y >= t->height || c->h > t->height - c->y || c->z >= t->depth || c->d > t->depth - c->z || c->row < (size_t)c->w * t->bpp)
+        return NULL;
+    if (!c->image && c->d == 1)                             /* bytesPerImage 0 is allowed for one slice only */
+        c->image = c->row * c->h;
+    if (c->image < c->row * c->h)
+        return NULL;
+    u_box_3d(c->x, c->y, c->z, c->w, c->h, c->d, &box);
+    gctx->texture_subdata(gctx, t->r, 0, PIPE_MAP_WRITE, &box, c->data, c->row, c->image);
+    c->result = 0;
+    return NULL;
+}
+
+__attribute__((visibility("default"))) int n10g_write3(void *texture, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t depth,
+                                                       const void *data, size_t row, size_t image)
+{
+    struct copy3_call c = { texture, x, y, z, w, h, depth, data, row, image, -1 };
+
+    return on_thread(copy3_run, &c) ? -1 : c.result;
+}
+
 /*
  * v684 (gpu-port 79.1 item 4): a second texture object over the same resource with its own format: the same one, 80/81, 70/71 or 10/1. It holds a
  * reference to the resource; releasing it leaves the first object alone.
@@ -452,7 +557,7 @@ static void *view_run(void *arg)
     static const uint32_t pairs[][2] = { { 80, 81 }, { 70, 71 }, { 10, 1 } };
     int ok;
 
-    if (!t || t->kind != K_TEXTURE || up())
+    if (!t || t->kind != K_TEXTURE || t->depth || up())     /* v689: no views of 3D textures */
         return NULL;
     ok = c->format == t->format;
     for (unsigned i = 0; i < ARRAY_SIZE(pairs); i++)
@@ -499,7 +604,7 @@ static void *copy_run(void *arg)
 
     if (t && t->kind == K_TEXTURE && t->height == 1 && c->h == 1 && !c->row)
         c->row = (size_t)c->w * t->bpp;                     /* v687 (88.1): bytesPerRow 0 is legal for one row */
-    if (!t || t->kind != K_TEXTURE || t->surface || !c->data || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
+    if (!t || t->kind != K_TEXTURE || t->surface || t->depth || !c->data || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
         c->row < (size_t)c->w * t->bpp)
         return NULL;
     u_box_2d(c->x, c->y, c->w, c->h, &box);
@@ -709,6 +814,7 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     nir->info.first_ubo_is_default_ubo = true;     /* panfrost asserts it; block 0 (Metal buffer 0) is the pushable one */
     p->textures[f] = n10_textures_used(nir);
+    p->three[f] = n10air_units3();
     const struct n10air_samplers *cs = n10air_constexpr();
     for (unsigned i = 0; i < cs->n; i++) {
         static const unsigned mode[] = { 0, 0, 2 };         /* 1 clamp to edge, 2 repeat -> MTLSamplerAddressMode 0, 2 */
@@ -747,7 +853,13 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
     memset(&state, 0, sizeof(state));
     state.type = PIPE_SHADER_IR_NIR;
     state.ir.nir = nir;                 /* the driver owns it */
+#ifndef N10_HOSTSW
+    unsigned long long from = n10_comp_begin();
+#endif
     void *cso = f ? gctx->create_fs_state(gctx, &state) : gctx->create_vs_state(gctx, &state);
+#ifndef N10_HOSTSW
+    n10_comp_end(&from);
+#endif
     if (!cso)
         snprintf(c->why, c->cap, "driver refused");
     return cso;
@@ -974,6 +1086,7 @@ struct pass_state {
     uint32_t level[N10G_TARGETS];
     uint32_t width, height, used;               /* used = 1: N10_MRT=0 */
     struct texture *blank;              /* bound where a shader has a texture slot and the draw has none */
+    struct texture *blank3;             /* v689: the same for a 3D unit, 1 x 1 x 1 */
     void *plain;                        /* the same for samplers */
     void *copy[2][N10G_SLOTS];          /* constants copied for this draw */
 };
@@ -1045,8 +1158,11 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
             const struct sampler *m = s ? d->fsmp[i] : d->vsmp[i];
             if (!t && p->constant[s][i])            /* v679: softpipe samples the unit's own texture */
                 t = s ? d->ftex[p->constant_texture[s][i]] : d->vtex[p->constant_texture[s][i]];
+            const int three = p->three[s] >> i & 1;
             if (!t)
-                t = ps.blank;
+                t = three ? ps.blank3 : ps.blank;
+            else if (t->kind == K_TEXTURE && (t->depth != 0) != three)     /* v689: the dimension is part of the instruction */
+                t = three ? ps.blank3 : ps.blank;
             if (t->kind != K_TEXTURE || is_target(t) || (m && m->kind != K_SAMPLER) || !(views[i] = view_of(t)))
                 return -1;
             if (m && m->kind == K_SAMPLER && !m->cso)        /* v680: made again after a lost context */
@@ -1266,6 +1382,9 @@ static void context_again(void)
         if (ps.blank)
             (void)release_run(ps.blank);
         ps.blank = NULL;
+        if (ps.blank3)
+            (void)release_run(ps.blank3);
+        ps.blank3 = NULL;
         gctx->destroy(gctx);
 #ifndef N10_HOSTSW
         n10_drm_nomem = 0;              /* before the create: a failed allocation inside it must stay seen */
@@ -1415,7 +1534,7 @@ static void *pass_run(void *arg)
         ps.target[t] = t < ps.used ? p->target[t] : NULL;
         if (!ps.target[t])
             continue;
-        if (ps.target[t]->kind != K_TEXTURE)
+        if (ps.target[t]->kind != K_TEXTURE || ps.target[t]->depth)     /* v689: no drawing into a 3D texture */
             return NULL;
         ps.level[t] = p->level[t];
         if (ps.level[t] >= ps.target[t]->levels) {
@@ -1449,6 +1568,14 @@ static void *pass_run(void *arg)
         CHECK(ps.blank && ps.plain);
         u_box_2d(0, 0, 1, 1, &box);
         gctx->texture_subdata(gctx, ps.blank->r, 0, PIPE_MAP_WRITE, &box, black, 4, 0);
+    }
+    if (!ps.blank3) {                       /* v689 (97.3 item 3) */
+        static const uint32_t black3 = 0;
+        struct pipe_box box;
+        ps.blank3 = texture3_new(70, 1, 1, 1);
+        CHECK(ps.blank3);
+        u_box_3d(0, 0, 0, 1, 1, 1, &box);
+        gctx->texture_subdata(gctx, ps.blank3->r, 0, PIPE_MAP_WRITE, &box, &black3, 4, 4);
     }
 
     struct pipe_surface *colour[N10G_TARGETS] = { NULL };
@@ -1566,7 +1693,7 @@ static void *blit_run(void *arg)
     struct blit_call *c = arg;
     struct texture *s = c->source, *d = c->target;
 
-    if (!d || d->kind != K_TEXTURE)
+    if (!d || d->kind != K_TEXTURE || d->depth || (s && s->kind == K_TEXTURE && s->depth))
         return NULL;
     if (c->mipmaps) {
         if (d->levels == 1) {
@@ -1672,6 +1799,12 @@ __attribute__((visibility("default"))) void n10g_test_fault(void)
 __attribute__((visibility("default"))) void n10g_set_say(n10g_say_fn say)
 {
     sayer = say;
+}
+
+/* v689 (gpu-port 97.1), the calling thread's totals since it started: lock ns, WAIT ns, BO_CREATE ns, buffers, bytes, compiles, compile ns */
+__attribute__((visibility("default"))) void n10g_slow(uint64_t out[7])
+{
+    memcpy(out, mine, sizeof(mine));
 }
 
 __attribute__((visibility("default"))) void n10g_times(uint64_t out[2])

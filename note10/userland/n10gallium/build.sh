@@ -35,6 +35,19 @@ for path, old, new in (
     assert text.count(old) == 1, (path, old, text.count(old))
     open(path, 'w').write(text.replace(old, new))
 PY
+  # v689 (gpu-port 97.1): count the shader compiles at a draw (n10drm.c); the definition must be found exactly once
+  python3 - <<'PY'
+import glob, re
+found = []
+for path in sorted(glob.glob('mesa-25.0.7/src/gallium/drivers/panfrost/*.c')):
+    text = open(path).read()
+    found += [(path, text, m) for m in re.finditer(r'\bpanfrost_shader_get\([^;{}()]*\)\s*\{\n', text)]
+assert len(found) == 1, [f[0] for f in found]
+path, text, m = found[0]
+text = (text[:m.end()] + '   unsigned long long n10_c __attribute__((cleanup(n10_comp_end))) = n10_comp_begin();\n' + text[m.end():])
+text = 'extern unsigned long long n10_comp_begin(void);\nextern void n10_comp_end(unsigned long long *);\n' + text
+open(path, 'w').write(text)
+PY
   cat >> mesa-25.0.7/src/meson.build <<'MESON'
 
 n10_args = {

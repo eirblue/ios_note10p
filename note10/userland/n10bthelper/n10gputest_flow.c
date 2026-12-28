@@ -1,7 +1,8 @@
 /*
  * v680 (GPU design 62.6, gate 1): the flow of n10gpu_test on a stand-in transport. A K that fails must not stop C, S and X; a child that
  * ends with 80 leaves its line; the time budget names what it left out; the speed parts start after "gpu shadow" or at the quiet time.
- * v688: a refused surface fails S22 (scenario 8) and makes S23 LIMITED (scenario 10).
+ * v689 (gpu-port 97.2): a refused surface of the display's size fails S22 (scenario 8); other refusals make it LIMITED (10, 12) and S23 too; a slow
+ * buffer in the last 10 s fails S22 (11).
  * cc -DN10T_HOST -I ../n10gallium n10gputest.c n10gputest_flow.c
  */
 #include <stdio.h>
@@ -19,7 +20,7 @@ static int bad;
 /* the stand-in kernel switch (selector 13) and processes, v681 */
 static uint32_t sw_why, sw_state, sw_req, sw_bbpid, sw_sbpid, sw_kills, sw_arms, sw_lives, sw_fault;
 static uint64_t sw_fault_at;
-static uint32_t sw_ref, sw_shadow_reads;
+static uint32_t sw_ref, sw_shadow_reads, sw_disp, sw_slow;
 static void *sw_buf;
 
 void n10t_kill(int pid)
@@ -107,14 +108,22 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 		out[3] = sw_state == 3 ? now_ms : 0;
 		out[6] = sw_req;
 		if (scenario == 8 && sw_state == 2u && ++sw_shadow_reads > 3u) {
-			sw_ref = 5u | 1u << 8;          /* a refused import while S22 samples */
+			sw_ref = 5u | 1u << 8;          /* a refused surface of the display's size while S22 samples */
+			sw_disp = 1u;
 		}
 		if (scenario == 10 && sw_state == 3u) {
 			sw_ref = 2u << 8;               /* refused in LIVE */
 		}
-		CHECK(nout == 9u);
+		if (scenario == 12 && sw_state == 2u && ++sw_shadow_reads > 3u) {
+			sw_ref = 3u << 8;               /* refused textures or pipelines in SHADOW */
+		}
+		if (scenario == 11 && sw_state == 2u) {
+			sw_slow = (uint32_t)(now_ms / 1000u) & 0xffffu;         /* slow buffers all the time */
+		}
+		CHECK(nout == 10u);
 		out[7] = sw_ref;                /* low half: backboardd's */
 		out[8] = 1000u | (uint64_t)2000u << 32;
+		out[9] = sw_slow | (uint64_t)sw_disp << 32;
 	}
 	if (sel == N10_SEL_BO_CREATE && out != NULL) {
 		out[0] = 9;
@@ -139,18 +148,18 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	}
 	(void)snprintf(name, sizeof(name), " %s:%s", argv[1], num);
 	strncat(children, name, sizeof(children) - strlen(children) - 1u);
-	if (first_speed_ms == 0 && strcmp(name, " gpuc:19") == 0) {
+	if (first_speed_ms == 0 && strcmp(name, " gpux:9") == 0) {
 		first_speed_ms = (uint32_t)now_ms;
 	}
-	now_ms += scenario == 3 && (atoi(num) == 19 || atoi(num) == 9) ? 500u : child_ms;
-	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && (atoi(num) == 36 || atoi(num) == 37)) {
+	now_ms += scenario == 3 && atoi(num) == 9 ? 500u : child_ms;
+	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && (atoi(num) == 37 || atoi(num) == 38)) {
 		*code = 1;
 	}
-	if (scenario == 2 && strcmp(name, " gpuc:36") == 0) {
+	if (scenario == 2 && strcmp(name, " gpuc:38") == 0) {
 		*code = 80;
 	}
-	if (scenario == 5 && strcmp(name, " gpuc:17") == 0) {
-		*code = 1;                                      /* S3 not ok: nothing is armed */
+	if (scenario == 5 && strcmp(name, " gpux:9") == 0) {
+		*code = 1;                                      /* X9 not ok: nothing is armed */
 	}
 	if (scenario == 7 && strcmp(name, " gpux:9") == 0 && argv[5] == NULL) {
 		*code = 81;                                     /* passes only in its retry */
@@ -161,32 +170,33 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 int
 main(void)
 {
-	for (scenario = 1; scenario <= 10; scenario++) {
+	for (scenario = 1; scenario <= 12; scenario++) {
 		now_ms = 60000;
-		child_ms = scenario == 3 ? 30000 : 500;
-		sw_ref = sw_shadow_reads = 0;
+		child_ms = scenario == 3 ? 60000 : 500;
+		sw_ref = sw_shadow_reads = sw_disp = sw_slow = 0;
 		sw_why = sw_state = sw_kills = sw_arms = sw_lives = sw_fault = 0;
 		sw_fault_at = 0;
 		sw_bbpid = 100;
 		sw_sbpid = 101;
-		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 ? 1u : scenario == 6 || scenario == 10 ? 11u : scenario == 8 ? 3u : 0u;
+		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 ? 1u : scenario == 6 || scenario == 10 || scenario == 12 ? 11u :
+		    scenario == 8 || scenario == 11 ? 3u : 0u;
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
 		first_speed_ms = 0;
 		CHECK(n10gpu_test() == 0);
-		CHECK(strstr(children, " gpuc:19 gpux:9") != NULL);
+		CHECK(strstr(children, " gpux:9") != NULL);
 		CHECK(sw_req != 0u ? first_speed_ms < 100000u : first_speed_ms >= 400000u);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:36 gpuc:37 gpuc:32 gpuc:16 gpuc:17 gpuc:18 gpuc:19 gpux:9") != NULL && strstr(text, "ran=8 planned=8") != NULL);
+			CHECK(strstr(children, " gpuc:37 gpuc:38 gpuc:39 gpux:9") != NULL && strstr(text, "ran=4 planned=4") != NULL);
 		} else if (scenario == 2) {
-			CHECK(strstr(text, "part=C36 rc=80") != NULL && strstr(children, " gpuc:37") != NULL);
+			CHECK(strstr(text, "part=C38 rc=80") != NULL && strstr(children, " gpuc:39") != NULL);
 		} else if (scenario == 3) {
-			CHECK(strstr(text, "N668T left (time): S17 S18") != NULL);
+			CHECK(strstr(text, "N668T left (time): C39") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
 		} else if (scenario == 5 || scenario == 7) {
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && sw_arms == 0 && sw_kills == 1);
-			CHECK(strstr(text, scenario == 5 ? "missing: S17" : "missing: X9") != NULL);
+			CHECK(strstr(text, "missing: X9") != NULL);
 		} else if (scenario == 9) {                             /* the client opened and was gone: said, and no second arm */
 			CHECK(strstr(text, "N681S21 ok=0 client=2") != NULL && strstr(text, "why=2") != NULL && strstr(text, "N681S24 ok=1") != NULL);
 			CHECK(strstr(text, "N681S25") == NULL && sw_arms == 1);
@@ -195,12 +205,17 @@ main(void)
 			CHECK(strstr(text, "N681S25 ok=1") != NULL && sw_arms == 2 && sw_state == 0 && sw_lives == 1);
 		} else if (scenario == 10) {                            /* v688: refused surfaces in LIVE: it goes on, S23 is LIMITED */
 			CHECK(strstr(text, "N681S22 ok=1") != NULL && strstr(text, "N681S23 ok=0") != NULL && strstr(text, "ref=2 LIMITED") != NULL);
+		} else if (scenario == 12) {                            /* v689: refusals in shadow: S22 LIMITED, live runs, S23 LIMITED */
+			CHECK(strstr(text, "N681S22 ok=1") != NULL && strstr(text, "ref=3 disp=0") != NULL && strstr(text, "imp=0 LIMITED") != NULL);
+			CHECK(strstr(text, "N681S23 ok=0") != NULL && strstr(text, "ref=3 LIMITED") != NULL && sw_lives == 1 && strstr(text, "N689S23 own=1000") != NULL);
+		} else if (scenario == 11) {                            /* v689: slow buffers in the last 10 s: S22 fails */
+			CHECK(strstr(text, "N681S22 ok=0") != NULL && strstr(text, "N681S23 refused") != NULL && sw_lives == 0);
 		} else if (scenario == 8) {                             /* v688: a refused import in shadow: S22 fails, live is refused */
-			CHECK(strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=0") != NULL && strstr(text, "imp=1/5") != NULL);
+			CHECK(strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=0") != NULL && strstr(text, "ref=1 disp=1") != NULL);
 			CHECK(strstr(text, "N681S23 refused") != NULL && sw_lives == 0 && strstr(text, "N681S25") == NULL);
 		} else {                                                /* 4: shadow only */
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=1") != NULL);
-			CHECK(strstr(text, "own=1000 surf=2000") != NULL);
+			CHECK(strstr(text, "own=1000 parked=0 high=0 surf=2000") != NULL);
 			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25 ok=1") != NULL && strstr(text, "N681S end state=0") != NULL);
 			CHECK(sw_arms == 2 && sw_state == 0 && sw_lives == 0);
 			CHECK(strstr(text, "N681S23") == NULL);

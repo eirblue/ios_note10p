@@ -160,6 +160,12 @@ N10_RESOURCE_METHODS
 			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)[d width], 0u, 1u);
 			_n10type1 = YES;
 		}
+		// v689 (gpu-port 97.3): 3D: one level, read only; the library knows the formats and takes each side 1..64
+		if (d != nil && [d textureType] == 7u && levels == 1u && [d sampleCount] == 1u && [d arrayLength] == 1u && [d usage] == 1u &&
+		    [d width] >= 1u && [d width] <= 64u && [d height] >= 1u && [d height] <= 64u && [d depth] >= 1u && [d depth] <= 64u) {
+			_n10g = n10_lib.texture3((uint32_t)f, (uint32_t)[d width], (uint32_t)[d height], (uint32_t)[d depth]);
+			_n10d = _n10g != NULL ? [d depth] : 0u;
+		}
 		if (_n10g == NULL) {
 			NSLog(@"N10Metal: texture refused: type %lu format %lu", (unsigned long)[d textureType], (unsigned long)f);
 			n10_sw_tex_refused((unsigned long)f, (unsigned long)[d width], (unsigned long)[d height], (unsigned long)[d mipmapLevelCount],
@@ -175,7 +181,7 @@ N10_RESOURCE_METHODS
 		for (NSUInteger l = 0; l < levels; l++) {
 			const NSUInteger lw = _n10w >> l, lh = _n10h >> l;
 
-			_n10bo.bytes += (lw != 0u ? lw : 1u) * (lh != 0u ? lh : 1u) * bpp;
+			_n10bo.bytes += (lw != 0u ? lw : 1u) * (lh != 0u ? lh : 1u) * bpp * (_n10d != 0u ? _n10d : 1u);
 		}
 		[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
 		return self;
@@ -402,21 +408,36 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 - (NSUInteger)n10Stride { return _n10stride; }
 - (NSUInteger)width { return _n10w; }
 - (NSUInteger)height { return _n10h; }
-- (NSUInteger)depth { return 1u; }
+- (NSUInteger)depth { return _n10d != 0u ? _n10d : 1u; }
 - (NSUInteger)pixelFormat { return _n10format; }
-- (NSUInteger)textureType { return _n10type1 ? 0u : 2u; }
+- (NSUInteger)textureType { return _n10d != 0u ? 7u : _n10type1 ? 0u : 2u; }
 - (NSUInteger)mipmapLevelCount { return _n10levels; }
 - (NSUInteger)sampleCount { return 1u; }
 - (NSUInteger)arrayLength { return 1u; }
 - (NSUInteger)usage { return _n10usage; }
-// the forms with a slice: a 2D texture has slice 0 only
+// v689 (gpu-port 97.3): the upload of a 3D texture, inside its one level
+- (void)n10Write3:(N10Region)r bytes:(const void *)bytes row:(NSUInteger)row image:(NSUInteger)image
+{
+	if (r.x > 64u || r.y > 64u || r.z > 64u || r.w > 64u || r.h > 64u || r.d > 64u) {
+		return;
+	}
+	(void)n10_lib.write3(_n10g, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.z, (uint32_t)r.w, (uint32_t)r.h, (uint32_t)r.d, bytes, row, image);
+}
+
+// the forms with a slice: a 2D or 3D texture has slice 0 only
 - (void)replaceRegion:(N10Region)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
     bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image
 {
-	(void)image;
-	if (slice == 0u) {
-		[self replaceRegion:r mipmapLevel:level withBytes:bytes bytesPerRow:row];
+	if (slice != 0u) {
+		return;
 	}
+	if (_n10d != 0u) {
+		if (level == 0u) {
+			[self n10Write3:r bytes:bytes row:row image:image];
+		}
+		return;
+	}
+	[self replaceRegion:r mipmapLevel:level withBytes:bytes bytesPerRow:row];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(N10Region)r
     mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -457,6 +478,12 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 
 - (void)replaceRegion:(N10Region)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row
 {
+	if (_n10d != 0u) {
+		if (level == 0u && r.d == 1u) {
+			[self n10Write3:r bytes:bytes row:row image:0u];
+		}
+		return;
+	}
 	if (![self n10Inside:r level:level]) {
 		return;
 	}

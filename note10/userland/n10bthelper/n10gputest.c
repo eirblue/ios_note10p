@@ -575,12 +575,11 @@ struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
 	/*
-	 * v688 (gpu-port 93.5): only what touches the surface import: C36 (copied surfaces), C37 (the surface limit), C32, S1-S3 (S4 and X9 in the quiet
-	 * time). Everything else passed in v687 and its code is unchanged.
+	 * v689 (gpu-port 97.5): the surface limit (C37, new caps), 3D textures (C38), the slow accounting (C39); X9 in the quiet time. Everything
+	 * else passed in v687 or v688 and its code is unchanged.
 	 */
-	{ 'C', "gpuc", 36 }, { 'C', "gpuc", 37 }, { 'C', "gpuc", 32 },
-	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
-}, t_speed[] = { { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
+	{ 'C', "gpuc", 37 }, { 'C', "gpuc", 38 }, { 'C', "gpuc", 39 },
+}, t_speed[] = { { 'X', "gpux", 9 } };
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
 static int64_t
@@ -608,8 +607,8 @@ static const struct t_part sw_need[] = {
 };
 #define SW_S1_S5        0xfu
 #define SW_NEED         0x1fffffu
-/* v688: all but S1-S4, C32 and X9 are carried (v687: rc=0), not run */
-#define SW_CARRIED      0x001dbff0u
+/* v689: all but X9 are carried (S1-S4 and C32 passed in v688, the rest in v687), not run */
+#define SW_CARRIED      0x001fbfffu
 static uint32_t t_good;
 /* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
 static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29, 35 };       /* v687 (88.3): also C35 */
@@ -733,7 +732,7 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 
 enum { SW_ARM = 1, SW_LIVE, SW_STATUS, SW_BAD, SW_SHOT, SW_OFF };
 #define SW_REQ_DONE     8u                      /* v687: the console's "gpu done" */
-struct sw_st { uint32_t state, reason, held, shown, req, ref, own, surf; uint64_t bytes, high; };     /* v688: ref = why | n << 8, own, surf in KB */
+struct sw_st { uint32_t state, reason, held, shown, req, ref, own, surf, slow, disp; uint64_t bytes, high; };     /* v688: ref = why | n << 8, own, surf in KB; v689: slow = count | longest ms << 16, disp = refused surfaces of the display's size */
 
 static uint32_t sw_a[SW_W * SW_H], sw_b[SW_W * SW_H], sw_c[SW_W * SW_H];
 
@@ -741,8 +740,8 @@ static int
 sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
 {
 	const uint64_t in[2] = { op, arg };
-	uint64_t out[9] = { 0 };
-	const int r = n10t_call(conn, N10_SEL_SWITCH, in, 2, out, 9, NULL, 0);
+	uint64_t out[10] = { 0 };
+	const int r = n10t_call(conn, N10_SEL_SWITCH, in, 2, out, 10, NULL, 0);
 
 	if (s != NULL && r == 0) {
 		s->state = (uint32_t)out[0];
@@ -755,8 +754,19 @@ sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
 		s->ref = (uint32_t)out[7];
 		s->own = (uint32_t)out[8];
 		s->surf = (uint32_t)(out[8] >> 32);
+		s->slow = (uint32_t)out[9];
+		s->disp = (uint32_t)(out[9] >> 32);
 	}
 	return r;
+}
+
+/* v689 (97.4): KB of backboardd's buffers that are neither live own buffers nor surfaces (freed, not yet given back) */
+static uint32_t
+sw_parked(const struct sw_st *s)
+{
+	const uint32_t all = (uint32_t)(s->bytes >> 10), live = s->own + s->surf;
+
+	return all > live ? all - live : 0u;
 }
 
 static int
@@ -976,6 +986,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		const int64_t before = faults();
 
 		uint64_t past[6] = { 0 };               /* 10 s of samples */
+		uint64_t slow_at = 0;                   /* v689 (97.2): when the count of slow buffers last went up */
+		uint32_t slow_n = s.slow & 0xffffu;
 		int got = 0;
 
 		for (uint32_t i = 0; i < 25u; i++) {
@@ -985,13 +997,20 @@ sw_run(uint32_t conn, const struct tbuf *b)
 				break;
 			}
 			past[i % 6u] = s2.bytes;
-			if (i >= 9u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20)) {
+			if ((s2.slow & 0xffffu) != slow_n) {
+				slow_n = s2.slow & 0xffffu;
+				slow_at = n10t_now_ms();
+			}
+			if (i >= 9u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20) && (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u)) {
 				break;
 			}
 		}
-		load = got && s2.state == 2u && faults() == before && s2.own <= (112u << 10) && s2.surf <= (160u << 10) && (s2.ref >> 8) == 0;
-		say(conn, "N681S22 ok=%d state=%u why=%u held=%u kb=%u->%u high=%u imp=%u/%u own=%u surf=%u", load, s2.state, s2.reason, s2.held,
-		    (uint32_t)(s.bytes >> 10), (uint32_t)(s2.bytes >> 10), (uint32_t)(s2.high >> 10), s2.ref >> 8, s2.ref & 0xffu, s2.own, s2.surf);
+		/* v689 (97.2, 97.4): refused items (not of the display's size) only make it LIMITED */
+		load = got && s2.state == 2u && faults() == before && s2.own <= (144u << 10) && s2.surf <= (128u << 10) && s2.disp == 0u &&
+		    (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u);
+		say(conn, "N681S22 ok=%d state=%u why=%u held=%u ref=%u disp=%u slow=%u/%u imp=%u%s", load, s2.state, s2.reason, s2.held, s2.ref >> 8, s2.disp,
+		    s2.slow & 0xffffu, s2.slow >> 16, s2.ref & 0xffu, load && (s2.ref >> 8) != 0u ? " LIMITED" : "");
+		say(conn, "N689S22 own=%u parked=%u high=%u surf=%u kb0=%u", s2.own, sw_parked(&s2), (uint32_t)(s2.high >> 10), s2.surf, (uint32_t)(s.bytes >> 10));
 	}
 	/* S23: live, only when asked for */
 	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
@@ -1023,9 +1042,10 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			}
 			const int good = live && eq && s.shown > shown;        /* v688 (93.3): with a refused surface only LIMITED */
 
-			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u ref=%u%s own=%u surf=%u", good && (s.ref >> 8) == 0, s.state,
+			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u ref=%u%s slow=%u/%u", good && (s.ref >> 8) == 0, s.state,
 			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u, s.ref >> 8, good && (s.ref >> 8) != 0 ? " LIMITED" : "",
-			    s.own, s.surf);
+			    s.slow & 0xffffu, s.slow >> 16);
+			say(conn, "N689S23 own=%u parked=%u high=%u surf=%u", s.own, sw_parked(&s), (uint32_t)(s.high >> 10), s.surf);
 		}
 	}
 	/* S24: the way back */
@@ -1128,11 +1148,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=688 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=689 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=688 open");
+		say(0, "N668T end v=689 open");
 	}
 	sw_tests();
 	return 0;

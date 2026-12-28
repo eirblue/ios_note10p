@@ -304,6 +304,76 @@ static inline uint32_t cs34_bad(const uint32_t *px, uint32_t w, uint32_t h, uint
     return bad;
 }
 
+/*
+ * v689 C38 (gpu-port 97.5): a 3D texture of 16 x 16 x d (d <= 32), sampled into a 64 x 64 target at depth z: texel (x, y, k) is (x*8+4, y*8+4, k*8+4, 255)
+ */
+static inline uint32_t cs38_texel(unsigned x, unsigned y, unsigned k)
+{
+    return (x * 8u + 4u) | (y * 8u + 4u) << 8 | (k * 8u + 4u) << 16 | 0xff000000u;
+}
+
+/* the RGBA8 word as a BGRA one */
+static inline uint32_t cs38_bgra(uint32_t v)
+{
+    return (v & 0xff00ff00u) | (v & 0xffu) << 16 | (v >> 16 & 0xffu);
+}
+
+/* k / 255 as a half float (0 or in the normal range) */
+static inline uint16_t cs38_half(unsigned k)
+{
+    union { float f; uint32_t u; } v = { (float)k / 255.0f };
+
+    return (uint16_t)(k == 0u ? 0u : (((v.u >> 23) - 112u) << 10) | (v.u >> 13 & 0x3ffu));
+}
+
+/* one channel: 0 = x, 1 = y, 2 = k; nearest or trilinear; repeat in the depth, else clamp (x and y always clamp) */
+static inline uint32_t cs38_want(unsigned px, unsigned py, unsigned d, float z, int linear, int repeat)
+{
+    const float at[3] = { (px + 0.5f) / 64.0f * 16.0f, (py + 0.5f) / 64.0f * 16.0f, z * (float)d };
+    const int size[3] = { 16, 16, (int)d };
+    uint32_t out = 0xff000000u;
+
+    for (unsigned c = 0; c < 3u; c++) {
+        float t = at[c] - (linear ? 0.5f : 0.0f), f;
+        int i = (int)t, j;
+
+        if ((float)i > t)
+            i--;
+        f = linear ? t - (float)i : 0.0f;
+        j = i + 1;
+        if (c == 2u && repeat) {
+            i = ((i % size[c]) + size[c]) % size[c];
+            j = ((j % size[c]) + size[c]) % size[c];
+        } else {
+            i = i < 0 ? 0 : i >= size[c] ? size[c] - 1 : i;
+            j = j < 0 ? 0 : j >= size[c] ? size[c] - 1 : j;
+        }
+        out |= (uint32_t)((i * 8 + 4) * (1.0f - f) + (j * 8 + 4) * f + 0.5f) << (8u * c);
+    }
+    return out;
+}
+
+/* pixels of a 64 x 64 picture further than 1 from cs38_want (or, black != 0, not all zero) */
+static inline unsigned cs38_bad(const uint32_t *px, unsigned d, float z, int linear, int repeat, int black)
+{
+    unsigned bad = 0;
+
+    for (unsigned y = 0; y < 64u; y++)
+        for (unsigned x = 0; x < 64u; x++) {
+            const uint32_t got = px[y * 64u + x], want = black ? 0u : cs38_want(x, y, d, z, linear, repeat);
+
+            for (unsigned c = 0; c < 32u; c += 8u) {
+                const int e = (int)(got >> c & 0xffu) - (int)(want >> c & 0xffu);
+
+                if (e > 1 || e < -1) {
+                    bad++;
+                    break;
+                }
+            }
+        }
+    return bad;
+}
+
 /* v688 C36 (gpu-port 93.4): the bytes of a copied surface and what a 1:1 nearest sample of it must give as an RGBA8 word */
 static inline uint8_t cs36_byte(unsigned x, unsigned y, unsigned c, unsigned seed)
 {
