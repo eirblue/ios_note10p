@@ -1,5 +1,6 @@
 // v669 (GPU design 28.2): buffers and 2D RGBA8 linear textures, each one buffer object. A resource retains its device (the connection).
 #import "N10Metal.h"
+#include <stdio.h>
 
 @interface N10TexDesc : NSObject
 - (NSUInteger)textureType;
@@ -118,6 +119,12 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 - (NSUInteger)length { return _n10len; }
 - (void *)contents { return _n10bo.map; }
 - (uint64_t)gpuAddress { return _n10bo.va; }
+// v684 (gpu-port 78.3): one upload path of the display code; it goes on without it
+- (id)newLinearTextureWithDescriptor:(id)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image
+{
+	(void)d; (void)offset; (void)row; (void)image;
+	return nil;
+}
 N10_RESOURCE_METHODS
 @end
 
@@ -138,7 +145,7 @@ N10_RESOURCE_METHODS
 	_n10dev = [device retain];
 	if (n10_gallium) {
 		const NSUInteger f = d != nil ? [d pixelFormat] : 0u;
-		const NSUInteger bpp = f == 115u ? 8u : f == 10u ? 1u : f == 30u ? 2u : 4u;
+		const NSUInteger bpp = f == 115u ? 8u : f == 10u || f == 1u ? 1u : f == 30u ? 2u : 4u;
 
 		// 2D, one level, one sample, depth 1, one slice; the library knows the formats
 		if (d != nil && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u && [d depth] == 1u &&
@@ -147,6 +154,8 @@ N10_RESOURCE_METHODS
 		}
 		if (_n10g == NULL) {
 			NSLog(@"N10Metal: texture refused: type %lu format %lu", (unsigned long)[d textureType], (unsigned long)f);
+			n10_sw_tex_refused((unsigned long)f, (unsigned long)[d width], (unsigned long)[d height], (unsigned long)[d mipmapLevelCount],
+			    (unsigned long)[d textureType], (unsigned long)[d usage]);
 			[self release];
 			return nil;
 		}
@@ -223,7 +232,50 @@ N10_RESOURCE_METHODS
 		CFRelease(_n10surf);
 		_n10surf = NULL;
 	}
+	[_n10parent release];
+	_n10parent = nil;
 }
+
+// v684 (gpu-port 79.1 item 4): the same memory with another format; the view keeps its parent and is not counted again
+- (id)initViewOf:(N10MTLTexture *)parent object:(void *)object format:(NSUInteger)format
+{
+	self = [super init];
+	if (self == nil) {
+		n10_lib.release(object);
+		return nil;
+	}
+	_n10dev = [[parent device] retain];
+	_n10parent = [parent retain];
+	_n10g = object;
+	_n10w = [parent width];
+	_n10h = [parent height];
+	_n10usage = [parent usage];
+	_n10format = format;
+	_n10stride = [parent n10Stride];
+	_n10surf = [parent iosurface] != NULL ? (IOSurfaceRef)CFRetain([parent iosurface]) : NULL;
+	return self;
+}
+
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format
+{
+	void *object = _n10g != NULL ? n10_lib.view(_n10g, (uint32_t)format) : NULL;
+
+	if (object == NULL) {
+		char line[64];
+
+		(void)snprintf(line, sizeof(line), "N681B view refused f=%lu of %lu", (unsigned long)format, (unsigned long)_n10format);
+		if (n10_bb) {
+			n10_sw_note(line);
+		} else {
+			NSLog(@"%s", line);
+		}
+		return nil;
+	}
+	return [[N10MTLTexture alloc] initViewOf:self object:object format:format];
+}
+
+// v684 (gpu-port 78.3): a pass is done when commit's work returns
+- (void)waitUntilComplete {}
 
 - (IOSurfaceRef)iosurface { return _n10surf; }
 - (NSUInteger)iosurfacePlane { return 0u; }

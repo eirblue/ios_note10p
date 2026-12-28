@@ -42,6 +42,7 @@ struct n10_gallium_api {
 	void (*release)(void *object);
 	int (*pass)(struct n10g_pass *p);
 	void *(*surface)(uint32_t id, uint32_t format, uint32_t width, uint32_t height);      // v679
+	void *(*view)(void *texture, uint32_t format);                                        // v684
 };
 extern struct n10_gallium_api n10_lib;
 
@@ -78,6 +79,7 @@ void n10_add_protocol(Class cls, const char *name);
 
 @interface N10MTLCommandQueue : _MTLCommandQueue {
 	id _n10dev;
+	NSUInteger _n10prio, _n10back;		// v684: what getGPUPriority and getBackgroundGPUPriority return
 }
 - (id)device;
 @end
@@ -90,6 +92,7 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	N10Op *_n10op;				// grows
 	uint32_t _n10ops, _n10room;
 	BOOL _n10drop;				// an op could not be added: the buffer fails
+	NSUInteger _n10protect;			// v684: protectionOptions
 }
 - (BOOL)n10Add:(const N10Op *)op;
 - (id)device;
@@ -132,6 +135,7 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	NSUInteger _n10w, _n10h, _n10stride, _n10usage, _n10format;
 	void *_n10g;				// the library's object (gallium only)
 	IOSurfaceRef _n10surf;			// v679: the texture is over this surface (retained)
+	id _n10parent;				// v684: a view keeps the texture it is of
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
@@ -163,5 +167,12 @@ void n10_sw_run_begin(void);
 void n10_sw_run_end(int failed);
 void n10_sw_refused(uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes);
 void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t row);
+// v684 (gpu-port 79.2): a stage reached (once each), a refused texture without a surface, a draw that a stand-in took
+enum { N10_STAGE_QUEUE, N10_STAGE_PASS, N10_STAGE_COMMIT };
+void n10_sw_stage(uint32_t stage);
+void n10_sw_tex_refused(unsigned long format, unsigned long width, unsigned long height, unsigned long mips, unsigned long type,
+    unsigned long usage);
+void n10_missed_draw(void);
+extern uint32_t n10_blits;				// blit encoders asked for
 
 #endif

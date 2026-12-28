@@ -577,11 +577,13 @@ static const struct t_part t_plan[] = {
 	{ 'K', "gpuc", 11 },
 	{ 'C', "gpuc", 2 }, { 'C', "gpuc", 8 },
 	/* v682 (gpu-port 71.6): colour targets 0..2; K2, K3, C3-C7, C10, C14 and G9 are not run */
-	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 25 }, { 'C', "gpuc", 26 }, { 'C', "gpuc", 27 }, { 'C', "gpuc", 28 }, { 'C', "gpuc", 29 },
+	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 28 }, { 'C', "gpuc", 29 },
+	/* v684 (gpu-port 79.3): C30 the methods QuartzCore asks for, C31 texture views; C25..C27 (passed, code unchanged) are not run */
+	{ 'C', "gpuc", 30 }, { 'C', "gpuc", 31 },
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
 	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
 	{ 'C', "gpuc", 21 }, { 'C', "gpuc", 20 },               /* C12, C11 */
-	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
+	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 10 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
 }, t_speed[] = { { 'C', "gpuc", 9 }, { 'C', "gpuc", 15 }, { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -601,14 +603,14 @@ faults(void)
 
 static uint32_t t_retries;
 
-/* v681 (design 67.2): the parts the arm needs, all with rc=0 in this boot: K1, C8, C9, recovery, S1-S5, X8 f1-f6, X9 */
+/* v681 (design 67.2): the parts the arm needs, all with rc=0 in this boot: K1, C8, C9, recovery, S1-S5, X8 f1-f6, X9; v684: C30 and X10 */
 static const struct t_part sw_need[] = {
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 }, { 'S', "gpuc", 19 }, { 'K', "gpuc", 11 }, { 'C', "gpuc", 8 },
 	{ 'C', "gpuc", 9 }, { 'C', "gpuc", 21 }, { 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
-	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 9 },
+	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 9 }, { 'C', "gpuc", 30 }, { 'X', "gpux", 10 },
 };
 #define SW_S1_S5        0xfu
-#define SW_NEED         0x7fffu
+#define SW_NEED         0x1ffffu
 static uint32_t t_good;
 /* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
 static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29 };
@@ -631,14 +633,14 @@ t_one(const struct t_part *p, uint64_t want)
 		return 0;
 	}
 	(void)snprintf(num, sizeof(num), "%u", p->num);
-	if (p->tag == 'X') {            /* "gpux 8 <frame> 1 [stubs]": one frame of X8, 9 = X9 */
+	if (p->tag == 'X') {            /* "gpux 8 <frame> 1 [stubs]": one frame of X8, 9 = X9, 10 = X10 */
 		argv[2] = "8";
 		argv[3] = num;
 		argv[4] = "1";
 	}
 	r = n10t_child(argv, 60000u, &code);
 	/* v674 (design 43.5): an X8 child that died in the renderer runs once more, with stubs. v680: three such runs at most (result text) */
-	if (p->tag == 'X' && t_retries < 3u && ((r == N10T_EXIT && (code == 64 + 9 || code == 81)) || r == N10T_SIGNAL || r == N10T_TIMEOUT)) {
+	if (p->tag == 'X' && p->num != 10u && t_retries < 3u && ((r == N10T_EXIT && (code == 64 + 9 || code == 81)) || r == N10T_SIGNAL || r == N10T_TIMEOUT)) {
 		t_retries++;
 		again = 1;                              /* v682 (71.3): the retry runs with stubs and mrt=0 and never counts for the arm */
 		argv[5] = "1";
@@ -849,7 +851,17 @@ sw_wait_state(uint32_t conn, uint32_t want, uint32_t ms, struct sw_st *s)
 	return 0;
 }
 
-/* arm and restart backboardd; 1 = its client is open (SHADOW) */
+/* why=2 client gone, 6 job fault, 4 + bad: the state was on, so the client had opened */
+static int
+sw_gone(const struct sw_st *s)
+{
+	return s->state == 0u && (s->reason == 2u || s->reason == 6u || (s->reason & 0xffu) == 4u);
+}
+
+/*
+ * arm and restart backboardd. v684 (gpu-port 79.4): 0 = its client never opened, 1 = open (SHADOW), 2 = opened and gone; it looks every 50 ms
+ * for the first 10 s.
+ */
 static int
 sw_arm(uint32_t conn, uint64_t fault, struct sw_st *s)
 {
@@ -859,7 +871,20 @@ sw_arm(uint32_t conn, uint64_t fault, struct sw_st *s)
 		return 0;
 	}
 	n10t_kill(old);
-	return sw_wait_state(conn, 2u, 30000u, s);
+	const uint64_t t0 = n10t_now_ms();
+
+	do {
+		if (sw_op(conn, SW_STATUS, 0, s) == 0) {
+			if (s->state == 2u) {
+				return 1;
+			}
+			if (sw_gone(s)) {
+				return 2;
+			}
+		}
+		n10t_sleep_ms(n10t_now_ms() - t0 < 10000u ? 50u : 500u);
+	} while (n10t_now_ms() - t0 < 30000u);
+	return 0;
 }
 
 /* v682 (71.4): the parts the arm needs that did not pass, by name */
@@ -906,9 +931,11 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	ok = 0;
 	if (n10t_now_ms() < T_SW_ARM_MS) {
 		shadow = sw_arm(conn, 0u, &s);
-		ok = shadow && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks) && sw_wait_state(conn, 2u, 0u, &s);
+		ok = shadow == 1 && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks) && sw_wait_state(conn, 2u, 0u, &s);
 	}
-	(void)sw_op(conn, SW_STATUS, 0, &s);
+	if (sw_op(conn, SW_STATUS, 0, &s) == 0 && shadow == 1 && sw_gone(&s)) {
+		shadow = 2;             /* no second arm in this boot: S22, S23 and S25 need a passed S21 */
+	}
 	say(conn, "N681S21 ok=%d client=%d bad=%u/1000 blocks=%u state=%u why=%u held=%u kb=%u/%u", ok, shadow, pm, blocks, s.state, s.reason,
 	    s.held, (uint32_t)(s.bytes >> 10), (uint32_t)(s.high >> 10));
 	if (!ok && shadow) {
@@ -1045,11 +1072,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=683 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=684 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=683 open");
+		say(0, "N668T end v=684 open");
 	}
 	sw_tests();
 	return 0;

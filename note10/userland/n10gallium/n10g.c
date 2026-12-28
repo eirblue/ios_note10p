@@ -276,6 +276,7 @@ static enum pipe_format format_of(uint32_t mtl, uint32_t *bpp)
         { 70, PIPE_FORMAT_R8G8B8A8_UNORM, 4 }, { 80, PIPE_FORMAT_B8G8R8A8_UNORM, 4 }, { 81, PIPE_FORMAT_B8G8R8A8_SRGB, 4 },
         { 115, PIPE_FORMAT_R16G16B16A16_FLOAT, 8 }, { 10, PIPE_FORMAT_R8_UNORM, 1 }, { 30, PIPE_FORMAT_R8G8_UNORM, 2 },
         { 55, PIPE_FORMAT_R32_FLOAT, 4 },       /* v682 (71.2 item 4): our own textures only */
+        { 1, PIPE_FORMAT_A8_UNORM, 1 }, { 71, PIPE_FORMAT_R8G8B8A8_SRGB, 4 },       /* v684 (79.1 item 4) */
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(t); i++)
@@ -302,9 +303,18 @@ static struct pipe_resource *buffer_resource(size_t bytes, unsigned flags)
     return gpu->resource_create(gpu, &t);
 }
 
+/* the pipe format of a texture object: its own, which in a view is not the resource's (v684) */
+static enum pipe_format object_format(const struct texture *t)
+{
+    uint32_t bpp = 0;
+
+    return format_of(t->format, &bpp);
+}
+
 struct make_call {
     size_t bytes;
     uint32_t format, width, height;
+    const struct texture *of;           /* v684: the texture a view is of */
     const struct n10g_sampler_desc *sampler;
     void *result;
 };
@@ -401,6 +411,44 @@ __attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint3
     struct make_call c = { .format = format, .width = width, .height = height };
 
     return on_thread(texture_run, &c) ? NULL : c.result;
+}
+
+/*
+ * v684 (gpu-port 79.1 item 4): a second texture object over the same resource with its own format: the same one, 80/81, 70/71 or 10/1. It holds a
+ * reference to the resource; releasing it leaves the first object alone.
+ */
+static void *view_run(void *arg)
+{
+    struct make_call *c = arg;
+    const struct texture *t = c->of;
+    struct texture *o;
+    static const uint32_t pairs[][2] = { { 80, 81 }, { 70, 71 }, { 10, 1 } };
+    int ok;
+
+    if (!t || t->kind != K_TEXTURE || up())
+        return NULL;
+    ok = c->format == t->format;
+    for (unsigned i = 0; i < ARRAY_SIZE(pairs); i++)
+        ok |= (t->format == pairs[i][0] && c->format == pairs[i][1]) || (t->format == pairs[i][1] && c->format == pairs[i][0]);
+    if (!ok || !(o = calloc(1, sizeof(*o))))
+        return NULL;
+    o->kind = K_TEXTURE;
+    o->width = t->width;
+    o->height = t->height;
+    o->bpp = t->bpp;
+    o->surface = t->surface;
+    o->format = c->format;
+    pipe_resource_reference(&o->r, t->r);
+    listed(o);
+    c->result = o;
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void *n10g_view(void *texture, uint32_t format)
+{
+    struct make_call c = { .format = format, .of = texture };
+
+    return on_thread(view_run, &c) ? NULL : c.result;
 }
 
 struct copy_call { struct texture *t; uint32_t x, y, w, h; void *data; size_t row; int write, result; };
@@ -895,7 +943,7 @@ static struct pipe_sampler_view *view_of(struct texture *t)
 {
     if (!t->view) {
         struct pipe_sampler_view v;
-        u_sampler_view_default_template(&v, t->r, t->r->format);
+        u_sampler_view_default_template(&v, t->r, object_format(t));
         t->view = gctx->create_sampler_view(gctx, t->r, &v);
     }
     return t->view;
@@ -903,8 +951,8 @@ static struct pipe_sampler_view *view_of(struct texture *t)
 
 static int is_target(const struct texture *t)
 {
-    for (unsigned i = 0; i < N10G_TARGETS; i++)
-        if (t == ps.target[i])
+    for (unsigned i = 0; i < N10G_TARGETS; i++)         /* v684: a view of a target is the target's memory */
+        if (ps.target[i] && t->r == ps.target[i]->r)
             return 1;
     return 0;
 }
@@ -1366,7 +1414,7 @@ static void *pass_run(void *arg)
         if (!ps.target[t])
             continue;
         memset(&st, 0, sizeof(st));
-        st.format = ps.target[t]->r->format;
+        st.format = object_format(ps.target[t]);
         colour[t] = gctx->create_surface(gctx, ps.target[t]->r, &st);
         CHECK(colour[t]);
         fb.cbufs[t] = colour[t];

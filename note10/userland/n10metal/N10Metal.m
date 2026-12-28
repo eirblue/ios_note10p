@@ -14,6 +14,7 @@ static uint32_t n10_swconn;
 static uint64_t n10_sw_start, n10_sw_since;     // ms; since != 0 while a command buffer runs
 static uint32_t n10_sw_slow, n10_sw_imports, n10_sw_fault, n10_sw_runs;
 static uint64_t n10_sw_total, n10_sw_first[3];
+uint32_t n10_blits;
 
 static uint64_t n10_sw_ms(void)
 {
@@ -71,6 +72,157 @@ static void *n10_sw_watch(void *arg)
 	}
 }
 
+void n10_sw_stage(uint32_t stage)
+{
+	static const char *const names[] = { "N681B ctx queue", "N681B first pass", "N681B first commit" };
+	static uint32_t told;
+
+	if (n10_bb && stage < 3u && (__atomic_fetch_or(&told, 1u << stage, __ATOMIC_RELAXED) & 1u << stage) == 0) {
+		n10_sw_note(names[stage]);
+	}
+}
+
+void n10_sw_tex_refused(unsigned long format, unsigned long width, unsigned long height, unsigned long mips, unsigned long type,
+    unsigned long usage)
+{
+	static uint32_t told;
+	char b[128];
+
+	if (n10_bb && __atomic_add_fetch(&told, 1u, __ATOMIC_RELAXED) <= 16u) {
+		(void)snprintf(b, sizeof(b), "N681B tex refused f=%lu %lux%lu mips=%lu type=%lu use=%lu", format, width, height, mips, type, usage);
+		n10_sw_note(b);
+	}
+}
+
+/*
+ * v684 (gpu-port 79.2 item 1): stand-ins in backboardd only. A method that a class of the bundle does not have answers 0 or nil instead of
+ * ending the process; each pair of class and selector is printed once. A new one while live stops the switch.
+ */
+#define N10_MISS_MAX 40u
+static pthread_mutex_t n10_miss_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { Class cls; SEL sel; } n10_miss[N10_MISS_MAX];
+static uint32_t n10_misses;
+
+// NSObject's answer, else the selector's description in a protocol named MTL..., else "Q@:"
+static id n10_miss_signature(id self, SEL cmd, SEL sel)
+{
+	IMP own = class_getMethodImplementation([NSObject class], cmd);
+	NSMethodSignature *sig = ((NSMethodSignature *(*)(id, SEL, SEL))own)(self, cmd, sel);
+	unsigned int count = 0;
+
+	if (sig != nil) {
+		return sig;
+	}
+	Protocol *__unsafe_unretained *protocols = objc_copyProtocolList(&count);
+	const char *types = NULL;
+
+	for (int required = 1; required >= 0 && types == NULL; required--) {
+		for (unsigned int i = 0; i < count && types == NULL; i++) {
+			if (strncmp(protocol_getName(protocols[i]), "MTL", 3) == 0) {
+				types = protocol_getMethodDescription(protocols[i], sel, (BOOL)required, YES).types;
+			}
+		}
+	}
+	free(protocols);
+	return [NSMethodSignature signatureWithObjCTypes:types != NULL ? types : "Q@:"];
+}
+
+static void n10_miss_forward(id self, SEL cmd, NSInvocation *inv)
+{
+	static const struct { const char *name; char c; } k[] = { { "N10MTLDevice", 'D' }, { "N10MTLCommandQueue", 'Q' },
+		{ "N10MTLCommandBuffer", 'C' }, { "N10MTLRenderEncoder", 'E' }, { "N10MTLBuffer", 'B' }, { "N10MTLTexture", 'T' },
+		{ "N10MTLSampler", 'S' }, { "N10MTLPipeline", 'P' } };
+	const Class cls = object_getClass(self);
+	const SEL sel = [inv selector];
+	const char *name = sel_getName(sel);
+	const NSUInteger len = [[inv methodSignature] methodReturnLength];
+	char letter = '?', line[128];
+	uint32_t i;
+	int fresh = 0;
+
+	(void)cmd;
+	if (len != 0 && len <= 256u) {
+		uint8_t zero[256] = { 0 };
+
+		[inv setReturnValue:zero];
+	}
+	if (strncmp(name, "draw", 4) == 0) {
+		n10_missed_draw();
+	}
+	(void)pthread_mutex_lock(&n10_miss_lock);
+	for (i = 0; i < n10_misses && (n10_miss[i].cls != cls || n10_miss[i].sel != sel); i++) {
+	}
+	if (i == n10_misses && i < N10_MISS_MAX) {
+		n10_miss[i].cls = cls;
+		n10_miss[i].sel = sel;
+		n10_misses++;
+		fresh = 1;
+	}
+	(void)pthread_mutex_unlock(&n10_miss_lock);
+	if (!fresh) {
+		return;
+	}
+	for (i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+		if (strcmp(class_getName(cls), k[i].name) == 0) {
+			letter = k[i].c;
+		}
+	}
+	(void)snprintf(line, sizeof(line), "N681B miss %c %.90s", letter, name);
+	n10_sw_note(line);
+
+	const uint64_t in[2] = { 3u, 0u };
+	uint64_t out[7] = { 0 };
+
+	if (n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 7) == 0 && out[0] == 3u /* live */) {
+		n10_sw_bad(9u);
+	}
+}
+
+static void n10_stand_ins(void)
+{
+	static const char *const names[] = { "N10MTLDevice", "N10MTLCommandQueue", "N10MTLCommandBuffer", "N10MTLRenderEncoder",
+		"N10MTLBuffer", "N10MTLTexture", "N10MTLSampler", "N10MTLPipeline" };
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Class c = objc_getClass(names[i]);
+
+		if (c != Nil) {
+			(void)class_addMethod(c, @selector(methodSignatureForSelector:), (IMP)n10_miss_signature, "@@::");
+			(void)class_addMethod(c, @selector(forwardInvocation:), (IMP)n10_miss_forward, "v@:@");
+		}
+	}
+}
+
+// v684 (79.2 item 2): an uncaught exception says its name, its reason and where, then goes to the handler that was there
+static NSUncaughtExceptionHandler *n10_ex_next;
+
+static void n10_ex(NSException *e)
+{
+	const void *(*range)(size_t *) = (const void *(*)(size_t *))dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range");
+	size_t size = 0, at = 0;
+	const uintptr_t base = range != NULL ? (uintptr_t)range(&size) : 0;
+	NSArray *stack = [e callStackReturnAddresses];
+	char b[150];
+
+	(void)snprintf(b, sizeof(b), "N681B ex %.40s %.90s", [[e name] UTF8String] ?: "-", [[e reason] UTF8String] ?: "-");
+	for (char *p = b; *p != '\0'; p++) {
+		if (*p < 0x20 || *p > 0x7e) {
+			*p = ' ';
+		}
+	}
+	n10_sw_note(b);
+	at = (size_t)snprintf(b, sizeof(b), "N681B ex at");
+	for (NSUInteger i = 0; i < [stack count] && i < 8u; i++) {
+		const uintptr_t pc = (uintptr_t)[[stack objectAtIndex:i] unsignedLongLongValue];
+
+		at += (size_t)snprintf(b + at, sizeof(b) - at, " %llx", base != 0 && pc >= base && pc - base < size ? (unsigned long long)(pc - base) : 0ull);
+	}
+	n10_sw_note(b);
+	if (n10_ex_next != NULL) {
+		n10_ex_next(e);
+	}
+}
+
 void n10_sw_init(uint32_t conn)
 {
 	pthread_t t;
@@ -84,6 +236,9 @@ void n10_sw_init(uint32_t conn)
 		return;
 	}
 	(void)pthread_detach(t);
+	n10_stand_ins();                                      // v684: before the driver loads
+	n10_ex_next = NSGetUncaughtExceptionHandler();
+	NSSetUncaughtExceptionHandler(n10_ex);
 	n10_sw_note("N681B init");
 }
 
@@ -124,8 +279,8 @@ void n10_sw_run_end(int failed)
 	if (run == 3u || run % 200u == 0u) {
 		char b[128];
 
-		(void)snprintf(b, sizeof(b), "N681B t n=%u ms=%llu first=%llu/%llu/%llu", run, n10_sw_total / run, n10_sw_first[0], n10_sw_first[1],
-		    n10_sw_first[2]);
+		(void)snprintf(b, sizeof(b), "N681B t n=%u ms=%llu first=%llu/%llu/%llu blit=%u", run, n10_sw_total / run, n10_sw_first[0], n10_sw_first[1],
+		    n10_sw_first[2], __atomic_load_n(&n10_blits, __ATOMIC_RELAXED));
 		n10_sw_note(b);
 	}
 	if (failed) {
@@ -245,7 +400,11 @@ void n10_add_protocol(Class cls, const char *name)
 // base methods whose default is useless
 - (NSString *)name { return @"N10 Mali-G76"; }
 - (mach_port_t)acceleratorPort { return _n10port; }
-- (id)newCommandQueueWithDescriptor:(id)descriptor { return [[N10MTLCommandQueue alloc] initWithDevice:self descriptor:descriptor]; }
+- (id)newCommandQueueWithDescriptor:(id)descriptor
+{
+	n10_sw_stage(N10_STAGE_QUEUE);
+	return [[N10MTLCommandQueue alloc] initWithDevice:self descriptor:descriptor];
+}
 
 // MTLDevice
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)__atomic_load_n(&_n10bytes, __ATOMIC_RELAXED); }
@@ -302,6 +461,14 @@ void n10_add_protocol(Class cls, const char *name)
 {
 	return n10_gallium ? [[N10MTLTexture alloc] initWithDevice:self descriptor:d surface:s plane:p] : nil;
 }
+// v684 (gpu-port 78.3): special paths of the display code; it goes on without them
+- (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(id)d deallocator:(id)deallocator
+{
+	(void)bytes; (void)length; (void)d; (void)deallocator;
+	return nil;
+}
+- (id)newResourceGroupFromResources:(id const *)resources count:(NSUInteger)n { (void)resources; (void)n; return nil; }
+- (id)newTextureLayoutWithDescriptor:(id)d isHeapOrBufferBacked:(BOOL)backed { (void)d; (void)backed; return nil; }
 - (NSUInteger)recommendedMaxWorkingSetSize { return N10_CLIENT_MAX; }
 - (uint64_t)registryID { return _n10rid; }
 - (N10Size)sparseTileSizeWithTextureType:(NSUInteger)type pixelFormat:(NSUInteger)format sampleCount:(NSUInteger)samples

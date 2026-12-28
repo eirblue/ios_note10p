@@ -1294,6 +1294,176 @@ c_targets(uint32_t part)
 	[c release];
 }
 
+/* v684 (gpu-port 79.3): what only Apple's driver classes declare, for the compiler; the objects are the bundle's */
+@protocol N10C30
+- (void)setSubmissionQueue:(dispatch_queue_t)queue;
+- (void)setCompletionQueue:(dispatch_queue_t)queue;
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(NSUInteger)offset;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(NSUInteger)offset;
+- (NSUInteger)getGPUPriority;
+- (NSUInteger)getBackgroundGPUPriority;
+- (void)setProtectionOptions:(NSUInteger)options;
+- (NSUInteger)protectionOptions;
+- (void)setFragmentTexture:(id)texture atTextureIndex:(NSUInteger)ti samplerState:(id)sampler atSamplerIndex:(NSUInteger)si;
+- (void)waitUntilComplete;
+- (id)newLinearTextureWithDescriptor:(id)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image;
+- (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(id)d deallocator:(id)deallocator;
+- (id)newResourceGroupFromResources:(id const *)resources count:(NSUInteger)n;
+- (id)newTextureLayoutWithDescriptor:(id)d isHeapOrBufferBacked:(BOOL)backed;
+@end
+
+/* C30: the methods of 78.2 and 78.3 on real objects, no stand-ins; then a textured draw on that queue with a completion handler */
+static void
+c_calls(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLTexture> t2 = c_texture(MTLPixelFormatRGBA8Unorm, 2, 2, cs_texels2, 8), view = nil;
+	id<MTLSamplerState> linear = c_sampler(MTLSamplerMinMagFilterLinear);
+	dispatch_queue_t submit = dispatch_queue_create("n10.c30.submit", NULL), complete = dispatch_queue_create("n10.c30.complete", NULL);
+	__block uint32_t handled = 0;
+	uint32_t step = 0, answers = 0, picture = 0;
+
+	@try {
+		id<MTLCommandQueue> q = [c_dev newCommandQueue];
+
+		step = 1;
+		[(id<N10C30>)q setSubmissionQueue:submit];
+		[(id<N10C30>)q setCompletionQueue:complete];
+		step = 2;
+		(void)[(id<N10C30>)q setGPUPriority:4];
+		answers += [(id<N10C30>)q getGPUPriority] == 4u ? 1u : 0u;
+		(void)[(id<N10C30>)q setGPUPriority:2 offset:0];
+		(void)[(id<N10C30>)q setBackgroundGPUPriority:3];
+		answers += [(id<N10C30>)q getBackgroundGPUPriority] == 3u ? 1u : 0u;
+		(void)[(id<N10C30>)q setBackgroundGPUPriority:1 offset:0];
+		answers += [(id<N10C30>)q getGPUPriority] == 2u && [(id<N10C30>)q getBackgroundGPUPriority] == 1u ? 1u : 0u;
+		step = 3;
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+
+		[(id<N10C30>)cb setProtectionOptions:1];
+		answers += [(id<N10C30>)cb protectionOptions] == 1u ? 1u : 0u;
+		[(id<N10C30>)cb setProtectionOptions:0];
+		answers += [cb blitCommandEncoder] == nil ? 1u : 0u;
+		step = 4;
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 1)];
+
+		[enc setFrontFacingWinding:MTLWindingClockwise];
+		[enc setCullMode:MTLCullModeNone];
+		[enc setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
+		[enc setTriangleFillMode:MTLTriangleFillModeFill];
+		[enc setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:0.0f];
+		[enc setDepthStencilState:nil];
+		[enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+		step = 5;
+		[(id<N10C30>)enc setFragmentTexture:t2 atTextureIndex:0 samplerState:linear atSamplerIndex:0];
+		c_strip(enc, ps, full, nil);
+		[enc endEncoding];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+			(void)b;
+			(void)__atomic_add_fetch(&handled, 1u, __ATOMIC_SEQ_CST);
+		}];
+		[cb commit];
+		[cb waitUntilCompleted];
+		for (uint32_t i = 0; i < 100u && __atomic_load_n(&handled, __ATOMIC_SEQ_CST) == 0u; i++) {
+			n10t_sleep_ms(10);
+		}
+		step = 6;
+		[(id<N10C30>)c_target waitUntilComplete];
+		c_read();
+		picture = [cb status] == MTLCommandBufferStatusCompleted && cs_bad(CS_LINEAR, c_px) == 0 ? 1u : 0u;
+		view = [t2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+		answers += view != nil ? 1u : 0u;
+		answers += [t2 newTextureViewWithPixelFormat:MTLPixelFormatA8Unorm] == nil ? 1u : 0u;
+		step = 7;
+		answers += [(id<N10C30>)full newLinearTextureWithDescriptor:nil offset:0 bytesPerRow:0 bytesPerImage:0] == nil ? 1u : 0u;
+		answers += [(id<N10C30>)c_dev newTextureWithBytesNoCopy:NULL length:0 descriptor:nil deallocator:nil] == nil ? 1u : 0u;
+		answers += [(id<N10C30>)c_dev newResourceGroupFromResources:NULL count:0] == nil ? 1u : 0u;
+		answers += [(id<N10C30>)c_dev newTextureLayoutWithDescriptor:nil isHeapOrBufferBacked:NO] == nil ? 1u : 0u;
+		step = 8;
+		[q release];
+	} @catch (NSException *e) {
+		n10g_say(c_conn, "N682C30 ex step=%u %.80s", step, [[e reason] UTF8String] ?: "-");
+	}
+	n10g_say(c_conn, "N682C30 ok=%u step=%u answers=%u/11 handler=%u picture=%u",
+	    step == 8u && answers == 11u && handled == 1u && picture ? 1u : 0u, step, answers, handled, picture);
+	[view release];
+	[t2 release];
+	[full release];
+	[linear release];
+	[(id)ps release];
+	dispatch_release(submit);
+	dispatch_release(complete);
+}
+
+/* one view sampled over the whole of c_target, into c_px */
+static void
+c_sample_view(id<MTLRenderPipelineState> ps, id<MTLTexture> view)
+{
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 1)];
+
+	[enc setFragmentTexture:view atIndex:0];
+	[enc setFragmentSamplerState:near atIndex:0];
+	c_strip(enc, ps, full, nil);
+	c_finish(cb, enc);
+	c_read();
+	[full release];
+	[near release];
+}
+
+/* C31: draw into 80 and sample through an 81 view; write format 10 and sample through a format 1 view */
+static void
+c_views(void)
+{
+	static const float colour[16] = { CS_H, 1, 0, 1, CS_H, 1, 0, 1, CS_H, 1, 0, 1, CS_H, 1, 0, 1 };
+	static uint8_t ramp[4096];
+	id<MTLRenderPipelineState> draw = c_pipeline(@"n10c2_vs", @"n10c_fs", 0, MTLPixelFormatBGRA8Unorm);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full)), col = c_buffer(colour, sizeof(colour));
+	id<MTLTexture> bgra = c_texture(MTLPixelFormatBGRA8Unorm, 64, 64, NULL, 0), srgb = nil, red = nil, alpha = nil;
+	uint32_t near = 0, exact = 0;
+
+	for (uint32_t i = 0; i < 4096u; i++) {
+		ramp[i] = (uint8_t)(i % 64u * 3u + i / 64u);
+	}
+	red = c_texture(MTLPixelFormatR8Unorm, 64, 64, ramp, 64);
+	if (draw != nil && ps != nil && bgra != nil && red != nil) {
+		id<MTLCommandBuffer> cb = [c_q commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(bgra, MTLLoadActionClear, 0, 0, 0)];
+
+		c_strip(enc, draw, full, col);
+		c_finish(cb, enc);
+		srgb = [bgra newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+		alpha = [red newTextureViewWithPixelFormat:MTLPixelFormatA8Unorm];
+	}
+	if (srgb != nil) {
+		c_sample_view(ps, srgb);
+		for (uint32_t i = 0; i < 4096u; i++) {          /* sRGB 128 is linear 55 */
+			near += c_near(c_px[i], cs_rgba(55, 255, 0, 255)) ? 1u : 0u;
+		}
+	}
+	if (alpha != nil) {
+		c_sample_view(ps, alpha);
+		for (uint32_t i = 0; i < 4096u; i++) {
+			exact += c_px[i] == cs_rgba(0, 0, 0, ramp[i]) ? 1u : 0u;
+		}
+	}
+	n10g_say(c_conn, "N682C31 ok=%u srgb=%u/4096 a8=%u/4096 p=%08x", near == 4096u && exact == 4096u ? 1u : 0u, near, exact, c_px[2080]);
+	[srgb release];
+	[alpha release];
+	[bgra release];
+	[red release];
+	[full release];
+	[col release];
+	[(id)draw release];
+	[(id)ps release];
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -1374,6 +1544,8 @@ n10gpu_c(uint32_t part)
 			case 20: c_async(); break;
 			case 21: c_recover(); break;
 			case 22: case 23: case 24: case 25: case 26: case 27: case 28: case 29: c_targets(part); break;
+			case 30: c_calls(); break;
+			case 31: c_views(); break;
 			default: break;
 			}
 		}

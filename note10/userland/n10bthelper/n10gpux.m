@@ -373,6 +373,8 @@ static id<MTLCommandQueue> x8_queue;
 static uint32_t x8_nsurveyed;
 static IMP x8_new_pipeline;            /* N10Metal's own newRenderPipelineStateWithDescriptor:error: */
 static Class x8_device_class;           /* for +n10Counts: (NULL: N10Metal has no gallium) */
+/* v684 (gpu-port 79.3): X10, CARenderer without our queue and without stand-ins; the other parts fail (rc 74) when they needed one */
+static int x10_own, x8_hack;
 
 /* one line of the result text, written at once */
 static void
@@ -759,7 +761,6 @@ x8_install(void)
 	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:"), (IMP)x8_pipe2, "@@:@Q^@^@");
 	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:completionHandler:"), (IMP)x8_pipe3, "v@:@@?");
 	(void)class_replaceMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:options:completionHandler:"), (IMP)x8_pipe4, "v@:@Q@?");
-	(void)class_replaceMethod(dev, sel_registerName("newDepthStencilStateWithDescriptor:"), (IMP)x8_state, "@@:@");
 	if (x8_device_class == Nil) {
 		(void)class_replaceMethod(dev, sel_registerName("newSamplerStateWithDescriptor:"), (IMP)x8_state, "@@:@");
 	}
@@ -778,6 +779,31 @@ x8_counts(uint32_t c[4])
 	memset(c, 0, 4u * sizeof(c[0]));
 	if (x8_device_class != Nil) {
 		((void (*)(id, SEL, uint32_t *))objc_msgSend)((id)x8_device_class, sel_registerName("n10Counts:"), c);
+	}
+}
+
+static int
+x8_expected(uint32_t f, const uint32_t *px, uint32_t *dir);
+
+/*
+ * X10: the renderer's own queue draws later than our drain. Read the target until a new job ran, none followed for 50 ms and the picture is
+ * the expected one, for up to 1 s.
+ */
+static void
+x10_wait(uint32_t f, id<MTLTexture> tex, uint32_t px[4096], const uint32_t before[4])
+{
+	uint32_t c[4], last = 0, still = 0, dir;
+
+	for (uint32_t i = 0; i < 100u; i++) {
+		x8_counts(c);
+		still = c[2] == last ? still + 1u : 0u;
+		last = c[2];
+		[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+		if (c[2] != before[2] && still >= 5u && x8_expected(f, px, &dir)) {
+			return;
+		}
+		(void)__atomic_add_fetch(&x8_progress, 1u, __ATOMIC_RELAXED);
+		n10t_sleep_ms(10);
 	}
 }
 
@@ -878,7 +904,7 @@ x8_still(Class cat)
  * v680 (design 62.3): one frame per child (want = 2..8); 5 mask, 6 shadow, 7 masked round image, 8 rotated layer (survey).
  */
 static void
-x8_more(uint32_t conn, uint32_t want, id r, id root, id<MTLTexture> tex, void *qc, void *cg)
+x8_more(uint32_t conn, uint32_t want, uint32_t end, id r, id root, id<MTLTexture> tex, void *qc, void *cg)
 {
 	CGRect bounds = { { 0, 0 }, { 64, 64 } }, part = { { 16, 16 }, { 32, 32 } };
 	void *(*colour)(double, double, double, double) = (void *(*)(double, double, double, double))dlsym(cg, "CGColorCreateSRGB");
@@ -897,7 +923,7 @@ x8_more(uint32_t conn, uint32_t want, id r, id root, id<MTLTexture> tex, void *q
 	for (uint32_t i = 0; i < 64u; i++) {
 		dots[i] = ((i ^ i >> 3) & 1u) != 0 ? 0xff00ff00u : 0xffff0000u;
 	}
-	for (uint32_t f = want; f == want; f++) {
+	for (uint32_t f = want; f <= end; f++) {
 		uint64_t s0[N10_STATS] = { 0 }, s1[N10_STATS] = { 0 };
 		uint32_t nz = 0;
 		id sub = nil;
@@ -969,6 +995,9 @@ x8_more(uint32_t conn, uint32_t want, id r, id root, id<MTLTexture> tex, void *q
 		x8_drain();
 		memset(px, 0, sizeof(px));
 		[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+		if (x10_own) {
+			x10_wait(f, tex, px, before);
+		}
 		for (uint32_t i = 0; i < 4096u; i++) {
 			nz += px[i] != 0 ? 1u : 0u;
 		}
@@ -1152,6 +1181,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 	x8_conn = conn;
 	x8_frame_no = frame;
 	x8_detail_left = x8_stubs ? 0u : frame == 1u ? 1500u : frame == 9u ? 200u : 100u;
+	x10_own = frame == 10u;
 	@autoreleasepool {
 		id<MTLTexture> tex = nil;
 		id r = nil, layer = nil;
@@ -1188,7 +1218,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 				(void)pthread_detach(watch);
 			}
 		}
-		if (first_ok && x8_install()) {
+		if (first_ok && (x10_own || x8_install())) {
 			b |= 1u;
 		}
 		x8_text("N668X8 b1");
@@ -1220,7 +1250,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 			id const *key = (id const *)dlsym(qc, "kCARendererMetalCommandQueue");
 
 			if (key != NULL && *key != nil) {
-				id opts = [NSDictionary dictionaryWithObject:q forKey:*key];
+				id opts = x10_own ? nil : [NSDictionary dictionaryWithObject:q forKey:*key];
 				SEL sel = sel_registerName("rendererWithMTLTexture:options:");
 
 				r = ((id (*)(id, SEL, id, id))objc_msgSend)(CAR, sel, tex, opts);
@@ -1228,6 +1258,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 				if (r == nil) {
 					Class tc = objc_getClass("N10MTLTexture");
 
+					x8_hack = 1;
 					(void)class_replaceMethod(tc, sel_registerName("pixelFormat"), (IMP)x8_format80, "Q@:");
 					r = ((id (*)(id, SEL, id, id))objc_msgSend)(CAR, sel, tex, opts);
 					renderer = r != nil ? 2u : 0u;
@@ -1281,12 +1312,15 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 
 			memset(px, 0, sizeof(px));
 			[tex getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+			if (x10_own) {
+				x10_wait(1u, tex, px, none);
+			}
 			first = px[0];
 			for (uint32_t i = 0; i < 4096u; i++) {
 				nz += px[i] != 0 ? 1u : 0u;
 			}
 			b |= 32u;
-			if (frame == 1u) {
+			if (frame == 1u || x10_own) {
 				x8_frame(1, px, none, x8_skip);
 			}
 		}
@@ -1301,8 +1335,8 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		n10g_say(conn, "N668X x=%x/%x from=8 b=%x r=%u sel=%u/%u ns=%u pipe=%u tex=%u jobs=%u px=%08x/%u ms=%u", pass, fail, b, renderer, x8_distinct, x8_all,
 		    x8_ns, x8_pipes, x8_texs, jobs, first, nz, (uint32_t)(n10t_now_ms() - t0));
 		n10e_step(10);
-		if (r != nil && layer != nil && (b & 16u) && qc != NULL && cg != NULL && frame >= 2u && frame <= 8u) {
-			x8_more(conn, frame, r, layer, tex, qc, cg);
+		if (r != nil && layer != nil && (b & 16u) && qc != NULL && cg != NULL && ((frame >= 2u && frame <= 8u) || x10_own)) {
+			x8_more(conn, x10_own ? 2u : frame, x10_own ? 6u : frame, r, layer, tex, qc, cg);
 		}
 		{
 			uint32_t all[4];
@@ -1322,7 +1356,7 @@ int
 n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 {
 	uint32_t pass = 0, fail = 0, d = 0, qok = 0, cbn = 0, bufok = 0, wv[3] = { 0, 0, 0 }, conn;
-	int clr = -1;
+	int clr = -1, rc = 0;
 	uint32_t fns = 0, fn = 0, ty[3] = { 0, 0, 0 }, bcn = 0, par = 0, md[3] = { 0, 0, 0 };
 	size_t bcb = 0;
 	uint64_t t0 = n10t_now_ms();
@@ -1373,7 +1407,15 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 	}
 	if (start == 8u) {                      /* v671: step X8 and its own ring line; no restart. v680: last = the frame, 9 = X9 */
 		n10e_step(8);
-		(void)x8_run(conn, dev, q, dev != nil && qok, pass, fail, t0, last);
+		if (last == 10u) {          /* v684: an exception of the renderer is the result */
+			@try {
+				(void)x8_run(conn, dev, q, dev != nil && qok, pass, fail, t0, last);
+			} @catch (NSException *e) {
+				x8_text("N684X10 ex ok=0 %.80s", [[e reason] UTF8String] ?: "-");
+			}
+		} else {
+			(void)x8_run(conn, dev, q, dev != nil && qok, pass, fail, t0, last);
+		}
 	}
 	if (WANT(3u)) {
 		n10e_step(3);
@@ -1550,10 +1592,21 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 		[q release];
 		[dev release];
 	}
+	/* v684 (79.3): a part that needed a stand-in says which and does not pass */
+	if (start == 8u && (x8_all != 0u || x8_hack)) {
+		x8_conn = conn;
+		for (uint32_t i = 0; i < x8_distinct && i < 4u; i++) {
+			x8_text("N684X miss %c %.80s", x8_letter(class_getName(x8_seen[i].cls)), sel_getName(x8_seen[i].sel));
+		}
+		if (x8_hack) {
+			x8_text("N684X miss T pixelFormat");
+		}
+		rc = 74;
+	}
 	if (conn != 0) {
 		n10t_close(conn);
 	}
 #undef X
 #undef WANT
-	return 0;
+	return rc;
 }

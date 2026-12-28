@@ -27,6 +27,8 @@ static void n10_count(uint32_t *at, uint32_t by)
 	(void)__atomic_add_fetch(at, by, __ATOMIC_RELAXED);
 }
 
+void n10_missed_draw(void) { n10_count(&n10_skipped, 1u); }
+
 @interface N10PipeAttachment : NSObject
 - (NSUInteger)pixelFormat;
 - (BOOL)isBlendingEnabled;
@@ -503,6 +505,53 @@ static uint32_t n10_u32(NSUInteger v)
 	    baseVertex:0 baseInstance:0];
 }
 
+/*
+ * v684 (gpu-port 79.1 item 3, 78.3): the state the display path only resets. A value that would change the picture is said once.
+ */
+static void n10_state_note(uint32_t bit, const char *what)
+{
+	static uint32_t told;
+	char line[64];
+
+	if ((__atomic_fetch_or(&told, bit, __ATOMIC_RELAXED) & bit) == 0) {
+		(void)snprintf(line, sizeof(line), "N681B state %s", what);
+		(n10_bb ? n10_sw_note : n10_note)(line);
+	}
+}
+- (void)setFrontFacingWinding:(NSUInteger)winding { (void)winding; }
+- (void)setCullMode:(NSUInteger)mode
+{
+	if (mode != 0u) {
+		n10_state_note(1u, "cull");
+	}
+}
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp { (void)bias; (void)slope; (void)clamp; }
+- (void)setTriangleFillMode:(NSUInteger)mode
+{
+	if (mode != 0u) {
+		n10_state_note(2u, "fill");
+	}
+}
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
+{
+	if (r != 0.0f || g != 0.0f || b != 0.0f || a != 0.0f) {
+		n10_state_note(4u, "blend colour");
+	}
+}
+- (void)setDepthStencilState:(id)state { (void)state; }
+- (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset
+{
+	(void)offset;
+	if (mode != 0u) {
+		n10_state_note(8u, "visibility");
+	}
+}
+- (void)setFragmentTexture:(id)texture atTextureIndex:(NSUInteger)ti samplerState:(id)sampler atSamplerIndex:(NSUInteger)si
+{
+	[self n10SetFragmentTexture:texture atIndex:ti];
+	[self n10SetFragmentSamplerState:sampler atIndex:si];
+}
+
 // labels and debug groups carry nothing
 - (void)n10Ignore:(id)text { (void)text; }
 - (void)n10Nothing {}
@@ -662,7 +711,7 @@ static uint32_t n10_u32(NSUInteger v)
 		{ "n10g_write", (void **)&n10_lib.write }, { "n10g_read", (void **)&n10_lib.read },
 		{ "n10g_sampler", (void **)&n10_lib.sampler }, { "n10g_pipeline", (void **)&n10_lib.pipeline },
 		{ "n10g_release", (void **)&n10_lib.release }, { "n10g_pass", (void **)&n10_lib.pass },
-		{ "n10g_surface", (void **)&n10_lib.surface },
+		{ "n10g_surface", (void **)&n10_lib.surface }, { "n10g_view", (void **)&n10_lib.view },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 

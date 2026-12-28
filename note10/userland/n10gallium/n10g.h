@@ -15,8 +15,10 @@ typedef void (*n10g_say_fn)(const char *line);
 
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);
-/* 2D, one level; format = MTLPixelFormat 70, 80, 81, 115, 55, 10 or 30 */
+/* 2D, one level; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1 or 30 */
 void *n10g_texture(uint32_t format, uint32_t width, uint32_t height);
+/* v684 (gpu-port 79.1 item 4): the same memory with another format (the same one, 80/81, 70/71, 10/1), else NULL; n10g_release frees it */
+void *n10g_view(void *texture, uint32_t format);
 /* v679 (design 58.5): a texture over the memory of the IOSurface with this id, mapped in this process; formats 70, 80, 81, 115. n10g_write and
  * n10g_read refuse it: the CPU uses IOSurfaceLock. A pass cleans the caches around the GPU's use. */
 void *n10g_surface(uint32_t surface, uint32_t format, uint32_t width, uint32_t height);

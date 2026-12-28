@@ -38249,7 +38249,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..729f3d4 100644
+index 8677060..01d2d5a 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,17 @@
@@ -38391,7 +38391,7 @@ index 8677060..729f3d4 100644
 +		    (len >= 10u && memcmp(n636_t, "N671", 4) == 0) ||        /* v671 */
 +		    (len >= 10u && (memcmp(n636_t, "N674", 4) == 0 || memcmp(n636_t, "N676", 4) == 0 || memcmp(n636_t, "N677", 4) == 0 ||
 +		    memcmp(n636_t, "N678A", 5) == 0 || memcmp(n636_t, "N680", 4) == 0 ||
-+		    memcmp(n636_t, "N681", 4) == 0 || memcmp(n636_t, "N682", 4) == 0)) ||   /* v678, DESIGN 254 E 4; v680; v682, DESIGN 258 H 1 */
++		    memcmp(n636_t, "N681", 4) == 0 || memcmp(n636_t, "N682", 4) == 0 || memcmp(n636_t, "N684", 4) == 0)) ||   /* v678, DESIGN 254 E 4; v680; v682; v684 */
 +		    (__atomic_load_n(&n636_key_on, __ATOMIC_RELAXED) != 0u && len >= 12u && (memcmp(n636_t, "N630", 4) == 0 || memcmp(n636_t, "N627", 4) == 0 ||
 +		    memcmp(n636_t, "N632", 4) == 0 || memcmp(n636_t, "N636", 4) == 0 || memcmp(n636_t, "N551X", 5) == 0 || memcmp(n636_t, "N564B", 5) == 0));
 +		uint32_t n636_res = N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
@@ -45782,10 +45782,10 @@ index a26f4f8..e68bb11 100644
          /* v412: not ours; keep it from firing again */
          (void)n10_gic_set_enabled(&note10_io,note10_irq_count,irq.intid,0);
 diff --git a/security/mac_base.c b/security/mac_base.c
-index 18efafa..1456ea4 100644
+index 18efafa..9b2904a 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1561,20 +1561,48 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+@@ -1561,20 +1561,94 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
   *
   */
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
@@ -45832,12 +45832,58 @@ index 18efafa..1456ea4 100644
 +		n10_dsslog_trace("N680M pid=%d %.16s", proc_getpid(p), p->p_comm);
 +	}
 +}
++
++/*
++ * v684 (DESIGN 260 F 1-2): tccd allows an app the media library, asks for a sandbox token (call 5) and turns its yes into a no when that call
++ * fails. For exactly tccd and that one class the token buffer gets "invalid", which libsandbox takes as "no token needed". Every other class
++ * keeps the error and is printed once. The argument block is {class, type, path, flags, token buffer, pid, pid version}. 0 = answered.
++ */
++#define N684_CLASS_MAX          96u
++static int
++n684_tccd(proc_t p, user_addr_t arg)
++{
++	static const char token[8] = "invalid";
++	static uint32_t ok_lines, seen[8];
++	uint64_t a[7] = { 0 };
++	char cls[N684_CLASS_MAX];
++	size_t len = 0;
++	const char *name = cls;
++	uint32_t h = 2166136261u, k;
++
++	if (strcmp(p->p_comm, "tccd") != 0 || copyin(arg, a, sizeof(a)) != 0 ||
++	    copyinstr((user_addr_t)a[0], cls, sizeof(cls), &len) != 0) {
++		return ENOPOLICY;
++	}
++	if (strcmp(cls, "com.apple.tcc.kTCCServiceMediaLibrary") == 0) {
++		if (a[4] == 0 || copyout(token, (user_addr_t)a[4], sizeof(token)) != 0) {
++			return ENOPOLICY;
++		}
++		if (__atomic_fetch_add(&ok_lines, 1u, __ATOMIC_RELAXED) < 8u) {
++			n10_dsslog_trace("N684T tccd media ok");
++		}
++		return 0;
++	}
++	for (k = 0; cls[k] != '\0'; k++) {
++		h = (h ^ (uint8_t)cls[k]) * 16777619u;
++	}
++	h = h != 0 ? h : 1u;
++	for (k = 0; k < 8u && seen[k] != 0 && seen[k] != h; k++) {
++	}
++	if (k < 8u && seen[k] == 0) {
++		seen[k] = h;
++		if (strncmp(cls, "com.apple.tcc.", 14) == 0) {
++			name = cls + 14;
++		}
++		n10_dsslog_trace("N684T tccd refuse %.60s", name);
++	}
++	return ENOPOLICY;
++}
 +#endif
 +
  int
  __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  {
-@@ -1660,6 +1688,9 @@ done:
+@@ -1660,6 +1734,9 @@ done:
  	if (error == ENOPOLICY && (uap->call == 1 || uap->call == 22 || uap->call == 261) &&
  	    strcmp(target, "Sandbox") == 0) {
  		error = 0;
@@ -45847,10 +45893,14 @@ index 18efafa..1456ea4 100644
  		if (__atomic_fetch_add(&n10_sbp_lines, 1u, __ATOMIC_RELAXED) < N10_SBP_MAX) {
  			n10_dsslog_trace("N410K pid=%d %.16s sandbox call=%d done", proc_getpid(p), p->p_comm, uap->call);
  		}
-@@ -1682,6 +1713,49 @@ done:
+@@ -1682,6 +1759,53 @@ done:
  			    uap->call);
  		}
  	}
++	/* v684 (DESIGN 260 F 1): Sandbox 5, answered for tccd and the media library only */
++	if (error == ENOPOLICY && uap->call == 5 && strcmp(target, "Sandbox") == 0) {
++		error = n684_tccd(p, uap->arg);
++	}
 +	/*
 +	 * Note10 (v569, 0233-A): libsystem_trace reads ACTIVITY_LOG_STDERR / OS_ACTIVITY_DT_MODE / ... only if __sandbox_ms("AMFI", 90, {in, &out}) returns 0 and
 +	 * out bit 8 is set (0x19c9cc400); this kernel has no AMFI policy, so the answer was ENOPOLICY. For exactly mediaserverd and bluetoothd, write

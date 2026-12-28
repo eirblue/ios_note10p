@@ -396,6 +396,48 @@ int main(int argc, char **argv)
         failed += bad != 0;
     }
 
+    /* v684 (gpu-port 79.3, C31): draw into 80 and sample through an 81 view; sample format 10 through a format 1 view, also after its parent went */
+    {
+        static const float colour[16] = { CS_H, 1, 0, 1, CS_H, 1, 0, 1, CS_H, 1, 0, 1, CS_H, 1, 0, 1 };
+        static const struct n10g_sampler_desc nearest = { .lod_max = 16.0f };
+        static uint8_t ramp8[CS_SIZE * CS_SIZE];
+        static uint32_t px[CS_SIZE * CS_SIZE];
+        for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
+            ramp8[i] = (uint8_t)(i % CS_SIZE * 3 + i / CS_SIZE);
+        struct n10g_pipeline_desc dd = desc("n10c2_vs", "n10c_fs");
+        dd.colour[0].format = 80;
+        void *draw80 = pipeline(&dd, "views 80"), *snear = n10g_sampler(&nearest);
+        void *col = buffer(colour, sizeof(colour)), *whole = buffer(cs_full, sizeof(cs_full));
+        void *bgra8 = texture(80, CS_SIZE, CS_SIZE, NULL, 0), *red8 = texture(10, CS_SIZE, CS_SIZE, ramp8, CS_SIZE);
+        void *into = texture(70, CS_SIZE, CS_SIZE, NULL, 0);
+        struct n10g_draw d = quad(draw80, whole, col);
+        run(bgra8, 0, blue, &d, 1, "views draw");
+        void *srgb = n10g_view(bgra8, 81), *alpha = n10g_view(red8, 1), *no = n10g_view(red8, 70);
+        unsigned near = 0, exact = 0;
+        if (!srgb || !alpha || no || !snear) {
+            printf("R3b FAIL views made %d %d %d\n", !!srgb, !!alpha, !!no);
+            failed++;
+        } else {
+            struct n10g_draw five = quad(p5, whole, NULL);
+            five.fsmp[0] = snear;
+            five.ftex[0] = srgb;
+            run(into, 0, blue, &five, 1, "view 81");
+            if (!n10g_read(into, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+                for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++) {          /* sRGB 128 is linear 55 */
+                    const int r = (int)(px[i] & 0xff);
+                    near += r >= 54 && r <= 56 && (px[i] & 0xffffff00u) == 0xff00ff00u;
+                }
+            n10g_release(red8);             /* the view holds the memory */
+            five.ftex[0] = alpha;
+            run(into, 0, blue, &five, 1, "view 1");
+            if (!n10g_read(into, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+                for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
+                    exact += px[i] == cs_rgba(0, 0, 0, ramp8[i]);
+        }
+        printf("R3b views srgb=%u/%u a8=%u/%u\n", near, CS_SIZE * CS_SIZE, exact, CS_SIZE * CS_SIZE);
+        failed += near != CS_SIZE * CS_SIZE || exact != CS_SIZE * CS_SIZE;
+    }
+
     /* v680 (design 62.2 / 62.6): a failed pass loses the context; objects made before it draw right in the new one */
     for (unsigned k = 0; k < 4; k++) {
         struct n10g_pass lost = { .target = { target }, .draws = &sixb, .ndraws = 1 };

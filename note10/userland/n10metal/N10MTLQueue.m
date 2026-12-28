@@ -32,6 +32,30 @@
 
 - (id)device { return _n10dev; }
 
+/*
+ * v684 (gpu-port 79.1 item 1): what QuartzCore asks of a queue it made itself. The completion queue is the base class's variable, which its
+ * dealloc releases; Apple's subclass stores it there the same way. Priorities have no effect here.
+ */
+- (void)setCompletionQueue:(id)queue
+{
+	Ivar v = class_getInstanceVariable(object_getClass(self), "_completionQueueDispatch");
+
+	if (v == NULL || queue == nil) {
+		return;
+	}
+	id *at = (id *)(void *)((char *)(void *)self + ivar_getOffset(v));
+	id old = *at;
+
+	*at = [queue retain];
+	[old release];
+}
+- (BOOL)setGPUPriority:(NSUInteger)priority { _n10prio = priority; return YES; }
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(NSUInteger)offset { (void)offset; _n10prio = priority; return YES; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority { _n10back = priority; return YES; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(NSUInteger)offset { (void)offset; _n10back = priority; return YES; }
+- (NSUInteger)getGPUPriority { return _n10prio; }
+- (NSUInteger)getBackgroundGPUPriority { return _n10back; }
+
 - (id)commandBuffer
 {
 	return [[[N10MTLCommandBuffer alloc] initWithQueue:self retainedReferences:YES synchronousDebugMode:NO] autorelease];
@@ -45,6 +69,7 @@
 // both calls happen once per buffer on every path: without them waitUntilCompleted never returns
 - (void)submitCommandBuffers:(id const *)list count:(NSUInteger)n
 {
+	n10_sw_stage(N10_STAGE_COMMIT);
 	for (NSUInteger i = 0; i < n; i++) {
 		@autoreleasepool {
 			N10MTLCommandBuffer *b = list[i];
@@ -114,8 +139,19 @@
 	return YES;
 }
 
+- (void)setProtectionOptions:(NSUInteger)options { _n10protect = options; }
+- (NSUInteger)protectionOptions { return _n10protect; }
+
+// v684: no blit encoder yet; QuartzCore logs it and leaves the step out
+- (id)blitCommandEncoder
+{
+	(void)__atomic_add_fetch(&n10_blits, 1u, __ATOMIC_RELAXED);
+	return nil;
+}
+
 - (id)renderCommandEncoderWithDescriptor:(id)descriptor
 {
+	n10_sw_stage(N10_STAGE_PASS);
 	return [[[N10MTLRenderEncoder alloc] initWithCommandBuffer:self descriptor:descriptor] autorelease];
 }
 
