@@ -154,6 +154,7 @@ uint32_t n10_blit_op(id blit);			// N10_ST_DONE, else the command buffer fails
 	IOSurfaceRef _n10surf;			// v679: the texture is over this surface (retained)
 	id _n10parent;				// v684: a view keeps the texture it is of
 	NSUInteger _n10levels;			// v685: mip levels
+	BOOL _n10type1;				// v687: a 1D texture (inside: 2D of one row)
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;

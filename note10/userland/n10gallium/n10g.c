@@ -294,6 +294,7 @@ static enum pipe_format format_of(uint32_t mtl, uint32_t *bpp)
         { 55, PIPE_FORMAT_R32_FLOAT, 4 },       /* v682 (71.2 item 4): our own textures only */
         { 1, PIPE_FORMAT_A8_UNORM, 1 }, { 71, PIPE_FORMAT_R8G8B8A8_SRGB, 4 },       /* v684 (79.1 item 4) */
         { 43, PIPE_FORMAT_B5G5R5A1_UNORM, 2 },     /* v685 (83.2): our own textures only */
+        { 23, PIPE_FORMAT_R16_UINT, 2 }, { 25, PIPE_FORMAT_R16_FLOAT, 2 }, { 105, PIPE_FORMAT_R32G32_FLOAT, 8 },     /* v687 (88.1): our own */
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(t); i++)
@@ -389,6 +390,12 @@ static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t hei
     struct pipe_resource t;
     uint32_t bpp = 0;
     const enum pipe_format f = format_of(format, &bpp);
+    const int one = !height;            /* v687 (88.1): 1D: a 2D texture of one row, never a render target */
+
+    if (one)
+        height = 1;
+    if (one && levels != 1)
+        return NULL;
 
     if (f == PIPE_FORMAT_NONE || !width || !height || width > 4096 || height > 4096 || !levels ||
         levels > util_logbase2(MAX2(width, height)) + 1 || !(o = calloc(1, sizeof(*o))))
@@ -401,7 +408,7 @@ static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t hei
     t.depth0 = 1;
     t.array_size = 1;
     t.last_level = levels - 1;
-    t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
+    t.bind = PIPE_BIND_SAMPLER_VIEW | (one ? 0 : PIPE_BIND_RENDER_TARGET) | PIPE_BIND_LINEAR;
     o->kind = K_TEXTURE;
     o->levels = levels;
     o->width = width;
@@ -490,6 +497,8 @@ static void *copy_run(void *arg)
     struct texture *t = c->t;
     struct pipe_box box;
 
+    if (t && t->kind == K_TEXTURE && t->height == 1 && c->h == 1 && !c->row)
+        c->row = (size_t)c->w * t->bpp;                     /* v687 (88.1): bytesPerRow 0 is legal for one row */
     if (!t || t->kind != K_TEXTURE || t->surface || !c->data || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
         c->row < (size_t)c->w * t->bpp)
         return NULL;

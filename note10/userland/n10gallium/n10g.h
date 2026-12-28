@@ -15,7 +15,7 @@ typedef void (*n10g_say_fn)(const char *line);
 
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);
-/* 2D with 1..floor(log2(max side))+1 levels; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1, 30 or 43 */
+/* 2D with 1..floor(log2(max side))+1 levels; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1, 30, 43, 23, 25 or 105; height 0 = 1D (one level) */
 void *n10g_texture(uint32_t format, uint32_t width, uint32_t height, uint32_t levels);
 /* v684 (gpu-port 79.1 item 4): the same memory with another format (the same one, 80/81, 70/71, 10/1), else NULL; n10g_release frees it */
 void *n10g_view(void *texture, uint32_t format);

@@ -145,13 +145,19 @@ N10_RESOURCE_METHODS
 	_n10dev = [device retain];
 	if (n10_gallium) {
 		const NSUInteger f = d != nil ? [d pixelFormat] : 0u;
-		const NSUInteger bpp = f == 115u ? 8u : f == 10u || f == 1u ? 1u : f == 30u || f == 43u ? 2u : 4u;
+		const NSUInteger bpp = f == 115u || f == 105u ? 8u : f == 10u || f == 1u ? 1u : f == 30u || f == 43u || f == 23u || f == 25u ? 2u : 4u;
 		const NSUInteger levels = d != nil ? [d mipmapLevelCount] : 0u;
 
 		// 2D, one sample, depth 1, one slice; v685 (gpu-port 83.2): mip levels. The library knows the formats and the number of levels
 		if (d != nil && [d textureType] == 2u && levels >= 1u && levels <= 13u && [d sampleCount] == 1u && [d depth] == 1u &&
 		    [d arrayLength] == 1u && [d width] >= 1u && [d width] <= 4096u && [d height] >= 1u && [d height] <= 4096u) {
 			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)[d width], (uint32_t)[d height], (uint32_t)levels);
+		}
+		// v687 (gpu-port 88.1): 1D: one row, one level, read only; the library takes height 0 for it
+		if (d != nil && [d textureType] == 0u && levels == 1u && [d sampleCount] == 1u && [d depth] == 1u && [d arrayLength] == 1u &&
+		    [d height] == 1u && [d width] >= 1u && [d width] <= 4096u && [d usage] == 1u) {
+			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)[d width], 0u, 1u);
+			_n10type1 = YES;
 		}
 		if (_n10g == NULL) {
 			NSLog(@"N10Metal: texture refused: type %lu format %lu", (unsigned long)[d textureType], (unsigned long)f);
@@ -254,6 +260,7 @@ N10_RESOURCE_METHODS
 	}
 	_n10dev = [[parent device] retain];
 	_n10parent = [parent retain];
+	_n10type1 = [parent textureType] == 0u;
 	_n10g = object;
 	_n10w = [parent width];
 	_n10h = [parent height];
@@ -315,7 +322,7 @@ N10_RESOURCE_METHODS
 - (NSUInteger)height { return _n10h; }
 - (NSUInteger)depth { return 1u; }
 - (NSUInteger)pixelFormat { return _n10format; }
-- (NSUInteger)textureType { return 2u; }
+- (NSUInteger)textureType { return _n10type1 ? 0u : 2u; }
 - (NSUInteger)mipmapLevelCount { return _n10levels; }
 - (NSUInteger)sampleCount { return 1u; }
 - (NSUInteger)arrayLength { return 1u; }

@@ -37,6 +37,7 @@ extern kern_return_t IOObjectRelease(mach_port_t object);
 #define C_ROUNDS        300u
 
 static uint32_t c_conn, c_part;
+static int c_bad;                          /* v687: the exit code of a part whose result the live gate reads */
 static id<MTLDevice> c_dev;
 static id<MTLCommandQueue> c_q;
 static id<MTLLibrary> c_lib;
@@ -1468,6 +1469,45 @@ c_views(void)
 	[(id)ps release];
 }
 
+/* C35 (gpu-port 88.2): the seven 1D tables of the UI process: written and read back with bytesPerRow 0 */
+static void
+c_ones(void)
+{
+	static const struct { uint32_t format, width, bytes; } want[7] = {
+		{ 23u, 3072u, 2u }, { 23u, 3072u, 2u }, { 23u, 3072u, 2u }, { 25u, 4096u, 2u }, { 55u, 1024u, 4u }, { 55u, 4096u, 4u }, { 105u, 1024u, 8u },
+	};
+	static uint8_t in[4096u * 4u], out[4096u * 4u];         /* 105: 1024 x 8 */
+	uint32_t made = 0, type0 = 0, same = 0;
+
+	for (uint32_t i = 0; i < 7u; i++) {
+		MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+		const uint32_t w = want[i].width, n = w * want[i].bytes;
+		id<MTLTexture> t;
+
+		[td setTextureType:MTLTextureType1D];
+		[td setPixelFormat:(MTLPixelFormat)want[i].format];
+		[td setWidth:w];
+		[td setUsage:MTLTextureUsageShaderRead];
+		t = [c_dev newTextureWithDescriptor:td];
+		[td release];
+		if (t == nil) {
+			continue;
+		}
+		made++;
+		type0 += [t textureType] == MTLTextureType1D ? 1u : 0u;
+		for (uint32_t b = 0; b < n; b++) {
+			in[b] = (uint8_t)(b * 7u + i);
+		}
+		memset(out, 0, n);
+		[t replaceRegion:MTLRegionMake1D(0, w) mipmapLevel:0 withBytes:in bytesPerRow:0];
+		[t getBytes:out bytesPerRow:0 fromRegion:MTLRegionMake1D(0, w) mipmapLevel:0];
+		same += memcmp(in, out, n) == 0 ? 1u : 0u;
+		[t release];
+	}
+	c_bad = made == 7u && type0 == 7u && same == 7u ? 0 : 1;
+	n10g_say(c_conn, "N687C35 ok=%u made=%u type0=%u same=%u/7", c_bad == 0 ? 1u : 0u, made, type0, same);
+}
+
 /* ---- v685 (gpu-port 83.5): C32 two devices, C33 mip levels, C34 copies ---- */
 
 /* C32: a second device of the process takes the same connection; the library opens none of its own */
@@ -1846,6 +1886,7 @@ n10gpu_c(uint32_t part)
 			case 32: c_devices(); break;
 			case 33: c_levels_one(80u); c_levels_one(43u); break;
 			case 34: c_copies(); break;
+			case 35: c_ones(); break;
 			default: break;
 			}
 		}
@@ -1861,5 +1902,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return 0;
+	return c_part == 35u && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

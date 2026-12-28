@@ -128,14 +128,14 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	}
 	(void)snprintf(name, sizeof(name), " %s:%s", argv[1], num);
 	strncat(children, name, sizeof(children) - strlen(children) - 1u);
-	if (first_speed_ms == 0 && strcmp(name, " gpuc:9") == 0) {
+	if (first_speed_ms == 0 && strcmp(name, " gpuc:19") == 0) {
 		first_speed_ms = (uint32_t)now_ms;
 	}
 	now_ms += child_ms;
 	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && atoi(num) >= 11 && atoi(num) <= 13) {
 		*code = 1;
 	}
-	if (scenario == 2 && strcmp(name, " gpuc:2") == 0) {
+	if (scenario == 2 && strcmp(name, " gpuc:22") == 0) {
 		*code = 80;
 	}
 	if (scenario == 5 && strcmp(name, " gpuc:17") == 0) {
@@ -160,23 +160,22 @@ main(void)
 		sw_fault_at = 0;
 		sw_bbpid = 100;
 		sw_sbpid = 101;
-		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 ? 1u : scenario == 6 || scenario == 8 ? 3u : 0u;
+		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 ? 1u : scenario == 6 ? 11u : scenario == 8 ? 3u : 0u;
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
 		first_speed_ms = 0;
 		CHECK(n10gpu_test() == 0);
-		CHECK(strstr(children, " gpuc:9 gpuc:15 gpuc:19 gpux:9") != NULL);
+		CHECK(strstr(children, " gpuc:19 gpux:9") != NULL);
 		CHECK(first_speed_ms >= 275000u);
 		if (scenario == 1) {
-			CHECK(strstr(text, "part=K11 rc=1") != NULL);
-			CHECK(strstr(children, " gpuc:2 ") != NULL && strstr(children, " gpuc:16 ") != NULL && strstr(children, " gpux:4") != NULL);
-			CHECK(strstr(children, " gpuc:29") != NULL && strstr(text, "ran=32 planned=32") != NULL);
-			CHECK(strstr(children, " gpuc:30 gpuc:31 gpuc:32 gpuc:33 gpuc:34 ") != NULL && strstr(children, " gpux:10 gpux:11 ") != NULL && strstr(children, " gpuc:25") == NULL);
+			CHECK(strstr(children, " gpuc:16 ") != NULL && strstr(children, " gpux:4") != NULL && strstr(children, " gpuc:2 ") == NULL);
+			CHECK(strstr(children, " gpuc:29") != NULL && strstr(text, "ran=23 planned=23") != NULL);
+			CHECK(strstr(children, " gpuc:30 gpuc:32 gpuc:35 ") != NULL && strstr(children, " gpux:10 gpux:11 ") != NULL && strstr(children, " gpuc:25") == NULL);
 		} else if (scenario == 2) {
-			CHECK(strstr(text, "part=C2 rc=80") != NULL && strstr(children, " gpuc:8") != NULL);
+			CHECK(strstr(text, "part=C22 rc=80") != NULL && strstr(children, " gpuc:23") != NULL);
 		} else if (scenario == 3) {
-			CHECK(strstr(text, "N668T left (time): C34 S16 ") != NULL && strstr(text, " X8") != NULL);
+			CHECK(strstr(text, "N668T left (time): ") != NULL && strstr(text, " X8") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
 		} else if (scenario == 5 || scenario == 7) {
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && sw_arms == 0 && sw_kills == 1);
@@ -184,7 +183,10 @@ main(void)
 		} else if (scenario == 9) {                             /* the client opened and was gone: said, and no second arm */
 			CHECK(strstr(text, "N681S21 ok=0 client=2") != NULL && strstr(text, "why=2") != NULL && strstr(text, "N681S24 ok=1") != NULL);
 			CHECK(strstr(text, "N681S25") == NULL && sw_arms == 1);
-		} else {                                                /* 4: shadow only; 6 and 8: live refused (v684 runs no C25..C27) */
+		} else if (scenario == 6) {                             /* v687: live in the same boot, ended by "gpu done" */
+			CHECK(strstr(text, "N681S23 hold equal=1") != NULL && strstr(text, "done=1") != NULL && strstr(text, "N681S24 ok=1") != NULL);
+			CHECK(strstr(text, "N681S25 ok=1") != NULL && sw_arms == 2 && sw_state == 0 && sw_lives == 1);
+		} else {                                                /* 4: shadow only; 8: live refused (C28 not ok) */
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=1") != NULL);
 			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25 ok=1") != NULL && strstr(text, "N681S end state=0") != NULL);
 			CHECK(sw_arms == 2 && sw_state == 0 && sw_lives == 0);

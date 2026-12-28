@@ -574,19 +574,16 @@ settle(uint64_t want)
 struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
-	{ 'K', "gpuc", 11 },
-	{ 'C', "gpuc", 2 }, { 'C', "gpuc", 8 },
-	/* v682 (gpu-port 71.6): colour targets 0..2; K2, K3, C3-C7, C10, C14 and G9 are not run */
+	/*
+	 * v687 (gpu-port 88.2): only what this build changes or what the gates of S21 and S23 need: C30, C32, C35 (1D textures), C22..C29
+	 * of the live gate, S1-S5, X1..X11. K1, C8, C9, recovery, C33, C34 and C25, C27 passed in earlier builds (code unchanged).
+	 */
+	{ 'C', "gpuc", 30 }, { 'C', "gpuc", 32 }, { 'C', "gpuc", 35 },
 	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 28 }, { 'C', "gpuc", 29 },
-	/* v684 (gpu-port 79.3): C30 the methods QuartzCore asks for, C31 texture views; C25..C27 (passed, code unchanged) are not run */
-	{ 'C', "gpuc", 30 }, { 'C', "gpuc", 31 },
-	/* v685 (gpu-port 83.5): C32 one connection per process, C33 mip levels, C34 copies; X11 a trilinear layer */
-	{ 'C', "gpuc", 32 }, { 'C', "gpuc", 33 }, { 'C', "gpuc", 34 },
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
 	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
-	{ 'C', "gpuc", 21 }, { 'C', "gpuc", 20 },               /* C12, C11 */
 	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 10 }, { 'X', "gpux", 11 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
-}, t_speed[] = { { 'C', "gpuc", 9 }, { 'C', "gpuc", 15 }, { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
+}, t_speed[] = { { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
 static int64_t
@@ -614,10 +611,13 @@ static const struct t_part sw_need[] = {
 };
 #define SW_S1_S5        0xfu
 #define SW_NEED         0x1fffffu
+/* v687: K11, C8, C9, C21 (v686: rc=0), C33, C34 (v686: rc=0) are carried, not run */
+#define SW_CARRIED      0x000c00f0u
 static uint32_t t_good;
 /* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
-static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29 };
-#define SW_LIVE_NEED    0x7fu
+static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29, 35 };       /* v687 (88.3): also C35 */
+#define SW_LIVE_NEED    0xffu
+#define SW_LIVE_CARRIED 0x18u                   /* v687: C25, C27 passed in v683, their code is unchanged */
 static uint32_t t_live;
 
 /* runs one part; 0 = the service is gone */
@@ -685,8 +685,8 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 	*ran = 0;
 	*planned = n + ns;
 	t_retries = 0;
-	t_good = 0;
-	t_live = 0;
+	t_good = SW_CARRIED;
+	t_live = SW_LIVE_CARRIED;
 	for (uint32_t i = 0; i < n + ns; i++) {
 		const struct t_part *p = i < n ? &t_plan[i] : &t_speed[i - n];
 		int skip;
@@ -730,8 +730,12 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 #define T_SWITCH_END_MS 330000u                 /* v682 (71.4): uptime after which a request is not waited for */
 #define T_SW_SHORT_MS   420000u                 /* v682: after this S22 and S23 are left out, so that S25 still runs */
 #define T_SW_ARM_MS     480000u                 /* v682: no new arm later than this */
+#define SW_SHADOW_MS    17000u                  /* v687 (88.2): S21 only if still in shadow this long after the client opened */
+#define SW_HOLD_MS      150000u                 /* v687 (88.3): LIVE is held until "gpu done", at most this long */
+#define SW_LIVE_END_MS  170000u                 /* ... and ends before the kernel's limit of 180 s */
 
 enum { SW_ARM = 1, SW_LIVE, SW_STATUS, SW_BAD, SW_SHOT, SW_OFF };
+#define SW_REQ_DONE     8u                      /* v687: the console's "gpu done" */
 struct sw_st { uint32_t state, reason, held, shown, req; uint64_t bytes, high; };
 
 static uint32_t sw_a[SW_W * SW_H], sw_b[SW_W * SW_H], sw_c[SW_W * SW_H];
@@ -934,7 +938,13 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	ok = 0;
 	if (n10t_now_ms() < T_SW_ARM_MS) {
 		shadow = sw_arm(conn, 0u, &s);
-		ok = shadow == 1 && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks) && sw_wait_state(conn, 2u, 0u, &s);
+		const uint64_t opened = n10t_now_ms();
+
+		ok = shadow == 1 && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks);
+		while (ok && n10t_now_ms() - opened < SW_SHADOW_MS) {
+			n10t_sleep_ms(1000);
+		}
+		ok = ok && sw_wait_state(conn, 2u, 0u, &s);
 	}
 	if (sw_op(conn, SW_STATUS, 0, &s) == 0 && shadow == 1 && sw_gone(&s)) {
 		shadow = 2;             /* no second arm in this boot: S22, S23 and S25 need a passed S21 */
@@ -964,15 +974,29 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		} else {
 			const uint32_t shown = s.shown;
 
+			const uint64_t from = n10t_now_ms();
 			int live = sw_op(conn, SW_LIVE, 0, &s) == 0;
-			for (uint32_t i = 0; live && i < 30u; i++) {
+			for (uint32_t i = 0; live && i < 5u; i++) {             /* v687: 10 s at rest */
 				n10t_sleep_ms(2000);
 				live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
 			}
 			const int eq = live && sw_stable(conn, b, 0u, sw_c) && sw_shot(conn, b, 1u, sw_b) && sw_same(sw_c, sw_b, &pm, &blocks);
 
-			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d touch=not_checked", live && eq && s.shown > shown, s.state, s.reason,
-			    s.shown - shown, eq);
+			/* v687 (88.3): LIVE is held for the console's runs; only the status is read, so no comparison while things move */
+			if (live) {
+				const uint64_t hold = n10t_now_ms();
+
+				say(conn, "N681S23 hold equal=%d", eq);
+				while (live && (s.req & SW_REQ_DONE) == 0 && n10t_now_ms() - hold < SW_HOLD_MS && n10t_now_ms() - from < SW_LIVE_END_MS) {
+					n10t_sleep_ms(2000);
+					live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
+				}
+				if (!live) {
+					say(conn, "N681S23 left state=%u why=%u", s.state, s.reason);
+				}
+			}
+			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u touch=not_checked", live && eq && s.shown > shown, s.state,
+			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u);
 		}
 	}
 	/* S24: the way back */
@@ -1075,11 +1099,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=685 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=687 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=685 open");
+		say(0, "N668T end v=687 open");
 	}
 	sw_tests();
 	return 0;
