@@ -760,7 +760,6 @@ c_recover(void)
 	[t2 release];
 	[full release];
 	[(id)ps release];
-	n10g_say(c_conn, "N681C12b not done: no allocation failure hook on the device");     /* v681 (design 67.1 item 6) */
 }
 
 /* ---- v679: S, textures over IOSurfaces ---- */
@@ -1036,6 +1035,178 @@ s_panel(void)
 	}
 }
 
+/*
+ * v682 (GPU design 71.6): C22..C27, colour targets 0..2 (the same draws as n10r3b.c, where the reads of C24 / C25 are compiled only).
+ * formats and masks by attachment, format 0 = none; add = target 2 blends one / one.
+ */
+static id<MTLRenderPipelineState>
+c_targets_pipe(NSString *fs, const uint32_t formats[3], const uint32_t masks[3], int add)
+{
+	MTLRenderPipelineDescriptor *d = [[NSClassFromString(@"MTLRenderPipelineDescriptor") alloc] init];
+	id<MTLFunction> vf = [c_lib newFunctionWithName:@"n10c2_vs"], ff = [c_lib newFunctionWithName:fs];
+	id<MTLRenderPipelineState> ps = nil;
+	NSError *err = nil;
+
+	d.vertexFunction = vf;
+	d.fragmentFunction = ff;
+	for (NSUInteger t = 0; t < 3u; t++) {
+		d.colorAttachments[t].pixelFormat = (MTLPixelFormat)formats[t];
+		d.colorAttachments[t].writeMask = (MTLColorWriteMask)masks[t];
+	}
+	if (add) {
+		d.colorAttachments[2].blendingEnabled = YES;
+		d.colorAttachments[2].sourceRGBBlendFactor = MTLBlendFactorOne;
+		d.colorAttachments[2].sourceAlphaBlendFactor = MTLBlendFactorOne;
+		d.colorAttachments[2].destinationRGBBlendFactor = MTLBlendFactorOne;
+		d.colorAttachments[2].destinationAlphaBlendFactor = MTLBlendFactorOne;
+	}
+	if (vf != nil && ff != nil) {
+		ps = [c_dev newRenderPipelineStateWithDescriptor:d error:&err];
+	}
+	if (ps == nil) {
+		n10g_say(c_conn, "N682C%u pipe fail: %.90s", c_part, [[err localizedDescription] UTF8String] ?: "no function");
+	}
+	[d release];
+	[vf release];
+	[ff release];
+	return ps;
+}
+
+/* a pass over up to three targets: 0 and 1 cleared to CS_T_CLEAR, 2 to zero; then the draws of one whole or left-half strip each */
+static uint32_t
+c_targets_pass(id<MTLTexture> const tex[3], id<MTLRenderPipelineState> const *ps, const float *const *pos, uint32_t n)
+{
+	MTLRenderPassDescriptor *pd = [NSClassFromString(@"MTLRenderPassDescriptor") renderPassDescriptor];
+
+	for (NSUInteger t = 0; t < 3u; t++) {
+		pd.colorAttachments[t].texture = tex[t];
+		if (tex[t] != nil) {
+			pd.colorAttachments[t].loadAction = MTLLoadActionClear;
+			pd.colorAttachments[t].storeAction = MTLStoreActionStore;
+			pd.colorAttachments[t].clearColor = t < 2u ? MTLClearColorMake(0.2, 0.4, 0.6, 1.0) : MTLClearColorMake(0, 0, 0, 0);
+		}
+	}
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pd];
+	id<MTLBuffer> red = c_buffer(cs_red, sizeof(cs_red));
+
+	for (uint32_t i = 0; i < n; i++) {
+		id<MTLBuffer> at = c_buffer(pos[i], sizeof(cs_full));
+
+		c_strip(enc, ps[i], at, red);
+		[at release];
+	}
+	c_finish(cb, enc);
+	[red release];
+	return (uint32_t)[cb status];
+}
+
+/* pixels of t not within 1 of l (left half) / r */
+static uint32_t
+c_halves(id<MTLTexture> t, uint32_t l, uint32_t r)
+{
+	memset(c_px, 0x5a, sizeof(c_px));
+	[t getBytes:c_px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	return cs_halves_bad(c_px, l, r);
+}
+
+static void
+c_targets(uint32_t part)
+{
+	static const uint32_t two[3] = { 70, 70, 0 }, one[3] = { 70, 0, 0 }, full[3] = { 15, 15, 0 }, only0[3] = { 15, 0, 0 },
+	    only1[3] = { 0, 15, 0 }, only2[3] = { 0, 0, 15 }, cover[3] = { 70, 0, 55 }, three[3] = { 70, 70, 55 }, all[3] = { 15, 15, 15 };
+	id<MTLTexture> a = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0), b = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0),
+	    c = part == 24u ? c_texture(MTLPixelFormatR32Float, 64, 64, NULL, 0) : nil;
+	id<MTLRenderPipelineState> ps[3] = { nil, nil, nil };
+	const float *pos[3] = { cs_full, cs_left, cs_full };
+	uint32_t st = 0, bad0 = 4096u, bad1 = 4096u;
+	int made = 0;
+
+	switch (part) {
+	case 22:
+		ps[0] = c_targets_pipe(@"n10c22_fs", two, full, 0);
+		made = a != nil && b != nil && ps[0] != nil;
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, b, nil };
+
+			st = c_targets_pass(tex, ps, pos, 1);
+			bad0 = c_halves(a, CS_T_RED, CS_T_RED);
+			bad1 = c_halves(b, CS_T_CYAN, CS_T_CYAN);
+		}
+		break;
+	case 23:        /* mask 0 on target 0 and full on 1, then the reverse: the masked one keeps the clear colour */
+		ps[0] = c_targets_pipe(@"n10c22_fs", two, only1, 0);
+		ps[1] = c_targets_pipe(@"n10c22_fs", two, only0, 0);
+		made = a != nil && b != nil && ps[0] != nil && ps[1] != nil;
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, b, nil };
+
+			st = c_targets_pass(tex, ps, pos, 1);
+			bad0 = c_halves(a, CS_T_CLEAR, CS_T_CLEAR) + c_halves(b, CS_T_CYAN, CS_T_CYAN);
+			st |= c_targets_pass(tex, ps + 1, pos, 1) << 8;
+			bad1 = c_halves(a, CS_T_RED, CS_T_RED) + c_halves(b, CS_T_CLEAR, CS_T_CLEAR);
+		}
+		break;
+	case 24:        /* coverage added twice on the left, once on the right, then read into target 0 */
+		ps[0] = c_targets_pipe(@"n10c24_add_fs", cover, only2, 1);
+		ps[1] = [ps[0] retain];
+		ps[2] = c_targets_pipe(@"n10c24_read_fs", cover, only0, 0);
+		made = a != nil && c != nil && ps[0] != nil && ps[2] != nil;
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, nil, c };
+
+			st = c_targets_pass(tex, ps, pos, 3);
+			bad0 = c_halves(a, CS_T_COVER_L, CS_T_COVER_R);
+			bad1 = 0;
+		}
+		break;
+	case 25:        /* red, then the second draw reads it and inverts it */
+		ps[0] = c_targets_pipe(@"n10c_fs", one, only0, 0);
+		ps[1] = c_targets_pipe(@"n10c25_fs", one, only0, 0);
+		made = a != nil && ps[0] != nil && ps[1] != nil;
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, nil, nil };
+
+			pos[1] = cs_full;
+			st = c_targets_pass(tex, ps, pos, 2);
+			bad0 = c_halves(a, CS_T_CYAN, CS_T_CYAN);
+			bad1 = 0;
+		}
+		break;
+	case 26:        /* three formats, a pass with one texture */
+		ps[0] = c_targets_pipe(@"n10c26_fs", three, all, 0);
+		made = a != nil && ps[0] != nil;
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, nil, nil };
+
+			st = c_targets_pass(tex, ps, pos, 1);
+			bad0 = c_halves(a, CS_T_RED, CS_T_RED);
+			bad1 = 0;
+		}
+		break;
+	case 27:        /* a constant return: both zero over the clear colour */
+		ps[0] = c_targets_pipe(@"n10c27_fs", two, full, 0);
+		made = a != nil && b != nil && ps[0] != nil;
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, b, nil };
+
+			st = c_targets_pass(tex, ps, pos, 1);
+			bad0 = c_halves(a, 0, 0);
+			bad1 = c_halves(b, 0, 0);
+		}
+		break;
+	default:
+		break;
+	}
+	n10g_say(c_conn, "N682C%u ok=%u made=%d st=%x bad=%u/%u", part, made && bad0 == 0 && bad1 == 0 ? 1u : 0u, made, st, bad0, bad1);
+	for (uint32_t i = 0; i < 3u; i++) {
+		[(id)ps[i] release];
+	}
+	[a release];
+	[b release];
+	[c release];
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -1115,6 +1286,7 @@ n10gpu_c(uint32_t part)
 			case 19: s_panel(); break;
 			case 20: c_async(); break;
 			case 21: c_recover(); break;
+			case 22: case 23: case 24: case 25: case 26: case 27: c_targets(part); break;
 			default: break;
 			}
 		}

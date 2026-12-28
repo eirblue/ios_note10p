@@ -244,6 +244,7 @@ struct texture {
     uint32_t kind; struct head *next, *prev;
     uint32_t width, height, bpp;
     uint32_t surface;                   /* v679: the stand-in's handle of an imported IOSurface, else 0 */
+    uint32_t format;                    /* v682: MTLPixelFormat */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -257,6 +258,7 @@ struct pipeline {
     const struct nir_shader_compiler_options *options[2];
     struct pipe_vertex_element elements[N10G_SLOTS];
     struct pipe_blend_state blend_desc;
+    uint32_t formats[N10G_TARGETS];     /* v682: MTLPixelFormat per colour attachment, 0 = none */
     struct n10g_sampler_desc constant_desc[2][N10G_SLOTS];
     uint32_t constants[2];
     uint32_t ubos[2], textures[2];      /* per stage: the buffers read as constants; texture and sampler slots */
@@ -272,6 +274,7 @@ static enum pipe_format format_of(uint32_t mtl, uint32_t *bpp)
     static const struct { uint32_t mtl; enum pipe_format pipe; uint32_t bpp; } t[] = {
         { 70, PIPE_FORMAT_R8G8B8A8_UNORM, 4 }, { 80, PIPE_FORMAT_B8G8R8A8_UNORM, 4 }, { 81, PIPE_FORMAT_B8G8R8A8_SRGB, 4 },
         { 115, PIPE_FORMAT_R16G16B16A16_FLOAT, 8 }, { 10, PIPE_FORMAT_R8_UNORM, 1 }, { 30, PIPE_FORMAT_R8G8_UNORM, 2 },
+        { 55, PIPE_FORMAT_R32_FLOAT, 4 },       /* v682 (71.2 item 4): our own textures only */
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(t); i++)
@@ -344,6 +347,14 @@ __attribute__((visibility("default"))) void *n10g_buffer(size_t bytes, void **co
     return c.result;
 }
 
+/* v682 (gpu-port 71.3): N10_MRT=0 = v680: only colour target 0 is bound, stores to the others are dropped, nothing is refused */
+static uint32_t targets_used(void)
+{
+    const char *s = getenv("N10_MRT");
+
+    return s && !strcmp(s, "0") ? 1u : N10G_TARGETS;
+}
+
 static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t height)
 {
     struct texture *o;
@@ -365,6 +376,7 @@ static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t hei
     o->width = width;
     o->height = height;
     o->bpp = bpp;
+    o->format = format;
     o->r = gpu->resource_create(gpu, &t);
     if (!o->r) {
         free(o);
@@ -660,13 +672,19 @@ static int blend_of(struct pipe_call *c, struct pipeline *p)
         PIPE_BLENDFACTOR_DST_ALPHA, PIPE_BLENDFACTOR_INV_DST_ALPHA, PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
     };
     static const unsigned ops[] = { PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT, PIPE_BLEND_MIN, PIPE_BLEND_MAX };
-    const struct n10g_pipeline_desc *d = c->d;
     struct pipe_blend_state blend;
 
     memset(&blend, 0, sizeof(blend));
-    blend.rt[0].colormask = (d->write_mask & 8 ? PIPE_MASK_R : 0) | (d->write_mask & 4 ? PIPE_MASK_G : 0) |
-                            (d->write_mask & 2 ? PIPE_MASK_B : 0) | (d->write_mask & 1 ? PIPE_MASK_A : 0);
-    if (d->blend) {
+    blend.independent_blend_enable = 1;                 /* v682: one state per colour attachment */
+    for (unsigned t = 0; t < N10G_TARGETS; t++) {
+        const struct n10g_colour *d = &c->d->colour[t];
+
+        if (!p->formats[t])
+            continue;                                   /* colormask 0: the attachment keeps its content */
+        blend.rt[t].colormask = (d->write_mask & 8 ? PIPE_MASK_R : 0) | (d->write_mask & 4 ? PIPE_MASK_G : 0) |
+                                (d->write_mask & 2 ? PIPE_MASK_B : 0) | (d->write_mask & 1 ? PIPE_MASK_A : 0);
+        if (!d->blend)
+            continue;
         if (d->rgb_op >= ARRAY_SIZE(ops) || d->alpha_op >= ARRAY_SIZE(ops) || d->src_rgb >= ARRAY_SIZE(factors) ||
             d->dst_rgb >= ARRAY_SIZE(factors) || d->src_alpha >= ARRAY_SIZE(factors) || d->dst_alpha >= ARRAY_SIZE(factors)) {
             snprintf(c->why, c->cap, "blend %u %u/%u %u %u/%u", d->rgb_op, d->src_rgb, d->dst_rgb, d->alpha_op, d->src_alpha,
@@ -674,13 +692,13 @@ static int blend_of(struct pipe_call *c, struct pipeline *p)
             return -1;
         }
         const int rgb_one = d->rgb_op >= 3, alpha_one = d->alpha_op >= 3;       /* min and max ignore the factors */
-        blend.rt[0].blend_enable = 1;
-        blend.rt[0].rgb_func = ops[d->rgb_op];
-        blend.rt[0].alpha_func = ops[d->alpha_op];
-        blend.rt[0].rgb_src_factor = rgb_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_rgb];
-        blend.rt[0].rgb_dst_factor = rgb_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_rgb];
-        blend.rt[0].alpha_src_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_alpha];
-        blend.rt[0].alpha_dst_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_alpha];
+        blend.rt[t].blend_enable = 1;
+        blend.rt[t].rgb_func = ops[d->rgb_op];
+        blend.rt[t].alpha_func = ops[d->alpha_op];
+        blend.rt[t].rgb_src_factor = rgb_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_rgb];
+        blend.rt[t].rgb_dst_factor = rgb_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_rgb];
+        blend.rt[t].alpha_src_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->src_alpha];
+        blend.rt[t].alpha_dst_factor = alpha_one ? PIPE_BLENDFACTOR_ONE : factors[d->dst_alpha];
     }
     p->blend_desc = blend;
     p->blend = gctx->create_blend_state(gctx, &blend);
@@ -759,19 +777,42 @@ static void *pipeline_run(void *arg)
         snprintf(c->why, c->cap, "no GPU");
         return NULL;
     }
-    if (format_of(c->d->format, &bpp) == PIPE_FORMAT_NONE) {
-        snprintf(c->why, c->cap, "colour format %u", c->d->format);
+    const uint32_t used = targets_used();
+    uint32_t targets = 0;
+
+    for (unsigned t = 0; t < used; t++) {
+        const uint32_t f = c->d->colour[t].format;
+
+        if (!f)
+            continue;
+        if (format_of(f, &bpp) == PIPE_FORMAT_NONE) {
+            snprintf(c->why, c->cap, "colour format %u", f);
+            return NULL;
+        }
+        targets |= 1u << t;
+    }
+    if (!targets) {
+        snprintf(c->why, c->cap, "no colour format");
         return NULL;
     }
     if (!(p = calloc(1, sizeof(*p))))
         return NULL;
     p->kind = K_PIPELINE;
+    for (unsigned t = 0; t < N10G_TARGETS; t++)
+        p->formats[t] = targets >> t & 1 ? c->d->colour[t].format : 0;
     link.n = 0;
+    link.targets = targets;
+    link.unread = 0;
     p->vs = compile(c, p, MESA_SHADER_VERTEX, &link);
     p->fs = p->vs ? compile(c, p, MESA_SHADER_FRAGMENT, &link) : NULL;
     if (!p->fs || blend_of(c, p)) {
         pipeline_free(p);
         return NULL;
+    }
+    static int noted;
+    if (link.unread && !noted) {
+        noted = 1;
+        note("N682G a target without a format is read: zero");
     }
     listed(p);
     c->result = p;
@@ -832,7 +873,8 @@ __attribute__((visibility("default"))) void n10g_release(void *object)
 /* ---- a pass ---- */
 
 struct pass_state {
-    struct texture *target;
+    struct texture *target[N10G_TARGETS];       /* v682: the pass's attachments, NULL = none */
+    uint32_t width, height, used;               /* used = 1: N10_MRT=0 */
     struct texture *blank;              /* bound where a shader has a texture slot and the draw has none */
     void *plain;                        /* the same for samplers */
     void *copy[2][N10G_SLOTS];          /* constants copied for this draw */
@@ -848,6 +890,14 @@ static struct pipe_sampler_view *view_of(struct texture *t)
         t->view = gctx->create_sampler_view(gctx, t->r, &v);
     }
     return t->view;
+}
+
+static int is_target(const struct texture *t)
+{
+    for (unsigned i = 0; i < N10G_TARGETS; i++)
+        if (t == ps.target[i])
+            return 1;
+    return 0;
 }
 
 /* stage s (0 vertex, 1 fragment): constants, textures and samplers of one draw; 0 = done */
@@ -899,7 +949,7 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
                 t = s ? d->ftex[p->constant_texture[s][i]] : d->vtex[p->constant_texture[s][i]];
             if (!t)
                 t = ps.blank;
-            if (t->kind != K_TEXTURE || t == ps.target || (m && m->kind != K_SAMPLER) || !(views[i] = view_of(t)))
+            if (t->kind != K_TEXTURE || is_target(t) || (m && m->kind != K_SAMPLER) || !(views[i] = view_of(t)))
                 return -1;
             if (m && m->kind == K_SAMPLER && !m->cso)        /* v680: made again after a lost context */
                 ((struct sampler *)(s ? d->fsmp[i] : d->vsmp[i]))->cso = sampler_cso(&m->desc);
@@ -917,10 +967,14 @@ static int one_draw(const struct n10g_draw *d)
     static const enum mesa_prim prims[] = { MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP, MESA_PRIM_TRIANGLES,
                                             MESA_PRIM_TRIANGLE_STRIP };
     struct pipeline *p = d->pipeline;
-    const struct texture *target = ps.target;
+    const struct { uint32_t width, height; } size = { ps.width, ps.height }, *target = &size;
 
     if (!p || p->kind != K_PIPELINE || d->primitive >= ARRAY_SIZE(prims) || !pipeline_built(p))
         return 0;
+    /* v682 (71.2 item 9): a pipeline made for another format of an attachment is not drawn */
+    for (unsigned t = 0; ps.used > 1 && t < N10G_TARGETS; t++)
+        if (p->formats[t] && ps.target[t] && ps.target[t]->format != p->formats[t])
+            return 0;
     if (!d->count || !d->instances)
         return 1;
     if (d->count > 1u << 22 || d->instances > 1u << 16 || d->start > 1u << 22 || d->base_instance > 1u << 16)
@@ -1154,7 +1208,8 @@ static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
 {
     const uint64_t t0 = now_ns();
 
-    sync_one(p->target, dir);
+    for (unsigned t = 0; t < N10G_TARGETS; t++)
+        sync_one(ps.target[t], dir);
     for (uint32_t i = 0; i < p->ndraws; i++)
         for (unsigned s = 0; s < N10G_SLOTS; s++) {
             sync_one(p->draws[i].vtex[s], dir);
@@ -1214,6 +1269,7 @@ static void *surface_run(void *arg)
     o->width = c->width;
     o->height = c->height;
     o->bpp = bpp;
+    o->format = c->format;
     o->surface = handle;
     listed(o);              /* v681: n10g_release takes it off the list */
     c->result = o;
@@ -1252,9 +1308,33 @@ static void *pass_run(void *arg)
     if (wanted)
         n10_drm_break_next = 1;             /* v680 (C12): the pass's fragment job is sent to an unmapped address */
 #endif
-    ps.target = p->target;
-    if (!ps.target || ps.target->kind != K_TEXTURE)
+    /* v682 (71.2 item 3): the attachments of the pass, one size for all */
+    ps.used = targets_used();
+    ps.width = ps.height = 0;
+    uint32_t count = 0;                                 /* highest attachment of the pass or of a pipeline, + 1 */
+    for (unsigned t = 0; t < N10G_TARGETS; t++) {
+        ps.target[t] = t < ps.used ? p->target[t] : NULL;
+        if (!ps.target[t])
+            continue;
+        if (ps.target[t]->kind != K_TEXTURE)
+            return NULL;
+        if (ps.width && (ps.target[t]->width != ps.width || ps.target[t]->height != ps.height)) {
+            note("N682G pass refused: attachments of two sizes");
+            return NULL;
+        }
+        ps.width = ps.target[t]->width;
+        ps.height = ps.target[t]->height;
+        count = t + 1;
+    }
+    if (!ps.width)
         return NULL;
+    for (uint32_t i = 0; i < p->ndraws; i++) {
+        const struct pipeline *q = p->draws[i].pipeline;
+
+        for (unsigned t = count; q && q->kind == K_PIPELINE && t < ps.used; t++)
+            if (q->formats[t])
+                count = t + 1;
+    }
     if (!ps.blank) {
         static const uint32_t black[2] = { 0, 0 };
         struct pipe_box box;
@@ -1265,17 +1345,23 @@ static void *pass_run(void *arg)
         gctx->texture_subdata(gctx, ps.blank->r, 0, PIPE_MAP_WRITE, &box, black, 4, 0);
     }
 
-    struct pipe_surface st, *colour;
-    memset(&st, 0, sizeof(st));
-    st.format = ps.target->r->format;
-    colour = gctx->create_surface(gctx, ps.target->r, &st);
-    CHECK(colour);
+    struct pipe_surface *colour[N10G_TARGETS] = { NULL };
     struct pipe_framebuffer_state fb;
     memset(&fb, 0, sizeof(fb));
-    fb.width = ps.target->width;
-    fb.height = ps.target->height;
-    fb.nr_cbufs = 1;
-    fb.cbufs[0] = colour;
+    fb.width = ps.width;
+    fb.height = ps.height;
+    fb.nr_cbufs = count;
+    for (unsigned t = 0; t < count; t++) {
+        struct pipe_surface st;
+
+        if (!ps.target[t])
+            continue;
+        memset(&st, 0, sizeof(st));
+        st.format = ps.target[t]->r->format;
+        colour[t] = gctx->create_surface(gctx, ps.target[t]->r, &st);
+        CHECK(colour[t]);
+        fb.cbufs[t] = colour[t];
+    }
     gctx->set_framebuffer_state(gctx, &fb);
 
     struct pipe_depth_stencil_alpha_state dsa;
@@ -1303,10 +1389,11 @@ static void *pass_run(void *arg)
     sync_surfaces(p, N10_SURF_BEFORE_GPU);
     const uint64_t t0 = now_ns();
 #endif
-    if (!p->load) {
-        const union pipe_color_union back = { .f = { p->clear[0], p->clear[1], p->clear[2], p->clear[3] } };
-        gctx->clear(gctx, PIPE_CLEAR_COLOR0, NULL, &back, 1.0, 0);
-    }
+    for (unsigned t = 0; t < count; t++)
+        if (ps.target[t] && !p->load[t]) {
+            const union pipe_color_union back = { .f = { p->clear[t][0], p->clear[t][1], p->clear[t][2], p->clear[t][3] } };
+            gctx->clear(gctx, PIPE_CLEAR_COLOR0 << t, NULL, &back, 1.0, 0);
+        }
     for (uint32_t i = 0; i < p->ndraws; i++)
         p->refused += !one_draw(&p->draws[i]);
     finish_frame(gctx);
@@ -1321,12 +1408,13 @@ static void *pass_run(void *arg)
     failed_before = p->status != N10_ST_DONE;
 #ifndef N10_HOSTSW
     pass_ns += now_ns() - t0;
-    if (ps.target->surface) {
-        const uint64_t t1 = now_ns();
+    for (unsigned t = 0; t < N10G_TARGETS; t++)
+        if (ps.target[t] && ps.target[t]->surface) {
+            const uint64_t t1 = now_ns();
 
-        (void)n10_drm_surf_sync(ps.target->surface, N10_SURF_AFTER_GPU);
-        sync_ns += now_ns() - t1;
-    }
+            (void)n10_drm_surf_sync(ps.target[t]->surface, N10_SURF_AFTER_GPU);
+            sync_ns += now_ns() - t1;
+        }
     if (no_room() && n10_drm_nomem) {   /* an allocation failed inside this pass: whatever was drawn is not the picture */
         failed_before = 1;
         p->status = ~0u;
@@ -1340,7 +1428,8 @@ static void *pass_run(void *arg)
     gctx->delete_rasterizer_state(gctx, raster_cso);
     memset(&fb, 0, sizeof(fb));
     gctx->set_framebuffer_state(gctx, &fb);
-    pipe_surface_reference(&colour, NULL);
+    for (unsigned t = 0; t < N10G_TARGETS; t++)
+        pipe_surface_reference(&colour[t], NULL);
     c->result = failed_before ? -1 : 0;
     if (failed_before)
         context_again();

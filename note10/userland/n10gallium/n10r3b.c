@@ -50,9 +50,9 @@ static struct n10g_pipeline_desc desc(const char *vs, const char *fs)
     memset(&d, 0, sizeof(d));
     d.vbc = load(vs, &d.vlen);
     d.fbc = load(fs, &d.flen);
-    d.format = 70;
-    d.write_mask = 15;
-    d.src_rgb = d.src_alpha = 1;
+    d.colour[0].format = 70;
+    d.colour[0].write_mask = 15;
+    d.colour[0].src_rgb = d.colour[0].src_alpha = 1;
     return d;
 }
 
@@ -99,9 +99,9 @@ static void run(void *target, uint32_t keep, const float *clear, const struct n1
     struct n10g_pass p;
 
     memset(&p, 0, sizeof(p));
-    p.target = target;
-    p.load = keep;
-    memcpy(p.clear, clear, sizeof(p.clear));
+    p.target[0] = target;
+    p.load[0] = keep;
+    memcpy(p.clear[0], clear, sizeof(p.clear[0]));
     p.draws = draws;
     p.ndraws = n;
     if (n10g_pass(&p) || p.refused) {
@@ -124,6 +124,56 @@ static void judge(void *target, enum cs_scene scene, const char *what)
            px[44 * 64 + 44], cs_want(scene, 20, 20), cs_want(scene, 44, 44));
     failed += bad != 0;
 }
+
+/* v682 (gpu-port 71.6): C22..C27. formats[t] 0 = the pipeline has none; masks[t] = Metal's write mask */
+static struct n10g_pipeline_desc tdesc(const char *fs, const uint32_t formats[3], const uint32_t masks[3])
+{
+    struct n10g_pipeline_desc d = desc("n10c2_vs", fs);
+
+    for (unsigned t = 0; t < 3; t++) {
+        d.colour[t].format = formats[t];
+        d.colour[t].write_mask = masks[t];
+        d.colour[t].src_rgb = d.colour[t].src_alpha = 1;
+    }
+    return d;
+}
+
+static void targets_pass(void *const target[3], const struct n10g_draw *draws, uint32_t n, const char *what)
+{
+    static const float back[4] = { 0.2f, 0.4f, 0.6f, 1 };
+    struct n10g_pass p;
+
+    memset(&p, 0, sizeof(p));
+    for (unsigned t = 0; t < 3; t++) {
+        p.target[t] = target[t];
+        if (t < 2)
+            memcpy(p.clear[t], back, sizeof(back));
+    }
+    p.draws = draws;
+    p.ndraws = n;
+    if (n10g_pass(&p) || p.refused) {
+        printf("R3b FAIL pass %s refused=%u\n", what, p.refused);
+        failed++;
+    }
+}
+
+static void halves(void *target, uint32_t l, uint32_t r, const char *what)
+{
+    static uint32_t px[CS_SIZE * CS_SIZE];
+
+    if (n10g_read(target, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4)) {
+        printf("R3b FAIL read %s\n", what);
+        failed++;
+        return;
+    }
+    const unsigned bad = cs_halves_bad(px, l, r);
+    printf("R3b %s px=%u/%u p=%08x/%08x want=%08x/%08x\n", what, CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE, px[10 * 64 + 10],
+           px[10 * 64 + 50], l, r);
+    failed += bad != 0;
+}
+
+static const uint32_t two[3] = { 70, 70, 0 }, full[3] = { 15, 15, 0 }, only1[3] = { 0, 15, 0 }, only0[3] = { 15, 0, 0 },
+                      three[3] = { 70, 70, 55 }, all[3] = { 15, 15, 15 }, bgra[3] = { 80, 80, 55 };
 
 static void *texture(uint32_t format, uint32_t w, uint32_t h, const void *data, size_t row)
 {
@@ -149,12 +199,29 @@ int main(int argc, char **argv)
     d3.nattr = 2;
     d3.attr[0] = (struct n10g_attribute){ 0, 31, 0, 0, 20, 1, 1 };     /* float4 */
     d3.attr[1] = (struct n10g_attribute){ 1, 9, 16, 0, 20, 1, 1 };     /* uchar4 normalized */
-    d4.blend = 1;
-    d4.dst_rgb = d4.dst_alpha = 5;                                      /* one, one minus source alpha */
+    d4.colour[0].blend = 1;
+    d4.colour[0].dst_rgb = d4.colour[0].dst_alpha = 5;                  /* one, one minus source alpha */
     void *p2 = pipeline(&d2, "c2"), *p3 = pipeline(&d3, "c3"), *p4 = pipeline(&d4, "c4"), *p5 = pipeline(&d5, "c5"),
          *p6 = pipeline(&d6, "c6"), *p6b = pipeline(&d6b, "c6b");
 
+    /* v682: the pipelines of C22..C27. 80/80/55 with masks f/0/0 is built, not refused (71.6) */
+    const uint32_t cover[3] = { 70, 0, 55 }, none0[3] = { 0, 0, 15 };
+    struct n10g_pipeline_desc d22 = tdesc("n10c22_fs", two, full), d23a = tdesc("n10c22_fs", two, only1),
+                              d23b = tdesc("n10c22_fs", two, only0), d24a = tdesc("n10c24_add_fs", cover, none0),
+                              d26 = tdesc("n10c26_fs", three, all), d27 = tdesc("n10c27_fs", two, full),
+                              dbg = tdesc("n10c22_fs", bgra, only0);
+    d24a.colour[2].blend = 1;
+    d24a.colour[2].src_rgb = d24a.colour[2].src_alpha = 1;
+    d24a.colour[2].dst_rgb = d24a.colour[2].dst_alpha = 1;              /* one, one */
+    void *p22 = pipeline(&d22, "c22"), *p23a = pipeline(&d23a, "c23a"), *p23b = pipeline(&d23b, "c23b"),
+         *p24a = pipeline(&d24a, "c24a"), *p26 = pipeline(&d26, "c26"), *p27 = pipeline(&d27, "c27");
+    pipeline(&dbg, "80/80/55");
+
     if (argc > 2) {
+        /* the panfrost compile only: softpipe has no framebuffer fetch */
+        struct n10g_pipeline_desc d24b = tdesc("n10c24_read_fs", cover, only0), d25 = tdesc("n10c25_fs", two, only0);
+        pipeline(&d24b, "c24b");
+        pipeline(&d25, "c25");
         printf("R3b sum fail=%u\n", failed);
         return failed != 0;
     }
@@ -239,14 +306,14 @@ int main(int argc, char **argv)
 
     /* v680 (design 62.2 / 62.6): a failed pass loses the context; objects made before it draw right in the new one */
     for (unsigned k = 0; k < 4; k++) {
-        struct n10g_pass lost = { .target = target, .draws = &sixb, .ndraws = 1 };
+        struct n10g_pass lost = { .target = { target }, .draws = &sixb, .ndraws = 1 };
         n10g_test_fault();
         if (!n10g_pass(&lost)) {
             puts("R3b FAIL the wanted fault passed");
             failed++;
         }
         if (k == 3) {                               /* the fourth is one more than the rebuild limit: it stays failed */
-            struct n10g_pass dead = { .target = target, .draws = &sixb, .ndraws = 1 };
+            struct n10g_pass dead = { .target = { target }, .draws = &sixb, .ndraws = 1 };
             if (!n10g_pass(&dead)) {
                 puts("R3b FAIL a pass after the rebuild limit");
                 failed++;
@@ -260,6 +327,61 @@ int main(int argc, char **argv)
         five.fsmp[0] = slinear;
         run(target, 0, blue, &five, 1, "c5 again");
         judge(target, CS_LINEAR, "c5 again");
+    }
+
+    /* C22..C27 */
+    {
+        void *red = buffer(cs_red, sizeof(cs_red)), *whole = buffer(cs_full, sizeof(cs_full)), *half = buffer(cs_left, sizeof(cs_left));
+        void *a = texture(70, CS_SIZE, CS_SIZE, NULL, 0), *b = texture(70, CS_SIZE, CS_SIZE, NULL, 0),
+             *c = texture(55, CS_SIZE, CS_SIZE, NULL, 0);
+        void *const ab[3] = { a, b, NULL }, *const ac[3] = { a, NULL, c }, *const just_a[3] = { a, NULL, NULL };
+        struct n10g_draw d = quad(p22, whole, red);
+
+        targets_pass(ab, &d, 1, "c22");
+        halves(a, CS_T_RED, CS_T_RED, "c22-0");
+        halves(b, CS_T_CYAN, CS_T_CYAN, "c22-1");
+        d.pipeline = p23a;
+        targets_pass(ab, &d, 1, "c23a");
+        halves(a, CS_T_CLEAR, CS_T_CLEAR, "c23a-0");
+        halves(b, CS_T_CYAN, CS_T_CYAN, "c23a-1");
+        d.pipeline = p23b;
+        targets_pass(ab, &d, 1, "c23b");
+        halves(a, CS_T_RED, CS_T_RED, "c23b-0");
+        halves(b, CS_T_CLEAR, CS_T_CLEAR, "c23b-1");
+        d.pipeline = p26;
+        targets_pass(just_a, &d, 1, "c26");
+        halves(a, CS_T_RED, CS_T_RED, "c26");
+        d.pipeline = p27;
+        targets_pass(ab, &d, 1, "c27");
+        halves(a, 0, 0, "c27-0");
+        halves(b, 0, 0, "c27-1");
+        /* C24's first half: two additive draws into target 2; the value itself is read (softpipe cannot read a target in a shader) */
+        struct n10g_draw adds[2] = { quad(p24a, whole, red), quad(p24a, half, red) };
+        targets_pass(ac, adds, 2, "c24a");
+        static float cv[CS_SIZE * CS_SIZE];
+        unsigned bad = 0;
+        if (n10g_read(c, 0, 0, CS_SIZE, CS_SIZE, cv, CS_SIZE * 4))
+            bad = CS_SIZE * CS_SIZE;
+        else
+            for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++) {
+                const float off = cv[i] - (i % CS_SIZE < 32 ? 0.4f : 0.2f);
+                bad += off > 0.001f || off < -0.001f;
+            }
+        printf("R3b c24-add px=%u/%u\n", CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE);
+        failed += bad != 0;
+        /* 71.3: N10_MRT=0 draws target 0 only; target 1 keeps what it had */
+        setenv("N10_MRT", "0", 1);
+        void *old = pipeline(&d22, "c22 mrt=0");
+        d = quad(old, whole, red);
+        static uint32_t green[CS_SIZE * CS_SIZE];
+        for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
+            green[i] = 0xff00ff00u;
+        if (n10g_write(b, 0, 0, CS_SIZE, CS_SIZE, green, CS_SIZE * 4))
+            failed++;
+        targets_pass(ab, &d, 1, "mrt0");
+        halves(a, CS_T_RED, CS_T_RED, "mrt0-0");
+        halves(b, 0xff00ff00u, 0xff00ff00u, "mrt0-1");
+        unsetenv("N10_MRT");
     }
 
 refused:;

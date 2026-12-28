@@ -1331,6 +1331,9 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 #define X(bit, ok) do { if ((bit) + 1u >= start && (bit) + 1u <= last) { if (ok) { pass |= 1u << (bit); } else { fail |= 1u << (bit); n10e_err(); } } } while (0)
 #define WANT(s) ((s) >= start && (s) <= last)
 	x8_stubs = stubs != 0u;
+	if (stubs != 0u) {
+		(void)setenv("N10_MRT", "0", 1);        /* v682 (71.3): the one retry draws as v680 */
+	}
 	n10e_start(1);
 	conn = n10t_open();
 	n10e_step(1);                           /* X1 and X2 run in every child */

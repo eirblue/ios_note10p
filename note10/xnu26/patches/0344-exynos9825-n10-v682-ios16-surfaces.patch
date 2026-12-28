@@ -6254,7 +6254,7 @@ index 8c5292c..eff4e6e 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..8887e48 100644
+index 54cf480..5408a3a 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -6291,7 +6291,7 @@ index 54cf480..8887e48 100644
  static char n10_sba_text[241];
  static int n10_sba_pid;
  static uint32_t n10_sba_claim, n10_sba_ready;
-@@ -380,12 +393,484 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
+@@ -380,12 +393,529 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
  	}
  }
  
@@ -6348,7 +6348,7 @@ index 54cf480..8887e48 100644
 +#define N678_PROCS      8u
 +#define N678_MAIN       4u                      /* kept for main apps: Music, Books, Health, Podcasts */
 +#define N680_OWN        2u                      /* v680: own places for SpringBoard aborts; v681: and for a main app's fault signals */
-+#define N681_LATE       4u                      /* v681: places for 0x8badf00d */
++#define N681_LATE       6u                      /* v681: places for 0x8badf00d; v682: 6, for Maps */
 +#define N678_SLOTS      (N678_PROCS + 1u + N678_MAIN + 2u * N680_OWN + N681_LATE)
 +#define N678_BYTES      8000u
 +#define N679_FIRST      7u
@@ -6366,12 +6366,18 @@ index 54cf480..8887e48 100644
 +}
 +
 +/*
-+ * v681 (DESIGN 257 F 4): News used up its start time waiting for an answer of locationd. Once: where locationd's main thread
-+ * stands: pc, lr and 12 return addresses by the frame chain, as sc+ (shared cache), m+ (its program) or as they are. Reads only.
++ * v682 (DESIGN 258 H 2): Notes, News and Wallet used up their start time waiting for an answer of accountsd, locationd and passd.
++ * Once per service: where its main thread and at most 5 more threads stand: pc, lr and 8 return addresses by the frame chain, as s
++ * (offset in the shared cache), m (in its program) or as they are. Threads that only wait for work are left out. Reads only.
 + */
-+#define N681_CHAIN      12u
++#define N681_CHAIN      8u
++#define N682_MORE       5u                      /* threads besides the main one */
++#define N682_SCAN       64u                     /* threads looked at, at most */
++#define N682_BYTES      3500u
++#define N682_WORKQ      368u                    /* x16 in __workq_kernreturn: the syscall number */
 +
-+extern boolean_t n681_task_peek(task_t task, uint64_t out[4]);         /* osfmk/kern/task.c: pc, lr, fp, program header */
++/* osfmk/kern/task.c: thread number i: pc, lr, fp, program header, x16; 0 = there is no such thread, -1 = it has no user state */
++extern int n682_task_peek(task_t task, uint32_t i, uint64_t out[5]);
 +
 +static uint32_t
 +n681_chain(vm_map_t map, uint64_t fp, uint64_t ra[N681_CHAIN])
@@ -6391,48 +6397,63 @@ index 54cf480..8887e48 100644
 +}
 +
 +static void
-+n681_addr(char *buf, size_t len, uint64_t va, uint64_t sc, uint64_t mh)
++n682_addr(char *buf, size_t len, uint64_t va, uint64_t sc, uint64_t mh)
 +{
 +	if (sc != 0 && va >= sc && va - sc < N10_SC_SPAN) {
-+		snprintf(buf, len, "sc+0x%llx", (unsigned long long)(va - sc));
++		snprintf(buf, len, "s%llx", (unsigned long long)(va - sc));
 +	} else if (mh != 0 && va >= mh && va - mh < 0x10000000ull) {
-+		snprintf(buf, len, "m+0x%llx", (unsigned long long)(va - mh));
++		snprintf(buf, len, "m%llx", (unsigned long long)(va - mh));
 +	} else {
-+		snprintf(buf, len, "0x%llx", (unsigned long long)va);
++		snprintf(buf, len, "%llx", (unsigned long long)va);
 +	}
 +}
 +
++struct n682_find { const char *name; int pid; };
++
 +static int
-+n681_visit(proc_t p, void *arg)
++n682_visit(proc_t p, void *arg)
 +{
-+	if (strncmp(p->p_comm, "locationd", sizeof(p->p_comm)) == 0) {
-+		*(int *)arg = proc_getpid(p);
++	struct n682_find *f = arg;
++
++	if (strncmp(p->p_comm, f->name, sizeof(p->p_comm)) == 0) {
++		f->pid = proc_getpid(p);
 +		return PROC_RETURNED_DONE;
 +	}
 +	return PROC_RETURNED;
 +}
 +
 +static void
-+n681_locationd(uint32_t *bytes)
++n682_line(char *ub, int len, int cap)
 +{
-+	static uint32_t once;
-+	uint64_t state[4] = { 0 }, ra[N681_CHAIN] = { 0 };
++	static uint32_t bytes;
++
++	if (len >= cap) {
++		len = cap - 1;
++		ub[len - 1] = '\n';
++	}
++	if (len > 0 && __atomic_add_fetch(&bytes, (uint32_t)len, __ATOMIC_RELAXED) <= N682_BYTES) {
++		n10_dsslog_final(ub, len);
++	}
++}
++
++static void
++n682_service(const char *name)
++{
++	struct n682_find find = { name, 0 };
++	uint64_t state[5], ra[N681_CHAIN];
 +	mach_vm_offset_t sc = 0;
 +	struct vm_shared_region *sr;
-+	char ub[232], w[4][32];
-+	vm_map_t map;
-+	uint32_t i, k, n = 0;
++	char ub[232], w[32];
++	vm_map_t map = VM_MAP_NULL;
++	uint32_t i, k, n, shown = 0, waiting = 0;
 +	task_t task;
 +	proc_t p;
-+	int pid = 0, len;
++	int len, r;
 +
-+	if (__atomic_exchange_n(&once, 1u, __ATOMIC_RELAXED) != 0) {
-+		return;
-+	}
-+	proc_iterate(PROC_ALLPROCLIST, n681_visit, &pid, NULL, NULL);
-+	p = pid > 0 ? proc_find(pid) : PROC_NULL;
++	proc_iterate(PROC_ALLPROCLIST, n682_visit, &find, NULL, NULL);
++	p = find.pid > 0 ? proc_find(find.pid) : PROC_NULL;
 +	task = p != PROC_NULL ? proc_task(p) : TASK_NULL;
-+	if (task != TASK_NULL && n681_task_peek(task, state)) {
++	if (task != TASK_NULL) {
 +		sr = vm_shared_region_get(task);
 +		if (sr != NULL) {
 +			if (vm_shared_region_start_address(sr, &sc) != KERN_SUCCESS) {
@@ -6441,27 +6462,51 @@ index 54cf480..8887e48 100644
 +			vm_shared_region_deallocate(sr);
 +		}
 +		map = get_task_map_reference(task);
-+		if (map != VM_MAP_NULL) {
-+			n = n681_chain(map, state[2], ra);
-+			vm_map_deallocate(map);
++	}
++	for (i = 0; map != VM_MAP_NULL && i < N682_SCAN && shown <= N682_MORE; i++) {
++		r = n682_task_peek(task, i, state);
++		if (r == 0) {
++			break;
 +		}
-+		n681_addr(w[0], sizeof(w[0]), state[0], sc, state[3]);
-+		n681_addr(w[1], sizeof(w[1]), state[1], sc, state[3]);
-+		len = snprintf(ub, sizeof(ub), "N681L pid=%d pc=%s lr=%s n=%u\n", pid, w[0], w[1], n);
-+		n679_line(bytes, ub, len, (int)sizeof(ub));
-+		for (i = 0; i < n; i += 4u) {
-+			for (k = 0; k < 4u; k++) {
-+				n681_addr(w[k], sizeof(w[k]), ra[i + k], sc, state[3]);
-+			}
-+			len = snprintf(ub, sizeof(ub), "N681L %u: %s %s %s %s\n", i, w[0], w[1], w[2], w[3]);
-+			n679_line(bytes, ub, len, (int)sizeof(ub));
++		if (r < 0 || (i != 0 && state[4] == N682_WORKQ)) {
++			waiting += r > 0;
++			continue;
 +		}
-+	} else {
-+		len = snprintf(ub, sizeof(ub), "N681L pid=%d none\n", pid);
-+		n679_line(bytes, ub, len, (int)sizeof(ub));
++		n = n681_chain(map, state[2], ra);
++		len = snprintf(ub, sizeof(ub), "N682L %.9s %u x=%llx", name, i, (unsigned long long)state[4]);
++		for (k = 0; k < 2u + n && len < (int)sizeof(ub) - 1; k++) {
++			n682_addr(w, sizeof(w), k < 2u ? state[k] : ra[k - 2u], sc, state[3]);
++			len += snprintf(ub + len, sizeof(ub) - (size_t)len, " %s", w);
++		}
++		if (len < (int)sizeof(ub) - 1) {
++			len += snprintf(ub + len, sizeof(ub) - (size_t)len, "\n");
++		}
++		n682_line(ub, len, (int)sizeof(ub));
++		shown++;
++	}
++	len = snprintf(ub, sizeof(ub), "N682L %.9s pid=%d shown=%u idle=%u\n", name, find.pid, shown, waiting);
++	n682_line(ub, len, (int)sizeof(ub));
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
 +	}
 +	if (p != PROC_NULL) {
 +		proc_rele(p);
++	}
++}
++
++/* at the first start-time-limit end of each of the three apps */
++static void
++n682_services(const char *comm)
++{
++	static const struct { const char *app, *service; } of[3] = {
++		{ "MobileNotes", "accountsd" }, { "News", "locationd" }, { "Passbook", "passd" },
++	};
++	static uint32_t done;
++
++	for (uint32_t i = 0; i < 3u; i++) {
++		if (strncmp(comm, of[i].app, 16) == 0 && (__atomic_fetch_or(&done, 1u << i, __ATOMIC_RELAXED) & 1u << i) == 0) {
++			n682_service(of[i].service);
++		}
 +	}
 +}
 +
@@ -6481,8 +6526,8 @@ index 54cf480..8887e48 100644
 +	uint32_t i, j, slot, from = 0;
 +	int n;
 +
-+	if (kind == 4 && strncmp(p->p_comm, "News", sizeof(p->p_comm)) == 0) {
-+		n681_locationd(&bytes);
++	if (kind == 4) {
++		n682_services(p->p_comm);
 +	}
 +	for (i = 0; kind != 3 && i < N678_SLOTS; i++) {
 +		if (strncmp(seen[i], p->p_comm, 16) == 0) {
@@ -6776,7 +6821,7 @@ index 54cf480..8887e48 100644
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +894,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +939,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -6822,7 +6867,7 @@ index 54cf480..8887e48 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +947,7 @@ static struct {
+@@ -431,7 +992,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -6831,7 +6876,7 @@ index 54cf480..8887e48 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +1161,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +1206,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -6840,7 +6885,7 @@ index 54cf480..8887e48 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +1230,7 @@ n10_xr_final(void)
+@@ -714,7 +1275,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -6849,7 +6894,7 @@ index 54cf480..8887e48 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -746,7 +1262,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
+@@ -746,7 +1307,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
  	unsigned int n;
  
  	if (sig != SIGABRT && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
@@ -6858,7 +6903,7 @@ index 54cf480..8887e48 100644
  		return;
  	}
  	n = backtrace_user(bt, 7, NULL, &info);
-@@ -2198,6 +2714,58 @@ os_fault_with_payload(struct proc *cur_proc,
+@@ -2198,6 +2759,58 @@ os_fault_with_payload(struct proc *cur_proc,
  }
  
  
@@ -6917,7 +6962,7 @@ index 54cf480..8887e48 100644
  /*
   * exit --
   *	Death of process.
-@@ -2207,6 +2775,11 @@ void
+@@ -2207,6 +2820,11 @@ void
  exit(proc_t p, struct exit_args *uap, int *retval)
  {
  	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
@@ -6929,7 +6974,7 @@ index 54cf480..8887e48 100644
  	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
  
  	thread_exception_return();
-@@ -2646,11 +3219,71 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +3264,71 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */
@@ -38203,7 +38248,7 @@ index 06b2d22..2c2e5a2 100644
      __attribute__((section("__DATA,__n10bt,zerofill"),aligned(ARM_PGBYTES),used));
  _Static_assert(BOOTSTRAP_TABLE_SIZE == N10_MAP_POOL_BYTES, "exact Exynos bootstrap BSS capacity");
 diff --git a/osfmk/arm64/note10/n10_dsslog.c b/osfmk/arm64/note10/n10_dsslog.c
-index 8677060..37d478e 100644
+index 8677060..729f3d4 100644
 --- a/osfmk/arm64/note10/n10_dsslog.c
 +++ b/osfmk/arm64/note10/n10_dsslog.c
 @@ -62,12 +62,17 @@
@@ -38318,7 +38363,7 @@ index 8677060..37d478e 100644
  uint32_t n10_sync_kfast;                /* v377: kernel AF/permission faults forwarded to sleh */
  
  /* 131072 'b .' words; the stop PC encodes the index (see header). */
-@@ -274,9 +333,40 @@ n10_dss_emit(void)
+@@ -274,9 +333,41 @@ n10_dss_emit(void)
  		return;                                 /* v424: quiet-phase console text: panel only */
  	}
  	if (n10_dss_state == N10_DSS_ON) {
@@ -38344,7 +38389,8 @@ index 8677060..37d478e 100644
 +		    (len >= 10u && memcmp(n636_t, "N670", 4) == 0) ||        /* v670 */
 +		    (len >= 10u && memcmp(n636_t, "N671", 4) == 0) ||        /* v671 */
 +		    (len >= 10u && (memcmp(n636_t, "N674", 4) == 0 || memcmp(n636_t, "N676", 4) == 0 || memcmp(n636_t, "N677", 4) == 0 ||
-+		    memcmp(n636_t, "N678A", 5) == 0 || memcmp(n636_t, "N680", 4) == 0)) ||   /* v678, DESIGN 254 E 4; v680 */
++		    memcmp(n636_t, "N678A", 5) == 0 || memcmp(n636_t, "N680", 4) == 0 ||
++		    memcmp(n636_t, "N681", 4) == 0 || memcmp(n636_t, "N682", 4) == 0)) ||   /* v678, DESIGN 254 E 4; v680; v682, DESIGN 258 H 1 */
 +		    (__atomic_load_n(&n636_key_on, __ATOMIC_RELAXED) != 0u && len >= 12u && (memcmp(n636_t, "N630", 4) == 0 || memcmp(n636_t, "N627", 4) == 0 ||
 +		    memcmp(n636_t, "N632", 4) == 0 || memcmp(n636_t, "N636", 4) == 0 || memcmp(n636_t, "N551X", 5) == 0 || memcmp(n636_t, "N564B", 5) == 0));
 +		uint32_t n636_res = N10_DSS_RESERVE + (n10_dss_final == 2 ? 0u :
@@ -38362,7 +38408,7 @@ index 8677060..37d478e 100644
  	} else if (n10_dss_state == N10_DSS_EARLY_STATE) {
  		if (len <= N10_DSS_EARLY - n10_dss_early_len) {
  			for (uint32_t i = 0; i < len; i++) {
-@@ -391,6 +481,42 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
+@@ -391,6 +482,42 @@ n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols)
  	return n;
  }
  
@@ -38405,7 +38451,7 @@ index 8677060..37d478e 100644
  /* v407: start of the quiet phase (n10_wdt, t seconds); one N407G line with the area use so far. */
  void
  n10_dsslog_quiet(uint32_t t)
-@@ -424,7 +550,7 @@ n10_dsslog_putc(char c)
+@@ -424,7 +551,7 @@ n10_dsslog_putc(char c)
   * lines are about 92 KiB, and a full area only drops lines, the N347X/N347R
   * reserve stays).
   */
@@ -38414,7 +38460,7 @@ index 8677060..37d478e 100644
  #define N10_TRACE_TEXT          160u
  #define N10_TRACE_LATE          96u             /* v407: frame lines N402T / N406B / N406W, own cap */
  extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
-@@ -469,6 +595,550 @@ n10_dsslog_trace(const char *fmt, ...)
+@@ -469,6 +596,550 @@ n10_dsslog_trace(const char *fmt, ...)
  	n10_dsslog_write(text, n);
  }
  
@@ -38965,7 +39011,7 @@ index 8677060..37d478e 100644
  static uint32_t
  n10_hex(char *out, uint32_t at, uint64_t value, uint32_t digits)
  {
-@@ -638,6 +1308,7 @@ n10_sync_reg(uint32_t at, const char *name, uint64_t value)
+@@ -638,6 +1309,7 @@ n10_sync_reg(uint32_t at, const char *name, uint64_t value)
  static void __attribute__((noreturn, noinline))
  n10_sync_capture(uint32_t kother, arm_saved_state_t *ss, uint64_t esr, uint64_t far)
  {
@@ -38973,7 +39019,7 @@ index 8677060..37d478e 100644
  	if (n10_sync_entered) {
  		n10_sync_stop(n10_sync_index);  /* fault inside the capture */
  	}
-@@ -785,11 +1456,21 @@ n10_sleh_fiq(arm_saved_state_t *state)
+@@ -785,11 +1457,21 @@ n10_sleh_fiq(arm_saved_state_t *state)
  	n10_sync_capture(0, state, 0xfc000000ull, isr);
  }
  
@@ -38995,7 +39041,7 @@ index 8677060..37d478e 100644
  	n10_sync_capture(0, &context->ss, esr, far);
  }
  
-@@ -798,6 +1479,10 @@ n10_panic_with_state(const char *msg, arm_saved_state_t *ss)
+@@ -798,6 +1480,10 @@ n10_panic_with_state(const char *msg, arm_saved_state_t *ss)
  {
  	(void)n10_dss_irq_off();
  	n10_dss_tag("N386P esr=", ss->ss_64.esr, msg);
@@ -45333,7 +45379,7 @@ index 34ce6c0..b4e16f4 100644
  }
  
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
-index 215808b..36dbaa8 100644
+index 215808b..3c4bfda 100644
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
 @@ -4022,6 +4022,186 @@ n10_447_task_read(thread_t th, uint32_t *usc, int *sc, uint32_t *pids, uint32_t
@@ -45664,43 +45710,50 @@ index 215808b..36dbaa8 100644
  
  	if ((KERN_SUCCESS == kr) && task->message_app_suspended) {
  		iokit_task_app_suspended_changed(task);
-@@ -10956,3 +11228,37 @@ task_set_ast_synthesize_async_fault_mach_exception(task_t task)
+@@ -10956,3 +11228,44 @@ task_set_ast_synthesize_async_fault_mach_exception(task_t task)
  
  	task_unlock(task);
  }
 +
-+/* v681 (DESIGN 257 F 4): the user pc, lr and fp of a task's first thread, and where the header of its program is mapped. Reads only. */
++/*
++ * v682 (DESIGN 258 H 2): the user pc, lr, fp and x16 of thread number n of a task and where the header of its program is mapped.
++ * 0 = no such thread (or the task ends), -1 = no user state. The thread is referenced under the lock and read after it. Reads only.
++ */
 +extern struct arm_saved_state *get_user_regs(thread_t);
-+boolean_t n681_task_peek(task_t task, uint64_t out[4]);
-+boolean_t
-+n681_task_peek(task_t task, uint64_t out[4])
++int n682_task_peek(task_t task, uint32_t n, uint64_t out[5]);
++int
++n682_task_peek(task_t task, uint32_t n, uint64_t out[5])
 +{
-+	thread_t first = THREAD_NULL, thread;
++	thread_t found = THREAD_NULL, thread;
 +	struct arm_saved_state *rs;
-+	boolean_t ok = FALSE;
++	uint32_t i = 0;
++	int r = -1;
 +
 +	task_lock(task);
 +	if (task->active) {
 +		queue_iterate(&task->threads, thread, thread_t, task_threads) {
-+			thread_reference(thread);
-+			first = thread;
-+			break;
++			if (i++ == n) {
++				thread_reference(thread);
++				found = thread;
++				break;
++			}
 +		}
 +	}
 +	out[3] = task->mach_header_vm_address;
 +	task_unlock(task);
-+	if (first == THREAD_NULL) {
-+		return FALSE;
++	if (found == THREAD_NULL) {
++		return 0;
 +	}
-+	rs = get_user_regs(first);
-+	if (rs != NULL) {
++	rs = get_user_regs(found);
++	if (rs != NULL && is_saved_state64(rs)) {
 +		out[0] = get_saved_state_pc(rs);
 +		out[1] = get_saved_state_lr(rs);
 +		out[2] = get_saved_state_fp(rs);
-+		ok = TRUE;
++		out[4] = saved_state64(rs)->x[16];
++		r = 1;
 +	}
-+	thread_deallocate(first);
-+	return ok;
++	thread_deallocate(found);
++	return r;
 +}
 diff --git a/pexpert/arm/pe_note10_irq.c b/pexpert/arm/pe_note10_irq.c
 index a26f4f8..e68bb11 100644

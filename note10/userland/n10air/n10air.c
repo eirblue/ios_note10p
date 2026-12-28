@@ -1007,6 +1007,10 @@ static nir_variable *io_var(nir_variable_mode mode, LLVMTypeRef t, unsigned slot
     return var;
 }
 
+/* v682 (gpu-port 71.2): the colour targets; one variable per target, made at the first read (framebuffer fetch) and written at the end */
+static nir_variable *target_var[N10AIR_TARGETS];
+static unsigned targets, targets_read;
+
 /* the function's arguments, by the metadata */
 static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage, struct n10air_link *link)
 {
@@ -1066,6 +1070,29 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage,
             var->data.interpolation = has(a, n, "air.flat") >= 0 ? INTERP_MODE_FLAT
                                     : has(a, n, "air.no_perspective") >= 0 ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
             define(p, nir_load_var(&b, var));
+        } else if (stage == MESA_SHADER_FRAGMENT && !strcmp(kind, "air.render_target") && n > 2) {
+            /* the content of the target under this pixel, loaded once at the start */
+            const unsigned t = (unsigned)LLVMConstIntGetZExtValue(a[2]);
+            const unsigned nc = components(LLVMTypeOf(p));
+            if (!is_float(LLVMTypeOf(p)))
+                stop("integer render target");
+            if (t < N10AIR_TARGETS && (targets >> t & 1)) {
+                if (!target_var[t]) {
+                    target_var[t] = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "rt");
+                    target_var[t]->data.location = FRAG_RESULT_DATA0 + t;
+                    target_var[t]->data.fb_fetch_output = true;
+                    target_var[t]->data.access = ACCESS_COHERENT;
+                }
+                define(p, nir_trim_vector(&b, nir_load_var(&b, target_var[t]), nc));
+                targets_read |= 1u << t;
+            } else {
+                nir_def *zero[4];
+                for (unsigned k = 0; k < nc && k < 4; k++)
+                    zero[k] = nir_imm_float(&b, 0.0f);
+                define(p, nir_vec(&b, zero, nc));
+                if (link && t < 32)
+                    link->unread |= 1u << t;
+            }
         } else {
             stop("argument kind %.60s", kind);
         }
@@ -1108,8 +1135,8 @@ static void outputs(LLVMValueRef list, gl_shader_stage stage, struct n10air_link
     LLVMValueRef outs[MAX_MEMBERS], o[32];
     unsigned nouts = node(list, outs, MAX_MEMBERS), varying = 0;
     for (unsigned r = 0; r < nreturns; r++)
-        if (!LLVMGetNumOperands(returns[r].inst))
-            stop("no return value");
+        if (!LLVMGetNumOperands(returns[r].inst))       /* v682 (71.2 item 8): a copy in place stays refused */
+            stop(targets_read ? "reads a target, writes no colour" : "no return value");
     LLVMTypeRef type = LLVMTypeOf(LLVMGetOperand(returns[0].inst, 0));
     const int is_struct = LLVMGetTypeKind(type) == LLVMStructTypeKind;
     if (nouts != (is_struct ? LLVMCountStructElementTypes(type) : 1))
@@ -1135,8 +1162,9 @@ static void outputs(LLVMValueRef list, gl_shader_stage stage, struct n10air_link
         } else {
             stop("output kind %.60s", kind);
         }
-        if (stage == MESA_SHADER_FRAGMENT && slot > FRAG_RESULT_DATA0)
-            continue;               /* v681: only target 0 is bound; a pipeline with a format for another one is refused */
+        const unsigned target = stage == MESA_SHADER_FRAGMENT ? slot - FRAG_RESULT_DATA0 : 0;
+        if (stage == MESA_SHADER_FRAGMENT && (target >= N10AIR_TARGETS || !(targets >> target & 1)))
+            continue;               /* v682 (71.2 item 6): the pipeline has no format for this target: the store is dropped */
         nir_def *d = NULL;
         for (unsigned r = 0; r < nreturns; r++) {
             LLVMValueRef v = LLVMGetOperand(returns[r].inst, 0);
@@ -1156,8 +1184,12 @@ static void outputs(LLVMValueRef list, gl_shader_stage stage, struct n10air_link
             }
             d = d ? pick(returns[r].cond, one, d) : one;
         }
-        nir_store_var(&b, io_var(nir_var_shader_out, is_struct ? LLVMStructGetTypeAtIndex(type, i) : type, slot, "out"), d,
-                      BITFIELD_MASK(d->num_components));
+        const unsigned writemask = BITFIELD_MASK(d->num_components);
+        if (stage == MESA_SHADER_FRAGMENT && target_var[target])        /* the same variable that was read */
+            nir_store_var(&b, target_var[target], nir_pad_vec4(&b, d), writemask);
+        else
+            nir_store_var(&b, io_var(nir_var_shader_out, is_struct ? LLVMStructGetTypeAtIndex(type, i) : type, slot, "out"), d,
+                          writemask);
     }
 }
 
@@ -1192,6 +1224,9 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
     if (stage == MESA_SHADER_VERTEX && link)
         link->n = 0;
     block_cond = NULL;
+    memset(target_var, 0, sizeof(target_var));
+    targets = link ? link->targets : (1u << N10AIR_TARGETS) - 1u;
+    targets_read = 0;
     arguments(fn, e[2], stage, link);
     body(fn);
     outputs(e[1], stage, link);
@@ -1354,6 +1389,14 @@ static const nir_shader_compiler_options *host_options(void *data, gl_shader_sta
 static bool viewport(nir_builder *bb, nir_intrinsic_instr *intr, void *data)
 {
     (void)data;
+    if (intr->intrinsic == nir_intrinsic_load_rt_conversion_pan) {    /* v682: a gallium system value */
+        bb->cursor = nir_before_instr(&intr->instr);
+        nir_def_rewrite_uses(&intr->def, nir_imm_int(bb, 0));
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    if (intr->intrinsic == nir_intrinsic_load_converted_output_pan)   /* v682 gate: the read is in the shader */
+        printf("AIRL target=%u\n", nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0);
     int offset = intr->intrinsic == nir_intrinsic_load_raw_vertex_offset_pan;
     if (!offset && intr->intrinsic != nir_intrinsic_load_viewport_scale && intr->intrinsic != nir_intrinsic_load_viewport_offset)
         return false;

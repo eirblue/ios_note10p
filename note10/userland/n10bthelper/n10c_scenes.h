@@ -143,6 +143,33 @@ static inline unsigned cs_tolerance(enum cs_scene scene)
     return scene == CS_HALF || scene == CS_SAMPLERS ? 2u : scene == CS_INDEXED ? 0u : 1u;
 }
 
+/* v682 (gpu-port 71.6): C22..C27, colour targets 0..2. RGBA8 words */
+#define CS_T_RED   0xff0000ffu
+#define CS_T_CYAN  0xffffff00u
+#define CS_T_CLEAR 0xff996633u              /* (0.2, 0.4, 0.6, 1) */
+/* C24: (cover, 1 - cover, 0, 1); cover is 0.4 in the left half, 0.2 in the right */
+#define CS_T_COVER_L 0xff009966u
+#define CS_T_COVER_R 0xff00cc33u
+
+/* pixels not within 1 of l (x < 32) or r (the rest) */
+static inline unsigned cs_halves_bad(const uint32_t *px, uint32_t l, uint32_t r)
+{
+    unsigned bad = 0;
+
+    for (unsigned y = 0; y < CS_SIZE; y++)
+        for (unsigned x = 0; x < CS_SIZE; x++) {
+            const uint32_t got = px[y * CS_SIZE + x], want = x < 32 ? l : r;
+            for (unsigned c = 0; c < 32; c += 8) {
+                const int d = (int)(got >> c & 0xff) - (int)(want >> c & 0xff);
+                if (d > 1 || d < -1) {
+                    bad++;
+                    break;
+                }
+            }
+        }
+    return bad;
+}
+
 /* pixels of the picture that are not within the tolerance */
 static inline unsigned cs_bad(enum cs_scene scene, const uint32_t *px)
 {

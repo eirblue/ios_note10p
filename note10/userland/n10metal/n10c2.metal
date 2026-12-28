@@ -105,3 +105,57 @@ fragment float4 n10c_bits_fs(Out in [[stage_in]])
 
     return float4(float(u) / 65535.0f, 0.0f, 0.0f, 1.0f);
 }
+
+// v682 (GPU design 71.6): colour targets 0..2
+struct Two { float4 a [[color(0)]]; float4 b [[color(1)]]; };
+struct One { float4 a [[color(0)]]; };
+struct Cover { float cover [[color(2)]]; };
+struct Three { float4 a [[color(0)]]; float4 b [[color(1)]]; float c [[color(2)]]; };
+
+// C22, C23: two targets, two colours
+fragment Two n10c22_fs(Out in [[stage_in]])
+{
+    Two o;
+    o.a = in.color;
+    o.b = float4(1.0f - in.color.rgb, 1.0f);
+    return o;
+}
+
+// C24: additive coverage in target 2 (R32Float); red input adds 0.2
+fragment Cover n10c24_add_fs(Out in [[stage_in]])
+{
+    Cover o;
+    o.cover = in.color.r * 0.2f;
+    return o;
+}
+
+// C24: reads target 2 and fills target 0
+fragment One n10c24_read_fs(Out in [[stage_in]], float cover [[color(2)]])
+{
+    One o;
+    o.a = float4(cover, 1.0f - cover, 0.0f, in.color.a);
+    return o;
+}
+
+// C25: reads target 0 and changes it
+fragment float4 n10c25_fs(Out in [[stage_in]], float4 old [[color(0)]])
+{
+    return float4(1.0f - old.rgb, in.color.a);
+}
+
+// C26: three targets
+fragment Three n10c26_fs(Out in [[stage_in]])
+{
+    Three o;
+    o.a = in.color;
+    o.b = in.color;
+    o.c = 1.0f;
+    return o;
+}
+
+// C27: a constant return for two targets, both zero
+fragment Two n10c27_fs()
+{
+    Two o = { float4(0.0f), float4(0.0f) };
+    return o;
+}

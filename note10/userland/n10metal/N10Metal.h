@@ -105,6 +105,9 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 	uint32_t _n10color;
 	N10Color _n10clear;
 	id _n10state;				// v676: the pass state of N10MTLGallium.m (gallium only)
+	id _n10more[2];				// v682 (gpu-port 71.2): colour attachments 1 and 2 (gallium only)
+	NSUInteger _n10moreload[2];
+	N10Color _n10moreclear[2];
 }
 - (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer descriptor:(id)descriptor;
 - (void)endEncoding;

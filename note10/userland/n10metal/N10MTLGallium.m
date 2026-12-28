@@ -129,20 +129,32 @@ static void n10_count(uint32_t *at, uint32_t by)
 // one render pass: the draws as the library takes them, and what they refer to
 @interface N10GPass : NSObject {
 @public
-	id texture;
+	id textures[N10G_TARGETS];      // v682: by colour attachment, nil = none
 	NSMutableData *draws;           // struct n10g_draw
 	NSMutableArray *keep;
-	uint32_t load;
-	float clear[4];
+	uint32_t load[N10G_TARGETS];
+	float clear[N10G_TARGETS][4];
 }
+- (BOOL)n10HasTarget;
 @end
 @implementation N10GPass
 - (void)dealloc
 {
-	[texture release];
+	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+		[textures[i] release];
+	}
 	[draws release];
 	[keep release];
 	[super dealloc];
+}
+- (BOOL)n10HasTarget
+{
+	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+		if ([textures[i] isKindOfClass:[N10MTLTexture class]]) {
+			return YES;
+		}
+	}
+	return NO;
 }
 @end
 
@@ -185,12 +197,15 @@ static void n10_keep_in(id *slot, id value)
 uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 {
 	N10GPass *p = (N10GPass *)op->texture;
-	N10MTLTexture *t = (N10MTLTexture *)p->texture;
 	struct n10g_pass g;
 
 	memset(&g, 0, sizeof(g));
-	g.target = [t n10Object];
-	g.load = p->load;
+	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+		if ([p->textures[i] isKindOfClass:[N10MTLTexture class]]) {
+			g.target[i] = [(N10MTLTexture *)p->textures[i] n10Object];
+		}
+	}
+	memcpy(g.load, p->load, sizeof(g.load));
 	memcpy(g.clear, p->clear, sizeof(g.clear));
 	g.draws = (const struct n10g_draw *)[p->draws bytes];
 	g.ndraws = (uint32_t)([p->draws length] / sizeof(struct n10g_draw));
@@ -231,16 +246,18 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 	if (_n10state == nil) {
 		N10GState *s = [[N10GState alloc] init];
 		N10GPass *p = [[N10GPass alloc] init];
-		const N10Color c = _n10clear;
-
-		p->texture = [_n10tex retain];
 		p->draws = [[NSMutableData alloc] init];
 		p->keep = [[NSMutableArray alloc] init];
-		p->load = _n10load == 2u /* MTLLoadActionClear */ ? 0u : 1u;
-		p->clear[0] = (float)c.r;
-		p->clear[1] = (float)c.g;
-		p->clear[2] = (float)c.b;
-		p->clear[3] = (float)c.a;
+		for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+			const N10Color c = i == 0u ? _n10clear : _n10moreclear[i - 1u];
+
+			p->textures[i] = [(i == 0u ? _n10tex : _n10more[i - 1u]) retain];
+			p->load[i] = (i == 0u ? _n10load : _n10moreload[i - 1u]) == 2u /* MTLLoadActionClear */ ? 0u : 1u;
+			p->clear[i][0] = (float)c.r;
+			p->clear[i][1] = (float)c.g;
+			p->clear[i][2] = (float)c.b;
+			p->clear[i][3] = (float)c.a;
+		}
 		s->pass = p;
 		_n10state = s;
 	}
@@ -252,11 +269,16 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 {
 	N10GState *s = [self n10State];
 
-	if (s->ended || ![s->pass->texture isKindOfClass:[N10MTLTexture class]]) {
+	if (s->ended || ![s->pass n10HasTarget]) {
 		return;
 	}
 	s->ended = 1u;
-	if ([s->pass->draws length] != 0 || s->pass->load == 0u) {
+	BOOL clears = NO;
+
+	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+		clears |= s->pass->textures[i] != nil && s->pass->load[i] == 0u;
+	}
+	if ([s->pass->draws length] != 0 || clears) {
 		if (![(N10MTLCommandBuffer *)_n10cb n10AddPass:s->pass]) {
 			n10_count(&n10_skipped, (uint32_t)([s->pass->draws length] / sizeof(struct n10g_draw)));
 		}
@@ -357,7 +379,7 @@ static void n10_bind(struct n10g_bind *out, id value, NSUInteger offset, NSMutab
 	char tex[64] = "", buf[96] = "";
 	size_t nt = 0, nb = 0;
 
-	if (s->pipeline == nil || ![s->pass->texture isKindOfClass:[N10MTLTexture class]] ||
+	if (s->pipeline == nil || ![s->pass n10HasTarget] ||
 	    [s->pass->draws length] / sizeof(*d) >= N10_DRAWS_MAX) {
 		n10_count(&n10_skipped, 1u);
 		return;
@@ -490,7 +512,6 @@ static uint32_t n10_u32(NSUInteger v)
 - (id)n10NewRenderPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error
 {
 	N10PipeDesc *d = (N10PipeDesc *)descriptor;
-	N10PipeAttachment *a = [[d colorAttachments] objectAtIndexedSubscript:0];
 	NSData *v = [(N10Function *)[d vertexFunction] bitcodeData], *f = [(N10Function *)[d fragmentFunction] bitcodeData];
 	N10VertexDesc *vd = [d vertexDescriptor];
 	struct n10g_pipeline_desc g;
@@ -498,15 +519,20 @@ static uint32_t n10_u32(NSUInteger v)
 	void *pipe = NULL;
 
 	memset(&g, 0, sizeof(g));
-	g.format = (uint32_t)[a pixelFormat];
-	g.write_mask = (uint32_t)[a writeMask];
-	g.blend = [a isBlendingEnabled] ? 1u : 0u;
-	g.rgb_op = (uint32_t)[a rgbBlendOperation];
-	g.alpha_op = (uint32_t)[a alphaBlendOperation];
-	g.src_rgb = (uint32_t)[a sourceRGBBlendFactor];
-	g.dst_rgb = (uint32_t)[a destinationRGBBlendFactor];
-	g.src_alpha = (uint32_t)[a sourceAlphaBlendFactor];
-	g.dst_alpha = (uint32_t)[a destinationAlphaBlendFactor];
+	for (NSUInteger i = 0; i < N10G_TARGETS; i++) {      // v682 (gpu-port 71.2): colour attachments 0..2
+		N10PipeAttachment *a = [[d colorAttachments] objectAtIndexedSubscript:i];
+		struct n10g_colour *c = &g.colour[i];
+
+		c->format = (uint32_t)[a pixelFormat];
+		c->write_mask = (uint32_t)[a writeMask];
+		c->blend = [a isBlendingEnabled] ? 1u : 0u;
+		c->rgb_op = (uint32_t)[a rgbBlendOperation];
+		c->alpha_op = (uint32_t)[a alphaBlendOperation];
+		c->src_rgb = (uint32_t)[a sourceRGBBlendFactor];
+		c->dst_rgb = (uint32_t)[a destinationRGBBlendFactor];
+		c->src_alpha = (uint32_t)[a sourceAlphaBlendFactor];
+		c->dst_alpha = (uint32_t)[a destinationAlphaBlendFactor];
+	}
 	for (NSUInteger i = 0; vd != nil && i < 31u && g.nattr < N10G_SLOTS; i++) {
 		N10VertexEntry *e = [[vd attributes] objectAtIndexedSubscript:i];
 
@@ -530,12 +556,6 @@ static uint32_t n10_u32(NSUInteger v)
 		g.fbc = [f bytes];
 		g.flen = [f length];
 		pipe = n10_lib.pipeline(&g, why, sizeof(why));
-	}
-	// v681 (design 67.1 item 3): only colour target 0 is bound
-	if (pipe != NULL && [(N10PipeAttachment *)[[d colorAttachments] objectAtIndexedSubscript:1] pixelFormat] != 0) {
-		n10_lib.release(pipe);
-		pipe = NULL;
-		(void)snprintf(why, sizeof(why), "colour target 1");
 	}
 	if (pipe == NULL && n10_bb) {           // v681: nil would abort CoreAnimation: a substitute, then the switch stops
 		char line[150];

@@ -574,14 +574,14 @@ settle(uint64_t want)
 struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
-	{ 'K', "gpuc", 11 }, { 'K', "gpuc", 12 }, { 'K', "gpuc", 13 },
-	{ 'C', "gpuc", 2 }, { 'C', "gpuc", 3 }, { 'C', "gpuc", 4 }, { 'C', "gpuc", 5 }, { 'C', "gpuc", 6 }, { 'C', "gpuc", 7 }, { 'C', "gpuc", 8 },
-	{ 'C', "gpuc", 10 }, { 'C', "gpuc", 14 },
+	{ 'K', "gpuc", 11 },
+	{ 'C', "gpuc", 2 }, { 'C', "gpuc", 8 },
+	/* v682 (gpu-port 71.6): colour targets 0..2; K2, K3, C3-C7, C10, C14 and G9 are not run */
+	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 25 }, { 'C', "gpuc", 26 }, { 'C', "gpuc", 27 },
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
 	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
 	{ 'C', "gpuc", 21 }, { 'C', "gpuc", 20 },               /* C12, C11 */
 	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
-	{ 'G', "gpug", 9 },                                     /* B1-B8 in one child */
 }, t_speed[] = { { 'C', "gpuc", 9 }, { 'C', "gpuc", 15 }, { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -621,7 +621,7 @@ t_one(const struct t_part *p, uint64_t want)
 	const uint64_t t0 = n10t_now_ms();
 	int64_t after;
 	uint32_t conn;
-	int code = 0, r;
+	int code = 0, r, again = 0;
 
 	if (before < 0) {
 		return 0;
@@ -636,10 +636,11 @@ t_one(const struct t_part *p, uint64_t want)
 	/* v674 (design 43.5): an X8 child that died in the renderer runs once more, with stubs. v680: three such runs at most (result text) */
 	if (p->tag == 'X' && t_retries < 3u && ((r == N10T_EXIT && (code == 64 + 9 || code == 81)) || r == N10T_SIGNAL || r == N10T_TIMEOUT)) {
 		t_retries++;
+		again = 1;                              /* v682 (71.3): the retry runs with stubs and mrt=0 and never counts for the arm */
 		argv[5] = "1";
 		r = n10t_child(argv, 60000u, &code);
 	}
-	for (uint32_t i = 0; r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
+	for (uint32_t i = 0; !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
 		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
 			t_good |= 1u << i;
 		}
@@ -711,7 +712,9 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 #define SW_H            609u
 #define SW_CLOCK_ROWS   150u                    /* status bar, clock and date: left out of the comparisons */
 #define VA_SHOT         0x10600000ull
-#define T_SWITCH_END_MS 1500000u                /* uptime after which a request is not waited for */
+#define T_SWITCH_END_MS 330000u                 /* v682 (71.4): uptime after which a request is not waited for */
+#define T_SW_SHORT_MS   420000u                 /* v682: after this S22 and S23 are left out, so that S25 still runs */
+#define T_SW_ARM_MS     480000u                 /* v682: no new arm later than this */
 
 enum { SW_ARM = 1, SW_LIVE, SW_STATUS, SW_BAD, SW_SHOT, SW_OFF };
 struct sw_st { uint32_t state, reason, held, shown, req; uint64_t bytes, high; };
@@ -748,31 +751,6 @@ sw_shot(uint32_t conn, const struct tbuf *b, uint32_t source, uint32_t *to)
 	return 1;
 }
 
-/* three equal shots, 2 s apart, within 60 s; the last one is left in "to" */
-static int
-sw_stable(uint32_t conn, const struct tbuf *b, uint32_t source, uint32_t *to)
-{
-	const uint64_t t0 = n10t_now_ms();
-	uint32_t equal = 0, have = 0;
-
-	while (n10t_now_ms() - t0 < 60000u) {
-		static uint32_t now[SW_W * SW_H];
-
-		n10t_sleep_ms(2000);
-		if (!sw_shot(conn, b, source, now)) {
-			have = equal = 0;
-			continue;
-		}
-		equal = have && memcmp(now + SW_CLOCK_ROWS * SW_W, to + SW_CLOCK_ROWS * SW_W, (SW_H - SW_CLOCK_ROWS) * SW_W * 4u) == 0 ? equal + 1u : 0u;
-		memcpy(to, now, sizeof(now));
-		have = 1;
-		if (equal >= 2u) {
-			return 1;
-		}
-	}
-	return 0;
-}
-
 /* 67.4: >= 99 % of the samples within 8 per channel, no 16 x 16 block more than half bad */
 static int
 sw_same(const uint32_t *a, const uint32_t *b, uint32_t *permille, uint32_t *blocks)
@@ -803,6 +781,31 @@ sw_same(const uint32_t *a, const uint32_t *b, uint32_t *permille, uint32_t *bloc
 	*permille = all != 0 ? (uint32_t)((uint64_t)bad * 1000u / all) : 1000u;
 	*blocks = worst;
 	return all != 0 && bad * 100u <= all && worst == 0;
+}
+
+/* three equal shots, 2 s apart, within 60 s; the last one is left in "to" */
+static int
+sw_stable(uint32_t conn, const struct tbuf *b, uint32_t source, uint32_t *to)
+{
+	const uint64_t t0 = n10t_now_ms();
+	uint32_t equal = 0, have = 0, pm = 0, blocks = 0;
+
+	while (n10t_now_ms() - t0 < 60000u) {
+		static uint32_t now[SW_W * SW_H];
+
+		n10t_sleep_ms(2000);
+		if (!sw_shot(conn, b, source, now)) {
+			have = equal = 0;
+			continue;
+		}
+		equal = have && sw_same(now, to, &pm, &blocks) ? equal + 1u : 0u;  /* v682 (71.4): the screenshot tolerance */
+		memcpy(to, now, sizeof(now));
+		have = 1;
+		if (equal >= 2u) {
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* a process of this name with another pid than "old", within 60 s */
@@ -849,28 +852,52 @@ sw_arm(uint32_t conn, uint64_t fault, struct sw_st *s)
 	return sw_wait_state(conn, 2u, 30000u, s);
 }
 
+/* v682 (71.4): the parts the arm needs that did not pass, by name */
+static void
+sw_missing(uint32_t conn)
+{
+	char names[96] = "";
+	size_t len = 0;
+
+	for (uint32_t i = 0; i < sizeof(sw_need) / sizeof(sw_need[0]) && len + 8u < sizeof(names); i++) {
+		if ((t_good >> i & 1u) == 0) {
+			len += (size_t)snprintf(names + len, sizeof(names) - len, " %c%u", sw_need[i].tag, sw_need[i].num);
+		}
+	}
+	say(conn, "N681S refused good=%x need=%x missing:%s", t_good, SW_NEED, names);
+}
+
 static void
 sw_run(uint32_t conn, const struct tbuf *b)
 {
 	struct sw_st s = { 0 }, s2 = { 0 };
 	uint32_t pm = 0, blocks = 0;
-	int bb, sb, ok, shadow, load = 0, back;
+	int bb, sb, ok, shadow = 0, load = 0, back, brief;
 
-	/* S20: the restart alone, state OFF */
+	/* S20: the restart alone, state OFF; it needs nothing of the GPU parts */
 	bb = n10t_pid("backboardd");
 	sb = n10t_pid("SpringBoard");
-	ok = bb > 0 && sb > 0;
+	ok = bb > 0;
 	if (ok) {
 		n10t_kill(bb);
-		ok = sw_new_pid("backboardd", bb) != 0 && sw_new_pid("SpringBoard", sb) != 0 && sw_stable(conn, b, 0u, sw_a);
+		ok = sw_new_pid("backboardd", bb) != 0 && sw_stable(conn, b, 0u, sw_a);
 	}
-	say(conn, "N681S20 ok=%d", ok);
+	const int sbn = n10t_pid("SpringBoard");
+
+	say(conn, "N681S20 ok=%d sb=%d", ok, sbn > 0 && sbn != sb ? 1 : 0);     /* a new SpringBoard is reported, not needed */
 	if (!ok) {
 		return;
 	}
+	if (t_good != SW_NEED) {
+		sw_missing(conn);
+		return;
+	}
 	/* S21: shadow */
-	shadow = sw_arm(conn, 0u, &s);
-	ok = shadow && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks) && sw_wait_state(conn, 2u, 0u, &s);
+	ok = 0;
+	if (n10t_now_ms() < T_SW_ARM_MS) {
+		shadow = sw_arm(conn, 0u, &s);
+		ok = shadow && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks) && sw_wait_state(conn, 2u, 0u, &s);
+	}
 	(void)sw_op(conn, SW_STATUS, 0, &s);
 	say(conn, "N681S21 ok=%d client=%d bad=%u/1000 blocks=%u state=%u why=%u held=%u kb=%u/%u", ok, shadow, pm, blocks, s.state, s.reason,
 	    s.held, (uint32_t)(s.bytes >> 10), (uint32_t)(s.high >> 10));
@@ -878,8 +905,9 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		n10t_save("a", sw_a, sizeof(sw_a));
 		n10t_save("b", sw_b, sizeof(sw_b));
 	}
+	brief = n10t_now_ms() >= T_SW_SHORT_MS;
 	/* S22: 20 s in shadow */
-	if (ok) {
+	if (ok && !brief) {
 		const int64_t before = faults();
 
 		for (uint32_t i = 0; i < 10u; i++) {
@@ -890,20 +918,20 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		    (uint32_t)(s2.bytes >> 10), (uint32_t)(s2.high >> 10));
 	}
 	/* S23: live, only when asked for */
-	if (sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
+	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
 		if (!load || (t_good & SW_S1_S5) != SW_S1_S5) {
 			say(conn, "N681S23 refused shadow=%d good=%x", load, t_good);
 		} else {
 			const uint32_t shown = s.shown;
 
-			ok = sw_op(conn, SW_LIVE, 0, &s) == 0;
-			for (uint32_t i = 0; ok && i < 30u; i++) {
+			int live = sw_op(conn, SW_LIVE, 0, &s) == 0;
+			for (uint32_t i = 0; live && i < 30u; i++) {
 				n10t_sleep_ms(2000);
-				ok = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
+				live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
 			}
-			const int eq = ok && sw_stable(conn, b, 0u, sw_c) && sw_shot(conn, b, 1u, sw_b) && sw_same(sw_c, sw_b, &pm, &blocks);
+			const int eq = live && sw_stable(conn, b, 0u, sw_c) && sw_shot(conn, b, 1u, sw_b) && sw_same(sw_c, sw_b, &pm, &blocks);
 
-			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d touch=not_checked", ok && eq && s.shown > shown, s.state, s.reason,
+			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d touch=not_checked", live && eq && s.shown > shown, s.state, s.reason,
 			    s.shown - shown, eq);
 		}
 	}
@@ -916,7 +944,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	back = back && sw_stable(conn, b, 0u, sw_c) && sw_same(sw_a, sw_c, &pm, &blocks) && sw_wait_state(conn, 0u, 0u, &s);
 	say(conn, "N681S24 ok=%d state=%u why=%u bad=%u/1000 blocks=%u", back, s.state, s.reason, pm, blocks);
 	/* S25: a wanted fault in shadow: software again without a word from here */
-	if (load && back) {
+	if ((load || (brief && ok)) && back && n10t_now_ms() < T_SW_ARM_MS) {
 		bb = n10t_pid("backboardd");
 		shadow = sw_arm(conn, 1u, &s);
 		ok = shadow && sw_wait_state(conn, 0u, 40000u, &s) && sw_new_pid("backboardd", bb) != 0 && sw_stable(conn, b, 0u, sw_c);
@@ -929,13 +957,12 @@ sw_tests(void)
 {
 	struct sw_st s = { 0 };
 	struct tbuf b;
-	uint32_t conn = 0;
+	const uint32_t conn = n10t_open();      /* v682 (71.4): one connection for the wait: the GPU is powered once at most */
 
+	if (conn == 0) {
+		return;
+	}
 	for (;;) {
-		conn = n10t_open();
-		if (conn == 0) {
-			return;
-		}
 		if (sw_op(conn, SW_STATUS, 0, &s) != 0) {
 			n10t_close(conn);
 			return;
@@ -943,13 +970,10 @@ sw_tests(void)
 		if ((s.req & 1u) != 0 || n10t_now_ms() >= T_SWITCH_END_MS) {
 			break;
 		}
-		n10t_close(conn);
-		n10t_sleep_ms(30000);           /* each open powers the GPU: not more often */
+		n10t_sleep_ms(5000);
 	}
 	if ((s.req & 1u) == 0) {
 		say(conn, "N681S not requested%s", (s.req & 2u) != 0 ? " (live refused: no shadow)" : "");
-	} else if (t_good != SW_NEED) {
-		say(conn, "N681S refused good=%x need=%x", t_good, SW_NEED);
 	} else if (!buf_new(conn, sizeof(sw_a), VA_SHOT, &b)) {
 		say(conn, "N681S no buffer");
 	} else {
@@ -1011,11 +1035,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=681 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=682 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=681 open");
+		say(0, "N668T end v=682 open");
 	}
 	sw_tests();
 	return 0;

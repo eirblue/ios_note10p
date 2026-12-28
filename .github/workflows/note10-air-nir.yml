@@ -71,6 +71,11 @@ jobs:
           /usr/lib/llvm-14/bin/llvm-dis air/mrt/n10_zero.bc -o - | grep -q ' ret .*zeroinitializer'
           "$RUNNER_TEMP/w/b/src/panfrost/n10air" air/mrt/n10_zero.bc > air/mrt.txt 2> air/mrt.nir.txt || { cat air/mrt.nir.txt; exit 1; }
           grep -q '^AIR ' air/mrt.txt
+          # v682 (GPU design 71.6, C24 / C25): a read of a colour target stays in the Mali shader, for the right target
+          for f in n10c24_read_fs:2 n10c25_fs:0; do
+            "$RUNNER_TEMP/w/b/src/panfrost/n10air" "air/r3b/${f%:*}.bc" > "air/${f%:*}.txt" 2> "air/${f%:*}.nir.txt" || { cat "air/${f%:*}.nir.txt"; exit 1; }
+            grep -qx "AIRL target=${f#*:}" "air/${f%:*}.txt"
+          done
       - name: Build the picture check (softpipe, panfrost, no-op shim)
         run: sh note10/userland/n10gallium/build_r3b.sh "$RUNNER_TEMP/r"
       - name: The Metal parts on softpipe against their expected pictures (gate)

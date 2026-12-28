@@ -9,12 +9,13 @@
 #include <stdint.h>
 
 #define N10G_SLOTS 16u              /* buffers, textures and samplers per stage, vertex attributes */
+#define N10G_TARGETS 3u             /* v682 (gpu-port 71.2): colour attachments 0..2 */
 
 typedef void (*n10g_say_fn)(const char *line);
 
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);
-/* 2D, one level; format = MTLPixelFormat 70, 80, 81, 115, 10 or 30 */
+/* 2D, one level; format = MTLPixelFormat 70, 80, 81, 115, 55, 10 or 30 */
 void *n10g_texture(uint32_t format, uint32_t width, uint32_t height);
 /* v679 (design 58.5): a texture over the memory of the IOSurface with this id, mapped in this process; formats 70, 80, 81, 115. n10g_write and
  * n10g_read refuse it: the CPU uses IOSurfaceLock. A pass cleans the caches around the GPU's use. */
@@ -31,11 +32,12 @@ struct n10g_sampler_desc {
 void *n10g_sampler(const struct n10g_sampler_desc *d);
 
 struct n10g_attribute { uint32_t location, format, offset, buffer, stride, step, rate; };    /* format = MTLVertexFormat */
+/* v682: one colour attachment of a pipeline; format 0 = none */
+struct n10g_colour { uint32_t format, write_mask, blend, rgb_op, alpha_op, src_rgb, dst_rgb, src_alpha, dst_alpha; };
 struct n10g_pipeline_desc {
     const void *vbc, *fbc;                              /* AIR bitcode */
     size_t vlen, flen;
-    uint32_t format, write_mask;                        /* colour attachment 0 */
-    uint32_t blend, rgb_op, alpha_op, src_rgb, dst_rgb, src_alpha, dst_alpha;
+    struct n10g_colour colour[N10G_TARGETS];            /* by attachment */
     uint32_t nattr;                                     /* the vertex descriptor */
     struct n10g_attribute attr[N10G_SLOTS];
 };
@@ -60,9 +62,9 @@ struct n10g_draw {
 };
 
 struct n10g_pass {
-    void *target;                                       /* texture object */
-    uint32_t load;                                      /* 0 = clear to clear[], 1 = keep the content */
-    float clear[4];
+    void *target[N10G_TARGETS];                         /* texture objects by attachment, NULL = none; all of one size */
+    uint32_t load[N10G_TARGETS];                        /* 0 = clear to clear[], 1 = keep the content */
+    float clear[N10G_TARGETS][4];
     const struct n10g_draw *draws;
     uint32_t ndraws;
     uint32_t jobs, status, refused;                     /* out: GPU jobs, the last job's status (1 = done), draws not made */

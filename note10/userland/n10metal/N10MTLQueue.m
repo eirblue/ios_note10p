@@ -211,6 +211,13 @@ static uint32_t n10_channel(double v)
 		_n10tex = [[a texture] retain];
 		_n10load = [a loadAction];
 		_n10clear = c;
+		for (uint32_t i = 0; i < 2u && n10_gallium; i++) {      // v682: attachments 1 and 2
+			N10RPAttachment *m = [[(N10RPDesc *)descriptor colorAttachments] objectAtIndexedSubscript:i + 1u];
+
+			_n10more[i] = [[m texture] retain];
+			_n10moreload[i] = [m loadAction];
+			_n10moreclear[i] = [m clearColor];
+		}
 		_n10color = n10_channel(c.r) | n10_channel(c.g) << 8 | n10_channel(c.b) << 16 | n10_channel(c.a) << 24;
 	}
 	return self;
@@ -231,6 +238,8 @@ static uint32_t n10_channel(double v)
 {
 	[_n10state release];
 	[_n10tex release];
+	[_n10more[0] release];
+	[_n10more[1] release];
 	[_n10cb release];
 	[super dealloc];
 }
