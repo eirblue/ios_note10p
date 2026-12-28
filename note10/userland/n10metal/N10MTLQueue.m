@@ -183,6 +183,9 @@
 	if (_n10drop) {
 		return [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:8 userInfo:nil];
 	}
+	static uint64_t runs;
+	const uint64_t run = __atomic_add_fetch(&runs, 1u, __ATOMIC_RELAXED);      // v688: a copied surface is filled once per command buffer
+
 	for (uint32_t i = 0; i < _n10ops; i++) {
 		const N10Op *op = &_n10op[i];
 		uint64_t r[4] = { 0, 0, 0, 0 };
@@ -191,7 +194,7 @@
 		if (op->clear == 0u) {
 			st = [self n10Submit:op->address slot:op->slot result:r];
 		} else if (n10_gallium) {
-			st = n10_gallium_op(op, r);
+			st = n10_gallium_op(op, r, run);
 		} else {
 			N10MTLTexture *t = (N10MTLTexture *)op->texture;
 			N10MTLBuffer *page = [[N10MTLBuffer alloc] initWithDevice:_n10dev length:4096u];

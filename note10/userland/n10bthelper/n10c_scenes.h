@@ -304,4 +304,26 @@ static inline uint32_t cs34_bad(const uint32_t *px, uint32_t w, uint32_t h, uint
     return bad;
 }
 
+/* v688 C36 (gpu-port 93.4): the bytes of a copied surface and what a 1:1 nearest sample of it must give as an RGBA8 word */
+static inline uint8_t cs36_byte(unsigned x, unsigned y, unsigned c, unsigned seed)
+{
+    return (uint8_t)(x * 7u + y * 13u + c * 31u + seed);
+}
+
+static inline void cs36_fill(uint8_t *base, size_t row, unsigned w, unsigned h, unsigned bpp, unsigned seed)
+{
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++)
+            for (unsigned c = 0; c < bpp; c++)
+                base[y * row + x * bpp + c] = c == 3u ? 255u : cs36_byte(x, y, c, seed);
+}
+
+/* bpp 1: R8, 2: RG8, 4: BGRA8 */
+static inline uint32_t cs36_want(unsigned bpp, unsigned x, unsigned y, unsigned seed)
+{
+    const uint32_t b0 = cs36_byte(x, y, 0, seed), b1 = cs36_byte(x, y, 1, seed), b2 = cs36_byte(x, y, 2, seed);
+
+    return bpp == 4u ? b2 | b1 << 8 | b0 << 16 | 0xff000000u : bpp == 2u ? b0 | b1 << 8 | 0xff000000u : b0 | 0xff000000u;
+}
+
 #endif

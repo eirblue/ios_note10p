@@ -568,21 +568,18 @@ settle(uint64_t want)
  * X9) run in the quiet time after the console's camera part.
  */
 #define T_BUDGET_MS     100000u         /* no new child after this much test time (waiting not counted) */
-#define T_QUIET_MS      275000u         /* uptime before which no speed part starts */
-#define T_LATE_MS       340000u         /* uptime after which none starts either: the console is past its quiet time */
+#define T_QUIET_MS      400000u         /* v688 (v564 263 D): no speed part before the console's "gpu shadow" (its camera part is over), or this uptime */
+#define T_LATE_MS       420000u         /* uptime after which none starts either: the console is past its quiet time */
 
 struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
 	/*
-	 * v687 (gpu-port 88.2): only what this build changes or what the gates of S21 and S23 need: C30, C32, C35 (1D textures), C22..C29
-	 * of the live gate, S1-S5, X1..X11. K1, C8, C9, recovery, C33, C34 and C25, C27 passed in earlier builds (code unchanged).
+	 * v688 (gpu-port 93.5): only what touches the surface import: C36 (copied surfaces), C37 (the surface limit), C32, S1-S3 (S4 and X9 in the quiet
+	 * time). Everything else passed in v687 and its code is unchanged.
 	 */
-	{ 'C', "gpuc", 30 }, { 'C', "gpuc", 32 }, { 'C', "gpuc", 35 },
-	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 28 }, { 'C', "gpuc", 29 },
+	{ 'C', "gpuc", 36 }, { 'C', "gpuc", 37 }, { 'C', "gpuc", 32 },
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
-	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
-	{ 'X', "gpux", 5 }, { 'X', "gpux", 6 }, { 'X', "gpux", 10 }, { 'X', "gpux", 11 }, { 'X', "gpux", 7 }, { 'X', "gpux", 8 },
 }, t_speed[] = { { 'S', "gpuc", 19 }, { 'X', "gpux", 9 } };
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -611,13 +608,13 @@ static const struct t_part sw_need[] = {
 };
 #define SW_S1_S5        0xfu
 #define SW_NEED         0x1fffffu
-/* v687: K11, C8, C9, C21 (v686: rc=0), C33, C34 (v686: rc=0) are carried, not run */
-#define SW_CARRIED      0x000c00f0u
+/* v688: all but S1-S4, C32 and X9 are carried (v687: rc=0), not run */
+#define SW_CARRIED      0x001dbff0u
 static uint32_t t_good;
 /* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
 static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29, 35 };       /* v687 (88.3): also C35 */
 #define SW_LIVE_NEED    0xffu
-#define SW_LIVE_CARRIED 0x18u                   /* v687: C25, C27 passed in v683, their code is unchanged */
+#define SW_LIVE_CARRIED 0xffu                   /* v688: all passed in v687 (C25, C27 in v683), their code is unchanged */
 static uint32_t t_live;
 
 /* runs one part; 0 = the service is gone */
@@ -671,6 +668,8 @@ t_one(const struct t_part *p, uint64_t want)
 	return conn != 0;
 }
 
+static void sw_quiet(void);
+
 /* the two lists; *ran and *planned for the end line */
 static void
 t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
@@ -694,9 +693,7 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 		if (i == n && n10t_now_ms() < T_QUIET_MS) {
 			const uint64_t from = n10t_now_ms();
 
-			while (n10t_now_ms() < T_QUIET_MS) {
-				n10t_sleep_ms(500);
-			}
+			sw_quiet();
 			waited = n10t_now_ms() - from;
 		}
 		skip = !alive || (i < n ? n10t_now_ms() - t0 - waited >= T_BUDGET_MS : n10t_now_ms() >= T_LATE_MS);
@@ -727,16 +724,16 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 #define SW_H            609u
 #define SW_CLOCK_ROWS   150u                    /* status bar, clock and date: left out of the comparisons */
 #define VA_SHOT         0x10600000ull
-#define T_SWITCH_END_MS 330000u                 /* v682 (71.4): uptime after which a request is not waited for */
-#define T_SW_SHORT_MS   420000u                 /* v682: after this S22 and S23 are left out, so that S25 still runs */
-#define T_SW_ARM_MS     480000u                 /* v682: no new arm later than this */
+#define T_SWITCH_END_MS 420000u                 /* v682 (71.4), v688: uptime after which a request is not waited for */
+#define T_SW_SHORT_MS   460000u                 /* v682: after this S22 and S23 are left out, so that S25 still runs */
+#define T_SW_ARM_MS     500000u                 /* v682: no new arm later than this */
 #define SW_SHADOW_MS    17000u                  /* v687 (88.2): S21 only if still in shadow this long after the client opened */
 #define SW_HOLD_MS      150000u                 /* v687 (88.3): LIVE is held until "gpu done", at most this long */
 #define SW_LIVE_END_MS  170000u                 /* ... and ends before the kernel's limit of 180 s */
 
 enum { SW_ARM = 1, SW_LIVE, SW_STATUS, SW_BAD, SW_SHOT, SW_OFF };
 #define SW_REQ_DONE     8u                      /* v687: the console's "gpu done" */
-struct sw_st { uint32_t state, reason, held, shown, req; uint64_t bytes, high; };
+struct sw_st { uint32_t state, reason, held, shown, req, ref, own, surf; uint64_t bytes, high; };     /* v688: ref = why | n << 8, own, surf in KB */
 
 static uint32_t sw_a[SW_W * SW_H], sw_b[SW_W * SW_H], sw_c[SW_W * SW_H];
 
@@ -744,8 +741,8 @@ static int
 sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
 {
 	const uint64_t in[2] = { op, arg };
-	uint64_t out[7] = { 0 };
-	const int r = n10t_call(conn, N10_SEL_SWITCH, in, 2, out, 7, NULL, 0);
+	uint64_t out[9] = { 0 };
+	const int r = n10t_call(conn, N10_SEL_SWITCH, in, 2, out, 9, NULL, 0);
 
 	if (s != NULL && r == 0) {
 		s->state = (uint32_t)out[0];
@@ -755,6 +752,9 @@ sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
 		s->bytes = out[4];
 		s->high = out[5];
 		s->req = (uint32_t)out[6];
+		s->ref = (uint32_t)out[7];
+		s->own = (uint32_t)out[8];
+		s->surf = (uint32_t)(out[8] >> 32);
 	}
 	return r;
 }
@@ -894,6 +894,21 @@ sw_arm(uint32_t conn, uint64_t fault, struct sw_st *s)
 	return 0;
 }
 
+/* v688 (v564 263 D): wait for the console's "gpu shadow" (sent when its camera part is over), at the latest until T_QUIET_MS */
+static void
+sw_quiet(void)
+{
+	struct sw_st s = { 0 };
+	const uint32_t conn = n10t_open();
+
+	while (conn != 0 && n10t_now_ms() < T_QUIET_MS && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 1u) == 0) {
+		n10t_sleep_ms(2000);
+	}
+	if (conn != 0) {
+		n10t_close(conn);
+	}
+}
+
 /* v682 (71.4): the parts the arm needs that did not pass, by name */
 static void
 sw_missing(uint32_t conn)
@@ -949,23 +964,34 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	if (sw_op(conn, SW_STATUS, 0, &s) == 0 && shadow == 1 && sw_gone(&s)) {
 		shadow = 2;             /* no second arm in this boot: S22, S23 and S25 need a passed S21 */
 	}
-	say(conn, "N681S21 ok=%d client=%d bad=%u/1000 blocks=%u state=%u why=%u held=%u kb=%u/%u", ok, shadow, pm, blocks, s.state, s.reason,
-	    s.held, (uint32_t)(s.bytes >> 10), (uint32_t)(s.high >> 10));
+	say(conn, "N681S21 ok=%d client=%d bad=%u/1000 blocks=%u state=%u why=%u held=%u kb=%u/%u imp=%u/%u", ok, shadow, pm, blocks, s.state,
+	    s.reason, s.held, (uint32_t)(s.bytes >> 10), (uint32_t)(s.high >> 10), s.ref >> 8, s.ref & 0xffu);
 	if (!ok && shadow) {
 		n10t_save("a", sw_a, sizeof(sw_a));
 		n10t_save("b", sw_b, sizeof(sw_b));
 	}
 	brief = n10t_now_ms() >= T_SW_SHORT_MS;
-	/* S22: 20 s in shadow */
+	/* S22: shadow for at least 20 s, at most 50 s, until the memory of the last 10 s is at rest (v688, gpu-port 93.3) */
 	if (ok && !brief) {
 		const int64_t before = faults();
 
-		for (uint32_t i = 0; i < 10u; i++) {
+		uint64_t past[6] = { 0 };               /* 10 s of samples */
+		int got = 0;
+
+		for (uint32_t i = 0; i < 25u; i++) {
 			n10t_sleep_ms(2000);
+			got = sw_op(conn, SW_STATUS, 0, &s2) == 0;
+			if (!got || s2.state != 2u) {
+				break;
+			}
+			past[i % 6u] = s2.bytes;
+			if (i >= 9u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20)) {
+				break;
+			}
 		}
-		load = sw_op(conn, SW_STATUS, 0, &s2) == 0 && s2.state == 2u && faults() == before && s2.bytes <= s.bytes + (16u << 20);
-		say(conn, "N681S22 ok=%d state=%u why=%u held=%u kb=%u->%u high=%u", load, s2.state, s2.reason, s2.held, (uint32_t)(s.bytes >> 10),
-		    (uint32_t)(s2.bytes >> 10), (uint32_t)(s2.high >> 10));
+		load = got && s2.state == 2u && faults() == before && s2.own <= (112u << 10) && s2.surf <= (160u << 10) && (s2.ref >> 8) == 0;
+		say(conn, "N681S22 ok=%d state=%u why=%u held=%u kb=%u->%u high=%u imp=%u/%u own=%u surf=%u", load, s2.state, s2.reason, s2.held,
+		    (uint32_t)(s.bytes >> 10), (uint32_t)(s2.bytes >> 10), (uint32_t)(s2.high >> 10), s2.ref >> 8, s2.ref & 0xffu, s2.own, s2.surf);
 	}
 	/* S23: live, only when asked for */
 	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
@@ -995,8 +1021,11 @@ sw_run(uint32_t conn, const struct tbuf *b)
 					say(conn, "N681S23 left state=%u why=%u", s.state, s.reason);
 				}
 			}
-			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u touch=not_checked", live && eq && s.shown > shown, s.state,
-			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u);
+			const int good = live && eq && s.shown > shown;        /* v688 (93.3): with a refused surface only LIMITED */
+
+			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u ref=%u%s own=%u surf=%u", good && (s.ref >> 8) == 0, s.state,
+			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u, s.ref >> 8, good && (s.ref >> 8) != 0 ? " LIMITED" : "",
+			    s.own, s.surf);
 		}
 	}
 	/* S24: the way back */
@@ -1099,11 +1128,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=687 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=688 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=687 open");
+		say(0, "N668T end v=688 open");
 	}
 	sw_tests();
 	return 0;

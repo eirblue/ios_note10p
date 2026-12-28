@@ -1801,6 +1801,139 @@ c_copies(void)
 	}
 }
 
+/*
+ * v688 C36 (gpu-port 93.4): surfaces that cannot be direct images (LA08, L008, both planes of 420f, BGRA with a row that is not a multiple of 64):
+ * each is drawn 1:1 and every pixel compared with the CPU's bytes, then changed by the CPU and drawn again.
+ */
+static void
+c_copied(void)
+{
+	static const struct { uint32_t format, w, h, bpr, bpp, plane; } k[5] = {
+		{ 30, 230, 186, 480, 2, 0 }, { 10, 787, 186, 800, 1, 0 }, { 10, 787, 1705, 800, 1, 0 }, { 30, 394, 853, 800, 2, 1 }, { 80, 230, 186, 928, 4, 0 } };
+	NSDictionary *y = @{ (id)kIOSurfacePlaneWidth : @787, (id)kIOSurfacePlaneHeight : @1705, (id)kIOSurfacePlaneBytesPerElement : @1,
+	    (id)kIOSurfacePlaneBytesPerRow : @800, (id)kIOSurfacePlaneOffset : @0 };
+	NSDictionary *cbcr = @{ (id)kIOSurfacePlaneWidth : @394, (id)kIOSurfacePlaneHeight : @853, (id)kIOSurfacePlaneBytesPerElement : @2,
+	    (id)kIOSurfacePlaneBytesPerRow : @800, (id)kIOSurfacePlaneOffset : @1368064 };
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
+	uint32_t *got = malloc(787u * 1705u * 4u);
+	uint32_t kinds = 0, same = 0, again = 0;
+
+	for (uint32_t i = 0; i < 5u && ps != nil && got != NULL; i++) {
+		@autoreleasepool {
+			IOSurfaceRef s;
+
+			if (i == 2u || i == 3u) {
+				s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @787, (id)kIOSurfaceHeight : @1705,
+				    (id)kIOSurfacePixelFormat : @((uint32_t)'420f'), (id)kIOSurfaceAllocSize : @2050464, (id)kIOSurfacePlaneInfo : @[ y, cbcr ] });
+			} else {
+				s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @(k[i].w), (id)kIOSurfaceHeight : @(k[i].h),
+				    (id)kIOSurfaceBytesPerElement : @(k[i].bpp), (id)kIOSurfaceBytesPerRow : @(k[i].bpr),
+				    (id)kIOSurfacePixelFormat : @(i == 0u ? (uint32_t)'LA08' : i == 1u ? (uint32_t)'L008' : (uint32_t)'BGRA') });
+			}
+			MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+
+			[td setTextureType:MTLTextureType2D];
+			[td setPixelFormat:(MTLPixelFormat)k[i].format];
+			[td setWidth:k[i].w];
+			[td setHeight:k[i].h];
+			[td setUsage:MTLTextureUsageShaderRead];
+			id<MTLTexture> t = s != NULL ? [c_dev newTextureWithDescriptor:td iosurface:s plane:k[i].plane] : nil;
+			id<MTLTexture> out = c_texture(MTLPixelFormatRGBA8Unorm, k[i].w, k[i].h, NULL, 0);
+			uint32_t equal = 0;
+
+			[td release];
+			for (uint32_t turn = 0; turn < 2u && t != nil && out != nil; turn++) {
+				const uint32_t seed = turn == 0u ? 1u + i : 101u + i;
+
+				if (IOSurfaceLock(s, 0, NULL) != 0) {
+					break;
+				}
+				uint8_t *base = IOSurfaceGetPlaneCount(s) != 0u ? IOSurfaceGetBaseAddressOfPlane(s, k[i].plane) : IOSurfaceGetBaseAddress(s);
+				const size_t row = IOSurfaceGetPlaneCount(s) != 0u ? IOSurfaceGetBytesPerRowOfPlane(s, k[i].plane) : IOSurfaceGetBytesPerRow(s);
+
+				if (base != NULL) {
+					cs36_fill(base, row, k[i].w, k[i].h, k[i].bpp, seed);
+				}
+				(void)IOSurfaceUnlock(s, 0, NULL);
+				id<MTLCommandBuffer> cb = [c_q commandBuffer];
+				id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(out, MTLLoadActionClear, 0, 0, 1)];
+
+				[enc setFragmentTexture:t atIndex:0];
+				[enc setFragmentSamplerState:near atIndex:0];
+				c_strip(enc, ps, full, nil);
+				c_finish(cb, enc);
+				memset(got, 0, (size_t)k[i].w * k[i].h * 4u);
+				[out getBytes:got bytesPerRow:k[i].w * 4u fromRegion:MTLRegionMake2D(0, 0, k[i].w, k[i].h) mipmapLevel:0];
+				uint32_t bad = 0;
+
+				for (uint32_t py = 0; py < k[i].h; py++) {
+					for (uint32_t px = 0; px < k[i].w; px++) {
+						bad += c_near(got[py * k[i].w + px], cs36_want(k[i].bpp, px, py, seed)) ? 0u : 1u;
+					}
+				}
+				equal |= bad == 0u ? 1u << turn : 0u;
+			}
+			kinds += t != nil ? 1u : 0u;
+			same += equal & 1u;
+			again += equal >> 1;
+			[t release];
+			[out release];
+			if (s != NULL) {
+				CFRelease(s);
+			}
+		}
+	}
+	n10g_say(c_conn, "N688C36 ok=%u kinds=%u/5 same=%u/5 again=%u/5", kinds == 5u && same == 5u && again == 5u ? 1u : 0u, kinds, same, again);
+	free(got);
+	[full release];
+	[(id)near release];
+	[(id)ps release];
+}
+
+/* v688 C37: one display-size surface imported until the kernel refuses (at least 10 times, why=5), released, and the same again */
+static void
+c_limit(void)
+{
+	IOSurfaceRef s = s_new(1125, 2436);
+	uint64_t h[40], st[9] = { 0 };
+	const uint64_t status[2] = { 3u, 0u };
+	uint32_t n[2] = { 0, 0 }, why = 0, own[2] = { 0, 0 };
+
+	for (uint32_t round = 0; round < 2u && s != NULL; round++) {
+		(void)n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 9, NULL, 0);
+		if (round == 0u) {
+			own[0] = (uint32_t)(st[7] >> 40);
+		}
+		while (n[round] < 40u) {
+			const uint64_t in[2] = { IOSurfaceGetID(s), 0 };
+			uint64_t out[4] = { 0 };
+
+			if (n10t_call(c_conn, N10_SEL_SURF_IMPORT, in, 2, out, 4, NULL, 0) != 0) {
+				break;
+			}
+			h[n[round]++] = out[0];
+		}
+		if (round == 0u && n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 9, NULL, 0) == 0) {
+			why = (uint32_t)(st[7] >> 32) & 0xffu;
+		}
+		for (uint32_t i = 0; i < n[round]; i++) {
+			(void)n10t_call(c_conn, N10_SEL_BO_FREE, &h[i], 1, NULL, 0, NULL, 0);
+		}
+	}
+	if (n10t_call(c_conn, N10_SEL_SWITCH, status, 2, st, 9, NULL, 0) == 0) {
+		own[1] = (uint32_t)(st[7] >> 40);
+	}
+	const int enough = n[0] >= 10u;
+
+	n10g_say(c_conn, "N688C37 ok=%u n=%u/%u why=%u own=%u->%u%s", enough && why == 5u && n[1] == n[0] && own[1] == own[0] ? 1u : 0u, n[0], n[1],
+	    why, own[0], own[1], enough ? "" : " LIMITED");
+	if (s != NULL) {
+		CFRelease(s);
+	}
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -1887,6 +2020,8 @@ n10gpu_c(uint32_t part)
 			case 33: c_levels_one(80u); c_levels_one(43u); break;
 			case 34: c_copies(); break;
 			case 35: c_ones(); break;
+			case 36: c_copied(); break;
+			case 37: c_limit(); break;
 			default: break;
 			}
 		}

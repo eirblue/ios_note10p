@@ -6,7 +6,7 @@
 #define N10_GPU_ABI_H
 
 #define N10_GPU_SERVICE         "IOAcceleratorES"
-#define N10_GPU_ABI_VERSION     3u      /* v681, GPU design 67.2: selector 13 */
+#define N10_GPU_ABI_VERSION     4u      /* v688, GPU design 93.1: separate surface limit, 512 handles, 9 values of selector 13 */
 
 #define N10_SEL_PARAM           0u      /* in id; out value */
 #define N10_SEL_BO_CREATE       1u      /* in bytes, flags, address hint or 0; out handle, GPU address */
@@ -21,7 +21,7 @@
 #define N10_SEL_PERF            10u     /* v671, GPU design 34.4: in GPU address of 8192 bytes, or 0 = off; out 1 = on */
 #define N10_SEL_SURF_IMPORT     11u     /* v679, design 58.5: in surface id, flags 0; out handle, GPU address, bytes per row, bytes */
 #define N10_SEL_SURF_SYNC       12u     /* in handle, N10_SURF_*: CPU cache clean and invalidate over the surface range */
-#define N10_SEL_SWITCH          13u     /* v681: in op, arg; out state, reason, held, shown, bytes, high, requests */
+#define N10_SEL_SWITCH          13u     /* v681: in op, arg; out state, reason, held, shown, bytes, high, requests, v688: (backboardd's why | refused n << 8 | caller's why << 32 | caller's own KB << 40), own KB | surf KB << 32 */
 #define N10_SEL_COUNT           14u
 #define N10_SURF_BEFORE_GPU     1u
 #define N10_SURF_AFTER_GPU      2u
@@ -60,11 +60,12 @@
 #define N10_BO_NOEXEC           1u
 
 #define N10_CLIENTS             4u
-#define N10_BOS                 256u            /* per client */
+#define N10_BOS                 512u            /* per client */
 #define N10_QUEUE               16u             /* unfinished jobs per client */
 #define N10_BO_MAX              0x1000000u      /* 16 MiB */
-#define N10_CLIENT_MAX          0x6000000u      /* 96 MiB */
-#define N10_TOTAL_MAX           0x8000000u      /* 128 MiB */
+#define N10_CLIENT_MAX          0x8000000u      /* 128 MiB of own buffers */
+#define N10_TOTAL_MAX           0xa000000u      /* 160 MiB of own buffers, all clients */
+#define N10_SURF_BYTES_MAX      0xc000000u      /* v688: 192 MiB of imported surfaces per client, not in the two limits above */
 #define N10_LOG_MAX             120u
 #define N10_STATS               15u
 /* STATS order */

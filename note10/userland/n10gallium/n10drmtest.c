@@ -85,6 +85,12 @@ int main(void)
     n10_drm_import_end(s);                          /* never taken: closed */
     WANT(n10_drm_live() == n);
 
+    /* v688 (design 93.1): a surface does not count as an own buffer */
+    uint64_t own = n10_drm_bytes();
+    WANT(!n10_drm_import(8, &s, &bpr, &bytes, &sfd) && n10_drm_live() == n + 1 && n10_drm_bytes() == own);
+    WANT(create(65536) && n10_drm_bytes() == own + 65536);
+    n10_drm_import_end(s);
+
     printf("D1 %u checks\nD1 sum fail=%u\n", checks, failed);
     return failed != 0;
 }

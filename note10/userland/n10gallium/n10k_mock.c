@@ -1,13 +1,14 @@
 /* n10k on the host: buffers are plain memory, jobs end at once and draw nothing. Register values: the census of GPU design 16
  * (as n10gpucap/n10cap.c). v679 (design 58.7): handles and bytes as the kernel counts them: a freed handle comes back only after the next job
- * (or when a create finds no handle or no room), N10_BOS handles, N10_CLIENT_MAX bytes; one create can be made to fail; surfaces. */
+ * (or when a create finds no handle or no room), N10_BOS handles, N10_CLIENT_MAX bytes of own buffers and, v688, N10_SURF_BYTES_MAX of surfaces
+ * (both given back at the free, as the kernel counts them); one create can be made to fail; surfaces. */
 #include <stdlib.h>
 #include <string.h>
 #include "n10_gpu_abi.h"
 #include "n10k.h"
 
-static struct { void *p; uint64_t bytes; int parked; } bo[N10_BOS];
-static uint64_t next_va = 0x2000000, held;      /* held: live and parked bytes */
+static struct { void *p; uint64_t bytes; int parked, surf; } bo[N10_BOS];
+static uint64_t next_va = 0x2000000, held[2];   /* bytes of live own buffers and of live surfaces */
 uint32_t mock_status = N10_ST_DONE, mock_fail_map, mock_unmaps, mock_frees, mock_slot;
 uint64_t mock_freed;
 /* buffers held now and the most at once, for n10gallium_draw */
@@ -45,24 +46,24 @@ static void reap(void)
             free(bo[i].p);
             bo[i].p = NULL;
             bo[i].parked = 0;
-            held -= bo[i].bytes;
         }
 }
 
 /* a handle for size bytes, -1 = no handle or no room (parked ones are given back first, as the kernel flushes for them) */
-static int take(uint64_t size)
+static int take(uint64_t size, int surf)
 {
-    const uint64_t bytes = (size + 4095) & ~4095ull;
+    const uint64_t bytes = (size + 4095) & ~4095ull, max = surf ? N10_SURF_BYTES_MAX : N10_CLIENT_MAX;
 
     if (++mock_creates == mock_fail_create)
         return -1;
     for (int again = 0; again < 2; again++) {
-        for (unsigned i = 0; i < N10_BOS && held + bytes <= N10_CLIENT_MAX; i++)
+        for (unsigned i = 0; i < N10_BOS && held[surf] + bytes <= max; i++)
             if (!bo[i].p) {
                 if (!(bo[i].p = calloc(1, bytes)))
                     return -1;
                 bo[i].bytes = bytes;
-                held += bytes;
+                bo[i].surf = surf;
+                held[surf] += bytes;
                 if (++mock_live > mock_peak)
                     mock_peak = mock_live;
                 if ((mock_bytes += bytes) > mock_peak_bytes)
@@ -88,7 +89,7 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
             }
         return -1;
     case N10_SEL_BO_CREATE:
-        if (!in[0] || in[0] > N10_BO_MAX || (h = take(in[0])) < 0)
+        if (!in[0] || in[0] > N10_BO_MAX || (h = take(in[0], 0)) < 0)
             return -1;
         out[0] = (uint64_t)h;
         out[1] = next_va;
@@ -98,6 +99,7 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
         if (in[0] >= N10_BOS || !bo[in[0]].p || bo[in[0]].parked)
             return -1;
         bo[in[0]].parked = 1;
+        held[bo[in[0]].surf] -= bo[in[0]].bytes;
         mock_frees++;
         mock_live--;
         mock_bytes -= bo[in[0]].bytes;
@@ -121,7 +123,7 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
         }
         return 0;
     case N10_SEL_SURF_IMPORT:           /* surface n: 64 x 64, 4 bytes a pixel; only 1 to 99 exist */
-        if (!in[0] || in[0] > 99 || in[1] || (h = take(64 * 256)) < 0)
+        if (!in[0] || in[0] > 99 || in[1] || (h = take(64 * 256, 1)) < 0)
             return -1;
         out[0] = (uint64_t)h;
         out[1] = next_va;

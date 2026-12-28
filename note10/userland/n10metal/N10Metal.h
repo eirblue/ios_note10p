@@ -131,7 +131,7 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 }
 - (instancetype)initWithCommandBuffer:(N10MTLCommandBuffer *)buffer;
 @end
-uint32_t n10_blit_op(id blit);			// N10_ST_DONE, else the command buffer fails
+uint32_t n10_blit_op(id blit, uint64_t run);	// N10_ST_DONE, else the command buffer fails
 
 @interface N10MTLBuffer : _MTLResource {
 	id _n10dev;
@@ -155,11 +155,16 @@ uint32_t n10_blit_op(id blit);			// N10_ST_DONE, else the command buffer fails
 	id _n10parent;				// v684: a view keeps the texture it is of
 	NSUInteger _n10levels;			// v685: mip levels
 	BOOL _n10type1;				// v687: a 1D texture (inside: 2D of one row)
+	BOOL _n10copy;				// v688 (93.2): a surface that cannot be a direct image: a library texture, filled before a pass
+	NSUInteger _n10plane;
+	uint64_t _n10copied;			// the command buffer run it was filled for
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (uint64_t)n10Address;
+- (BOOL)n10IsCopy;
+- (void)n10CopyIn:(uint64_t)run;		// v688: no-op unless n10IsCopy; once per run
 - (NSUInteger)n10Stride;
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -170,7 +175,8 @@ uint32_t n10_blit_op(id blit);			// N10_ST_DONE, else the command buffer fails
 // Off until +[N10MTLDevice n10Gallium] is called (the test tool); nothing else changes without it.
 #define N10MESA_PATH "/System/Library/Extensions/N10Metal.bundle/n10mesa.dylib"
 extern BOOL n10_gallium;
-uint32_t n10_gallium_op(const N10Op *op, uint64_t *r);
+uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run);
+extern uint64_t n10_cop_us, n10_cop_bytes;	// v688: copies of surfaces that are not direct images, since the last "N681B t" line
 
 @interface N10MTLDevice (N10GalliumOn)
 + (BOOL)n10Gallium;

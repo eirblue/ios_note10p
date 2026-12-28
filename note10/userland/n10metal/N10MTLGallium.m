@@ -238,12 +238,19 @@ static void n10_blit_refused(const char *what)
 	n10_sw_later(11u);
 }
 
-uint32_t n10_blit_op(id blit)
+uint32_t n10_blit_op(id blit, uint64_t run)
 {
 	N10BlitOp *o = (N10BlitOp *)blit;
 	int rc = 0;
 
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (o->kind == 1u && [(N10MTLTexture *)o->b n10IsCopy]) {       // v688: a copied surface is read only
+		n10_blit_refused("surface write");
+		return N10_ST_DONE;
+	}
+	if (o->kind == 1u) {
+		[(N10MTLTexture *)o->a n10CopyIn:run];
+	}
 	if (o->kind == 0u) {
 		rc = n10_lib.mipmaps([(N10MTLTexture *)o->a n10Object]);
 	} else if (o->kind == 1u) {
@@ -362,15 +369,20 @@ uint32_t n10_blit_op(id blit)
 @end
 
 // one pass of a command buffer (op->clear 2), v685: or one blit (3); 0 = done, else the job status (255 = not submitted)
-uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
+uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 {
 	N10GPass *p = (N10GPass *)op->texture;
 	struct n10g_pass g;
 
 	if (op->clear == 3u) {
-		return n10_blit_op(op->texture);
+		return n10_blit_op(op->texture, run);
 	}
 	memset(&g, 0, sizeof(g));
+	for (id o in p->keep) {                 // v688 (93.2): the copied surfaces this pass reads
+		if ([o isKindOfClass:[N10MTLTexture class]]) {
+			[(N10MTLTexture *)o n10CopyIn:run];
+		}
+	}
 	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
 		if ([p->textures[i] isKindOfClass:[N10MTLTexture class]]) {
 			g.target[i] = [(N10MTLTexture *)p->textures[i] n10Object];
@@ -453,11 +465,16 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r)
 		return;
 	}
 	s->ended = 1u;
-	if (_n10refuse) {                       // v685 (83.2 item 6)
+	BOOL copied = NO;
+
+	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+		copied |= [s->pass->textures[i] isKindOfClass:[N10MTLTexture class]] && [(N10MTLTexture *)s->pass->textures[i] n10IsCopy];
+	}
+	if (_n10refuse || copied) {             // v685 (83.2 item 6); v688: a copied surface cannot be drawn into
 		static uint32_t told;
 
 		if (__atomic_add_fetch(&told, 1u, __ATOMIC_RELAXED) <= 8u) {
-			(n10_bb ? n10_sw_note : n10_note)("N681B pass refused: slice or resolve");
+			(n10_bb ? n10_sw_note : n10_note)("N681B pass refused: slice, resolve or surface");
 		}
 		n10_count(&n10_skipped, (uint32_t)([s->pass->draws length] / sizeof(struct n10g_draw)));
 		return;

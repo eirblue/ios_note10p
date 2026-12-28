@@ -15,6 +15,7 @@ static uint64_t n10_sw_start, n10_sw_since;     // ms; since != 0 while a comman
 static uint32_t n10_sw_slow, n10_sw_imports, n10_sw_fault, n10_sw_runs;
 static uint64_t n10_sw_total, n10_sw_first[3];
 uint32_t n10_blits;
+uint64_t n10_cop_us, n10_cop_bytes;
 static uint64_t n10_later;                      // v685: (ms of the first refused item) << 8 | its reason
 #define N10_SW_WINDOW 200u
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
@@ -53,13 +54,13 @@ void n10_sw_note(const char *line)
 	}
 }
 
-// selector 13: op 3 = status, 4 = bad; returns the requests
+// selector 13: op 3 = status, 4 = bad, 7 = one refused surface (v688); returns the requests
 static uint64_t n10_sw_op(uint64_t op, uint64_t arg)
 {
 	const uint64_t in[2] = { op, arg };
-	uint64_t out[7] = { 0 };
+	uint64_t out[9] = { 0 };
 
-	(void)n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 7);
+	(void)n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 9);
 	return out[6];
 }
 
@@ -79,9 +80,9 @@ void n10_sw_bad(uint32_t reason)
 static uint64_t n10_sw_state(void)
 {
 	const uint64_t in[2] = { 3u, 0u };
-	uint64_t out[7] = { 0 };
+	uint64_t out[9] = { 0 };
 
-	return n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 7) == 0 ? out[0] : 0u;
+	return n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 9) == 0 ? out[0] : 0u;
 }
 
 /*
@@ -345,7 +346,7 @@ void n10_sw_run_end(int failed)
 	if (run == 3u || run % 200u == 0u) {
 		const uint32_t n = n10_t_n < N10_SW_WINDOW ? n10_t_n : N10_SW_WINDOW;
 		uint32_t sorted[N10_SW_WINDOW];
-		char b[148];
+		char b[149];
 
 		for (uint32_t i = 0; i < n; i++) {
 			uint32_t j = i, v = n10_t_each[i];
@@ -355,9 +356,10 @@ void n10_sw_run_end(int failed)
 			}
 			sorted[j] = v;
 		}
-		(void)snprintf(b, sizeof(b), "N681B t n=%u ms=%llu first=%llu/%llu/%llu blit=%u pass=%llu sync=%llu cpu=%llu p90=%u max=%u",
+		(void)snprintf(b, sizeof(b), "N681B t n=%u ms=%llu first=%llu/%llu/%llu blit=%u pass=%llu sync=%llu cpu=%llu p90=%u max=%u cop=%llu/%llu",
 		    run, n10_sw_total / run, n10_sw_first[0], n10_sw_first[1], n10_sw_first[2], __atomic_load_n(&n10_blits, __ATOMIC_RELAXED),
-		    n10_t_sum[0] / n10_t_n, n10_t_sum[1] / n10_t_n, n10_t_sum[2] / n10_t_n, sorted[(n * 9u - 1u) / 10u], sorted[n - 1u]);
+		    n10_t_sum[0] / n10_t_n, n10_t_sum[1] / n10_t_n, n10_t_sum[2] / n10_t_n, sorted[(n * 9u - 1u) / 10u], sorted[n - 1u],
+		    __atomic_exchange_n(&n10_cop_us, 0u, __ATOMIC_RELAXED), __atomic_exchange_n(&n10_cop_bytes, 0u, __ATOMIC_RELAXED) >> 10);
 		n10_sw_note(b);
 		n10_t_sum[0] = n10_t_sum[1] = n10_t_sum[2] = 0;
 		n10_t_n = 0;
@@ -384,7 +386,10 @@ void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t r
 	}
 }
 
-// a texture over a surface was refused; a surface of the display's size: bad(5)
+/*
+ * a texture over a surface was refused. v688 (93.3): counted by the kernel for the helper. LIVE: a surface of the display's size stops at once
+ * (bad(5)), a smaller one is only listed. SHADOW: nothing is on the glass, so every size is listed for 15 s and then the switch stops with bad(5).
+ */
 void n10_sw_refused(uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes)
 {
 	char b[128];
@@ -396,7 +401,10 @@ void n10_sw_refused(uint32_t format, uint32_t width, uint32_t height, uint32_t r
 		(void)snprintf(b, sizeof(b), "N681B import refused f=%u %ux%u row=%u planes=%u", format, width, height, row, planes);
 		n10_sw_note(b);
 	}
-	if (width == 1125u && height == 2436u) {
+	(void)n10_sw_op(7u, 0u);
+	if (n10_sw_state() != 3u) {
+		n10_sw_later(5u);
+	} else if (width == 1125u && height == 2436u) {
 		n10_sw_bad(5u);
 	}
 }

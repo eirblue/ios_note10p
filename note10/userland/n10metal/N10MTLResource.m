@@ -1,6 +1,7 @@
 // v669 (GPU design 28.2): buffers and 2D RGBA8 linear textures, each one buffer object. A resource retains its device (the connection).
 #import "N10Metal.h"
 #include <stdio.h>
+#include <time.h>
 
 @interface N10TexDesc : NSObject
 - (NSUInteger)textureType;
@@ -199,9 +200,41 @@ N10_RESOURCE_METHODS
 	return self;
 }
 
+// v688: bytes of one pixel of the formats a surface texture can have, 0 = not one of them
+static NSUInteger n10_surf_bpp(NSUInteger f)
+{
+	return f == 115u ? 8u : f == 70u || f == 80u || f == 81u ? 4u : f == 30u || f == 43u ? 2u : f == 1u || f == 10u ? 1u : 0u;
+}
+
+// one line per kind of copied surface: format and plane
+static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint32_t plane)
+{
+	static uint32_t told[12];
+	const uint32_t key = 1u + (f << 4 | plane);
+	char line[96];
+
+	for (uint32_t i = 0; i < 12u; i++) {
+		uint32_t none = 0;
+
+		if (__atomic_compare_exchange_n(&told[i], &none, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			(void)snprintf(line, sizeof(line), "N688B copy f=%u %ux%u row=%u plane=%u", f, w, h, row, plane);
+			if (n10_bb) {
+				n10_sw_note(line);
+			} else {
+				NSLog(@"%s", line);
+			}
+			return;
+		}
+		if (none == key) {
+			return;
+		}
+	}
+}
+
 /*
- * v679 (GPU design 58.5): a texture over an IOSurface: 2D, one level, plane 0, 70 / 80 / 81 / 115, the surface's size. The GPU reads and writes
- * the surface's own memory; the CPU reaches it with IOSurfaceLock. A pass cleans the caches (n10mesa.dylib).
+ * v679 (GPU design 58.5): a texture over an IOSurface: 2D, one level, the plane's size. 70 / 80 / 81 / 115, one plane and a row that is a multiple of 64
+ * bytes: the GPU reads and writes the surface's own memory (a pass cleans the caches, n10mesa.dylib). v688 (93.2): every other surface, read only, is a
+ * library texture that n10CopyIn fills before a pass. The CPU reaches the surface with IOSurfaceLock in both cases.
  */
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
@@ -213,31 +246,78 @@ N10_RESOURCE_METHODS
 	}
 	_n10dev = [device retain];
 	const NSUInteger f = d != nil ? [d pixelFormat] : 0u;
+	const size_t planes = surface != NULL ? IOSurfaceGetPlaneCount(surface) : 0u;
+	const NSUInteger bpp = n10_surf_bpp(f);
+	NSUInteger w = 0u, h = 0u, row = 0u;
 
-	if (d != nil && surface != NULL && plane == 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u &&
-	    [d depth] == 1u && [d arrayLength] == 1u && [d width] == IOSurfaceGetWidth(surface) && [d height] == IOSurfaceGetHeight(surface)) {
-		_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)[d width], (uint32_t)[d height]);
+	if (surface != NULL && plane < (planes != 0u ? planes : 1u)) {
+		w = planes != 0u ? IOSurfaceGetWidthOfPlane(surface, plane) : IOSurfaceGetWidth(surface);
+		h = planes != 0u ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
+		row = planes != 0u ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
+	}
+	if (d != nil && bpp != 0u && w != 0u && h != 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u &&
+	    [d depth] == 1u && [d arrayLength] == 1u && [d width] == w && [d height] == h) {
+		if (planes == 0u && bpp >= 4u && row % 64u == 0u) {
+			_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)w, (uint32_t)h);
+		} else if (([d usage] & 6u) == 0u && w <= 4096u && h <= 4096u && row >= w * bpp) {       // no shader write, no render target
+			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)w, (uint32_t)h, 1u);
+			_n10copy = _n10g != NULL;
+			if (_n10copy) {
+				n10_copy_note((uint32_t)f, (uint32_t)w, (uint32_t)h, (uint32_t)row, (uint32_t)plane);
+			}
+		}
 	}
 	if (_n10g == NULL) {
 		NSLog(@"N10Metal: surface texture refused: format %lu plane %lu", (unsigned long)f, (unsigned long)plane);
 		if (surface != NULL) {
 			n10_sw_refused((uint32_t)f, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
-			    (uint32_t)IOSurfaceGetBytesPerRow(surface), (uint32_t)IOSurfaceGetPlaneCount(surface));
+			    (uint32_t)IOSurfaceGetBytesPerRow(surface), (uint32_t)planes);
 		}
 		[self release];
 		return nil;
 	}
 	_n10surf = (IOSurfaceRef)CFRetain(surface);
-	_n10w = [d width];
-	_n10h = [d height];
+	_n10plane = plane;
+	_n10w = w;
+	_n10h = h;
 	_n10usage = [d usage];
 	_n10format = f;
 	_n10levels = 1u;
-	_n10stride = IOSurfaceGetBytesPerRow(surface);
+	_n10stride = row;
 	n10_sw_surface((uint32_t)f, (uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)_n10stride);
-	_n10bo.bytes = _n10stride * _n10h;
+	_n10bo.bytes = _n10copy ? _n10w * _n10h * bpp : _n10stride * _n10h;
 	[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
 	return self;
+}
+
+- (uint8_t *)n10Base
+{
+	return IOSurfaceGetPlaneCount(_n10surf) != 0u ? IOSurfaceGetBaseAddressOfPlane(_n10surf, _n10plane) : IOSurfaceGetBaseAddress(_n10surf);
+}
+
+- (BOOL)n10IsCopy { return _n10copy; }
+
+/*
+ * v688 (93.2): the surface's pixels now, before the passes of a command buffer use the copy. No "unchanged" shortcut: a wrong one shows an old picture.
+ */
+- (void)n10CopyIn:(uint64_t)run
+{
+	if (!_n10copy || _n10surf == NULL || __atomic_exchange_n(&_n10copied, run, __ATOMIC_ACQ_REL) == run) {
+		return;
+	}
+	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+	if (IOSurfaceLock(_n10surf, kIOSurfaceLockReadOnly, NULL) != 0) {
+		return;
+	}
+	const uint8_t *base = [self n10Base];
+
+	if (base != NULL) {
+		(void)n10_lib.write(_n10g, 0u, 0u, 0u, (uint32_t)_n10w, (uint32_t)_n10h, base, _n10stride);
+		(void)__atomic_add_fetch(&n10_cop_bytes, _n10w * _n10h * n10_surf_bpp(_n10format), __ATOMIC_RELAXED);
+	}
+	(void)IOSurfaceUnlock(_n10surf, kIOSurfaceLockReadOnly, NULL);
+	(void)__atomic_add_fetch(&n10_cop_us, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000u, __ATOMIC_RELAXED);
 }
 
 - (void)n10Drop
@@ -268,6 +348,8 @@ N10_RESOURCE_METHODS
 	_n10format = format;
 	_n10levels = [parent mipmapLevelCount];
 	_n10stride = [parent n10Stride];
+	_n10copy = parent->_n10copy;		// the view reads the same library memory: it fills it too
+	_n10plane = parent->_n10plane;
 	_n10surf = [parent iosurface] != NULL ? (IOSurfaceRef)CFRetain([parent iosurface]) : NULL;
 	return self;
 }
@@ -294,18 +376,18 @@ N10_RESOURCE_METHODS
 - (void)waitUntilComplete {}
 
 - (IOSurfaceRef)iosurface { return _n10surf; }
-- (NSUInteger)iosurfacePlane { return 0u; }
+- (NSUInteger)iosurfacePlane { return _n10plane; }
 
 // the CPU side of a surface texture: rows between the region and the caller's memory, under the surface's lock
 - (void)n10Surface:(N10Region)r bytes:(uint8_t *)bytes row:(NSUInteger)row write:(BOOL)write
 {
-	const NSUInteger bpp = _n10format == 115u ? 8u : 4u;
+	const NSUInteger bpp = n10_surf_bpp(_n10format);
 	const uint32_t how = write ? 0u : kIOSurfaceLockReadOnly;
 
 	if (IOSurfaceLock(_n10surf, how, NULL) != 0) {
 		return;
 	}
-	uint8_t *base = IOSurfaceGetBaseAddress(_n10surf);
+	uint8_t *base = [self n10Base];
 
 	for (NSUInteger y = 0; base != NULL && y < r.h; y++) {
 		uint8_t *at = base + (r.y + y) * _n10stride + r.x * bpp;

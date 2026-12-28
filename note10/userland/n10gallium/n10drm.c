@@ -158,7 +158,7 @@ uint64_t n10_drm_bytes(void)
     uint64_t n = 0;
 
     for (unsigned i = 0; i < N10_BOS; i++)
-        n += bos[i].live ? bos[i].bytes : 0;
+        n += bos[i].live && !bos[i].surface ? bos[i].bytes : 0;     /* v688 (design 93.1): surfaces have their own kernel limit */
     return n;
 }
 
