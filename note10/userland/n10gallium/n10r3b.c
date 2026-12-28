@@ -304,31 +304,6 @@ int main(int argc, char **argv)
     run(target, 1, blue, &second, 1, "c7b");
     judge(target, CS_LOAD, "c7");
 
-    /* v680 (design 62.2 / 62.6): a failed pass loses the context; objects made before it draw right in the new one */
-    for (unsigned k = 0; k < 4; k++) {
-        struct n10g_pass lost = { .target = { target }, .draws = &sixb, .ndraws = 1 };
-        n10g_test_fault();
-        if (!n10g_pass(&lost)) {
-            puts("R3b FAIL the wanted fault passed");
-            failed++;
-        }
-        if (k == 3) {                               /* the fourth is one more than the rebuild limit: it stays failed */
-            struct n10g_pass dead = { .target = { target }, .draws = &sixb, .ndraws = 1 };
-            if (!n10g_pass(&dead)) {
-                puts("R3b FAIL a pass after the rebuild limit");
-                failed++;
-            }
-            break;
-        }
-        run(target, 0, blue, &sixb, 1, "c6b again");
-        judge(target, CS_SAMPLERS, "c6b again");
-        struct n10g_draw five = quad(p5, full, NULL);
-        five.ftex[0] = t2;
-        five.fsmp[0] = slinear;
-        run(target, 0, blue, &five, 1, "c5 again");
-        judge(target, CS_LINEAR, "c5 again");
-    }
-
     /* C22..C27 */
     {
         void *red = buffer(cs_red, sizeof(cs_red)), *whole = buffer(cs_full, sizeof(cs_full)), *half = buffer(cs_left, sizeof(cs_left));
@@ -382,6 +357,31 @@ int main(int argc, char **argv)
         halves(a, CS_T_RED, CS_T_RED, "mrt0-0");
         halves(b, 0xff00ff00u, 0xff00ff00u, "mrt0-1");
         unsetenv("N10_MRT");
+    }
+
+    /* v680 (design 62.2 / 62.6): a failed pass loses the context; objects made before it draw right in the new one */
+    for (unsigned k = 0; k < 4; k++) {
+        struct n10g_pass lost = { .target = { target }, .draws = &sixb, .ndraws = 1 };
+        n10g_test_fault();
+        if (!n10g_pass(&lost)) {
+            puts("R3b FAIL the wanted fault passed");
+            failed++;
+        }
+        if (k == 3) {                               /* the fourth is one more than the rebuild limit: it stays failed */
+            struct n10g_pass dead = { .target = { target }, .draws = &sixb, .ndraws = 1 };
+            if (!n10g_pass(&dead)) {
+                puts("R3b FAIL a pass after the rebuild limit");
+                failed++;
+            }
+            break;
+        }
+        run(target, 0, blue, &sixb, 1, "c6b again");
+        judge(target, CS_SAMPLERS, "c6b again");
+        struct n10g_draw five = quad(p5, full, NULL);
+        five.ftex[0] = t2;
+        five.fsmp[0] = slinear;
+        run(target, 0, blue, &five, 1, "c5 again");
+        judge(target, CS_LINEAR, "c5 again");
     }
 
 refused:;
