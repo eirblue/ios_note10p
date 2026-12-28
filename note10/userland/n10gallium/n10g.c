@@ -50,6 +50,15 @@ static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cac
 static int test_fault;                  /* v680 (C12, host test): the next pass gets a wanted fault */
 static struct pipe_context *gctx;
 static int failed_before;
+
+static void note(const char *text)
+{
+    if (sayer)
+        sayer(text);
+    else
+        fprintf(stderr, "%s\n", text);
+}
+
 #ifndef N10_HOSTSW
 /* the libdrm stand-in (n10drm.c) */
 extern uint32_t n10_drm_nomem;
@@ -59,14 +68,6 @@ extern uint32_t n10_drm_break_next;
 int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
 void n10_drm_import_end(uint32_t handle);
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
-
-static void note(const char *text)
-{
-    if (sayer)
-        sayer(text);
-    else
-        fprintf(stderr, "%s\n", text);
-}
 
 /* GPU design 58.2: before a pass the stand-in must have 16 free handles and 1 MiB, else the pass fails before the first Mesa call */
 static int no_room(void)
