@@ -1129,7 +1129,7 @@ c_halves(id<MTLTexture> t, uint32_t l, uint32_t r)
 
 /* pixels of the R32Float target within 0.001 of l (left half) / r; v: the bits of the first value of each half */
 static uint32_t
-c_near(id<MTLTexture> t, float l, float r, uint32_t v[2])
+c_near_f(id<MTLTexture> t, float l, float r, uint32_t v[2])
 {
 	uint32_t near = 0;
 
@@ -1207,7 +1207,7 @@ c_targets(uint32_t part)
 			st = c_targets_pass(tex, ps, pos, 3);
 			bad0 = c_halves(a, CS_T_COVER_L, CS_T_COVER_R);
 			p0 = c_px[0];
-			const uint32_t near = c_near(c, 0.4f, 0.2f, v);
+			const uint32_t near = c_near_f(c, 0.4f, 0.2f, v);
 
 			(void)snprintf(more, sizeof(more), " near=%u v=%08x/%08x", near, v[0], v[1]);
 			bad1 = 0;
@@ -1264,7 +1264,7 @@ c_targets(uint32_t part)
 
 			st = c_targets_pass(tex, ps, pos, part == 28u ? 2u : 3u);
 			if (part == 28u) {
-				bad0 = 4096u - c_near(c, 0.4f, 0.2f, v);
+				bad0 = 4096u - c_near_f(c, 0.4f, 0.2f, v);
 				bad1 = 0;
 				(void)snprintf(more, sizeof(more), " v=%08x/%08x", v[0], v[1]);
 			} else {
@@ -1272,7 +1272,7 @@ c_targets(uint32_t part)
 				p0 = c_px[0];
 				bad1 = c_halves(b, CS_T29_B_L, CS_T29_B_R);
 				p1 = c_px[0];
-				const uint32_t t2 = 4096u - c_near(c, 0.0f, 0.0f, v);
+				const uint32_t t2 = 4096u - c_near_f(c, 0.0f, 0.0f, v);
 
 				(void)snprintf(more, sizeof(more), " t2=%u v=%08x/%08x", t2, v[0], v[1]);
 				made = t2 == 0;
