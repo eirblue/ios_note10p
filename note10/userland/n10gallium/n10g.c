@@ -1215,6 +1215,7 @@ static void *surface_run(void *arg)
     o->height = c->height;
     o->bpp = bpp;
     o->surface = handle;
+    listed(o);              /* v681: n10g_release takes it off the list */
     c->result = o;
     return NULL;
 }

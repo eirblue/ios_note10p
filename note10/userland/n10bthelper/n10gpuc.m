@@ -512,7 +512,8 @@ c_speed(void)
 		}
 		const uint32_t all = done[0] + done[1] + done[2] + done[3];
 
-		n10g_say(c_conn, "N679C9 cache=%u bad=%u frames=%u/%u/%u/%u ms=%u/%u/%u/%u made100=%u live=%u parked=%u tables=%u", c_part == 15u ? 1u : 0u,
+		n10g_say(c_conn, "N679C9 ok=%u cache=%u bad=%u frames=%u/%u/%u/%u ms=%u/%u/%u/%u made100=%u live=%u parked=%u tables=%u",
+		    bad == 0u && done[0] != 0u && done[1] != 0u && done[2] != 0u && done[3] != 0u ? 1u : 0u, c_part == 15u ? 1u : 0u,
 		    bad, done[0], done[1], done[2], done[3], total[0], total[1], total[2], total[3], all ? (uint32_t)((k1[3] - k0[3]) * 100u / all) : 0u,
 		    (uint32_t)k1[0], (uint32_t)k1[1], (uint32_t)k1[2]);
 	}
@@ -759,6 +760,7 @@ c_recover(void)
 	[t2 release];
 	[full release];
 	[(id)ps release];
+	n10g_say(c_conn, "N681C12b not done: no allocation failure hook on the device");     /* v681 (design 67.1 item 6) */
 }
 
 /* ---- v679: S, textures over IOSurfaces ---- */
@@ -866,8 +868,21 @@ s_import(void)
 	} else {
 		n10g_say(c_conn, "N679S1 ok=0 surface=%u texture=0", s != NULL ? 1u : 0u);
 	}
-	n10g_say(c_conn, "N679S2 none=%u zero=%u planar=%d", s_refused(0xfff0u) ? 1u : 0u, s_refused(0u) ? 1u : 0u,
-	    planar != NULL ? s_refused(IOSurfaceGetID(planar)) : -1);
+	const int none = s_refused(0xfff0u) != 0, zero = s_refused(0u) != 0, two = planar != NULL ? s_refused(IOSurfaceGetID(planar)) : -1;
+
+	n10g_say(c_conn, "N679S2 ok=%u none=%d zero=%d planar=%d", none && zero && two == 1 ? 1u : 0u, none, zero, two);
+	/* v681 (design 67.4): 20 rounds, a surface texture made and released before its surface */
+	uint32_t made = 0;
+
+	for (uint32_t i = 0; i < 20u && s != NULL; i++) {
+		@autoreleasepool {
+			id<MTLTexture> u = s_texture(s);
+
+			made += u != nil ? 1u : 0u;
+			[u release];
+		}
+	}
+	n10g_say(c_conn, "N681S1r ok=%u made=%u/20", made == 20u ? 1u : 0u, made);
 	[t release];
 	if (s != NULL) {
 		CFRelease(s);

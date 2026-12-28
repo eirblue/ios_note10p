@@ -15,6 +15,27 @@ static char text[1 << 17], children[4096];
 static size_t ntext;
 static uint32_t scenario, first_speed_ms;
 static int bad;
+/* the stand-in kernel switch (selector 13) and processes, v681 */
+static uint32_t sw_state, sw_req, sw_bbpid, sw_sbpid, sw_kills, sw_arms, sw_lives, sw_fault;
+static uint64_t sw_fault_at;
+static void *sw_buf;
+
+void n10t_kill(int pid)
+{
+	if (pid == (int)sw_bbpid) {
+		sw_bbpid += 2u;
+		sw_sbpid += 2u;
+		sw_kills++;
+		if (sw_state == 1u) {
+			sw_state = 2u;                  /* the new one opens its client */
+			sw_fault_at = sw_fault ? now_ms + 8000u : 0u;
+		} else if (sw_state > 1u) {
+			sw_state = 0;                   /* a death ends it */
+		}
+	}
+}
+int n10t_pid(const char *name) { return (int)(strcmp(name, "backboardd") == 0 ? sw_bbpid : sw_sbpid); }
+void n10t_save(const char *name, const void *data, size_t bytes) { (void)name; (void)data; (void)bytes; }
 
 #define CHECK(c) do { if (!(c)) { bad++; printf("FAIL scenario %u line %d\n", scenario, __LINE__); } } while (0)
 
@@ -32,7 +53,12 @@ n10t_map(uint32_t conn, uint32_t handle, uint32_t bytes)
 {
 	(void)conn;
 	(void)handle;
-	return calloc(1, bytes);
+	void *p = calloc(1, bytes);
+
+	if (bytes == 282u * 609u * 4u) {
+		sw_buf = p;
+	}
+	return p;
 }
 
 int
@@ -47,6 +73,36 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 	}
 	if (out != NULL) {
 		memset(out, 0, nout * sizeof(out[0]));
+	}
+	if (sel == N10_SEL_SWITCH) {
+		if (sw_fault_at != 0u && now_ms >= sw_fault_at) {
+			sw_state = 0;
+			sw_fault_at = 0;
+			sw_bbpid += 2u;
+		}
+		if (in[0] == 1) {
+			CHECK(sw_state == 0 && (uint32_t)in[1] == sw_bbpid);
+			sw_state = 1;
+			sw_fault = (uint32_t)(in[1] >> 32);
+			sw_arms++;
+		} else if (in[0] == 2) {
+			CHECK(sw_state == 2);
+			sw_state = 3;
+			sw_lives++;
+		} else if (in[0] == 5) {
+			memset(sw_buf, 0x40, 282u * 609u * 4u);
+		} else if (in[0] == 6 && sw_state != 0) {
+			sw_state = 0;
+			sw_fault_at = 0;
+			sw_bbpid += 2u;
+		}
+		out[0] = sw_state;
+		out[3] = sw_state == 3 ? now_ms : 0;
+		out[6] = sw_req;
+	}
+	if (sel == N10_SEL_BO_CREATE && out != NULL) {
+		out[0] = 9;
+		out[1] = in[2];
 	}
 	if (sel == N10_SEL_PARAM && in[0] == N10_PARAM_TOKEN) {
 		out[0] = 1;
@@ -77,15 +133,23 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	if (scenario == 2 && strcmp(name, " gpuc:3") == 0) {
 		*code = 80;
 	}
+	if (scenario == 5 && strcmp(name, " gpuc:17") == 0) {
+		*code = 1;                                      /* S3 not ok: nothing is armed */
+	}
 	return N10T_EXIT;
 }
 
 int
 main(void)
 {
-	for (scenario = 1; scenario <= 3; scenario++) {
+	for (scenario = 1; scenario <= 6; scenario++) {
 		now_ms = 60000;
 		child_ms = scenario == 3 ? 9000 : 500;
+		sw_state = sw_kills = sw_arms = sw_lives = sw_fault = 0;
+		sw_fault_at = 0;
+		sw_bbpid = 100;
+		sw_sbpid = 101;
+		sw_req = scenario == 4 || scenario == 5 ? 1u : scenario == 6 ? 3u : 0u;
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
@@ -99,9 +163,19 @@ main(void)
 			CHECK(strstr(children, " gpug:9") != NULL && strstr(text, "ran=30 planned=30") != NULL);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C3 rc=80") != NULL && strstr(children, " gpuc:4") != NULL);
-		} else {
+		} else if (scenario == 3) {
 			CHECK(strstr(text, "N668T left (time): S16 ") != NULL && strstr(text, " X8") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL && strstr(text, "G9") != NULL);
+		} else if (scenario == 5) {
+			CHECK(strstr(text, "N681S refused") != NULL && sw_arms == 0 && sw_kills == 0);
+		} else {                                                /* 4: shadow only; 6: shadow and live */
+			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=1") != NULL);
+			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25 ok=1") != NULL && strstr(text, "N681S end state=0") != NULL);
+			CHECK(sw_arms == 2 && sw_state == 0 && sw_lives == (scenario == 6 ? 1u : 0u));
+			CHECK(scenario == 4 ? strstr(text, "N681S23") == NULL : strstr(text, "N681S23 ok=1") != NULL);
+		}
+		if (scenario <= 3) {
+			CHECK(strstr(text, "N681S not requested") != NULL && sw_arms == 0 && sw_kills == 0);
 		}
 		if (bad != 0) {
 			printf("%s\n%s\n", children, text);

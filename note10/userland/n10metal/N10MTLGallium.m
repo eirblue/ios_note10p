@@ -4,7 +4,6 @@
 #include <dlfcn.h>
 #include <stdio.h>
 
-#define N10MESA_PATH "/System/Library/Extensions/N10Metal.bundle/n10mesa.dylib"
 #define N10_DRAWS_MAX 4096u
 
 BOOL n10_gallium;
@@ -365,6 +364,10 @@ static void n10_bind(struct n10g_bind *out, id value, NSUInteger offset, NSMutab
 	}
 	N10MTLPipeline *p = (N10MTLPipeline *)s->pipeline;
 
+	if (p->pipe == NULL) {                  // v681: the substitute of a refused pipeline draws nothing
+		n10_count(&n10_skipped, 1u);
+		return;
+	}
 	[keep addObject:p];
 	d->pipeline = p->pipe;
 	for (uint32_t i = 0; i < N10G_SLOTS; i++) {
@@ -528,7 +531,26 @@ static uint32_t n10_u32(NSUInteger v)
 		g.flen = [f length];
 		pipe = n10_lib.pipeline(&g, why, sizeof(why));
 	}
-	if (pipe == NULL) {
+	// v681 (design 67.1 item 3): only colour target 0 is bound
+	if (pipe != NULL && [(N10PipeAttachment *)[[d colorAttachments] objectAtIndexedSubscript:1] pixelFormat] != 0) {
+		n10_lib.release(pipe);
+		pipe = NULL;
+		(void)snprintf(why, sizeof(why), "colour target 1");
+	}
+	if (pipe == NULL && n10_bb) {           // v681: nil would abort CoreAnimation: a substitute, then the switch stops
+		char line[150];
+		uint32_t vc = 2166136261u, fc = 2166136261u;
+
+		for (NSUInteger i = 0; i < [v length]; i++) {
+			vc = (vc ^ ((const uint8_t *)[v bytes])[i]) * 16777619u;
+		}
+		for (NSUInteger i = 0; i < [f length]; i++) {
+			fc = (fc ^ ((const uint8_t *)[f bytes])[i]) * 16777619u;
+		}
+		(void)snprintf(line, sizeof(line), "N681B pipe v=%08x f=%08x %.60s", vc, fc, why);
+		n10_sw_note(line);
+		n10_sw_bad(1u);
+	} else if (pipe == NULL) {
 		if (error != NULL) {
 			*error = [NSError errorWithDomain:@"N10Metal" code:2 userInfo:@{ NSLocalizedDescriptionKey : @(why) }];
 		}
@@ -635,7 +657,7 @@ static uint32_t n10_u32(NSUInteger v)
 	}
 	void (*set_say)(void (*say)(const char *line)) = (void (*)(void (*)(const char *)))dlsym(lib, "n10g_set_say");
 	if (set_say != NULL) {
-		set_say(n10_note);
+		set_say(n10_bb ? n10_sw_note : n10_note);
 	}
 	for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); i++) {
 		Class c = objc_getClass(add[i].cls);

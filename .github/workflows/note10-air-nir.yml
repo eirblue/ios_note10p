@@ -22,6 +22,10 @@ jobs:
           mkdir -p out/r3b
           xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10metal/n10c2.metal -o out/r3b/n10c2.metallib
           python3 note10/userland/n10air/n10mlib.py out/r3b/n10c2.metallib out/r3b
+          # v681 (GPU design 67.1 item 2): a constant struct for two targets
+          mkdir -p out/mrt
+          xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10air/n10mrt.metal -o out/mrt/n10mrt.metallib
+          python3 note10/userland/n10air/n10mlib.py out/mrt/n10mrt.metallib out/mrt
           # v679 (GPU design 58.3): the constexpr sampler constants, one per setting
           mkdir -p out/smp
           xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.0 note10/userland/n10air/n10smp.metal -o out/smp/n10smp.metallib
@@ -64,6 +68,9 @@ jobs:
         run: |
           for f in n10_vs n10_fs; do "$RUNNER_TEMP/w/b/src/panfrost/n10air" "air/$f.bc" 2> "air/$f.nir.txt" | tee -a air/result.txt || true; cat "air/$f.nir.txt"; done
           test "$(grep -c '^AIR ' air/result.txt)" = 2
+          /usr/lib/llvm-14/bin/llvm-dis air/mrt/n10_zero.bc -o - | grep -q ' ret .*zeroinitializer'
+          "$RUNNER_TEMP/w/b/src/panfrost/n10air" air/mrt/n10_zero.bc > air/mrt.txt 2> air/mrt.nir.txt || { cat air/mrt.nir.txt; exit 1; }
+          grep -q '^AIR ' air/mrt.txt
       - name: Build the picture check (softpipe, panfrost, no-op shim)
         run: sh note10/userland/n10gallium/build_r3b.sh "$RUNNER_TEMP/r"
       - name: The Metal parts on softpipe against their expected pictures (gate)

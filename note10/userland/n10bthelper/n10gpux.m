@@ -394,6 +394,7 @@ x8_text(const char *fmt, ...)
 			b[i] = '?';
 		}
 	}
+	n10t_see(b);
 	(void)n10t_call(x8_conn, N10_SEL_LOG, NULL, 0, NULL, 0, b, (size_t)n);
 	(void)__atomic_add_fetch(&x8_progress, 1u, __ATOMIC_RELAXED);
 }
@@ -1047,7 +1048,7 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 	id<MTLTexture> tex = nil;
 	id r = nil, root, moving;
 	CGRect bounds = { { 0, 0 }, { X9_W, X9_H } };
-	uint64_t t0[2] = { 0, 0 }, t1[2] = { 0, 0 }, start, max_us = 0, total_us;
+	uint64_t t0[2] = { 0, 0 }, t1[2] = { 0, 0 }, start, max_us = 0, total_us, first[3] = { 0, 0, 0 };
 	uint32_t before[4], after[4], drawn = 0;
 
 	if (s != NULL) {
@@ -1107,7 +1108,13 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 			((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("render"));
 			((void (*)(id, SEL))objc_msgSend)(r, sel_registerName("endFrame"));
 			x8_drain();
-			max_us = n10t_now_us() - from > max_us ? n10t_now_us() - from : max_us;
+			const uint64_t took = n10t_now_us() - from;
+
+			if (f < 3u) {                       /* v681 (design 67.1 item 7) */
+				first[f] = took;
+			} else {
+				max_us = took > max_us ? took : max_us;
+			}
 			drawn++;
 			(void)__atomic_add_fetch(&x8_progress, 1u, __ATOMIC_RELAXED);
 		}
@@ -1125,9 +1132,10 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 		    sync = (uint32_t)((t1[1] - t0[1]) / drawn / 100000u), ca = all > pass + sync ? all - pass - sync : 0u;
 
 		/* milliseconds per frame, one decimal */
-		x8_text("N680X9 frames=%u ms=%u.%u ca=%u.%u pass=%u.%u sync=%u.%u max=%u drew=%u skip=%u flt=%u", drawn, all / 10u, all % 10u,
-		    ca / 10u, ca % 10u, pass / 10u, pass % 10u, sync / 10u, sync % 10u, (uint32_t)(max_us / 1000u), after[0] - before[0],
-		    after[1] - before[1], after[3] - before[3]);
+		x8_text("N680X9 ok=%u frames=%u ms=%u.%u ca=%u.%u pass=%u.%u sync=%u.%u max=%u first=%u/%u/%u drew=%u skip=%u flt=%u",
+		    drawn > 3u && all < 330u && max_us <= 100000u && after[3] == before[3] ? 1u : 0u, drawn, all / 10u, all % 10u, ca / 10u, ca % 10u,
+		    pass / 10u, pass % 10u, sync / 10u, sync % 10u, (uint32_t)(max_us / 1000u), (uint32_t)(first[0] / 1000u),
+		    (uint32_t)(first[1] / 1000u), (uint32_t)(first[2] / 1000u), after[0] - before[0], after[1] - before[1], after[3] - before[3]);
 	}
 }
 

@@ -16,7 +16,7 @@ if [ ! -d mesa-25.0.7 ]; then
   tar xf mesa-25.0.7.tar.xz
   cp "$here/xf86drm.h" mesa-25.0.7/include/
   mkdir mesa-25.0.7/src/n10
-  cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" "$here/n10drmtest.c" \
+  cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" "$here/n10drmtest.c" "$here/n10surftest.c" \
      "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
   cp "$here/n10g.c" "$here/n10g.h" "$here/n10llvm.h" "$here/n10gallium_draw.c" "$here/../n10bthelper/n10_gpu_caps.h" \
      "$here/../n10air/n10air.c" "$here/../n10air/n10air.h" "$here/../n10mesa/n10mesa_probe.c" mesa-25.0.7/src/n10/
@@ -49,6 +49,9 @@ executable('n10gallium_drmtest', files('n10/n10drmtest.c', 'n10/n10drm.c', 'n10/
 if host_machine.system() == 'darwin'
   executable('n10gallium_probe', files('n10/n10gallium_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
              link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'], kwargs : n10_args)
+  # v681: surface textures over the mock kernel
+  executable('n10gallium_surftest', files('n10/n10surftest.c', 'n10/n10g.c', 'n10/n10air.c', 'n10/n10drm.c', 'n10/n10k_mock.c'),
+             c_args : ['-DN10_DEVICE', no_override_init_args], kwargs : n10_args)
   # v676: built only for its objects (the workflow links them into the dylib); n10mesa_probe.c has the main
   executable('n10gallium_lib', files('n10/n10g.c', 'n10/n10air.c', 'n10/n10mesa_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
              c_args : ['-DN10_DEVICE', no_override_init_args],
@@ -61,3 +64,4 @@ meson setup "$name" mesa-25.0.7 "$@" -Dbuildtype=debugoptimized -Dgallium-driver
   -Dvideo-codecs= -Dshader-cache=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dzlib=disabled -Dzstd=disabled \
   -Dlibunwind=disabled -Dvalgrind=disabled -Dtools=
 ninja -C "$name" "src/n10gallium_$kind"
+if [ "$kind" = mock ]; then ninja -C "$name" src/n10gallium_surftest; fi

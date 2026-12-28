@@ -51,8 +51,11 @@
 			uint64_t t0 = mach_absolute_time();
 			NSError *error;
 
-			[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
+			n10_sw_run_begin();
 			error = [b n10Run];
+			n10_sw_run_end(error != nil);
+			// v681 (design 66.2): "scheduled" only after the GPU is done: the swap copies the surface at once
+			[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
 			[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
 		}
 	}

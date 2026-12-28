@@ -198,6 +198,10 @@ N10_RESOURCE_METHODS
 	}
 	if (_n10g == NULL) {
 		NSLog(@"N10Metal: surface texture refused: format %lu plane %lu", (unsigned long)f, (unsigned long)plane);
+		if (surface != NULL) {
+			n10_sw_refused((uint32_t)f, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
+			    (uint32_t)IOSurfaceGetBytesPerRow(surface), (uint32_t)IOSurfaceGetPlaneCount(surface));
+		}
 		[self release];
 		return nil;
 	}
@@ -207,6 +211,7 @@ N10_RESOURCE_METHODS
 	_n10usage = [d usage];
 	_n10format = f;
 	_n10stride = IOSurfaceGetBytesPerRow(surface);
+	n10_sw_surface((uint32_t)f, (uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)_n10stride);
 	_n10bo.bytes = _n10stride * _n10h;
 	[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
 	return self;

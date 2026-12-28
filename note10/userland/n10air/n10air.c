@@ -1072,6 +1072,37 @@ static void arguments(LLVMValueRef fn, LLVMValueRef list, gl_shader_stage stage,
     }
 }
 
+/* v681 (gpu-port 67.1 item 2): component i of a returned constant; undef and poison give zero */
+static nir_def *const_of(LLVMValueRef v, LLVMTypeRef t)
+{
+    const unsigned n = components(t), bits = nbits(t);
+    const int vector = LLVMGetTypeKind(t) == LLVMVectorTypeKind;
+    nir_def *c[4];
+    for (unsigned i = 0; i < n; i++) {
+        LLVMValueRef e = NULL;
+        if (v && !LLVMIsUndef(v) && !LLVMIsAConstantAggregateZero(v)) {
+            if (!vector)
+                e = v;
+            else if (LLVMIsAConstantDataVector(v))
+                e = LLVMGetElementAsConstant(v, i);
+            else if (LLVMIsAConstantVector(v))
+                e = LLVMGetOperand(v, i);
+            else
+                stop_at("operand", v);
+        }
+        LLVMBool loses;
+        if (!e || LLVMIsUndef(e))
+            c[i] = bits == 1 ? nir_imm_bool(&b, false) : nir_imm_intN_t(&b, 0, bits);
+        else if (LLVMIsAConstantFP(e))
+            c[i] = nir_imm_float(&b, (float)LLVMConstRealGetDouble(e, &loses));        /* half is widened, as in vec_of */
+        else if (LLVMIsAConstantInt(e))
+            c[i] = bits == 1 ? nir_imm_bool(&b, LLVMConstIntGetZExtValue(e) != 0) : nir_imm_intN_t(&b, (int64_t)LLVMConstIntGetZExtValue(e), bits);
+        else
+            stop_at("operand", e);
+    }
+    return nir_vec(&b, c, n);
+}
+
 static void outputs(LLVMValueRef list, gl_shader_stage stage, struct n10air_link *link)
 {
     LLVMValueRef outs[MAX_MEMBERS], o[32];
@@ -1104,15 +1135,22 @@ static void outputs(LLVMValueRef list, gl_shader_stage stage, struct n10air_link
         } else {
             stop("output kind %.60s", kind);
         }
+        if (stage == MESA_SHADER_FRAGMENT && slot > FRAG_RESULT_DATA0)
+            continue;               /* v681: only target 0 is bound; a pipeline with a format for another one is refused */
         nir_def *d = NULL;
         for (unsigned r = 0; r < nreturns; r++) {
             LLVMValueRef v = LLVMGetOperand(returns[r].inst, 0);
             struct value *s = find(v);
             nir_def *one;
             if (is_struct) {
-                if (!s || s->kind != V_STRUCT || !s->member[i])
+                if (s && s->kind == V_STRUCT && s->member[i]) {
+                    one = s->member[i];
+                } else if (!s && !LLVMIsAInstruction(v)) {      /* v681: the returned value is a constant */
+                    LLVMValueRef m = LLVMIsUndef(v) || LLVMIsAConstantAggregateZero(v) ? NULL : LLVMGetOperand(v, i);
+                    one = const_of(m, LLVMStructGetTypeAtIndex(type, i));
+                } else {
                     stop("output never written");
-                one = s->member[i];
+                }
             } else {
                 one = vec_of(v);
             }

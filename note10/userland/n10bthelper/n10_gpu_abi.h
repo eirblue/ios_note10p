@@ -6,7 +6,7 @@
 #define N10_GPU_ABI_H
 
 #define N10_GPU_SERVICE         "IOAcceleratorES"
-#define N10_GPU_ABI_VERSION     2u      /* v679, GPU design 58.1 / 58.5 */
+#define N10_GPU_ABI_VERSION     3u      /* v681, GPU design 67.2: selector 13 */
 
 #define N10_SEL_PARAM           0u      /* in id; out value */
 #define N10_SEL_BO_CREATE       1u      /* in bytes, flags, address hint or 0; out handle, GPU address */
@@ -21,7 +21,8 @@
 #define N10_SEL_PERF            10u     /* v671, GPU design 34.4: in GPU address of 8192 bytes, or 0 = off; out 1 = on */
 #define N10_SEL_SURF_IMPORT     11u     /* v679, design 58.5: in surface id, flags 0; out handle, GPU address, bytes per row, bytes */
 #define N10_SEL_SURF_SYNC       12u     /* in handle, N10_SURF_*: CPU cache clean and invalidate over the surface range */
-#define N10_SEL_COUNT           13u
+#define N10_SEL_SWITCH          13u     /* v681: in op, arg; out state, reason, held, shown, bytes, high, requests */
+#define N10_SEL_COUNT           14u
 #define N10_SURF_BEFORE_GPU     1u
 #define N10_SURF_AFTER_GPU      2u
 

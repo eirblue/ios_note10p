@@ -142,7 +142,23 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 
 // v676 (GPU design 50): Mesa's gallium driver (n10mesa.dylib) instead of our own clear job and, with it, render pipelines and draws.
 // Off until +[N10MTLDevice n10Gallium] is called (the test tool); nothing else changes without it.
+#define N10MESA_PATH "/System/Library/Extensions/N10Metal.bundle/n10mesa.dylib"
 extern BOOL n10_gallium;
 uint32_t n10_gallium_op(const N10Op *op, uint64_t *r);
+
+@interface N10MTLDevice (N10GalliumOn)
++ (BOOL)n10Gallium;
+@end
+
+// v681 (GPU design 67.3): the driver inside backboardd. Every failure ends in n10_sw_bad: the kernel stops the switch and kills the
+// process, and its successor draws in software.
+extern int n10_bb;                                              // 1 = this process is backboardd
+void n10_sw_init(uint32_t conn);
+void n10_sw_bad(uint32_t reason);
+void n10_sw_note(const char *line);
+void n10_sw_run_begin(void);
+void n10_sw_run_end(int failed);
+void n10_sw_refused(uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes);
+void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t row);
 
 #endif

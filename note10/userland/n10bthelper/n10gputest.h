@@ -35,6 +35,13 @@ void n10t_mark(uint32_t step);          /* the step in progress, for the evidenc
 enum { N10T_EXIT, N10T_SIGNAL, N10T_TIMEOUT, N10T_SPAWN };
 int n10t_child(const char *const *argv, uint32_t limit_ms, int *code);
 
+/* v681 (design 67.1 item 5, 67.4) */
+void n10t_see(const char *line);        /* a result line: its "ok=" counts for the child's exit code */
+int n10t_verdict(int rc);
+int n10t_pid(const char *name);         /* 0 = no such process */
+void n10t_kill(int pid);                /* SIGKILL */
+void n10t_save(const char *name, const void *data, size_t bytes);
+
 void n10g_say(uint32_t conn, const char *fmt, ...);     /* one tool line: the ring (fd 2) and, with a connection, the result buffer */
 
 /* evidence (n10gpux.m, device only) */
