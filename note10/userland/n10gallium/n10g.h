@@ -86,4 +86,7 @@ int n10g_kstats(uint64_t out[4]);
 int n10g_probe(int part, n10g_say_fn say);
 /* one function of a pipeline: what it needs from the translator (vertex first, so the names link) */
 void n10g_survey(const void *bc, size_t len, const char *name, n10g_say_fn say);
+/* v683: the pipeline's blend state max_rt; built into the host check only */
+unsigned n10g_max_rt(const void *pipeline);
+
 #endif

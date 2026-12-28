@@ -682,6 +682,7 @@ static int blend_of(struct pipe_call *c, struct pipeline *p)
 
         if (!p->formats[t])
             continue;                                   /* colormask 0: the attachment keeps its content */
+        blend.max_rt = t;       /* v683 (75.1): panfrost fills only targets 0..max_rt; above it the store is dropped */
         blend.rt[t].colormask = (d->write_mask & 8 ? PIPE_MASK_R : 0) | (d->write_mask & 4 ? PIPE_MASK_G : 0) |
                                 (d->write_mask & 2 ? PIPE_MASK_B : 0) | (d->write_mask & 1 ? PIPE_MASK_A : 0);
         if (!d->blend)
@@ -819,6 +820,13 @@ static void *pipeline_run(void *arg)
     c->result = p;
     return NULL;
 }
+
+#ifdef N10_HOSTSW
+unsigned n10g_max_rt(const void *pipeline)          /* v683 (75.3): the host check only */
+{
+    return pipeline ? ((const struct pipeline *)pipeline)->blend_desc.max_rt : ~0u;
+}
+#endif
 
 __attribute__((visibility("default"))) void *n10g_pipeline(const struct n10g_pipeline_desc *d, char *why, size_t cap)
 {

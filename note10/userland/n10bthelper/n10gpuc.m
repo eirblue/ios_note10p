@@ -114,9 +114,9 @@ c_texture(MTLPixelFormat format, NSUInteger w, NSUInteger h, const void *data, N
 	return t;
 }
 
-/* kind: 0 plain, 1 with the vertex descriptor of C3, 2 blending one / one minus source alpha; the caller owns it */
+/* kind: 0 plain, 1 with the vertex descriptor of C3, 2 blending one / one minus source alpha; format: of colour target 0; the caller owns it */
 static id<MTLRenderPipelineState>
-c_pipeline(NSString *vs, NSString *fs, int kind)
+c_pipeline(NSString *vs, NSString *fs, int kind, MTLPixelFormat format)
 {
 	MTLRenderPipelineDescriptor *d = [[NSClassFromString(@"MTLRenderPipelineDescriptor") alloc] init];
 	id<MTLFunction> vf = [c_lib newFunctionWithName:vs], ff = [c_lib newFunctionWithName:fs];
@@ -125,7 +125,7 @@ c_pipeline(NSString *vs, NSString *fs, int kind)
 
 	d.vertexFunction = vf;
 	d.fragmentFunction = ff;
-	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.colorAttachments[0].pixelFormat = format;
 	if (kind == 1) {
 		MTLVertexDescriptor *vd = [NSClassFromString(@"MTLVertexDescriptor") vertexDescriptor];
 
@@ -193,6 +193,20 @@ c_strip(id<MTLRenderCommandEncoder> enc, id<MTLRenderPipelineState> ps, id<MTLBu
 	[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 }
 
+/* v683 (75.1 item 3): the draws the bundle skipped, since the process started */
+static uint32_t
+c_skipped(void)
+{
+	uint32_t n[4] = { 0, 0, 0, 0 };
+	const SEL sel = sel_registerName("n10Counts:");
+	Class cls = [c_dev class];
+
+	if (class_getClassMethod(cls, sel) != NULL) {
+		((void (*)(id, SEL, uint32_t *))objc_msgSend)((id)cls, sel, n);
+	}
+	return n[1];
+}
+
 static id<MTLBuffer>
 c_buffer(const void *data, NSUInteger bytes)
 {
@@ -221,7 +235,7 @@ c_first(int clear_too)
 		n10g_say(c_conn, "N678C1 ok=%u st=%u px=%u/4096 p0=%08x jobs=%u", good == 4096u ? 1u : 0u, (uint32_t)[cb status], good, c_px[0],
 		    c_done_jobs(c_conn) - j0);
 	}
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0, MTLPixelFormatRGBA8Unorm);
 
 	if (ps == nil) {
 		return;
@@ -263,7 +277,7 @@ c_first(int clear_too)
 static void
 c_indexed(void)
 {
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c3_vs", @"n10c_fs", 1);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c3_vs", @"n10c_fs", 1, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> vb = c_buffer(cs_corner, sizeof(cs_corner));
 	id<MTLBuffer> index[2] = { c_buffer(cs_index16, sizeof(cs_index16)), c_buffer(cs_index32, sizeof(cs_index32)) };
 
@@ -289,7 +303,7 @@ c_indexed(void)
 static void
 c_blend(void)
 {
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c_fs", 2);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c_fs", 2, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> pos = c_buffer(cs_middle, sizeof(cs_middle)), red = c_buffer(cs_glass_red, sizeof(cs_glass_red));
 	id<MTLBuffer> green = c_buffer(cs_glass_green, sizeof(cs_glass_green));
 
@@ -339,7 +353,7 @@ c_quad(const char *what, enum cs_scene scene, id<MTLRenderPipelineState> ps, id<
 static void
 c_textured(int six)
 {
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", six ? @"n10c6_fs" : @"n10c5_fs", 0);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", six ? @"n10c6_fs" : @"n10c5_fs", 0, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
 	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest), linear = c_sampler(MTLSamplerMinMagFilterLinear);
 	uint8_t rgba[64], bgra[64];
@@ -376,7 +390,7 @@ c_textured(int six)
 static void
 c_load(void)
 {
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> pos = c_buffer(cs_left, sizeof(cs_left)), col = c_buffer(cs_red, sizeof(cs_red));
 
 	if (ps != nil && col != nil) {
@@ -407,7 +421,7 @@ c_round(void)
 	int ok = 0;
 
 	@autoreleasepool {
-		id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0);
+		id<MTLRenderPipelineState> ps = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0, MTLPixelFormatRGBA8Unorm);
 		id<MTLBuffer> pos = c_buffer(cs_full, sizeof(cs_full)), col = c_buffer(cs_red, sizeof(cs_red));
 		id<MTLTexture> t = c_texture(MTLPixelFormatRGBA8Unorm, 16, 16, NULL, 0);
 
@@ -463,7 +477,7 @@ c_rounds(void)
 static void
 c_speed(void)
 {
-	id<MTLRenderPipelineState> opaque = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0), blended = nil;
+	id<MTLRenderPipelineState> opaque = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0, MTLPixelFormatRGBA8Unorm), blended = nil;
 	id<MTLBuffer> pos = c_buffer(cs_full, sizeof(cs_full)), col = c_buffer(cs_red, sizeof(cs_red));
 	id<MTLTexture> big = c_texture(MTLPixelFormatRGBA8Unorm, 1024, 1024, NULL, 0);
 	uint8_t rgba[64];
@@ -478,7 +492,7 @@ c_speed(void)
 
 	cs_texels4(rgba, 0);
 	t4 = c_texture(MTLPixelFormatRGBA8Unorm, 4, 4, rgba, 16);
-	blended = c_pipeline(@"n10c5_vs", @"n10c5_fs", 2);
+	blended = c_pipeline(@"n10c5_vs", @"n10c5_fs", 2, MTLPixelFormatRGBA8Unorm);
 	if (opaque != nil && blended != nil && big != nil && t4 != nil) {
 		if (c_kstats != NULL) {
 			(void)c_kstats(k0);
@@ -531,7 +545,7 @@ c_speed(void)
 static void
 c_refused(void)
 {
-	id<MTLRenderPipelineState> loop = c_pipeline(@"n10c2_vs", @"n10c_loop_fs", 0), bits = c_pipeline(@"n10c2_vs", @"n10c_bits_fs", 0);
+	id<MTLRenderPipelineState> loop = c_pipeline(@"n10c2_vs", @"n10c_loop_fs", 0, MTLPixelFormatRGBA8Unorm), bits = c_pipeline(@"n10c2_vs", @"n10c_bits_fs", 0, MTLPixelFormatRGBA8Unorm);
 
 	n10g_say(c_conn, "N678C10 refused=%u%u", loop == nil ? 1u : 0u, bits == nil ? 1u : 0u);
 	[(id)loop release];
@@ -676,7 +690,7 @@ n10gpu_k(uint32_t part)
 static void
 c_constant(void)
 {
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6b_fs", 0);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6b_fs", 0, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
 	id<MTLTexture> t2 = c_texture(MTLPixelFormatRGBA8Unorm, 2, 2, cs_texels2, 8);
 
@@ -734,7 +748,7 @@ c_async(void)
 static void
 c_recover(void)
 {
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6b_fs", 0);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c6b_fs", 0, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
 	id<MTLTexture> t2 = c_texture(MTLPixelFormatRGBA8Unorm, 2, 2, cs_texels2, 8);
 
@@ -897,7 +911,7 @@ s_sample(void)
 {
 	IOSurfaceRef s = s_new(64, 64);
 	id<MTLTexture> t = s != NULL ? s_texture(s) : nil;
-	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0);
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0, MTLPixelFormatRGBA8Unorm);
 	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
 	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
 	uint32_t n[2] = { 0, 0 };
@@ -969,11 +983,12 @@ s_panel(void)
 {
 	IOSurfaceRef s = s_new(1125, 2436);
 	id<MTLTexture> t = s != NULL ? s_texture(s) : nil;
-	id<MTLRenderPipelineState> opaque = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0), blended = c_pipeline(@"n10c2_vs", @"n10c_fs", 2);
+	id<MTLRenderPipelineState> opaque = c_pipeline(@"n10c2_vs", @"n10c2_fs", 0, MTLPixelFormatBGRA8Unorm), blended = c_pipeline(@"n10c2_vs", @"n10c_fs", 2, MTLPixelFormatBGRA8Unorm);
 	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full)), red = c_buffer(cs_red, sizeof(cs_red)),
 	    glass = c_buffer(cs_glass_green, sizeof(cs_glass_green));
 	uint32_t ms[3] = { 0, 0, 0 }, done[3] = { 0, 0, 0 }, bad = 0;
 	uint64_t start = n10t_now_ms();
+	const uint32_t skip0 = c_skipped();
 
 	for (uint32_t kind = 0; kind < 3u && t != nil && opaque != nil && blended != nil; kind++) {
 		uint64_t t0 = n10t_now_ms();
@@ -1022,8 +1037,10 @@ s_panel(void)
 			(void)IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 		}
 	}
-	n10g_say(c_conn, "N679S5 ok=%u px=%u/2740500 bad=%u row=%u frames=%u/%u/%u ms=%u/%u/%u", bad == 0u && px == 2740500u ? 1u : 0u, px, bad,
-	    s != NULL ? (uint32_t)IOSurfaceGetBytesPerRow(s) : 0u, done[0], done[1], done[2], ms[0], ms[1], ms[2]);
+	const uint32_t skip = c_skipped() - skip0;
+
+	n10g_say(c_conn, "N679S5 ok=%u px=%u/2740500 bad=%u skip=%u row=%u frames=%u/%u/%u ms=%u/%u/%u", bad == 0u && px == 2740500u && skip == 0u ? 1u : 0u,
+	    px, bad, skip, s != NULL ? (uint32_t)IOSurfaceGetBytesPerRow(s) : 0u, done[0], done[1], done[2], ms[0], ms[1], ms[2]);
 	[t release];
 	[full release];
 	[red release];
@@ -1036,7 +1053,7 @@ s_panel(void)
 }
 
 /*
- * v682 (GPU design 71.6): C22..C27, colour targets 0..2 (the same draws as n10r3b.c, where the reads of C24 / C25 are compiled only).
+ * v682 (GPU design 71.6) / v683 (75.2): C22..C29, colour targets 0..2 (the draws of C22..C27 are those of n10r3b.c, which compiles the reads only).
  * formats and masks by attachment, format 0 = none; add = target 2 blends one / one.
  */
 static id<MTLRenderPipelineState>
@@ -1110,16 +1127,40 @@ c_halves(id<MTLTexture> t, uint32_t l, uint32_t r)
 	return cs_halves_bad(c_px, l, r);
 }
 
+/* pixels of the R32Float target within 0.001 of l (left half) / r; v: the bits of the first value of each half */
+static uint32_t
+c_near(id<MTLTexture> t, float l, float r, uint32_t v[2])
+{
+	uint32_t near = 0;
+
+	memset(c_px, 0xff, sizeof(c_px));
+	[t getBytes:c_px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	for (uint32_t i = 0; i < 4096u; i++) {
+		float f;
+
+		memcpy(&f, &c_px[i], 4);
+		f -= i % 64u < 32u ? l : r;
+		near += f < 0.001f && f > -0.001f ? 1u : 0u;
+	}
+	v[0] = c_px[0];
+	v[1] = c_px[32];
+	return near;
+}
+
 static void
 c_targets(uint32_t part)
 {
 	static const uint32_t two[3] = { 70, 70, 0 }, one[3] = { 70, 0, 0 }, full[3] = { 15, 15, 0 }, only0[3] = { 15, 0, 0 },
-	    only1[3] = { 0, 15, 0 }, only2[3] = { 0, 0, 15 }, cover[3] = { 70, 0, 55 }, three[3] = { 70, 70, 55 }, all[3] = { 15, 15, 15 };
-	id<MTLTexture> a = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0), b = c_texture(MTLPixelFormatRGBA8Unorm, 64, 64, NULL, 0),
-	    c = part == 24u ? c_texture(MTLPixelFormatR32Float, 64, 64, NULL, 0) : nil;
+	    only1[3] = { 0, 15, 0 }, only2[3] = { 0, 0, 15 }, cover[3] = { 70, 0, 55 }, three[3] = { 70, 70, 55 }, bgra[3] = { 80, 80, 55 },
+	    all[3] = { 15, 15, 15 };
+	const uint32_t skip0 = c_skipped();
+	const MTLPixelFormat colour = part == 29u ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+	id<MTLTexture> a = c_texture(colour, 64, 64, NULL, 0), b = c_texture(colour, 64, 64, NULL, 0),
+	    c = part == 24u || part >= 28u ? c_texture(MTLPixelFormatR32Float, 64, 64, NULL, 0) : nil;
 	id<MTLRenderPipelineState> ps[3] = { nil, nil, nil };
 	const float *pos[3] = { cs_full, cs_left, cs_full };
-	uint32_t st = 0, bad0 = 4096u, bad1 = 4096u;
+	uint32_t st = 0, bad0 = 4096u, bad1 = 4096u, p0 = 0, p1 = 0, v[2] = { 0, 0 };
+	char more[64] = "";
 	int made = 0;
 
 	switch (part) {
@@ -1131,7 +1172,9 @@ c_targets(uint32_t part)
 
 			st = c_targets_pass(tex, ps, pos, 1);
 			bad0 = c_halves(a, CS_T_RED, CS_T_RED);
+			p0 = c_px[0];
 			bad1 = c_halves(b, CS_T_CYAN, CS_T_CYAN);
+			p1 = c_px[0];
 		}
 		break;
 	case 23:        /* mask 0 on target 0 and full on 1, then the reverse: the masked one keeps the clear colour */
@@ -1142,9 +1185,15 @@ c_targets(uint32_t part)
 			id<MTLTexture> const tex[3] = { a, b, nil };
 
 			st = c_targets_pass(tex, ps, pos, 1);
-			bad0 = c_halves(a, CS_T_CLEAR, CS_T_CLEAR) + c_halves(b, CS_T_CYAN, CS_T_CYAN);
+			bad0 = c_halves(a, CS_T_CLEAR, CS_T_CLEAR);
+			p0 = c_px[0];
+			bad1 = c_halves(b, CS_T_CYAN, CS_T_CYAN);
+			p1 = c_px[0];
 			st |= c_targets_pass(tex, ps + 1, pos, 1) << 8;
-			bad1 = c_halves(a, CS_T_RED, CS_T_RED) + c_halves(b, CS_T_CLEAR, CS_T_CLEAR);
+			const uint32_t t0b = c_halves(a, CS_T_RED, CS_T_RED), t1b = c_halves(b, CS_T_CLEAR, CS_T_CLEAR);
+
+			(void)snprintf(more, sizeof(more), " t0b=%u t1b=%u", t0b, t1b);
+			made = t0b == 0 && t1b == 0;
 		}
 		break;
 	case 24:        /* coverage added twice on the left, once on the right, then read into target 0 */
@@ -1157,7 +1206,12 @@ c_targets(uint32_t part)
 
 			st = c_targets_pass(tex, ps, pos, 3);
 			bad0 = c_halves(a, CS_T_COVER_L, CS_T_COVER_R);
+			p0 = c_px[0];
+			const uint32_t near = c_near(c, 0.4f, 0.2f, v);
+
+			(void)snprintf(more, sizeof(more), " near=%u v=%08x/%08x", near, v[0], v[1]);
 			bad1 = 0;
+			made = near == 4096u;
 		}
 		break;
 	case 25:        /* red, then the second draw reads it and inverts it */
@@ -1170,6 +1224,7 @@ c_targets(uint32_t part)
 			pos[1] = cs_full;
 			st = c_targets_pass(tex, ps, pos, 2);
 			bad0 = c_halves(a, CS_T_CYAN, CS_T_CYAN);
+			p0 = c_px[0];
 			bad1 = 0;
 		}
 		break;
@@ -1181,6 +1236,7 @@ c_targets(uint32_t part)
 
 			st = c_targets_pass(tex, ps, pos, 1);
 			bad0 = c_halves(a, CS_T_RED, CS_T_RED);
+			p0 = c_px[0];
 			bad1 = 0;
 		}
 		break;
@@ -1192,13 +1248,44 @@ c_targets(uint32_t part)
 
 			st = c_targets_pass(tex, ps, pos, 1);
 			bad0 = c_halves(a, 0, 0);
+			p0 = c_px[0];
 			bad1 = c_halves(b, 0, 0);
+			p1 = c_px[0];
+		}
+		break;
+	case 28:        /* coverage alone, twice left and once right, read back by the CPU: blending without a read */
+	case 29:        /* the formats of QuartzCore: coverage into 2, then a draw that reads 2 and writes 0, 1 and 2 */
+		ps[0] = c_targets_pipe(@"n10c24_add_fs", part == 28u ? cover : bgra, only2, 1);
+		ps[1] = [ps[0] retain];
+		ps[2] = part == 29u ? c_targets_pipe(@"n10c29_fs", bgra, all, 0) : nil;
+		made = a != nil && b != nil && c != nil && ps[0] != nil && (part == 28u || ps[2] != nil);
+		if (made) {
+			id<MTLTexture> const tex[3] = { a, part == 29u ? b : nil, c };
+
+			st = c_targets_pass(tex, ps, pos, part == 28u ? 2u : 3u);
+			if (part == 28u) {
+				bad0 = 4096u - c_near(c, 0.4f, 0.2f, v);
+				bad1 = 0;
+				(void)snprintf(more, sizeof(more), " v=%08x/%08x", v[0], v[1]);
+			} else {
+				bad0 = c_halves(a, CS_T29_A_L, CS_T29_A_R);
+				p0 = c_px[0];
+				bad1 = c_halves(b, CS_T29_B_L, CS_T29_B_R);
+				p1 = c_px[0];
+				const uint32_t t2 = 4096u - c_near(c, 0.0f, 0.0f, v);
+
+				(void)snprintf(more, sizeof(more), " t2=%u v=%08x/%08x", t2, v[0], v[1]);
+				made = t2 == 0;
+			}
 		}
 		break;
 	default:
 		break;
 	}
-	n10g_say(c_conn, "N682C%u ok=%u made=%d st=%x bad=%u/%u", part, made && bad0 == 0 && bad1 == 0 ? 1u : 0u, made, st, bad0, bad1);
+	const uint32_t skip = c_skipped() - skip0;
+
+	n10g_say(c_conn, "N682C%u ok=%u st=%x t0=%u t1=%u skip=%u p=%08x/%08x%s", part, made && bad0 == 0 && bad1 == 0 && skip == 0 ? 1u : 0u, st,
+	    bad0, bad1, skip, p0, p1, more);
 	for (uint32_t i = 0; i < 3u; i++) {
 		[(id)ps[i] release];
 	}
@@ -1286,7 +1373,7 @@ n10gpu_c(uint32_t part)
 			case 19: s_panel(); break;
 			case 20: c_async(); break;
 			case 21: c_recover(); break;
-			case 22: case 23: case 24: case 25: case 26: case 27: c_targets(part); break;
+			case 22: case 23: case 24: case 25: case 26: case 27: case 28: case 29: c_targets(part); break;
 			default: break;
 			}
 		}

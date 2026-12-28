@@ -216,12 +216,22 @@ int main(int argc, char **argv)
     void *p22 = pipeline(&d22, "c22"), *p23a = pipeline(&d23a, "c23a"), *p23b = pipeline(&d23b, "c23b"),
          *p24a = pipeline(&d24a, "c24a"), *p26 = pipeline(&d26, "c26"), *p27 = pipeline(&d27, "c27");
     pipeline(&dbg, "80/80/55");
+    /* v683 (75.3): softpipe does not look at max_rt, panfrost does: a target above it gets the blend mode OFF */
+    const struct { const void *p; unsigned want; const char *what; } rt[] = { { p22, 1, "c22" }, { p24a, 2, "c24a" }, { p26, 2, "c26" },
+                                                                              { p27, 1, "c27" } };
+    for (unsigned i = 0; i < 4; i++) {
+        const unsigned got = n10g_max_rt(rt[i].p);
+        printf("R3b max_rt %s %u want %u\n", rt[i].what, got, rt[i].want);
+        failed += got != rt[i].want;
+    }
 
     if (argc > 2) {
         /* the panfrost compile only: softpipe has no framebuffer fetch */
-        struct n10g_pipeline_desc d24b = tdesc("n10c24_read_fs", cover, only0), d25 = tdesc("n10c25_fs", two, only0);
+        struct n10g_pipeline_desc d24b = tdesc("n10c24_read_fs", cover, only0), d25 = tdesc("n10c25_fs", two, only0),
+                                  d29 = tdesc("n10c29_fs", bgra, all);
         pipeline(&d24b, "c24b");
         pipeline(&d25, "c25");
+        pipeline(&d29, "c29");
         printf("R3b sum fail=%u\n", failed);
         return failed != 0;
     }
@@ -357,6 +367,33 @@ int main(int argc, char **argv)
         halves(a, CS_T_RED, CS_T_RED, "mrt0-0");
         halves(b, 0xff00ff00u, 0xff00ff00u, "mrt0-1");
         unsetenv("N10_MRT");
+    }
+
+    /* v683 (75.3 item 2): a format 70 pipeline is refused for a format 80 target; a format 80 pipeline draws into it (S5) */
+    {
+        void *red = buffer(cs_red, sizeof(cs_red)), *whole = buffer(cs_full, sizeof(cs_full));
+        void *rgba = texture(70, CS_SIZE, CS_SIZE, NULL, 0), *swapped = texture(80, CS_SIZE, CS_SIZE, NULL, 0);
+        struct n10g_pipeline_desc d80 = desc("n10c2_vs", "n10c2_fs");
+        d80.colour[0].format = 80;
+        void *p80 = pipeline(&d80, "c2 format 80");
+        struct n10g_draw d = quad(p2, whole, red);
+        struct n10g_pass wrong = { .target = { swapped }, .draws = &d, .ndraws = 1 };
+        if (n10g_pass(&wrong) || wrong.refused != 1) {
+            printf("R3b FAIL format 70 into 80 refused=%u\n", wrong.refused);
+            failed++;
+        }
+        run(rgba, 0, blue, &d, 1, "fmt70");
+        d.pipeline = p80;
+        run(swapped, 0, blue, &d, 1, "fmt80");
+        static uint32_t x70[CS_SIZE * CS_SIZE], x80[CS_SIZE * CS_SIZE];
+        unsigned bad = CS_SIZE * CS_SIZE;
+        if (!n10g_read(rgba, 0, 0, CS_SIZE, CS_SIZE, x70, CS_SIZE * 4) && !n10g_read(swapped, 0, 0, CS_SIZE, CS_SIZE, x80, CS_SIZE * 4)) {
+            bad = 0;
+            for (unsigned i = 0; i < CS_SIZE * CS_SIZE; i++)
+                bad += x80[i] != ((x70[i] & 0xff00ff00u) | (x70[i] & 0xffu) << 16 | (x70[i] >> 16 & 0xffu));
+        }
+        printf("R3b format80 px=%u/%u p=%08x/%08x\n", CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE, x70[0], x80[0]);
+        failed += bad != 0;
     }
 
     /* v680 (design 62.2 / 62.6): a failed pass loses the context; objects made before it draw right in the new one */

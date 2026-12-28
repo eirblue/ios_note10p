@@ -577,7 +577,7 @@ static const struct t_part t_plan[] = {
 	{ 'K', "gpuc", 11 },
 	{ 'C', "gpuc", 2 }, { 'C', "gpuc", 8 },
 	/* v682 (gpu-port 71.6): colour targets 0..2; K2, K3, C3-C7, C10, C14 and G9 are not run */
-	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 25 }, { 'C', "gpuc", 26 }, { 'C', "gpuc", 27 },
+	{ 'C', "gpuc", 22 }, { 'C', "gpuc", 23 }, { 'C', "gpuc", 24 }, { 'C', "gpuc", 25 }, { 'C', "gpuc", 26 }, { 'C', "gpuc", 27 }, { 'C', "gpuc", 28 }, { 'C', "gpuc", 29 },
 	{ 'S', "gpuc", 16 }, { 'S', "gpuc", 17 }, { 'S', "gpuc", 18 },
 	{ 'X', "gpux", 1 }, { 'X', "gpux", 2 }, { 'X', "gpux", 3 }, { 'X', "gpux", 4 },
 	{ 'C', "gpuc", 21 }, { 'C', "gpuc", 20 },               /* C12, C11 */
@@ -610,6 +610,10 @@ static const struct t_part sw_need[] = {
 #define SW_S1_S5        0xfu
 #define SW_NEED         0x7fffu
 static uint32_t t_good;
+/* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
+static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29 };
+#define SW_LIVE_NEED    0x7fu
+static uint32_t t_live;
 
 /* runs one part; 0 = the service is gone */
 static int
@@ -645,6 +649,11 @@ t_one(const struct t_part *p, uint64_t want)
 			t_good |= 1u << i;
 		}
 	}
+	for (uint32_t i = 0; !again && r == N10T_EXIT && code == 0 && p->tag == 'C' && i < sizeof(sw_live); i++) {
+		if (sw_live[i] == p->num) {
+			t_live |= 1u << i;
+		}
+	}
 	settle(want);
 	after = faults();
 	conn = n10t_open();
@@ -672,6 +681,7 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 	*planned = n + ns;
 	t_retries = 0;
 	t_good = 0;
+	t_live = 0;
 	for (uint32_t i = 0; i < n + ns; i++) {
 		const struct t_part *p = i < n ? &t_plan[i] : &t_speed[i - n];
 		int skip;
@@ -919,8 +929,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	}
 	/* S23: live, only when asked for */
 	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
-		if (!load || (t_good & SW_S1_S5) != SW_S1_S5) {
-			say(conn, "N681S23 refused shadow=%d good=%x", load, t_good);
+		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED) {
+			say(conn, "N681S23 refused shadow=%d good=%x live=%x", load, t_good, t_live);
 		} else {
 			const uint32_t shown = s.shown;
 
@@ -1035,11 +1045,11 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=682 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=683 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=682 open");
+		say(0, "N668T end v=683 open");
 	}
 	sw_tests();
 	return 0;

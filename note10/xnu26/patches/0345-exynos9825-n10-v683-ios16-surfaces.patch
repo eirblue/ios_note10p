@@ -6254,7 +6254,7 @@ index 8c5292c..eff4e6e 100644
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 54cf480..5408a3a 100644
+index 54cf480..6410dd9 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -132,6 +132,7 @@
@@ -6291,7 +6291,7 @@ index 54cf480..5408a3a 100644
  static char n10_sba_text[241];
  static int n10_sba_pid;
  static uint32_t n10_sba_claim, n10_sba_ready;
-@@ -380,12 +393,529 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
+@@ -380,12 +393,530 @@ n10_fault_where(char *buf, size_t len, uint64_t va, uint64_t sc)
  	}
  }
  
@@ -6367,13 +6367,13 @@ index 54cf480..5408a3a 100644
 +
 +/*
 + * v682 (DESIGN 258 H 2): Notes, News and Wallet used up their start time waiting for an answer of accountsd, locationd and passd.
-+ * Once per service: where its main thread and at most 5 more threads stand: pc, lr and 8 return addresses by the frame chain, as s
++ * Once per service: where its main thread and at most 5 more threads stand: pc, lr and 12 return addresses by the frame chain, as s
 + * (offset in the shared cache), m (in its program) or as they are. Threads that only wait for work are left out. Reads only.
 + */
-+#define N681_CHAIN      8u
++#define N681_CHAIN      12u                     /* return addresses; v682: 8 */
 +#define N682_MORE       5u                      /* threads besides the main one */
 +#define N682_SCAN       64u                     /* threads looked at, at most */
-+#define N682_BYTES      3500u
++#define N682_BYTES      7000u                   /* v683: up to six services */
 +#define N682_WORKQ      368u                    /* x16 in __workq_kernreturn: the syscall number */
 +
 +/* osfmk/kern/task.c: thread number i: pc, lr, fp, program header, x16; 0 = there is no such thread, -1 = it has no user state */
@@ -6415,7 +6415,7 @@ index 54cf480..5408a3a 100644
 +{
 +	struct n682_find *f = arg;
 +
-+	if (strncmp(p->p_comm, f->name, sizeof(p->p_comm)) == 0) {
++	if (strncmp(p->p_comm, f->name, sizeof(p->p_comm) - 1) == 0) {        /* p_comm holds 16 of the name */
 +		f->pid = proc_getpid(p);
 +		return PROC_RETURNED_DONE;
 +	}
@@ -6494,17 +6494,18 @@ index 54cf480..5408a3a 100644
 +	}
 +}
 +
-+/* at the first start-time-limit end of each of the three apps */
++/* at the first start-time-limit end of each app of the list (app NULL: of any one); once per bit (v683, DESIGN 259 F 3, 4) */
 +static void
 +n682_services(const char *comm)
 +{
-+	static const struct { const char *app, *service; } of[3] = {
-+		{ "MobileNotes", "accountsd" }, { "News", "locationd" }, { "Passbook", "passd" },
++	static const struct { const char *app, *service; uint32_t bit; } of[7] = {
++		{ "MobileNotes", "accountsd", 0 }, { "News", "locationd", 1 }, { "Passbook", "passd", 2 }, { "MobileNotes", "lockdownd", 3 },
++		{ NULL, "mobileactivationd", 4 }, { "Maps", "geod", 5 }, { "FindMy", "geod", 5 },
 +	};
 +	static uint32_t done;
 +
-+	for (uint32_t i = 0; i < 3u; i++) {
-+		if (strncmp(comm, of[i].app, 16) == 0 && (__atomic_fetch_or(&done, 1u << i, __ATOMIC_RELAXED) & 1u << i) == 0) {
++	for (uint32_t i = 0; i < 7u; i++) {
++		if ((of[i].app == NULL || strncmp(comm, of[i].app, 16) == 0) && (__atomic_fetch_or(&done, 1u << of[i].bit, __ATOMIC_RELAXED) & 1u << of[i].bit) == 0) {
 +			n682_service(of[i].service);
 +		}
 +	}
@@ -6821,7 +6822,7 @@ index 54cf480..5408a3a 100644
  	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGTRAP) {
  		return;
  	}
-@@ -409,14 +939,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
+@@ -409,14 +940,45 @@ n10_fault_note(proc_t p, int sig, uintptr_t pc, uintptr_t f0, uintptr_t f1, uint
   * slot is claimed with an atomic counter, filled by the exiting thread and published with n10_xr_end; the reader runs
   * in timer interrupt context with acquire loads only (no copyin). Read-only.
   */
@@ -6867,7 +6868,7 @@ index 54cf480..5408a3a 100644
  static const char *const n10_xr_watch[N10_XR_NAMES] = {
  	"Setup", "SpringBoard", "backboardd", "amfid", "runningboardd", "budd", "mobileactivation", "wifianalyticsd",
  	"wifid", "CommCenter"
-@@ -431,7 +992,7 @@ static struct {
+@@ -431,7 +993,7 @@ static struct {
  	char desc[49];
  	uint64_t sc;
  	uint64_t f[4];
@@ -6876,7 +6877,7 @@ index 54cf480..5408a3a 100644
  	uint32_t fh, tp, lms, lxy;
  } n10_xr[N10_XR_SLOTS];
  static uint32_t n10_xr_n, n10_xr_name[N10_XR_NAMES], n10_xr_over, n10_xr_seen;
-@@ -645,7 +1206,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
+@@ -645,7 +1207,7 @@ n10_xr_abort(uint32_t slot, mach_vm_offset_t sc)
  		}
  		const uint64_t ptrs[3] = { ann[1], ann[4], ann[2] };
  		for (uint32_t k = 0; k < 3; k++) {
@@ -6885,7 +6886,7 @@ index 54cf480..5408a3a 100644
  			size_t done = 0;
  			int err;
  			if (ptrs[k] == 0) {
-@@ -714,7 +1275,7 @@ n10_xr_final(void)
+@@ -714,7 +1276,7 @@ n10_xr_final(void)
  		}
  		if (n10_xr[i].ab[0] != '\0') {
  			size_t len = strlen(n10_xr[i].ab);
@@ -6894,7 +6895,7 @@ index 54cf480..5408a3a 100644
  				n = snprintf(ub, sizeof(ub) - 2, "N457A i=%u p=%u %.150s\n", i, (unsigned int)(at / 150),
  				    n10_xr[i].ab + at);
  				if (n > 0 && n < (int)sizeof(ub) - 2) {
-@@ -746,7 +1307,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
+@@ -746,7 +1308,7 @@ n10_exit_frames(proc_t p, int sig, uint32_t slot)
  	unsigned int n;
  
  	if (sig != SIGABRT && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
@@ -6903,7 +6904,7 @@ index 54cf480..5408a3a 100644
  		return;
  	}
  	n = backtrace_user(bt, 7, NULL, &info);
-@@ -2198,6 +2759,58 @@ os_fault_with_payload(struct proc *cur_proc,
+@@ -2198,6 +2760,58 @@ os_fault_with_payload(struct proc *cur_proc,
  }
  
  
@@ -6962,7 +6963,7 @@ index 54cf480..5408a3a 100644
  /*
   * exit --
   *	Death of process.
-@@ -2207,6 +2820,11 @@ void
+@@ -2207,6 +2821,11 @@ void
  exit(proc_t p, struct exit_args *uap, int *retval)
  {
  	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
@@ -6974,7 +6975,7 @@ index 54cf480..5408a3a 100644
  	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
  
  	thread_exception_return();
-@@ -2646,11 +3264,71 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2646,11 +3265,71 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		/* Note10 (v376): every process exit with its signal/status and exit reason. */
  		char *n10_desc = exit_reason_get_string_desc(p->p_exit_reason);
  		uint32_t n10_xs = n10_xr_begin(p, rv, n10_desc);        /* v457 R1 */

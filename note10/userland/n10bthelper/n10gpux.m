@@ -803,6 +803,9 @@ x8_expected(uint32_t f, const uint32_t *px, uint32_t *dir)
 	uint32_t bad = 0, green = 0, blue = 0, up = 0, down = 0;
 
 	*dir = 0;
+	if (f == 5u) {  /* v683 (75.1 item 7): green inside the round mask, the background at a corner of the layer outside it */
+		return x8_near(px[32u * 64u + 32u], 0xff00ff00u) && x8_near(px[17u * 64u + 17u], red);
+	}
 	if (f >= 5u) {                          /* v680: f5..f8 are a survey: the line says what was drawn and skipped */
 		return 1;
 	}

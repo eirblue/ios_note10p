@@ -72,7 +72,7 @@ jobs:
           "$RUNNER_TEMP/w/b/src/panfrost/n10air" air/mrt/n10_zero.bc > air/mrt.txt 2> air/mrt.nir.txt || { cat air/mrt.nir.txt; exit 1; }
           grep -q '^AIR ' air/mrt.txt
           # v682 (GPU design 71.6, C24 / C25): a read of a colour target stays in the Mali shader, for the right target
-          for f in n10c24_read_fs:2 n10c25_fs:0; do
+          for f in n10c24_read_fs:2 n10c25_fs:0 n10c29_fs:2; do
             "$RUNNER_TEMP/w/b/src/panfrost/n10air" "air/r3b/${f%:*}.bc" > "air/${f%:*}.txt" 2> "air/${f%:*}.nir.txt" || { cat "air/${f%:*}.nir.txt"; exit 1; }
             grep -qx "AIRL target=${f#*:}" "air/${f%:*}.txt"
           done

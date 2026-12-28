@@ -159,3 +159,13 @@ fragment Two n10c27_fs()
     Two o = { float4(0.0f), float4(0.0f) };
     return o;
 }
+
+// C29 (v683): reads the coverage in target 2 and writes all three; target 2 goes back to zero
+fragment Three n10c29_fs(Out in [[stage_in]], float cover [[color(2)]])
+{
+    Three o;
+    o.a = float4(cover, 1.0f - cover, 0.0f, in.color.a);
+    o.b = float4(0.0f, cover, 1.0f - cover, in.color.a);
+    o.c = 0.0f;
+    return o;
+}
