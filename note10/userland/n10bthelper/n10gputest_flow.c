@@ -4,6 +4,7 @@
  * v689 (gpu-port 97.2): a refused surface of the display's size fails S22 (scenario 8); other refusals make it LIMITED (10, 12) and S23 too; a slow
  * buffer in the last 10 s fails S22 (11).
  * v695 (gpu-port 119.7.3): C47, C43, C48 and C42 run; C38, C40 and X9 are carried.
+ * v696 (gpu-port 124.2): a failed C48 (scenario 2) refuses the arm.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,7 +252,7 @@ main(void)
 		sw_bbpid = 100;
 		sw_sbpid = 101;
 		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 || scenario == 13 || scenario == 14 ? 1u :
-		    scenario == 6 || scenario == 10 || scenario == 12 ? 11u : scenario == 8 || scenario == 11 || scenario == 15 || scenario >= 16 ? 3u : 0u;
+		    scenario == 6 || scenario == 10 || scenario == 12 ? 11u : scenario == 2 || scenario == 8 || scenario == 11 || scenario == 15 || scenario >= 16 ? 3u : 0u;
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
@@ -262,11 +263,12 @@ main(void)
 			CHECK(clk_top == 433000u && clk_lvl == 156000u);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C48 rc=80") != NULL && strstr(children, " gpuc:42") != NULL);
+			CHECK(strstr(text, "N681S refused new=7 missing: C48") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 3) {
 			CHECK(strstr(text, "N668T left (time): C42") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
 		} else if (scenario == 17) {
-			CHECK(strstr(text, "N681S refused new=3 missing: C42") != NULL && sw_arms == 0 && sw_lives == 0);
+			CHECK(strstr(text, "N681S refused new=b missing: C42") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 16) {                            /* v692: a stop by memory arms again once, the live request is kept */
 			CHECK(strstr(text, "N681S22 ok=0 state=0 why=516") != NULL && strstr(text, "N692S again why=516") != NULL);
 			CHECK(strstr(text, "N681S22 ok=1") != NULL && sw_lives == 1 && sw_stops == 1);
@@ -301,7 +303,7 @@ main(void)
 			CHECK(sw_arms == 2 && sw_state == 0 && sw_lives == 0);
 			CHECK(strstr(text, "N681S23") == NULL);
 		}
-		if (scenario <= 3) {
+		if (scenario == 1 || scenario == 3) {
 			CHECK(strstr(text, "N681S not requested") != NULL && sw_arms == 0 && sw_kills == 0);
 		}
 		if (bad != 0) {

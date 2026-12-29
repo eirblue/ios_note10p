@@ -579,7 +579,7 @@ static const struct t_part t_plan[] = {
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
-static uint32_t t_new;                  /* C38 bit 0, C40 bit 1, C42 bit 2: live needs all three */
+static uint32_t t_new;                  /* C38 bit 0, C40 bit 1, C42 bit 2, v696: C48 bit 3: live needs all four */
 static int t_passed;                    /* the last part passed */
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -647,8 +647,8 @@ t_one(const struct t_part *p, uint64_t want)
 		r = n10t_child(argv, 60000u, &code);
 	}
 	t_passed = !again && r == N10T_EXIT && code == 0;
-	if (t_passed && p->tag == 'C' && (p->num == 38u || p->num == 40u || p->num == 42u)) {
-		t_new |= p->num == 38u ? 1u : p->num == 40u ? 2u : 4u;
+	if (t_passed && p->tag == 'C' && (p->num == 38u || p->num == 40u || p->num == 42u || p->num == 48u)) {
+		t_new |= p->num == 38u ? 1u : p->num == 40u ? 2u : p->num == 42u ? 4u : 8u;
 	}
 	for (uint32_t i = 0; !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
 		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
@@ -977,9 +977,9 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		sw_missing(conn);
 		return;
 	}
-	if (t_new != 7u) {      /* v690: without a CI scene run, C38 and C40 test the constant-buffer path, v691: C42 the kept buffers and the trim */
-		say(conn, "N681S refused new=%x missing:%s%s%s", t_new, (t_new & 1u) != 0 ? "" : " C38", (t_new & 2u) != 0 ? "" : " C40",
-		    (t_new & 4u) != 0 ? "" : " C42");
+	if (t_new != 15u) {     /* v690: without a CI scene run, C38 and C40 test the constant-buffer path, v691: C42 the kept buffers and the trim */
+		say(conn, "N681S refused new=%x missing:%s%s%s%s", t_new, (t_new & 1u) != 0 ? "" : " C38", (t_new & 2u) != 0 ? "" : " C40",
+		    (t_new & 4u) != 0 ? "" : " C42", (t_new & 8u) != 0 ? "" : " C48");
 		return;
 	}
 	/* v692 (gpu-port 109.2): a shadow that stopped by memory (bad(2), (5) or (10), no new fault) is armed once more */
@@ -1050,7 +1050,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	}
 	/* S23: live, only when asked for */
 	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && ((s.req | asked) & 2u) != 0) {
-		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED || t_new != 7u) {    /* v690: C38 and C40; v691: C42 */
+		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED || t_new != 15u) {   /* v690: C38 and C40; v691: C42; v696: C48 */
 			say(conn, "N681S23 refused shadow=%d good=%x live=%x new=%x", load, t_good, t_live, t_new);
 		} else {
 			const uint32_t shown = s.shown;

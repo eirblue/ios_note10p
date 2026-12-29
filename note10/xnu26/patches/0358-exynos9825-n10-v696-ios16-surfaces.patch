@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index aa9d71a..d7b87c9 100644
+index aa9d71a..118ea31 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -21,8 +21,11 @@
@@ -214,7 +214,7 @@ index aa9d71a..d7b87c9 100644
  #if N479F_KBD123
  	if (__improbable(__atomic_load_n(&n479kx_active, __ATOMIC_ACQUIRE) != 0)) {
  		n479kx_note(p, trap, num, err);
-@@ -385,177 +553,2112 @@ n10_sb_who(proc_t p)
+@@ -385,177 +553,2048 @@ n10_sb_who(proc_t p)
  	if (p == PROC_NULL) {
  		return 0;
  	}
@@ -1878,67 +1878,6 @@ index aa9d71a..d7b87c9 100644
 +	}
 +}
 +
-+/*
-+ * v693, DESIGN 268 I 3: assetsd's failed open, mkdir, rename and stat below Media: call, error, path cut to one level after PhotoData/ (else after Media/),
-+ * so that no picture name is logged. 12 lines. Log only.
-+ */
-+static void
-+n693_path(int code, int error, const uint64_t *a)
-+{
-+	static uint32_t lines;
-+	char path[256], ub[160];
-+	size_t done = 0;
-+	uint32_t at = 0;
-+	char *cut;
-+
-+	switch (code) {
-+	case SYS_openat:
-+	case SYS_openat_nocancel:
-+	case SYS_mkdirat:
-+	case SYS_renameat:
-+	case SYS_renameatx_np:
-+	case SYS_fstatat64:
-+		at = 1u;
-+		break;
-+	case SYS_open:
-+	case SYS_open_nocancel:
-+	case SYS_mkdir:
-+	case SYS_rename:
-+	case SYS_stat64:
-+	case SYS_lstat64:
-+		break;
-+	default:
-+		return;
-+	}
-+	if (copyinstr((user_addr_t)a[at], path, sizeof(path), &done) != 0 ||
-+	    (strncmp(path, "/private/var/mobile/Media", 25) != 0 && strncmp(path, "/var/mobile/Media", 17) != 0)) {
-+		return;
-+	}
-+	cut = strnstr(path, "PhotoData/", sizeof(path));
-+	if (cut != NULL) {
-+		cut += 10;
-+	} else if ((cut = strnstr(path, "Media/", sizeof(path))) != NULL) {
-+		cut += 6;
-+	}
-+	while (cut != NULL && *cut != '\0') {
-+		if (*cut == '/') {
-+			*cut = '\0';
-+			break;
-+		}
-+		if (*cut < 0x20 || *cut > 0x7e) {
-+			*cut = ' ';
-+		}
-+		cut++;
-+	}
-+	if (__atomic_fetch_add(&lines, 1u, __ATOMIC_RELAXED) < 12u) {
-+		const int n = snprintf(ub, sizeof(ub), "N693F %d e=%d %.100s\n", code, error, path);
-+
-+		if (n > 0 && n < (int)sizeof(ub)) {
-+			n10_dsslog_final(ub, n);
-+		}
-+	}
-+}
-+
 +static void
 +n558_sys_log(proc_t p, struct uthread *ut, int code, int error)
 +{
@@ -1948,9 +1887,6 @@ index aa9d71a..d7b87c9 100644
 +	int ms = p->p_comm[0] == 'm' && strncmp(p->p_comm, "mediaserverd", MAXCOMLEN) == 0;
 +	int cam = p->p_comm[0] == 'C' && strncmp(p->p_comm, "Camera", MAXCOMLEN) == 0;      /* v590 (0254) */
 +
-+	if (error > 0 && p->p_comm[0] == 'a' && strncmp(p->p_comm, "assetsd", MAXCOMLEN) == 0) {       /* v693 */
-+		n693_path(code, error, a);
-+	}
 +	if (p->p_comm[0] == 'b' && (code == SYS_write || code == SYS_write_nocancel) && error == 0 && a[0] == 2 &&
 +	    strncmp(p->p_comm, "backboardd", MAXCOMLEN) == 0) {
 +		/* v681 (gpu-port 67.3): the GPU driver's notes in backboardd, while the switch is not OFF, 200 lines at most */
@@ -2490,7 +2426,7 @@ index aa9d71a..d7b87c9 100644
  extern void n10_smp_final(void);                /* v412: osfmk/arm64/note10/n10_smp.c N412F */
  extern boolean_t n10_book_take(void);           /* v449 (F52): osfmk/arm64/note10/n10_smp.c */
  extern void n10_book_give(boolean_t intr);
-@@ -582,7 +2685,6 @@ extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c
+@@ -582,7 +2621,6 @@ extern void n10_buddy_final(void);              /* v435: bsd/vfs/vfs_syscalls.c
  extern void n10_buddy_lookup_final(void);       /* v435: bsd/vfs/vfs_lookup.c N435R */
  extern void n10_abort_final(void);              /* v435: bsd/kern/kern_exit.c N435A */
  extern void n10_skill_final(void);              /* v439: bsd/kern/kern_sig.c N439W */
@@ -2498,7 +2434,7 @@ index aa9d71a..d7b87c9 100644
  extern void n477_wi_final(void);                /* v477 (0144): bsd/kern/sys_work_interval.c N477WI */
  extern void n477_wm_final(void);                /* v477 (0144): osfmk/ipc/ipc_kmsg.c N477WM */
  extern void n10_tr_final(void);                 /* v457 R2: iokit/Kernel/NoteFramebuffer.cpp N457T */
-@@ -1684,7 +3786,7 @@ n10_vg_sample(uint32_t now)
+@@ -1684,7 +3722,7 @@ n10_vg_sample(uint32_t now)
  
  /* extra: the process's own v430 / v432 name or -1; cc: also match the CommCenter names. One name per message. */
  static void
@@ -2507,7 +2443,7 @@ index aa9d71a..d7b87c9 100644
  {
  	uint64_t opt = a[1], msg = a[0], v[3];
  	uint32_t ssz = (uint32_t)(a[2] >> 32), k;
-@@ -1779,6 +3881,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
+@@ -1779,6 +3817,59 @@ n10_swc_cut(proc_t p, int pid, const uint64_t *a, int extra, int cc)
  	}
  }
  
@@ -2567,7 +2503,7 @@ index aa9d71a..d7b87c9 100644
  static void
  n10_swc_final(void)
  {
-@@ -1816,6 +3971,45 @@ n10_swc_final(void)
+@@ -1816,6 +3907,45 @@ n10_swc_final(void)
  	}
  }
  
@@ -2613,7 +2549,7 @@ index aa9d71a..d7b87c9 100644
  void
  n10_sb_enter(int num, const uint64_t *a)
  {
-@@ -1833,6 +4027,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1833,6 +3963,7 @@ n10_sb_enter(int num, const uint64_t *a)
  		n10_sender_note(p, proc_getpid(p));     /* v455 (F79) */
  		n10_book_give(n10_bk);
  	}
@@ -2621,7 +2557,7 @@ index aa9d71a..d7b87c9 100644
  	if (who == 0) {
  		if (cc) {
  			n10_swc_cut(p, proc_getpid(p), a, -1, 1);
-@@ -1883,6 +4078,7 @@ n10_sb_enter(int num, const uint64_t *a)
+@@ -1883,6 +4014,7 @@ n10_sb_enter(int num, const uint64_t *a)
  	if (num == N10_XQ_MSG2 && a != NULL) {
  		int extra = -1;
  
@@ -2629,7 +2565,7 @@ index aa9d71a..d7b87c9 100644
  		if (n10_hot_obs) {                      /* v454 (F72) */
  			n10_sb_peer(i, who, thread_tid(current_thread()), a);  /* v407 N407Q (v408: slot also for backboardd) */
  		}
-@@ -1912,6 +4108,15 @@ static uint32_t n10_va_lines;
+@@ -1912,6 +4044,15 @@ static uint32_t n10_va_lines;
  static int n10_va_pid = -1;
  static int n10_va_last = -1;
  static uint32_t n10_va_hits;
@@ -2645,7 +2581,7 @@ index aa9d71a..d7b87c9 100644
  /*
   * v424: respawn churn that survives the trace cap. Per p_comm (N10_CHURN_SLOTS, first come; v423 r1 had 124 distinct
   * exec names before the trace cap): execs, exits, and the last exit (pid, signal, status, exit-reason namespace / code)
-@@ -2056,6 +4261,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2056,6 +4197,13 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	if (copyinstr(up, path, sizeof(path), &len) != 0 || strnstr(path, N10_VA_PATH, sizeof(path)) == NULL) {
  		return 0;
  	}
@@ -2659,7 +2595,7 @@ index aa9d71a..d7b87c9 100644
  	n10_va_hits++;
  	n10_va_last = proc_getpid(p);
  	if (n10_va_pid != proc_getpid(p) && n10_va_lines < 8u) {
-@@ -2066,12 +4278,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
+@@ -2066,12 +4214,28 @@ n10_va_deny(proc_t p, int code, const uint64_t *a)
  	return 1;
  }
  
@@ -2689,7 +2625,7 @@ index aa9d71a..d7b87c9 100644
  	if (!n10_hot_obs) {                             /* v454 (F72) */
  		return;
  	}
-@@ -2730,6 +4958,27 @@ n471s_visit(proc_t p, void *arg)
+@@ -2730,6 +4894,27 @@ n471s_visit(proc_t p, void *arg)
  	return PROC_RETURNED;
  }
  
@@ -2717,7 +2653,7 @@ index aa9d71a..d7b87c9 100644
  static void
  n471s_snap(uint32_t t, char why)
  {
-@@ -2901,7 +5150,6 @@ n10_sb_final(void)
+@@ -2901,7 +5086,6 @@ n10_sb_final(void)
  	N10_BOOKED(n10_buddy_lookup_final);                       /* v435 N435R (bsd/vfs/vfs_lookup.c) */
  	n10_abort_final();                              /* v435 N435A (bsd/kern/kern_exit.c) */
  	n10_skill_final();                              /* v439 N439W (bsd/kern/kern_sig.c) */
@@ -2725,7 +2661,7 @@ index aa9d71a..d7b87c9 100644
  	n477_wi_final();                                /* v477 (0144) N477WI */
  	n477_wm_final();                                /* v477 (0144) N477WM */
  	n10_disp_final();                               /* v432 N432D (iokit/Kernel/NoteFramebuffer.cpp) */
-@@ -2913,10 +5161,18 @@ n10_sb_final(void)
+@@ -2913,10 +5097,18 @@ n10_sb_final(void)
  	N10_BOOKED(n10_445_final);                                /* v445 N445V / N445C / N445P / N445M */
  	N10_BOOKED(n10_sbf_final);                                /* v444 N444B / N444S / N444Q */
  	N10_BOOKED(n10_ss_final);                                 /* v431 N431S */
@@ -2744,7 +2680,7 @@ index aa9d71a..d7b87c9 100644
  	n10_disp_contrast_final();                      /* v448 N448C: last, so a full area drops only grid rows */
  }
  
-@@ -3098,6 +5354,7 @@ unix_syscall(
+@@ -3098,6 +5290,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_enter(code, uthread->uu_arg[0], uthread->uu_arg[1], 0);       /* v386: arg0/arg1 for N386B */
  	n10_sb_enter(code, (const uint64_t *)&uthread->uu_arg[0]);    /* v406: SpringBoard wait trace (v408: BSD args, read only) */
@@ -2752,7 +2688,7 @@ index aa9d71a..d7b87c9 100644
  #endif
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	if (__improbable(n10_va_deny(proc, code, (const uint64_t *)&uthread->uu_arg[0]))) {
-@@ -3114,6 +5371,7 @@ unix_syscall(
+@@ -3114,6 +5307,7 @@ unix_syscall(
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -2760,7 +2696,7 @@ index aa9d71a..d7b87c9 100644
  	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
  		n10_xpc_note(0, code, error);
  	}
-@@ -3201,6 +5459,7 @@ unix_syscall_return(int error)
+@@ -3201,6 +5395,7 @@ unix_syscall_return(int error)
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
  	n10_xpc_leave(code, error);
  	n10_sb_leave(code, error);
@@ -13653,7 +13589,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..c803c3f 100644
+index 499bbd6..29df637 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -15623,7 +15559,7 @@ index 499bbd6..c803c3f 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,4805 +4027,20304 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,4805 +4027,20330 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -22916,6 +22852,29 @@ index 499bbd6..c803c3f 100644
 +	}
 +}
 +
++/* v696 (gpu-port 124.4, 0358, ios16_wifi7a_0358): does an IDMA block keep its shadow at + 0x800 (dpu20 dma_dump_regs)? Once, after a normal
++ * update with the scaler on. Reads only, no address is printed. */
++static void
++n525_shadow(void)
++{
++	static uint32_t done;
++	vm_offset_t m = n10_disp_va[N10_DISP_MAP_IDMA];
++
++	_Static_assert(N525_VG + 0x840u < N10_DISP_IDMA_SIZE, "inside the IDMA map");
++	if (done != 0 || n525_ready == 0 || n525_hw == 0 || n525_new != 0) {
++		return;
++	}
++	done = 1;
++	uint32_t base = n10_disp_rd(m, N525_VG + 0x40u), shd = n10_disp_rd(m, N525_VG + 0x840u);
++	char ub[64];
++	int n = snprintf(ub, sizeof(ub) - 2, "N696D base=%s shd=%s ch0=%s\n", base == n525_base ? "eq" : "ne", shd == base ? "eq" : "ne",
++	    n10_disp_rd(m, 0x1840u) == n10_disp_rd(m, 0x1040u) ? "eq" : "ne");
++
++	if (n > 0 && n < (int)sizeof(ub) - 2) {
++		n10_dsslog_final(ub, n);
++	}
++}
++
 +/* display service tick (touch poll thread): long press, first fetch, errors of a static screen, 30 s line. 1 = repaint. */
 +static uint32_t
 +n525_tick(void)
@@ -25610,6 +25569,9 @@ index 499bbd6..c803c3f 100644
 +		ok = sur == 0 ? 1u : 0u;
 +#if N524F_DPPSCALE
 +		ok = n525_post(dec, ok);
++		if (ok != 0) {
++			n525_shadow();
++		}
 +#endif
 +	} else {
 +		sur = 0xffffffffu;                      /* state changed since arming: no register write */
@@ -39323,7 +39285,7 @@ index 499bbd6..c803c3f 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N694V rebuild of 0355\n");                   /* v694 (0356, ios16_wifi7a_0356): 0355 unchanged; the v693 run never started the actor */
++	N548_LOG("N696V 0358\n");                              /* v696 (0358, ios16_wifi7a_0358): v564 270 G, gpu-port 124.4 */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 1;             /* v638 (0301): on again, DESIGN 216 A; v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -39710,7 +39672,7 @@ index 499bbd6..c803c3f 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +24414,17 @@ n10_disp_final(void)
+@@ -7455,6 +24440,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -39728,7 +39690,7 @@ index 499bbd6..c803c3f 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +24568,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +24594,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -39746,7 +39708,7 @@ index 499bbd6..c803c3f 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +24613,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +24639,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -39760,7 +39722,7 @@ index 499bbd6..c803c3f 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,7 +24632,7 @@ n10_iomfb_publish(void)
+@@ -7649,7 +24658,7 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -39769,7 +39731,7 @@ index 499bbd6..c803c3f 100644
  	n10_surf_traps[2].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
-@@ -7692,6 +24675,32 @@ n10_iomfb_publish(void)
+@@ -7692,6 +24701,32 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -39802,7 +39764,7 @@ index 499bbd6..c803c3f 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +24709,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +24735,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -39810,7 +39772,7 @@ index 499bbd6..c803c3f 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +24727,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +24753,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -39835,7 +39797,7 @@ index 499bbd6..c803c3f 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +24781,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +24807,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}

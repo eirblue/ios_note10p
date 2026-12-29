@@ -2589,6 +2589,8 @@ n10gpu_c(uint32_t part)
 		cls = NSClassFromString(@"N10MTLDevice");
 		s = IOServiceGetMatchingService(0, IOServiceMatching(N10_GPU_SERVICE));
 		if (cls != Nil && s != 0 && class_getClassMethod(cls, sel_registerName("n10Gallium")) != NULL) {
+			/* v696 (gpu-port 124.1): the driver's load lines (N696B) into the result text */
+			((void (*)(id, SEL, void *))objc_msgSend)((id)cls, sel_registerName("n10SetSay:"), (void *)c_line);
 			on = ((BOOL (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("n10Gallium")) ? 1u : 0u;
 			c_dev = (id<MTLDevice>)[(id<N10AcceleratorDevice>)[cls alloc] initWithAcceleratorPort:s];
 		}

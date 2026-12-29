@@ -1053,11 +1053,16 @@ static int n10_pipe_new(uint64_t pair)
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 
 	if (lib == NULL) {
+		(n10_bb ? n10_sw_note : n10_note)("N696B lib open failed");            // v696 (gpu-port 124.1)
 		return NO;
 	}
 	for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
 		*need[i].at = dlsym(lib, need[i].name);
 		if (*need[i].at == NULL) {
+			char line[64];
+
+			(void)snprintf(line, sizeof(line), "N696B lib missing %s", need[i].name);
+			(n10_bb ? n10_sw_note : n10_note)(line);
 			return NO;
 		}
 	}
