@@ -26,7 +26,7 @@ typedef enum {
 } LLVMOpcode;
 
 typedef enum {
-    LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMIntegerTypeKind = 8, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11,
+    LLVMVoidTypeKind = 0, LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMIntegerTypeKind = 8, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11,
     LLVMPointerTypeKind = 12, LLVMVectorTypeKind = 13
 } LLVMTypeKind;
 
