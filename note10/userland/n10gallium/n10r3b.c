@@ -518,6 +518,7 @@ int main(int argc, char **argv)
     void *p22 = pipeline(&d22, "c22"), *p23a = pipeline(&d23a, "c23a"), *p23b = pipeline(&d23b, "c23b"),
          *p24a = pipeline(&d24a, "c24a"), *p26 = pipeline(&d26, "c26"), *p27 = pipeline(&d27, "c27");
     pipeline(&dbg, "80/80/55");
+#ifndef N10_SCENES     /* n10g_max_rt is in the softpipe build only (N10_HOSTSW) */
     /* v683 (75.3): softpipe does not look at max_rt, panfrost does: a target above it gets the blend mode OFF */
     const struct { const void *p; unsigned want; const char *what; } rt[] = { { p22, 1, "c22" }, { p24a, 2, "c24a" }, { p26, 2, "c26" },
                                                                               { p27, 1, "c27" } };
@@ -526,6 +527,7 @@ int main(int argc, char **argv)
         printf("R3b max_rt %s %u want %u\n", rt[i].what, got, rt[i].want);
         failed += got != rt[i].want;
     }
+#endif
 
     if (argc > 2) {
         /* the panfrost compile only: softpipe has no framebuffer fetch */

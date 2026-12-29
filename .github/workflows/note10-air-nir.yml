@@ -87,6 +87,13 @@ jobs:
           env LD_PRELOAD="$RUNNER_TEMP/r/r3b/src/panfrost/drm-shim/libpanfrost_noop_drm_shim.so" PAN_GPU_ID=7211 N10_R3B=drm \
             "$RUNNER_TEMP/r/r3b/src/n10r3b" air/r3b translate 2>&1 | tee air/r3b-mali.txt
           grep -qx 'R3b sum fail=0' air/r3b-mali.txt
+      # v690 (GPU design 101.3): the scenes drawn by panfrost over the no-op shim. No pixels are drawn, so the count does not matter; the run has
+      # to reach its end (an assertion in the draw path ends it before the sum line).
+      - name: The same scenes drawn for the Mali over the no-op shim (gate)
+        run: |
+          env LD_PRELOAD="$RUNNER_TEMP/r/r3b/src/panfrost/drm-shim/libpanfrost_noop_drm_shim.so" PAN_GPU_ID=7211 N10_R3B=drm \
+            "$RUNNER_TEMP/r/r3b/src/n10r3b" air/r3b 2>&1 | tee air/r3b-mali-draw.txt
+          grep -q '^R3b sum fail=' air/r3b-mali-draw.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

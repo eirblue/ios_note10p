@@ -1123,6 +1123,10 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		sw_missing(conn);
 		return;
 	}
+	if (t_new != 3u) {      /* v690: without a CI scene run, C38 and C40 are the only test of the constant-buffer path: no SHADOW without them */
+		say(conn, "N681S refused new=%x missing:%s%s", t_new, (t_new & 1u) != 0 ? "" : " C38", (t_new & 2u) != 0 ? "" : " C40");
+		return;
+	}
 	/* S21: shadow */
 	ok = 0;
 	if (n10t_now_ms() < T_SW_ARM_MS) {

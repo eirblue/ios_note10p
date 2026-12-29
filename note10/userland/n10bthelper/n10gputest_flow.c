@@ -4,7 +4,7 @@
  * v689 (gpu-port 97.2): a refused surface of the display's size fails S22 (scenario 8); other refusals make it LIMITED (10, 12) and S23 too; a slow
  * buffer in the last 10 s fails S22 (11).
  * v690 (gpu-port 101): C38, C40, the clock ladder C41 and X9 at the top clock; X9's verdict is x9_ok (13: X9 passes only in its second run;
- * 14: a skipped frame never arms; 4: first=1289 rest=12.2 arms, no time is looked at); a failed C40 forbids live (15); a refused level ends
+ * 14: a skipped frame never arms; 4: first=1289 rest=12.2 arms, no time is looked at); a failed C40 arms nothing (15); a refused level ends
  * the ladder (16).
  * cc -DN10T_HOST -I ../n10gallium n10gputest.c n10gputest_flow.c
  */
@@ -274,7 +274,7 @@ main(void)
 		} else if (scenario == 14) {
 			CHECK(strstr(text, "missing: X9") != NULL && sw_arms == 0);
 		} else if (scenario == 15) {
-			CHECK(strstr(text, "N681S22 ok=1") != NULL && strstr(text, "N681S23 refused") != NULL && strstr(text, "new=1") != NULL && sw_lives == 0);
+			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S refused new=1 missing: C40") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 16) {
 			CHECK(strstr(text, "N690C41 ok=1 top=260000") != NULL && strstr(text, "N690C41L khz=325000 set=0") != NULL && clk_top == 260000u);
 		} else if (scenario == 9) {                             /* the client opened and was gone: said, and no second arm */

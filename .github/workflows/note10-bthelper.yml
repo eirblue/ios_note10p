@@ -62,9 +62,10 @@ jobs:
           xxd -i n10c2.metallib > n10c2_metallib.h          # n10c2_metallib[], n10c2_metallib_len
           stat -f '%z %N' n10c2.metallib
           # the device part C2 is the first time this pair goes through the translator
-      # v690 (GPU design 101.3, 101.6): every link target of the GPU code, and all C and S scenes once through panfrost over the mock kernel.
+      # v690 (GPU design 101.6): every link target of the GPU code. n10gallium_scenes is linked but not run: n10air.c in that build opens the
+      # device's /usr/lib/libLLVM.dylib, which macOS does not have. note10-air-nir compiles the shaders with panfrost and draws the scenes over the no-op shim.
       # This workflow and note10-air-nir (r3b) pass before the kernel job is started.
-      - name: Link targets and scenes over the mock kernel
+      - name: Link targets over the mock kernel
         working-directory: note10/userland/n10bthelper
         run: |
           ninja -C "$RUNNER_TEMP/g/ios" src/n10gallium_probe
@@ -75,10 +76,7 @@ jobs:
           "$b/n10gallium_drmtest"
           "$b/n10gallium_surftest" | tee gallium-surf.txt
           grep -qx 'S done' gallium-surf.txt
-          mkdir -p bc
-          python3 ../n10air/n10mlib.py n10c2.metallib bc
-          "$b/n10gallium_scenes" bc 2>&1 | tee gallium-scenes.txt
-          grep -qx 'R3b sum fail=0' gallium-scenes.txt
+          test -x "$b/n10gallium_scenes"
       - name: Build, ad-hoc sign, hash
         working-directory: note10/userland/n10bthelper
         run: |
