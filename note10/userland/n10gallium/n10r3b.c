@@ -449,6 +449,44 @@ static void c40_check(void *target, void *positions)
     n10g_release(brief);
 }
 
+static const char *const c43_fs[4] = { "n10c43_a_fs", "n10c43_b_fs", "n10c43_c_fs", "n10c43_e_fs" };
+
+/* v691 C43 (gpu-port 105.4): the loop shaders against the CPU's model, the calls n10gpuc.m makes through Metal */
+static void c43_check(void *target, void *positions)
+{
+    static uint32_t px[CS_SIZE * CS_SIZE], texels[16];
+    void *p[4];
+
+    cs43_texels(texels);
+    void *t = texture(70, 16, 1, texels, 64);
+    const struct n10g_sampler_desc nearest = { .lod_max = 16 };
+    void *s = n10g_sampler(&nearest);
+
+    for (unsigned i = 0; i < 4; i++) {
+        const struct n10g_pipeline_desc pd = desc("n10c2_vs", c43_fs[i]);
+        if (!(p[i] = pipeline(&pd, c43_fs[i])))
+            return;
+    }
+    for (unsigned i = 0; i < CS43_CASES; i++) {
+        struct n10g_draw d = quad(p[cs43_u[i][3]], positions, positions);
+        unsigned bad = 0;
+
+        d.fbuf[0].bytes = cs43_u[i];
+        d.fbuf[0].length = 16;
+        d.ftex[0] = t;
+        d.fsmp[0] = s;
+        run(target, 0, (const float[4]){ 0, 0, 1, 0 }, &d, 1, "c43");
+        const uint32_t want = cs43_want(i);
+        if (n10g_read(target, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+            bad = CS_SIZE * CS_SIZE;
+        else
+            for (unsigned j = 0; j < CS_SIZE * CS_SIZE; j++)
+                bad += px[j] != want;
+        printf("R3b c43-%u bad=%u p=%08x want=%08x\n", i, bad, px[0], want);
+        failed += PX(bad != 0);
+    }
+}
+
 #ifdef N10_SCENES
 /* the C scenes whose shaders softpipe cannot run (a target read in the shader) or that the host does not judge: one draw each */
 static void scenes_more(void *t4, void *nearest)
@@ -543,6 +581,10 @@ int main(int argc, char **argv)
         pipeline(&d39, "c39");
         const struct n10g_pipeline_desc d40 = desc("n10c40_vs", "n10c40_fs");
         pipeline(&d40, "c40");
+        for (unsigned i = 0; i < 4; i++) {
+            const struct n10g_pipeline_desc d43 = desc("n10c2_vs", c43_fs[i]);
+            pipeline(&d43, c43_fs[i]);
+        }
         printf("R3b sum fail=%u\n", failed);
         return failed != 0;
     }
@@ -553,6 +595,7 @@ int main(int argc, char **argv)
     levels_check(80, target, buffer(cs_full, sizeof(cs_full)));
     volume_check(target, buffer(cs_full, sizeof(cs_full)));
     c40_check(target, buffer(cs_full, sizeof(cs_full)));
+    c43_check(target, buffer(cs_full, sizeof(cs_full)));
     levels_check(43, target, buffer(cs_full, sizeof(cs_full)));
     copies_check();
 
@@ -785,8 +828,8 @@ int main(int argc, char **argv)
 #endif
 
 refused:;
-    const char *const bad[2] = { "n10c_loop_fs", "n10c_bits_fs" };
-    for (unsigned i = 0; i < 2; i++) {
+    const char *const bad[1] = { "n10c_bits_fs" };          /* v691: loops are translated (c43) */
+    for (unsigned i = 0; i < 1; i++) {
         const struct n10g_pipeline_desc d = desc("n10c2_vs", bad[i]);
         char why[160] = "";
         const void *p = n10g_pipeline(&d, why, sizeof(why));

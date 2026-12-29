@@ -53,6 +53,7 @@ struct n10_gallium_api {
 	int (*write3)(void *texture, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t depth, const void *data, size_t row,
 	    size_t image);
 	void (*slow)(uint64_t out[7]);                                                        // v689 (97.1)
+	void (*counts)(uint64_t out[N10G_COUNTS]);                                            // v691 (105.6)
 };
 extern struct n10_gallium_api n10_lib;
 

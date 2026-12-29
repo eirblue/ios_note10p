@@ -90,6 +90,12 @@ struct n10g_pass {
 /* 0 = done; returns at once when the GPU failed earlier in this process */
 int n10g_pass(struct n10g_pass *p);
 
+/* v691 (gpu-port 105.6): totals since the process started: passes, draws, blits, GPU jobs, buffers made for set...Bytes vertex data, constant
+ * copies, those with a computed offset, their bytes; then ns in the thread handover, map, unmap and free, index scan, constants, blits */
+enum { N10G_PASS, N10G_DRAW, N10G_BLIT, N10G_JOB, N10G_TMP, N10G_UB, N10G_UB_COMPUTED, N10G_UB_BYTES, N10G_NS_THREAD, N10G_NS_MAP,
+       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_COUNTS };
+void n10g_counts(uint64_t out[N10G_COUNTS]);
+
 /* v680 (C12, host test): the next pass ends with a fault */
 void n10g_test_fault(void);
 /* v680 (design 62.1): where die() and notes go */

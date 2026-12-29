@@ -2,6 +2,9 @@
  * persistent buffers, textures, samplers, pipelines and passes that N10Metal uses. Built with -DN10_DEVICE; with -DN10_HOSTSW too, the
  * host check n10r3b.c runs the same code over softpipe (or panfrost on the no-op shim with N10_R3B=drm). */
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -50,6 +53,13 @@ static __thread uint64_t mine[7];
 static uint64_t now_ns(void);
 #endif
 static int test_fault;                  /* v680 (C12, host test): the next pass gets a wanted fault */
+/* v691 (gpu-port 105.6): totals since the process started, in the order of n10g.h; times in ns */
+static uint64_t counted[N10G_COUNTS];
+#ifdef N10_HOSTSW
+#define T_NS() ((uint64_t)0)
+#else
+#define T_NS() now_ns()
+#endif
 static struct pipe_context *gctx;
 static int failed_before;
 
@@ -67,8 +77,15 @@ static int no_room(void)
 {
     static int said;
     char text[96];
-    const uint32_t live = n10_drm_live();
+    uint32_t live = n10_drm_live();
 
+#ifndef N10_HOSTSW
+    /* v691 (105.1): the buffers Mesa keeps count too; they are given back before a pass is refused */
+    if (!n10_drm_nomem && !failed_before && (live + 16u > N10_BOS || n10_drm_bytes() + (1u << 20) > N10_CLIENT_MAX)) {
+        n10_bo_evict_all();
+        live = n10_drm_live();
+    }
+#endif
     if (!n10_drm_nomem && !failed_before && live + 16u <= N10_BOS && n10_drm_bytes() + (1u << 20) <= N10_CLIENT_MAX)
         return 0;
     if (!said++) {
@@ -122,8 +139,9 @@ static int up(void)
 #endif
     if (fd < 0)
         return up_failed("open");
-    /* v679 (design 58.2): the driver's buffer cache is switched per child, to be measured both ways */
-    setenv("PAN_MESA_DEBUG", getenv("N10_BOCACHE") ? "linear,noafbc,nocrc" : "linear,noafbc,nocrc,nocache", 1);
+    /* v691 (gpu-port 105.1): Mesa keeps the pool buffers (n10bocache.py); N10_BOCACHE=0 turns that off, to be measured both ways */
+    const char *bocache = getenv("N10_BOCACHE");
+    setenv("PAN_MESA_DEBUG", bocache && !strcmp(bocache, "0") ? "linear,noafbc,nocrc,nocache" : "linear,noafbc,nocrc", 1);
     glsl_type_singleton_init_or_ref();
     driParseOptionInfo(&info, options, ARRAY_SIZE(options));
     const struct pipe_screen_config config = { .options = &cache, .options_info = &info };
@@ -134,13 +152,52 @@ static int up(void)
     return gctx ? 0 : up_failed("context");
 }
 
-/* ---- every call on its own 8 MiB thread, one at a time ---- */
+/* ---- every call on the one 8 MiB thread of the library, one at a time (v691, gpu-port 105.3: made once, not per call) ---- */
+
+static struct { pthread_mutex_t lock; pthread_cond_t go, done; void *(*fn)(void *); void *arg; uint64_t start, end; int up; } work = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0, 0 };
+
+static void *worker(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&work.lock);
+    for (;;) {
+        while (!work.fn)
+            pthread_cond_wait(&work.go, &work.lock);
+        void *(*fn)(void *) = work.fn;
+        void *arg = work.arg;
+        pthread_mutex_unlock(&work.lock);
+        work.start = T_NS();
+        fn(arg);
+        work.end = T_NS();
+        pthread_mutex_lock(&work.lock);
+        work.fn = NULL;
+        pthread_cond_signal(&work.done);
+    }
+    return NULL;
+}
+
+static int worker_up(void)
+{
+    pthread_attr_t attr;
+    pthread_t t;
+
+    if (!work.up && !pthread_attr_init(&attr)) {
+#ifndef N10_HOSTSW
+        /* the thread lives on: not the class of whoever called first */
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+        work.up = !pthread_attr_setstacksize(&attr, 8u << 20) && !pthread_create(&t, &attr, worker, NULL);
+        if (work.up)
+            pthread_detach(t);
+        pthread_attr_destroy(&attr);
+    }
+    return work.up;
+}
 
 static int on_thread(void *(*fn)(void *), void *arg)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_attr_t attr;
-    pthread_t t;
     int r = -1;
 
 #ifndef N10_HOSTSW
@@ -154,12 +211,18 @@ static int on_thread(void *(*fn)(void *), void *arg)
 
     n10_drm_slow(before);
 #endif
-    if (!pthread_attr_init(&attr)) {
-        if (!pthread_attr_setstacksize(&attr, 8u << 20) && !pthread_create(&t, &attr, fn, arg)) {
-            pthread_join(t, NULL);
-            r = 0;
-        }
-        pthread_attr_destroy(&attr);
+    if (worker_up()) {
+        const uint64_t t0 = T_NS();
+
+        pthread_mutex_lock(&work.lock);
+        work.fn = fn;
+        work.arg = arg;
+        pthread_cond_signal(&work.go);
+        while (work.fn)
+            pthread_cond_wait(&work.done, &work.lock);
+        pthread_mutex_unlock(&work.lock);
+        counted[N10G_NS_THREAD] += work.start - t0 + (T_NS() - work.end);
+        r = 0;
     }
 #ifndef N10_HOSTSW
     n10_drm_slow(after);
@@ -286,6 +349,7 @@ struct pipeline {
     struct n10g_sampler_desc constant_desc[2][N10G_SLOTS];
     uint32_t constants[2];
     uint32_t ubos[2], textures[2];      /* per stage: the buffers read as constants; texture and sampler slots */
+    uint32_t need[2][N10G_SLOTS];       /* v691 (105.2): the bytes of each that the shader can read, 0 = a computed offset */
     uint32_t three[2];                  /* v689: the units sampled as 3D */
     void *constant[2][N10G_SLOTS];      /* v679: the shader's constant samplers by unit */
     uint8_t constant_texture[2][N10G_SLOTS];
@@ -709,6 +773,35 @@ static uint32_t ubo_mask(nir_shader *nir)
     return mask;
 }
 
+/* v691 (gpu-port 105.2): the end of the highest constant each block is read at; a block with a computed offset gets 0. The offsets are folded
+ * on a copy, the shader handed to the driver stays as it was. */
+static void ubo_need(const nir_shader *nir, uint32_t need[N10G_SLOTS])
+{
+    nir_shader *copy = nir_shader_clone(NULL, nir);
+    uint32_t computed = 0;
+
+    (void)nir_opt_constant_folding(copy);
+    memset(need, 0, N10G_SLOTS * sizeof(need[0]));
+    nir_foreach_function_impl(impl, copy)
+        nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+                if (instr->type == nir_instr_type_intrinsic) {
+                    nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+                    if (i->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(i->src[0]) || nir_src_as_uint(i->src[0]) >= N10G_SLOTS)
+                        continue;
+                    const unsigned at = nir_src_as_uint(i->src[0]);
+                    const uint64_t end = nir_src_is_const(i->src[1])
+                                             ? nir_src_as_uint(i->src[1]) + (uint64_t)i->def.num_components * i->def.bit_size / 8u : 65536u;
+                    if (!nir_src_is_const(i->src[1]))
+                        computed |= 1u << at;
+                    need[at] = MAX2(need[at], (uint32_t)((MIN2(end, 65536u) + 15u) & ~15u));
+                }
+    for (unsigned at = 0; at < N10G_SLOTS; at++)
+        if (computed >> at & 1u)
+            need[at] = 0;
+    ralloc_free(copy);
+}
+
 #ifdef N10_HOSTSW
 /* softpipe takes the position as an input, as the GL front end would give it. The translator emits the load_frag_coord
  * intrinsic (what panfrost takes); nir_lower_sysvals_to_varyings only moves system value variables and leaves it, and
@@ -816,6 +909,7 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
         }
     }
     p->ubos[f] = ubo_mask(nir);
+    ubo_need(nir, p->need[f]);
     if (!f) {
         struct pipe_vertex_element ve[N10G_SLOTS];
         memset(ve, 0, sizeof(ve));
@@ -1101,7 +1195,13 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
 {
     const gl_shader_stage stage = s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
     const struct n10g_bind *bind = s ? d->fbuf : d->vbuf;
+    const uint64_t t0 = T_NS();
+    static int trim = -1;
 
+    if (trim < 0) {
+        const char *e = getenv("N10_TRIM");
+        trim = !e || strcmp(e, "0");
+    }
     for (unsigned i = 0; i < N10G_SLOTS; i++) {
         struct pipe_constant_buffer cb;
         memset(&cb, 0, sizeof(cb));
@@ -1125,6 +1225,13 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
                 cb.buffer = o->r;
                 cb.buffer_offset = bind[i].offset;
             } else {
+                /* v691 (105.2): only what the shader can read is copied; a computed offset (need 0) stays as it was */
+                if (trim && p->need[s][i])
+                    len = MIN2(len, p->need[s][i]);
+                cb.buffer_size = (unsigned)len;
+                counted[N10G_UB]++;
+                counted[N10G_UB_BYTES] += len;
+                counted[N10G_UB_COMPUTED] += !p->need[s][i];
                 if (!(ps.copy[s][i] = calloc(1, (len + 15) & ~(size_t)15)))
                     return -1;
                 memcpy(ps.copy[s][i], from, len);
@@ -1133,6 +1240,7 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
         }
         gctx->set_constant_buffer(gctx, stage, i, false, cb.buffer_size ? &cb : NULL);
     }
+    counted[N10G_NS_UBO] += T_NS() - t0;
 
     if (p->textures[s]) {
         struct pipe_sampler_view *views[N10G_SLOTS];
@@ -1211,14 +1319,23 @@ static int one_draw(const struct n10g_draw *d)
         const int restart = d->primitive == 2 || d->primitive == 4;
         const uint32_t cut = size == 2 ? 0xffffu : 0xffffffffu;
         uint32_t low = ~0u, high = 0;
-        for (uint32_t k = 0; k < d->count; k++) {
-            uint32_t v = 0;
-            memcpy(&v, ib->map + d->index_offset + (size_t)k * size, size);
-            if (restart && v == cut)
-                continue;
-            low = MIN2(low, v);
-            high = MAX2(high, v);
+        const uint64_t t0 = T_NS();
+        for (uint32_t k = 0; k < d->count;) {       /* v691 (105.3): the buffer is write combined: read it in pieces */
+            uint8_t piece[256];
+            const uint32_t m = MIN2(d->count - k, (uint32_t)sizeof(piece) / size);
+
+            memcpy(piece, ib->map + d->index_offset + (size_t)k * size, (size_t)m * size);
+            for (uint32_t j = 0; j < m; j++) {
+                uint32_t v = 0;
+                memcpy(&v, piece + j * size, size);
+                if (restart && v == cut)
+                    continue;
+                low = MIN2(low, v);
+                high = MAX2(high, v);
+            }
+            k += m;
         }
+        counted[N10G_NS_INDEX] += T_NS() - t0;
         if (low > high)
             return 1;
         if (high > 1u << 22 || (int64_t)low + d->base_vertex < 0)
@@ -1270,6 +1387,7 @@ static int one_draw(const struct n10g_draw *d)
             pipe_resource_reference(&vb[i].buffer.resource, o->r);      /* the driver takes the reference */
             vb[i].buffer_offset = b->offset;
         } else {
+            counted[N10G_TMP]++;
             temporary[i] = buffer_resource(b->length, 0);
             CHECK(temporary[i]);
             pipe_buffer_write(gctx, temporary[i], 0, b->length, b->bytes);
@@ -1306,6 +1424,7 @@ static int one_draw(const struct n10g_draw *d)
     gctx->set_viewport_states(gctx, 0, 1, &vp);
     gctx->set_scissor_states(gctx, 0, 1, &sc);
     gctx->draw_vbo(gctx, &info, 0, NULL, &dc, 1);
+    counted[N10G_DRAW]++;
 
     for (unsigned i = 0; i < p->nvb; i++)
         pipe_resource_reference(&temporary[i], NULL);
@@ -1372,6 +1491,7 @@ static void context_again(void)
         ps.blank3 = NULL;
         gctx->destroy(gctx);
 #ifndef N10_HOSTSW
+        n10_bo_evict_all();             /* v691: no busy check in the stand-in: after a lost job the new context takes no kept buffer */
         n10_drm_nomem = 0;              /* before the create: a failed allocation inside it must stay seen */
 #endif
         gctx = gpu->context_create(gpu, NULL, 0);
@@ -1406,16 +1526,33 @@ static uint64_t now_ns(void)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
+/* v691 (105.3): once per surface and pass, not for every texture slot of every draw */
+static void sync_once(const void *texture, uint32_t dir, uint32_t done[64], unsigned *n)
+{
+    const struct texture *t = texture;
+
+    if (!t || t->kind != K_TEXTURE || !t->surface)
+        return;
+    for (unsigned i = 0; i < *n; i++)
+        if (done[i] == t->surface)
+            return;
+    if (*n < 64u)
+        done[(*n)++] = t->surface;
+    sync_one(t, dir);
+}
+
 static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
 {
     const uint64_t t0 = now_ns();
+    uint32_t done[64];
+    unsigned n = 0;
 
     for (unsigned t = 0; t < N10G_TARGETS; t++)
-        sync_one(ps.target[t], dir);
+        sync_once(ps.target[t], dir, done, &n);
     for (uint32_t i = 0; i < p->ndraws; i++)
         for (unsigned s = 0; s < N10G_SLOTS; s++) {
-            sync_one(p->draws[i].vtex[s], dir);
-            sync_one(p->draws[i].ftex[s], dir);
+            sync_once(p->draws[i].vtex[s], dir, done, &n);
+            sync_once(p->draws[i].ftex[s], dir, done, &n);
         }
     sync_ns += now_ns() - t0;
 }
@@ -1617,6 +1754,8 @@ static void *pass_run(void *arg)
         p->refused += !one_draw(&p->draws[i]);
     finish_frame(gctx);
     p->jobs = n10_drm_jobs - before;
+    counted[N10G_PASS]++;
+    counted[N10G_JOB] += p->jobs;
     p->status = n10_drm_last_status;
 #ifdef N10_HOSTSW
     if (wanted)                             /* the host has no job to break */
@@ -1742,11 +1881,23 @@ static void *blit_run(void *arg)
     return NULL;
 }
 
+static void *blit_timed(void *arg)
+{
+    const uint64_t t0 = T_NS();
+    const uint32_t before = n10_drm_jobs;
+
+    (void)blit_run(arg);
+    counted[N10G_BLIT]++;
+    counted[N10G_JOB] += n10_drm_jobs - before;
+    counted[N10G_NS_BLIT] += T_NS() - t0;
+    return NULL;
+}
+
 __attribute__((visibility("default"))) int n10g_mipmaps(void *texture)
 {
     struct blit_call c = { .target = texture, .mipmaps = 1, .result = -1 };
 
-    return on_thread(blit_run, &c) ? -2 : c.result;
+    return on_thread(blit_timed, &c) ? -2 : c.result;
 }
 
 __attribute__((visibility("default"))) int n10g_copy(void *source, uint32_t source_level, uint32_t sx, uint32_t sy, uint32_t w,
@@ -1754,7 +1905,7 @@ __attribute__((visibility("default"))) int n10g_copy(void *source, uint32_t sour
 {
     struct blit_call c = { source, target, source_level, sx, sy, w, h, target_level, dx, dy, 0, -1 };
 
-    return on_thread(blit_run, &c) ? -2 : c.result;
+    return on_thread(blit_timed, &c) ? -2 : c.result;
 }
 
 __attribute__((visibility("default"))) int n10g_connect(uint32_t connection)
@@ -1790,6 +1941,15 @@ __attribute__((visibility("default"))) void n10g_set_say(n10g_say_fn say)
 __attribute__((visibility("default"))) void n10g_slow(uint64_t out[7])
 {
     memcpy(out, mine, sizeof(mine));
+}
+
+__attribute__((visibility("default"))) void n10g_counts(uint64_t out[N10G_COUNTS])
+{
+    memcpy(out, counted, sizeof(counted));
+#ifndef N10_HOSTSW
+    out[N10G_NS_MAP] = n10_drm_map_ns;
+    out[N10G_NS_FREE] = n10_drm_free_ns;
+#endif
 }
 
 __attribute__((visibility("default"))) void n10g_times(uint64_t out[2])

@@ -21,6 +21,9 @@ uint64_t n10_cop_us, n10_cop_bytes;
 static uint64_t n10_s0[7], n10_s0_cop, n10_hist_at, n10_slow_max;
 static uint32_t n10_slow_n, n10_hist[2][N10_HIST];
 #define N10_SW_WINDOW 200u
+/* v691 (gpu-port 105.6): per command buffer pass, draw, blit, job, bo, tmp, ub, udyn, ukb, then us: thread handover, map, free, index, constants, emit, blit */
+#define N10_M 16u
+static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
 static uint32_t n10_t_each[N10_SW_WINDOW], n10_t_n;
 
@@ -341,9 +344,63 @@ void n10_sw_run_begin(void)
 	if (n10_lib.slow != NULL) {
 		n10_lib.slow(n10_s0);
 	}
+	if (n10_lib.counts != NULL) {
+		n10_lib.counts(n10_c0);
+	}
 	n10_s0_cop = __atomic_load_n(&n10_cop_us, __ATOMIC_RELAXED);
 	n10_t_us = n10_sw_us();
 	__atomic_store_n(&n10_sw_since, n10_sw_ms(), __ATOMIC_RELEASE);
+}
+
+/* v691 (105.6): this command buffer's figures; "emit" is the rest of the draw time, mostly Mesa itself */
+static void n10_measure(uint64_t us, uint64_t sync, uint64_t m[N10_M])
+{
+	uint64_t c[N10G_COUNTS], v[7];
+	uint64_t cop = __atomic_load_n(&n10_cop_us, __ATOMIC_RELAXED), known;
+
+	memset(m, 0, N10_M * sizeof(m[0]));
+	if (n10_lib.counts == NULL || n10_lib.slow == NULL) {
+		return;
+	}
+	n10_lib.counts(c);
+	n10_lib.slow(v);
+	for (uint32_t i = 0; i < N10G_COUNTS; i++) {
+		c[i] -= n10_c0[i];
+	}
+	for (uint32_t i = 0; i < 7u; i++) {
+		v[i] -= n10_s0[i];
+	}
+	cop = cop >= n10_s0_cop ? cop - n10_s0_cop : cop;
+	m[0] = c[N10G_PASS];
+	m[1] = c[N10G_DRAW];
+	m[2] = c[N10G_BLIT];
+	m[3] = c[N10G_JOB];
+	m[4] = v[3];
+	m[5] = c[N10G_TMP];
+	m[6] = c[N10G_UB];
+	m[7] = c[N10G_UB_COMPUTED];
+	m[8] = c[N10G_UB_BYTES] >> 10;
+	m[9] = c[N10G_NS_THREAD] / 1000u;
+	m[10] = c[N10G_NS_MAP] / 1000u;
+	m[11] = c[N10G_NS_FREE] / 1000u;
+	m[12] = c[N10G_NS_INDEX] / 1000u;
+	m[13] = c[N10G_NS_UBO] / 1000u;
+	m[15] = c[N10G_NS_BLIT] / 1000u;
+	known = (v[0] + v[1] + v[2] + v[6]) / 1000u + cop + sync + m[9] + m[10] + m[11] + m[12] + m[13] + m[15];
+	m[14] = us > known ? us - known : 0u;
+}
+
+static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
+{
+	uint64_t a[N10_M];
+	char b[149];
+
+	for (uint32_t i = 0; i < N10_M; i++) {
+		a[i] = m[i] / (div != 0u ? div : 1u);
+	}
+	(void)snprintf(b, sizeof(b), "N691B cb n=%u pass=%llu draw=%llu blit=%llu job=%llu bo=%llu tmp=%llu ub=%llu udyn=%llu ukb=%llu us=%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+	    n, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+	n10_sw_note(b);
 }
 
 // v689 (97.1): where the time of one command buffer over 100 ms went; us total, "sync" the surfaces' cache work
@@ -418,12 +475,21 @@ void n10_sw_run_end(int failed)
 	if (live != 0u) {       // v690 (gpu-port 101.5)
 		(void)n10_sw_op(9u, (pass < 0xffffffffull ? pass : 0xffffffffull) | (sync < 0xffffffffull ? sync : 0xffffffffull) << 32);
 	}
+	uint64_t m[N10_M];
+
+	n10_measure(us, sync, m);
 	if (ms > 100u) {
 		n10_sw_slow_line(ms, us, sync);
+		if (n10_slow_n <= 12u) {
+			n10_measure_line(n10_slow_n, m, 1u);
+		}
+	}
+	for (uint32_t i = 0; i < N10_M; i++) {
+		n10_m_sum[i] += m[i];
 	}
 	n10_t_sum[0] += pass;
 	n10_t_sum[1] += sync;
-	n10_t_sum[2] += us > pass + sync ? us - pass - sync : 0u;
+	n10_t_sum[2] += us > pass + sync + m[15] ? us - pass - sync - m[15] : 0u;      // v691: blits are their own figure
 	n10_t_each[n10_t_n++ % N10_SW_WINDOW] = us > 0xffffffffu ? 0xffffffffu : (uint32_t)us;
 	if (run == 3u || run % 200u == 0u) {
 		const uint32_t n = n10_t_n < N10_SW_WINDOW ? n10_t_n : N10_SW_WINDOW;
@@ -443,6 +509,8 @@ void n10_sw_run_end(int failed)
 		    n10_t_sum[0] / n10_t_n, n10_t_sum[1] / n10_t_n, n10_t_sum[2] / n10_t_n, sorted[(n * 9u - 1u) / 10u], sorted[n - 1u],
 		    __atomic_exchange_n(&n10_cop_us, 0u, __ATOMIC_RELAXED), __atomic_exchange_n(&n10_cop_bytes, 0u, __ATOMIC_RELAXED) >> 10);
 		n10_sw_note(b);
+		n10_measure_line(n10_t_n, n10_m_sum, n10_t_n);
+		memset(n10_m_sum, 0, sizeof(n10_m_sum));
 		n10_t_sum[0] = n10_t_sum[1] = n10_t_sum[2] = 0;
 		n10_t_n = 0;
 	}

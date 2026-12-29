@@ -52,7 +52,8 @@ int main(void)
     /* all handles, then one more */
     for (n = 0; n < N10_BOS; n++)
         h[n] = create(4096);
-    WANT(h[N10_BOS - 1] && !create(4096) && n10_drm_nomem && n10_drm_nomem_live == N10_BOS);
+    WANT(h[N10_BOS - 1] && !create(4096) && !n10_drm_nomem);        /* v691: one failure: Mesa asks again */
+    WANT(!create(4096) && n10_drm_nomem && n10_drm_nomem_live == N10_BOS);
     s = mock_submits;
     WANT(submit() && errno == ENOMEM && mock_submits == s);
     for (n = 0; n < N10_BOS; n++)
@@ -62,11 +63,8 @@ int main(void)
 
     /* an injected failure */
     mock_fail_create = mock_creates + 3;
-    WANT(create(4096) && create(4096) && !create(4096) && n10_drm_nomem);
-    s = mock_submits;
-    WANT(submit() && mock_submits == s);
-    n10_drm_nomem = 0;
-    WANT(!submit());
+    WANT(create(4096) && create(4096) && !create(4096) && !n10_drm_nomem);
+    WANT(create(4096) && !submit());                /* v691: it then works: no lasting error */
 
     /* surfaces */
     WANT(n10_drm_import(0, &s, &bpr, &bytes, &sfd) && n10_drm_import(100, &s, &bpr, &bytes, &sfd));

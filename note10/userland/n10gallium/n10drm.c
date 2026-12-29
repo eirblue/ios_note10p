@@ -22,6 +22,8 @@ uint32_t n10_drm_break_next;        /* v680 (C12): the next job goes to an unmap
 uint32_t n10_drm_nomem;
 uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
 uint32_t n10_drm_creates;
+uint64_t n10_drm_map_ns, n10_drm_free_ns;
+static unsigned failed_row;          /* v691: failed creates in a row */
 
 /*
  * v689 (gpu-port 97.1): where the time of the library's calls goes: WAIT ns, BO_CREATE ns, buffers made, their bytes, shader compiles, their ns.
@@ -140,12 +142,15 @@ static int create_bo(struct drm_panfrost_create_bo *c)
         uint64_t st[N10_STATS] = { 0 };
 
         (void)n10k_call(N10_SEL_STATS, NULL, 0, st, N10_STATS);
-        n10_drm_nomem = 1;
+        /* v691 (gpu-port 105.1): after the first failure Mesa gives its kept buffers back and asks again; the second in a row counts */
+        if (++failed_row >= 2u)
+            n10_drm_nomem = 1;
         n10_drm_nomem_asked = c->size;
         n10_drm_nomem_live = st[N10_STAT_LIVE];
         n10_drm_nomem_parked = st[N10_STAT_PARKED];
         return err(ENOMEM);
     }
+    failed_row = 0;
     n10_drm_creates++;
     slow_v[2]++;
     slow_v[3] += c->size;
@@ -216,13 +221,16 @@ int drmCloseBufferHandle(int fd, uint32_t handle)
     (void)fd;
     if (i < 0)
         return err(EINVAL);
+    const uint64_t t0 = slow_ns();
     if (bos[i].map)
         n10k_unmap((uint32_t)i, bos[i].map);
     if (pending == handle)
         pending = 0;
     bos[i].map = NULL;
     bos[i].live = 0;        /* before the kernel call: after it the handle may be given out again */
-    return n10k_call(N10_SEL_BO_FREE, &in, 1, NULL, 0) ? err(EIO) : 0;
+    const int failed = n10k_call(N10_SEL_BO_FREE, &in, 1, NULL, 0) != 0;
+    n10_drm_free_ns += slow_ns() - t0;
+    return failed ? err(EIO) : 0;
 }
 
 int drmIoctl(int fd, unsigned long request, void *arg)
@@ -283,7 +291,9 @@ void *n10_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, uint6
         errno = EINVAL;
         return MAP_FAILED;
     }
+    const uint64_t t0 = slow_ns();
     bos[i].map = n10k_map((uint32_t)i, bos[i].bytes);
+    n10_drm_map_ns += slow_ns() - t0;
     if (!bos[i].map) {
         errno = ENOMEM;
         return MAP_FAILED;
@@ -296,7 +306,9 @@ int n10_drm_unmap(void *addr, size_t length)
     (void)length;
     for (uint32_t i = 0; i < N10_BOS; i++)
         if (bos[i].live && bos[i].map == addr && addr) {
+            const uint64_t t0 = slow_ns();
             n10k_unmap(i, addr);
+            n10_drm_free_ns += slow_ns() - t0;
             bos[i].map = NULL;
             return 0;
         }

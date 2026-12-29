@@ -3,9 +3,9 @@
  * ends with 80 leaves its line; the time budget names what it left out; the speed parts start after "gpu shadow" or at the quiet time.
  * v689 (gpu-port 97.2): a refused surface of the display's size fails S22 (scenario 8); other refusals make it LIMITED (10, 12) and S23 too; a slow
  * buffer in the last 10 s fails S22 (11).
- * v690 (gpu-port 101): C38, C40, the clock ladder C41 and X9 at the top clock; X9's verdict is x9_ok (13: X9 passes only in its second run;
- * 14: a skipped frame never arms; 4: first=1289 rest=12.2 arms, no time is looked at); a failed C40 arms nothing (15); a refused level ends
- * the ladder (16).
+ * v690 (gpu-port 101): C38, C40 and X9 at the top clock; X9's verdict is x9_ok (13: X9 passes only in its second run;
+ * 14: a skipped frame never arms; 4: first=1289 rest=12.2 arms, no time is looked at); a failed C40 arms nothing (15).
+ * v691: a failed C43 makes S23 LIMITED (16); a failed C42 arms nothing (17).
  * cc -DN10T_HOST -I ../n10gallium n10gputest.c n10gputest_flow.c
  */
 #include <stdio.h>
@@ -161,10 +161,7 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 	if (sel == N10_SEL_CLOCK) {
 		CHECK(nin == 2u && nout == 5u);
 		if (in[0] == N10_CLK_SET) {
-			if (scenario == 16 && in[1] > 260000u) {
-				clk_fail = 1u;
-				clk_lvl = 156000u;
-			} else if (gpu_on != 0u && (mode_now & N10_MODE_CLOCK) != 0u) {
+			if (gpu_on != 0u && (mode_now & N10_MODE_CLOCK) != 0u) {
 				clk_lvl = (uint32_t)in[1];
 			}
 		} else if (in[0] == N10_CLK_TOP) {
@@ -207,7 +204,7 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 		first_speed_ms = (uint32_t)now_ms;
 	}
 	now_ms += scenario == 3 && atoi(num) == 9 ? 500u : child_ms;
-	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && (atoi(num) == 38 || atoi(num) == 40)) {
+	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && (atoi(num) == 38 || atoi(num) == 40 || atoi(num) == 42)) {
 		*code = 1;
 	}
 	if (scenario == 2 && strcmp(name, " gpuc:38") == 0) {
@@ -226,6 +223,12 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	if (scenario == 15 && strcmp(name, " gpuc:40") == 0) {
 		*code = 1;
 	}
+	if (scenario == 17 && strcmp(name, " gpuc:42") == 0) {
+		*code = 1;
+	}
+	if (scenario == 16 && strcmp(name, " gpuc:43") == 0) {
+		*code = 1;                                      /* v691: no loops: live runs, S23 is LIMITED */
+	}
 	if (scenario == 7 && strcmp(name, " gpux:9") == 0 && argv[5] == NULL) {
 		*code = 81;                                     /* passes only in its retry */
 	}
@@ -235,7 +238,7 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 int
 main(void)
 {
-	for (scenario = 1; scenario <= 16; scenario++) {
+	for (scenario = 1; scenario <= 17; scenario++) {
 		clk_lvl = 156000u;
 		clk_fail = clk_top = x9_runs = 0;
 		opened = mode_now = gpu_on = 0;
@@ -248,7 +251,7 @@ main(void)
 		sw_bbpid = 100;
 		sw_sbpid = 101;
 		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 || scenario == 13 || scenario == 14 ? 1u :
-		    scenario == 6 || scenario == 10 || scenario == 12 ? 11u : scenario == 8 || scenario == 11 || scenario == 15 ? 3u : 0u;
+		    scenario == 6 || scenario == 10 || scenario == 12 || scenario == 16 ? 11u : scenario == 8 || scenario == 11 || scenario == 15 || scenario == 17 ? 3u : 0u;
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
@@ -257,14 +260,13 @@ main(void)
 		CHECK(strstr(children, " gpux:9") != NULL);
 		CHECK(sw_req != 0u ? first_speed_ms < 100000u : first_speed_ms >= 400000u);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:41 gpux:12 gpuc:41 gpux:12 gpuc:41 gpux:12 gpuc:41 gpux:12"
-			    " gpuc:41 gpux:12 gpux:9 gpux:9") != NULL && strstr(text, "ran=5 planned=5") != NULL);
-			CHECK(strstr(text, "N690C41 ok=1 top=433000 khz=156000/260000/325000/377000/433000 rest=12/12/12/12/12 t=40 flt=0") != NULL);
+			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:42 gpuc:42 gpuc:43 gpuc:44 gpuc:45 gpuc:46 gpux:9 gpux:9") != NULL &&
+			    strstr(text, "ran=9 planned=9") != NULL);
 			CHECK(strstr(text, "N690X9 clk=433000 set=1") != NULL && clk_top == 433000u && clk_lvl == 156000u);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C38 rc=80") != NULL && strstr(children, " gpuc:40") != NULL);
 		} else if (scenario == 3) {
-			CHECK(strstr(text, "N668T left (time): C41") != NULL);
+			CHECK(strstr(text, "N668T left (time): C43 C44 C45 C46") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
 		} else if (scenario == 5 || scenario == 7) {
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && sw_arms == 0 && sw_kills == 1);
@@ -274,9 +276,11 @@ main(void)
 		} else if (scenario == 14) {
 			CHECK(strstr(text, "missing: X9") != NULL && sw_arms == 0);
 		} else if (scenario == 15) {
-			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S refused new=1 missing: C40") != NULL && sw_arms == 0 && sw_lives == 0);
+			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S refused new=5 missing: C40") != NULL && sw_arms == 0 && sw_lives == 0);
+		} else if (scenario == 17) {
+			CHECK(strstr(text, "N681S refused new=3 missing: C42") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 16) {
-			CHECK(strstr(text, "N690C41 ok=1 top=260000") != NULL && strstr(text, "N690C41L khz=325000 set=0") != NULL && clk_top == 260000u);
+			CHECK(sw_lives == 1 && strstr(text, "N681S23 ok=0") != NULL && strstr(text, "ref=0 LIMITED") != NULL);
 		} else if (scenario == 9) {                             /* the client opened and was gone: said, and no second arm */
 			CHECK(strstr(text, "N681S21 ok=0 client=2") != NULL && strstr(text, "why=2") != NULL && strstr(text, "N681S24 ok=1") != NULL);
 			CHECK(strstr(text, "N681S25") == NULL && sw_arms == 1);

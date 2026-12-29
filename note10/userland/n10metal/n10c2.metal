@@ -215,3 +215,53 @@ fragment float4 n10c40_fs(C40 in [[stage_in]], constant uint *u [[buffer(0)]])
 {
 	return float4(in.v.x, in.v.y, float(u[2] & 255u) / 255.0, float(u[3] & 255u) / 255.0);
 }
+
+// v691 C43 (gpu-port 105.4): loops whose round count only the GPU sees. u = rounds, inner rounds, stop sum
+fragment float4 n10c43_a_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]])
+{
+    uint x = 1;
+
+    for (uint i = 0; i < u[0]; i++) {
+        x = (x * 5u + i) & 255u;
+    }
+    return float4(float(x) / 255.0f, 0.0f, 0.0f, 1.0f);
+}
+
+fragment float4 n10c43_b_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]], texture2d<float> t [[texture(0)]])
+{
+    constexpr sampler s(filter::nearest);
+    uint sum = 0, i = 0;
+
+    for (; i < u[0]; i++) {
+        sum += uint(t.sample(s, float2((float(i) + 0.5f) / 16.0f, 0.5f)).x * 255.0f + 0.5f);
+        if (sum > u[2]) {
+            break;
+        }
+    }
+    return float4(float(sum & 255u) / 255.0f, float(i & 255u) / 255.0f, 0.0f, 1.0f);
+}
+
+fragment float4 n10c43_c_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]])
+{
+    uint x = 1;
+
+    for (uint i = 0; i < u[0]; i++) {
+        for (uint j = 0; j < u[1]; j++) {
+            x = (x * 3u + j + i) & 255u;
+        }
+    }
+    return float4(float(x) / 255.0f, 0.0f, 0.0f, 1.0f);
+}
+
+fragment float4 n10c43_e_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]])
+{
+    uint a = 10, b = 200;
+
+    for (uint i = 0; i < u[0]; i++) {
+        const uint old = a;
+
+        a = b;
+        b = old + 1u;
+    }
+    return float4(float(a & 255u) / 255.0f, float(b & 255u) / 255.0f, 0.0f, 1.0f);
+}

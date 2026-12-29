@@ -24,6 +24,7 @@
 #include "n10_gpu_job.h"
 #include "n10gputest.h"
 #include "n10c_scenes.h"
+#include "n10g.h"
 #include "n10c2_metallib.h"             /* n10c2_metallib[], n10c2_metallib_len: made by the workflow from n10c2.metal */
 
 extern CFMutableDictionaryRef IOServiceMatching(const char *name);
@@ -2168,6 +2169,140 @@ c_ladder(void)
 	s_sample();
 }
 
+/*
+ * v691 C42 (gpu-port 105.6): 30 frames, each a command buffer of 12 passes with 4 indexed draws; every draw's constants lie in a 128 KiB
+ * buffer at an offset of 4 modulo 16 (copied for the draw). Pass p, draw d fills 16 x 5 pixels, all are checked. bo and ukb are counted
+ * after the third frame: buffers made in those 27 frames, and KiB of constants copied per frame.
+ */
+static void
+c_cached(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c40_vs", @"n10c40_fs", 0, MTLPixelFormatRGBA8Unorm);
+	static const uint16_t corners[4] = { 0, 1, 2, 3 };
+	static uint8_t data[128u << 10];
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full)), index = c_buffer(corners, sizeof(corners)), u;
+	const uint32_t cache = c_part == 42u || c_part == 45u ? 1u : 0u, trim = c_part == 42u || c_part == 46u ? 1u : 0u;
+	uint32_t want[12][4], bad = 0, done = 0, ms = 0;
+	uint64_t k0[4] = { 0 }, k1[4] = { 0 }, n0[N10G_COUNTS] = { 0 }, n1[N10G_COUNTS] = { 0 };
+	void (*counts)(uint64_t *) = NULL;
+	void *mesa = dlopen(N10_BUNDLE "/n10mesa.dylib", RTLD_NOW);
+
+	if (mesa != NULL) {
+		*(void **)&counts = dlsym(mesa, "n10g_counts");
+	}
+	for (uint32_t i = 0; i < 48u; i++) {
+		uint32_t w[4];
+
+		for (uint32_t k = 0; k < 4u; k++) {
+			w[k] = (i * 5u + k * 61u + 7u) & 255u;
+		}
+		want[i / 4u][i % 4u] = w[0] | w[1] << 8 | w[2] << 16 | w[3] << 24;
+		memcpy(data + 4u + i * 2048u, w, sizeof(w));
+	}
+	u = c_buffer(data, sizeof(data));
+	if (ps != nil && full != nil && index != nil && u != nil) {
+		const uint64_t start = n10t_now_ms();
+
+		for (uint32_t f = 0; f < 30u && n10t_now_ms() - start < 40000u; f++, done++) {
+			if (f == 3u && c_kstats != NULL && counts != NULL) {
+				(void)c_kstats(k0);
+				counts(n0);
+			}
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [c_q commandBuffer];
+
+				for (uint32_t p = 0; p < 12u; p++) {
+					id<MTLRenderCommandEncoder> enc =
+					    [cb renderCommandEncoderWithDescriptor:c_pass(c_target, p ? MTLLoadActionLoad : MTLLoadActionClear, 0, 0, 1)];
+
+					[enc setRenderPipelineState:ps];
+					[enc setVertexBuffer:full offset:0 atIndex:1];
+					for (uint32_t d = 0; d < 4u; d++) {
+						const NSUInteger at = 4u + (p * 4u + d) * 2048u;
+						const MTLScissorRect r = { d * 16u, p * 5u, 16u, 5u };
+
+						[enc setVertexBuffer:u offset:at atIndex:0];
+						[enc setFragmentBuffer:u offset:at atIndex:0];
+						[enc setScissorRect:r];
+						[enc drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexCount:4 indexType:MTLIndexTypeUInt16
+						    indexBuffer:index indexBufferOffset:0];
+					}
+					[enc endEncoding];
+				}
+				[cb commit];
+				[cb waitUntilCompleted];
+				bad += [cb status] != MTLCommandBufferStatusCompleted ? 4096u : 0u;
+				c_read();
+				for (uint32_t i = 0; i < 64u * 60u; i++) {
+					bad += c_px[i] != want[i / 64u / 5u][i % 64u / 16u] ? 1u : 0u;
+				}
+			}
+		}
+		ms = (uint32_t)(n10t_now_ms() - start);
+		if (c_kstats != NULL && counts != NULL) {
+			(void)c_kstats(k1);
+			counts(n1);
+		}
+	}
+	n10g_say(c_conn, "N691C42 ok=%u cache=%u trim=%u bad=%u frames=%u ms=%u bo=%u ukb=%u", done == 30u && bad == 0u ? 1u : 0u, cache, trim, bad,
+	    done, ms, (uint32_t)(k1[3] - k0[3]), (uint32_t)(((n1[N10G_UB_BYTES] - n0[N10G_UB_BYTES]) >> 10) / 27u));
+	[u release];
+	[index release];
+	[full release];
+	[(id)ps release];
+}
+
+/* v691 C43 (gpu-port 105.4): the four loop shaders, five cases, against the CPU's model */
+static void
+c_loops(void)
+{
+	static NSString *const names[4] = { @"n10c43_a_fs", @"n10c43_b_fs", @"n10c43_c_fs", @"n10c43_e_fs" };
+	id<MTLRenderPipelineState> ps[4];
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	uint32_t texels[16], ok[CS43_CASES] = { 0 };
+	id<MTLTexture> t;
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
+
+	cs43_texels(texels);
+	t = c_texture(MTLPixelFormatRGBA8Unorm, 16, 1, texels, 64);
+	for (uint32_t i = 0; i < 4u; i++) {
+		ps[i] = c_pipeline(@"n10c2_vs", names[i], 0, MTLPixelFormatRGBA8Unorm);
+	}
+	for (uint32_t i = 0; i < CS43_CASES; i++) {
+		const uint32_t which = cs43_u[i][3], want = cs43_want(i);
+		uint32_t n = 0;
+
+		if (ps[which] == nil || full == nil || t == nil) {
+			continue;
+		}
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [c_q commandBuffer];
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 1)];
+
+			[enc setRenderPipelineState:ps[which]];
+			[enc setVertexBuffer:full offset:0 atIndex:0];
+			[enc setVertexBuffer:full offset:0 atIndex:1];
+			[enc setFragmentBytes:cs43_u[i] length:16 atIndex:0];
+			[enc setFragmentTexture:t atIndex:0];
+			[enc setFragmentSamplerState:near atIndex:0];
+			[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			c_finish(cb, enc);
+			c_read();
+			for (uint32_t j = 0; j < 4096u; j++) {
+				n += c_px[j] == want ? 1u : 0u;
+			}
+			ok[i] = [cb status] == MTLCommandBufferStatusCompleted && n == 4096u ? 1u : 0u;
+		}
+	}
+	n10g_say(c_conn, "N691C43 ok=%u a=%u b=%u c=%u d=%u e=%u", ok[0] & ok[1] & ok[2] & ok[3] & ok[4], ok[0], ok[1], ok[2], ok[3], ok[4]);
+	for (uint32_t i = 0; i < 4u; i++) {
+		[(id)ps[i] release];
+	}
+	[near release];
+	[t release];
+	[full release];
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -2187,8 +2322,13 @@ n10gpu_c(uint32_t part)
 		}
 		return r;
 	}
-	if (part == 15u) {
-		(void)setenv("N10_BOCACHE", "1", 1);
+	/* v691 (gpu-port 105.1): the library keeps pool buffers unless told; C9's part 9 measures without, part 15 with. C42: 44 and 46 without
+	 * the cache, 44 and 45 without the trim of copied constants */
+	if (part == 9u || part == 44u || part == 46u) {
+		(void)setenv("N10_BOCACHE", "0", 1);
+	}
+	if (part == 44u || part == 45u) {
+		(void)setenv("N10_TRIM", "0", 1);
 	}
 	@autoreleasepool {
 		void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
@@ -2260,6 +2400,8 @@ n10gpu_c(uint32_t part)
 			case 39: c_account(); break;
 			case 40: c_blocks(); break;
 			case 41: c_ladder(); break;
+			case 42: case 44: case 45: case 46: c_cached(); break;
+			case 43: c_loops(); break;
 			default: break;
 			}
 		}

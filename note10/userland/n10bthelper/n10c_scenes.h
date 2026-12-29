@@ -396,4 +396,50 @@ static inline uint32_t cs36_want(unsigned bpp, unsigned x, unsigned y, unsigned 
     return bpp == 4u ? b2 | b1 << 8 | b0 << 16 | 0xff000000u : bpp == 2u ? b0 | b1 << 8 | 0xff000000u : b0 | 0xff000000u;
 }
 
+/* v691 C43 (gpu-port 105.4): loops. Constants: rounds, inner rounds, stop sum, shader (0 count, 1 texture sum with an early exit, 2 loop in a
+ * loop, 3 two values that swap). Case 3 is case 0 with no round. */
+#define CS43_CASES      5u
+CS_DATA uint32_t cs43_u[CS43_CASES][4] = { { 37, 0, 0, 0 }, { 16, 0, 120, 1 }, { 5, 7, 0, 2 }, { 0, 0, 0, 0 }, { 5, 0, 0, 3 } };
+
+/* the 16 x 1 texture of shader 1: red = 3 * i + 1 */
+static inline void cs43_texels(uint32_t px[16])
+{
+    for (unsigned i = 0; i < 16; i++)
+        px[i] = 0xff000000u | (3 * i + 1);
+}
+
+/* the one colour case i must give */
+static inline uint32_t cs43_want(unsigned i)
+{
+    const uint32_t *u = cs43_u[i];
+    uint32_t x = 1, a = 10, b = 200, sum = 0, k = 0;
+
+    switch (u[3]) {
+    case 0:
+        for (; k < u[0]; k++)
+            x = (x * 5 + k) & 255;
+        break;
+    case 1:
+        for (; k < u[0]; k++) {
+            sum += 3 * k + 1;
+            if (sum > u[2])
+                break;
+        }
+        return 0xff000000u | (sum & 255) | (k & 255) << 8;
+    case 2:
+        for (; k < u[0]; k++)
+            for (uint32_t j = 0; j < u[1]; j++)
+                x = (x * 3 + j + k) & 255;
+        break;
+    default:
+        for (; k < u[0]; k++) {
+            const uint32_t old = a;
+            a = b;
+            b = old + 1;
+        }
+        return 0xff000000u | (a & 255) | (b & 255) << 8;
+    }
+    return 0xff000000u | x;
+}
+
 #endif

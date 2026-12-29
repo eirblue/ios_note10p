@@ -28,6 +28,10 @@ int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *
 void n10_drm_import_end(uint32_t handle);
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
 extern uint32_t n10_drm_creates;
+/* v691 (gpu-port 105.6): ns spent mapping, and unmapping and freeing, buffers */
+extern uint64_t n10_drm_map_ns, n10_drm_free_ns;
+/* v691 (105.1): gives the buffers Mesa keeps back; defined by n10bocache.py in pan_bo.c (the device build only) */
+void n10_bo_evict_all(void);
 int n10_drm_kstats(uint64_t *s);
 
 /* v689 (gpu-port 97.1): the times of the library's calls; also used by the patched panfrost_shader_get */

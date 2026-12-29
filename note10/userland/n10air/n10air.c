@@ -1,6 +1,6 @@
 /* n10air <function.bc> (GPU design 44, R3a; v678 design 54.2): one AIR (Metal) function -> NIR -> Bifrost for GPU 0x7211.
  * Reads LLVM through LLVM-C. Supported: arguments described by the air.vertex / air.fragment metadata, acyclic control flow of at most
- * 64 blocks (flattened: every block gets a condition, phi = selection by edge condition), integer and float arithmetic and comparisons,
+ * 128 blocks (flattened: every block gets a condition, phi = selection by edge condition; v691: a natural loop is a NIR loop around its blocks), integer and float arithmetic and comparisons,
  * conversions, buffer loads, 2D and, v689, 3D texture sampling and the calls listed in call(). half is computed as float32; narrow integers are kept
  * zero extended in 32 bits. Anything else stops with a reason; nothing is guessed.
  *
@@ -48,7 +48,9 @@
 #define GPU_ID 0x7211
 #define MAX_VALUES 4096
 #define MAX_MEMBERS 8
-#define MAX_BLOCKS 64
+#define MAX_BLOCKS 128
+#define MAX_LOOP_PHIS 32
+#define MAX_ROUNDS 1024u          /* v691 (gpu-port 105.4): a wrong shader must not hang the GPU */
 
 /* an LLVM value's NIR form: a vector (def), a pointer into a UBO (def = byte offset), a returned struct (members), a texture or sampler */
 enum kind { V_DEF, V_PTR, V_STRUCT, V_TEX, V_SMP };
@@ -89,6 +91,9 @@ static nir_def *edge[MAX_BLOCKS][MAX_BLOCKS], *block_cond;
 static unsigned block_now;
 static struct { LLVMValueRef inst; nir_def *cond; } returns[MAX_BLOCKS];
 static unsigned nreturns;
+/* v691: reached blocks (2), back edges [latch][header], the blocks of each header's loop [header][block] */
+static uint8_t state[MAX_BLOCKS], back_edge[MAX_BLOCKS][MAX_BLOCKS], member[MAX_BLOCKS][MAX_BLOCKS], header[MAX_BLOCKS], done[MAX_BLOCKS];
+static int looped;
 
 #ifdef N10_AS_LIB
 static jmp_buf escape;
@@ -683,11 +688,26 @@ static unsigned block_index(LLVMBasicBlockRef bb)
     return 0;
 }
 
+/* v691: what an incoming value of a phi stands for; a pointer keeps its buffer in *ubo (-1 = none yet) and gives its offset */
+static nir_def *phi_value(LLVMValueRef in, int *ubo)
+{
+    struct value *s = find(in);
+
+    if (!s || s->kind != V_PTR)
+        return vec_of(in);
+    if (*ubo >= 0 && *ubo != s->index)
+        stop("phi of two buffers");
+    *ubo = s->index;
+    return s->def;
+}
+
 static void phi(LLVMValueRef inst)
 {
     const unsigned n = LLVMCountIncoming(inst);
     const int members = LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMStructTypeKind ? (int)LLVMCountStructElementTypes(LLVMTypeOf(inst)) : 0;
     nir_def *val = NULL, *m[MAX_MEMBERS] = { NULL };
+
+    int ubo = -1;
 
     if (members > MAX_MEMBERS)
         stop("phi of a large struct");
@@ -705,7 +725,7 @@ static void phi(LLVMValueRef inst)
                 m[k] = !m[k] ? d : d ? pick(c, d, m[k]) : m[k];
             }
         } else {
-            nir_def *d = vec_of(in);
+            nir_def *d = phi_value(in, &ubo);
             val = val ? pick(c, d, val) : d;
         }
     }
@@ -716,7 +736,14 @@ static void phi(LLVMValueRef inst)
     } else {
         if (!val)
             stop_at("phi", inst);
-        define(inst, val);
+        if (ubo >= 0) {
+            struct value *x = add(inst);
+            x->kind = V_PTR;
+            x->index = ubo;
+            x->def = val;
+        } else {
+            define(inst, val);
+        }
     }
 }
 
@@ -877,7 +904,7 @@ static void instruction(LLVMValueRef inst)
 
 /* ---- control flow ---- */
 
-static void visit(unsigned i, uint8_t *state)
+static void visit(unsigned i)
 {
     state[i] = 1;
     LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[i]);
@@ -885,9 +912,9 @@ static void visit(unsigned i, uint8_t *state)
     for (unsigned k = 0; k < n; k++) {
         const unsigned s = block_index(LLVMGetSuccessor(term, k));
         if (state[s] == 1)
-            stop("loop");
-        if (!state[s])
-            visit(s, state);
+            back_edge[i][s] = header[s] = 1;
+        else if (!state[s])
+            visit(s);
     }
     state[i] = 2;
     order[norder++] = i;            /* post order: walked backwards */
@@ -933,13 +960,168 @@ static void terminator(LLVMValueRef term)
     }
 }
 
-/* every instruction of the function, block by block in topological order */
+/* v691 (gpu-port 105.4): block i is in the loop of header h, and so are its predecessors up to h */
+static void grow(unsigned h, unsigned i)
+{
+    if (i == h || member[h][i])
+        return;
+    if (!i)
+        stop("loop shape");         /* a way into the loop that does not pass its header */
+    member[h][i] = 1;
+    for (unsigned p = 0; p < nblocks; p++) {
+        LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[p]);
+        const unsigned n = state[p] && term ? LLVMGetNumSuccessors(term) : 0;
+        for (unsigned k = 0; k < n; k++)
+            if (block_index(LLVMGetSuccessor(term, k)) == i) {
+                grow(h, p);
+                break;
+            }
+    }
+}
+
+/* the instructions of block i from `from` on, then its terminator */
+static void run_block(unsigned i, nir_def *cond, LLVMValueRef from)
+{
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[i]);
+
+    block_now = i;
+    block_cond = cond;
+    if (!block_cond)
+        stop("block without a way in");
+    for (LLVMValueRef v = from; v && v != term; v = LLVMGetNextInstruction(v))
+        instruction(v);
+    if (!term)
+        stop("no terminator");
+    terminator(term);
+}
+
+/* the OR of the conditions of the edges into i from inside (in = 1) or outside the loop of i; NULL = no edge */
+static nir_def *way_in(unsigned i, int in)
+{
+    nir_def *c = NULL;
+
+    for (unsigned p = 0; p < nblocks; p++)
+        if (edge[p][i] && (in < 0 || member[i][p] == in))
+            c = c ? nir_ior(&b, c, edge[p][i]) : edge[p][i];
+    return c;
+}
+
+/* a header phi's value from the incoming edges inside (1) or outside (0) its loop; NULL = none */
+static nir_def *loop_value(LLVMValueRef inst, unsigned h, int in, int *ubo)
+{
+    nir_def *val = NULL;
+
+    for (unsigned i = 0; i < LLVMCountIncoming(inst); i++) {
+        const unsigned p = block_index(LLVMGetIncomingBlock(inst, i));
+        nir_def *c = edge[p][h];
+        if (!c || member[h][p] != in)
+            continue;
+        nir_def *d = phi_value(LLVMGetIncomingValue(inst, i), ubo);
+        val = val ? pick(c, d, val) : d;
+    }
+    return val;
+}
+
+static nir_variable *loop_var(const nir_def *d)
+{
+    const enum glsl_base_type base = d->bit_size == 1 ? GLSL_TYPE_BOOL : d->bit_size == 8 ? GLSL_TYPE_UINT8
+                                     : d->bit_size == 16 ? GLSL_TYPE_UINT16 : d->bit_size == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT;
+
+    return nir_local_variable_create(b.impl, glsl_vector_type(base, d->num_components), "l");
+}
+
+static void emit(unsigned h);
+
+/*
+ * The loop of header h as a NIR loop: the header phis and "the header is active" are variables, set before the loop from the edges from
+ * outside and at the end of a round from the back edges. All blocks of the loop are written inside, still with their conditions. The only
+ * break is at the end, so the values of an invocation's last round are the ones seen after the loop.
+ */
+static void loop(unsigned h)
+{
+    LLVMValueRef phis[MAX_LOOP_PHIS], inst = LLVMGetFirstInstruction(blocks[h]);
+    nir_variable *var[MAX_LOOP_PHIS];
+    int ubo[MAX_LOOP_PHIS];
+    unsigned n = 0;
+    nir_def *in = way_in(h, 0);
+
+    if (!in)
+        stop("block without a way in");
+    looped = 1;
+    for (; inst && LLVMGetInstructionOpcode(inst) == LLVMPHI; inst = LLVMGetNextInstruction(inst), n++) {
+        if (n == MAX_LOOP_PHIS)
+            stop("more than %u loop phis", MAX_LOOP_PHIS);
+        if (LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMStructTypeKind)
+            stop("loop phi of a struct");
+        phis[n] = inst;
+        ubo[n] = -1;
+        nir_def *d = loop_value(inst, h, 0, &ubo[n]);
+        if (!d)
+            stop("loop phi without a start");
+        var[n] = loop_var(d);
+        nir_store_var(&b, var[n], d, BITFIELD_MASK(d->num_components));
+    }
+    nir_variable *active = loop_var(in), *rounds = nir_local_variable_create(b.impl, glsl_uint_type(), "n");
+    nir_store_var(&b, active, in, 1);
+    nir_store_var(&b, rounds, nir_imm_int(&b, 0), 1);
+
+    nir_loop *l = nir_push_loop(&b);
+    for (unsigned i = 0; i < n; i++) {
+        nir_def *d = nir_load_var(&b, var[i]);
+        if (ubo[i] >= 0) {
+            struct value *x = add(phis[i]);
+            x->kind = V_PTR;
+            x->index = ubo[i];
+            x->def = d;
+        } else {
+            define(phis[i], d);
+        }
+    }
+    run_block(h, nir_load_var(&b, active), inst);
+    for (unsigned at = norder; at--;)
+        if (member[h][order[at]] && !done[order[at]])
+            emit(order[at]);
+
+    nir_def *again = way_in(h, 1), *next[MAX_LOOP_PHIS];
+    if (!again)
+        again = nir_imm_bool(&b, false);
+    for (unsigned i = 0; i < n; i++) {          /* all new values first: one phi may use another */
+        next[i] = loop_value(phis[i], h, 1, &ubo[i]);
+        if (next[i] && (next[i]->bit_size != glsl_get_bit_size(var[i]->type) || next[i]->num_components != glsl_get_vector_elements(var[i]->type)))
+            stop("loop phi types");
+    }
+    for (unsigned i = 0; i < n; i++)
+        if (next[i])
+            nir_store_var(&b, var[i], next[i], BITFIELD_MASK(next[i]->num_components));
+    nir_store_var(&b, active, again, 1);
+    nir_def *count = nir_iadd_imm(&b, nir_load_var(&b, rounds), 1);
+    nir_store_var(&b, rounds, count, 1);
+    nir_push_if(&b, nir_ior(&b, nir_inot(&b, again), nir_uge(&b, count, nir_imm_int(&b, MAX_ROUNDS))));
+    nir_jump(&b, nir_jump_break);
+    nir_pop_if(&b, NULL);
+    nir_pop_loop(&b, l);
+}
+
+static void emit(unsigned i)
+{
+    done[i] = 1;
+    if (header[i])
+        loop(i);
+    else
+        run_block(i, i ? way_in(i, -1) : nir_imm_bool(&b, true), LLVMGetFirstInstruction(blocks[i]));
+}
+
+/* every instruction of the function, block by block in topological order; the blocks of a loop together, at their header */
 static void body(LLVMValueRef fn)
 {
-    uint8_t state[MAX_BLOCKS] = { 0 };
-
     nblocks = norder = nreturns = 0;
+    looped = 0;
     memset(edge, 0, sizeof(edge));
+    memset(state, 0, sizeof(state));
+    memset(back_edge, 0, sizeof(back_edge));
+    memset(member, 0, sizeof(member));
+    memset(header, 0, sizeof(header));
+    memset(done, 0, sizeof(done));
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
         if (nblocks == MAX_BLOCKS)
             stop("more than %u blocks", MAX_BLOCKS);
@@ -947,22 +1129,17 @@ static void body(LLVMValueRef fn)
     }
     if (!nblocks)
         stop("no blocks");
-    visit(0, state);
-    for (unsigned at = norder; at--;) {
-        block_now = order[at];
-        block_cond = block_now ? NULL : nir_imm_bool(&b, true);
-        for (unsigned p = 0; p < nblocks; p++)
-            if (edge[p][block_now])
-                block_cond = block_cond ? nir_ior(&b, block_cond, edge[p][block_now]) : edge[p][block_now];
-        if (!block_cond)
-            stop("block without a way in");
-        LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[block_now]);
-        for (LLVMValueRef i = LLVMGetFirstInstruction(blocks[block_now]); i && i != term; i = LLVMGetNextInstruction(i))
-            instruction(i);
-        if (!term)
-            stop("no terminator");
-        terminator(term);
-    }
+    visit(0);
+    for (unsigned h = 0; h < nblocks; h++)
+        if (header[h]) {
+            for (unsigned p = 0; p < nblocks; p++)
+                if (back_edge[p][h])
+                    grow(h, p);
+            member[h][h] = 1;
+        }
+    for (unsigned at = norder; at--;)
+        if (!done[order[at]])
+            emit(order[at]);
     if (!nreturns)
         stop("no ret");
 }
@@ -1241,6 +1418,8 @@ static nir_shader *translate(LLVMModuleRef module, options_fn options, void *dat
     outputs(e[1], stage, link);
 
     nir_shader *nir = b.shader;
+    if (looped)                     /* v691: shaders without loops keep the NIR of before */
+        (void)nir_lower_vars_to_ssa(nir);
     /* a sampler variable per unit, as the GL front end would declare (the TGSI path of the host check reads them) */
     u_foreach_bit(unit, units) {
         nir_variable *var = nir_variable_create(nir, nir_var_uniform,

@@ -946,7 +946,7 @@ static int n10_pipe_new(uint64_t pair)
 		{ "n10g_mipmaps", (void **)&n10_lib.mipmaps }, { "n10g_copy", (void **)&n10_lib.copy },
 		{ "n10g_connect", (void **)&n10_lib.connect }, { "n10g_times", (void **)&n10_lib.times },
 		{ "n10g_texture3", (void **)&n10_lib.texture3 }, { "n10g_write3", (void **)&n10_lib.write3 },
-		{ "n10g_slow", (void **)&n10_lib.slow },
+		{ "n10g_slow", (void **)&n10_lib.slow }, { "n10g_counts", (void **)&n10_lib.counts },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 
