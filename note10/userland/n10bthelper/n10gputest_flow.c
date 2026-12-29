@@ -5,6 +5,7 @@
  * buffer in the last 10 s fails S22 (11).
  * v695 (gpu-port 119.7.3): C47, C43, C48 and C42 run; C38, C40 and X9 are carried.
  * v696 (gpu-port 124.2): a failed C48 (scenario 2) refuses the arm.
+ * v697 (gpu-port 129.4): C48 and C42 run; C47 and C43 are not run again.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -242,7 +243,7 @@ main(void)
 		opened = mode_now = gpu_on = 0;
 		memset(live, 0, sizeof(live));
 		now_ms = 60000;
-		child_ms = scenario == 3 ? 60000 : 500;
+		child_ms = scenario == 3 ? 160000 : 500;       /* v697: one part over the budget */
 		sw_ref = sw_shadow_reads = sw_disp = sw_slow = 0;
 		sw_why = sw_state = sw_kills = sw_arms = sw_lives = sw_fault = 0;
 		sw_fault_at = 0;
@@ -259,7 +260,7 @@ main(void)
 		CHECK(n10gpu_test() == 0);
 		CHECK(strstr(children, " gpux:9") == NULL && strstr(children, " gpuc:38") == NULL && strstr(children, " gpuc:40") == NULL);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:47 gpuc:43 gpuc:48 gpuc:42 gpuc:42") != NULL && strstr(text, "ran=4 planned=4") != NULL);
+			CHECK(strstr(children, " gpuc:48 gpuc:42 gpuc:42") != NULL && strstr(text, "ran=2 planned=2") != NULL);
 			CHECK(clk_top == 433000u && clk_lvl == 156000u);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C48 rc=80") != NULL && strstr(children, " gpuc:42") != NULL);

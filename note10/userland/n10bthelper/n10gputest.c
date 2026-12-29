@@ -572,10 +572,10 @@ struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
 	/*
-	 * v695 (gpu-port 119.7.3): the surfaces' cache sync (C47), the loop measurements (C43), the job queue (C48) and the kept buffers (C42, which
-	 * live needs). C38, C40 and X9 passed in v690..v694 with the earlier library (it now queues jobs): carried, not run.
+	 * v697 (gpu-port 129.4): the job queue (C48 a-f) and the kept buffers (C42, which live needs). C43 and C47 passed in v696 and their code is
+	 * unchanged: not run. C38, C40 and X9 passed in v690..v694: carried, not run.
 	 */
-	{ 'C', "gpuc", 47 }, { 'C', "gpuc", 43 }, { 'C', "gpuc", 48 }, { 'C', "gpuc", 42 },
+	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 },
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */

@@ -1,7 +1,7 @@
 /* n10drm (GPU design 35.2 / 42, R2b): the part of libdrm that Mesa's panfrost driver calls, on our GPU service
  * (n10_gpu_abi.h). Handles given to Mesa are the kernel's + 1 (GEM's 0 means "none"). v695 (gpu-port 119.3): SUBMIT keeps the job's id
- * and returns; drain waits for all of them in order, at a fence wait, a wait for a buffer they use, a cache sync of a surface they use and
- * the full queue. N10_QUEUE_JOBS=0: SUBMIT waits, as before. */
+ * and returns; drain waits for all of them in order, at a fence wait and a cache sync of a surface they use. v697 (129.1): a full queue
+ * waits for the oldest job only, a wait for a buffer for the jobs up to the last one that uses it. N10_QUEUE_JOBS=0: SUBMIT waits, as before. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +29,9 @@ static unsigned failed_row;          /* v691: failed creates in a row */
 #define DEAD_MAX 64u
 static uint64_t queued[N10_QUEUE];
 static uint32_t nqueued, ndead, dead[DEAD_MAX];
-static uint8_t busy[N10_BOS];
+static uint64_t last[N10_BOS];              /* v697: the number of the last job that uses the buffer; unfinished while > done */
+static uint64_t done;                       /* jobs waited for; queued[i] is job done + 1 + i */
+uint64_t n10_drm_qf_n, n10_drm_qf_ns;       /* v697 (129.3): waits because the queue was full */
 uint32_t n10_drm_queue_bad;             /* the first bad status since it was last taken */
 uint32_t n10_drm_flush_only;            /* a fence wait does not drain (finish_frame inside an open command buffer) */
 uint64_t n10_drm_hw_us;                 /* 119.5: GPU time of the done jobs */
@@ -178,12 +180,12 @@ static int create_bo(struct drm_panfrost_create_bo *c)
     return 0;
 }
 
-/* waits for every queued job in submit order, then gives back the handles freed meanwhile; 0 = every job was waited for */
-int n10_drm_drain(void)
+/* waits for the oldest n queued jobs in submit order; with none left it gives back the handles freed meanwhile; 0 = all were waited for */
+static int wait_oldest(uint32_t n)
 {
     int lost = 0;
 
-    for (uint32_t i = 0; i < nqueued; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         uint64_t wait[2] = { queued[i], WAIT_MS }, r[4] = { N10_ST_PENDING, 0, 0, 0 };
         const uint64_t t0 = slow_ns();
         const int failed = n10k_call(N10_SEL_WAIT, wait, 2, r, 4);
@@ -197,8 +199,11 @@ int n10_drm_drain(void)
             n10_drm_queue_bad = st;
         n10_drm_last_status = n10_drm_queue_bad ? n10_drm_queue_bad : st;   /* a later good job does not clear it */
     }
-    nqueued = 0;
-    memset(busy, 0, sizeof(busy));
+    done += n;
+    nqueued -= n;
+    memmove(queued, queued + n, nqueued * sizeof(queued[0]));
+    if (nqueued)
+        return lost ? -1 : 0;       /* the kernel refuses BO_FREE while a job is unfinished */
     for (uint32_t i = 0; i < ndead; i++) {
         uint64_t in = dead[i];
 
@@ -206,6 +211,11 @@ int n10_drm_drain(void)
     }
     ndead = 0;
     return lost ? -1 : 0;
+}
+
+int n10_drm_drain(void)
+{
+    return wait_oldest(nqueued);
 }
 
 /* the first bad status of the jobs drained since the last call, 0 = none */
@@ -239,18 +249,24 @@ static int submit(const struct drm_panfrost_submit *s)
         n10_drm_break_next = 0;             /* v680 (C12): a wanted fault */
         in[0] = 0xF0000000ull;
     }
-    if (nqueued == N10_QUEUE)
-        (void)n10_drm_drain();
+    if (nqueued == N10_QUEUE) {
+        const uint64_t t0 = slow_ns();
+
+        (void)wait_oldest(1);
+        n10_drm_qf_n++;
+        n10_drm_qf_ns += slow_ns() - t0;
+    }
     if (n10k_call(N10_SEL_SUBMIT, in, 2, &id, 1))
         return err(EIO);
     n10_drm_jobs++;
     queued[nqueued++] = id;
     const uint32_t *handles = (const uint32_t *)(uintptr_t)s->bo_handles;
     if (!handles || !s->bo_handle_count)
-        memset(busy, 1, sizeof(busy));
+        for (uint32_t i = 0; i < N10_BOS; i++)
+            last[i] = done + nqueued;
     for (uint32_t i = 0; handles && i < s->bo_handle_count; i++)
         if (handles[i] >= 1 && handles[i] <= N10_BOS)
-            busy[handles[i] - 1] = 1;
+            last[handles[i] - 1] = done + nqueued;
     if (queue_on())
         return 0;
     return n10_drm_drain() || n10_drm_take() ? err(EIO) : 0;
@@ -339,11 +355,11 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 
         if ((i = idx(w->handle)) < 0)
             return err(EINVAL);
-        if (!busy[i])
+        if (last[i] <= done)
             return 0;
         if (!w->timeout_ns)                             /* v695: Mesa's cache asks before it reuses a buffer */
             return err(ETIMEDOUT);
-        return n10_drm_drain() ? err(EIO) : 0;
+        return wait_oldest((uint32_t)(last[i] - done)) ? err(EIO) : 0;
     }
     case DRM_IOCTL_PANFROST_MADVISE: {
         struct drm_panfrost_madvise *m = arg;
@@ -492,7 +508,7 @@ int n10_drm_surf_sync(uint32_t handle, uint32_t dir)
 
     /* v695 (119.3): a queued job may still use this surface, under this handle or another one */
     for (uint32_t j = 0; i >= 0 && bos[i].surface && nqueued && j < N10_BOS; j++)
-        if (busy[j] && bos[j].surface == bos[i].surface) {
+        if (last[j] > done && bos[j].surface == bos[i].surface) {
             (void)n10_drm_drain();
             break;
         }

@@ -106,7 +106,7 @@ int n10g_pass(struct n10g_pass *p);
 /* v691 (gpu-port 105.6): totals since the process started: passes, draws, blits, GPU jobs, buffers made for set...Bytes vertex data, constant
  * copies, those with a computed offset, their bytes; then ns in the thread handover, map, unmap and free, index scan, constants, blits */
 enum { N10G_PASS, N10G_DRAW, N10G_BLIT, N10G_JOB, N10G_TMP, N10G_UB, N10G_UB_COMPUTED, N10G_UB_BYTES, N10G_NS_THREAD, N10G_NS_MAP,
-       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_SKIP, N10G_US_HW, N10G_COUNTS };  /* v692: surface cleans left out */
+       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_SKIP, N10G_US_HW, N10G_QF, N10G_NS_QF, N10G_COUNTS };  /* v692: surface cleans left out */
 void n10g_counts(uint64_t out[N10G_COUNTS]);
 /* v695 (gpu-port 119.1): where the last n10g_surface that returned NULL was refused: 2 = library, 3 = kernel */
 uint32_t n10g_refusal(void);

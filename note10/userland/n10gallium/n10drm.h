@@ -35,7 +35,7 @@ void n10_drm_import_end(uint32_t handle);
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
 extern uint32_t n10_drm_creates;
 /* v691 (gpu-port 105.6): ns spent mapping, and unmapping and freeing, buffers */
-extern uint64_t n10_drm_map_ns, n10_drm_free_ns;
+extern uint64_t n10_drm_map_ns, n10_drm_free_ns, n10_drm_qf_n, n10_drm_qf_ns;
 /* v691 (105.1): gives the buffers Mesa keeps back; defined by n10bocache.py in pan_bo.c (the device build only) */
 void n10_bo_evict_all(void);
 int n10_drm_kstats(uint64_t *s);

@@ -1126,14 +1126,15 @@ q_bad(uint32_t first, uint32_t passes)
 /*
  * v695 C48 (gpu-port 119.3): the job queue. (a) 60 passes in one command buffer (more than 16 jobs), pixels equal to N10_QUEUE_JOBS=0;
  * (b) per-pass buffers are freed while later passes are queued and the library keeps no more buffers each time; (c) 1000 small passes,
- * pool buffers used again; (d) a fault in pass 2 of 5: the command buffer reports it, the next one works.
+ * pool buffers used again; (d) a fault in pass 2 of 5: the command buffer reports it, the next one works. v697 (129.1): (e) 200 passes
+ * (more than 200 jobs, pool buffers used again), pixels equal to N10_QUEUE_JOBS=0; (f) a fault in the first pass of 40 (the queue fills).
  */
 static void
 c_queue(void)
 {
 	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c40_vs", @"n10c40_fs", 0, MTLPixelFormatRGBA8Unorm);
 	static uint32_t old[4096];
-	uint32_t a = 0, b = 0, c = 0, d = 0, bad = 0, i = 0;
+	uint32_t a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, bad = 0, i = 0;
 	const uint64_t start = n10t_now_ms();
 	MTLCommandBufferStatus st = (MTLCommandBufferStatus)0;
 
@@ -1165,6 +1166,30 @@ c_queue(void)
 			}
 		}
 		b &= live1 <= live0 + 8u ? 1u : 0u;
+		@autoreleasepool {
+			(void)setenv("N10_QUEUE_JOBS", "0", 1);
+			e = (uint32_t)q_cb(ps, 0u, 200u, &st);
+			(void)unsetenv("N10_QUEUE_JOBS");
+			bad += q_bad(0u, 200u);
+			memcpy(old, c_px, sizeof(old));
+			e &= (uint32_t)q_cb(ps, 0u, 200u, &st);
+			const uint32_t w = q_bad(0u, 200u);
+
+			bad += w;
+			e &= memcmp(old, c_px, sizeof(old)) == 0 && w == 0u && bad == 0u ? 1u : 0u;
+		}
+		if (c_fault != NULL) {
+			@autoreleasepool {
+				c_fault();              /* once: the next pass */
+				(void)q_cb(ps, 0u, 40u, &st);
+				f = st == MTLCommandBufferStatusError ? 1u : 0u;
+				f &= (uint32_t)q_cb(ps, 3u, 5u, &st);
+				const uint32_t w = q_bad(3u, 5u);
+
+				bad += w;
+				f &= w == 0u ? 1u : 0u;
+			}
+		}
 		c = 1u;
 		for (; i < 10u && n10t_now_ms() - start < 45000u; i++) {
 			@autoreleasepool {
@@ -1190,8 +1215,9 @@ c_queue(void)
 			}
 		}
 	}
-	n10g_say(c_conn, "N695C48 ok=%u a=%u b=%u c=%u d=%u bad=%u ms=%u", a & b & c & d, a, b, c, d, bad, (uint32_t)(n10t_now_ms() - start));
-	c_bad = (a & b & c & d) == 0u;
+	n10g_say(c_conn, "N695C48 ok=%u a=%u b=%u c=%u d=%u e=%u f=%u bad=%u ms=%u", a & b & c & d & e & f, a, b, c, d, e, f, bad,
+	    (uint32_t)(n10t_now_ms() - start));
+	c_bad = (a & b & c & d & e & f) == 0u;
 	[(id)ps release];
 }
 

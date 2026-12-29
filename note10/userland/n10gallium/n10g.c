@@ -2243,6 +2243,8 @@ __attribute__((visibility("default"))) void n10g_counts(uint64_t out[N10G_COUNTS
     out[N10G_NS_MAP] = n10_drm_map_ns;
     out[N10G_NS_FREE] = n10_drm_free_ns;
     out[N10G_US_HW] = n10_drm_hw_us;       /* v695 (119.5) */
+    out[N10G_QF] = n10_drm_qf_n;           /* v697 (129.3): waits for a full queue */
+    out[N10G_NS_QF] = n10_drm_qf_ns;
 #endif
 }
 
