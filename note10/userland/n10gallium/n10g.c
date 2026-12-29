@@ -335,6 +335,7 @@ struct texture {
     uint32_t levels;                    /* v685: mip levels of the resource */
     uint32_t depth;                     /* v689 (gpu-port 97.3): a 3D texture's depth, else 0 */
     uint32_t synced, seeded, seed;      /* v692: drawn into by us and synced since, with the surface's seed of that draw */
+    uint32_t drawn, mine, cleaned;      /* v693 (114.3): LIVE period of our last draw, the same once synced, command buffer of the last clean */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -1541,9 +1542,10 @@ struct pass_call { struct n10g_pass *p; int result; };
  * textures' flags belong to the worker thread. N10_SYNC=0: every pass syncs before and after, as before.
  */
 static struct {
-    uint32_t open, n;
+    uint32_t open, n, gen;            /* v693: gen counts n10g_begin and n10g_end */
     struct texture *t[64];
 } later;
+static uint32_t live_forced;           /* v693: C47 (e) */
 
 #ifndef N10_HOSTSW
 static int old_sync(void)
@@ -1561,6 +1563,7 @@ static void after_sync(struct texture *t)
 {
     (void)n10_drm_surf_sync(t->surface, N10_SURF_AFTER_GPU);
     t->synced = t->seeded;
+    t->mine = t->drawn;
 }
 #endif
 
@@ -1583,6 +1586,7 @@ static void flush_later(void)
 static void after_gpu(struct texture *t)
 {
     t->synced = 0;
+    t->mine = 0;
     if (!old_sync() && __atomic_load_n(&later.open, __ATOMIC_ACQUIRE)) {
         for (uint32_t i = 0; i < later.n; i++)
             if (later.t[i] == t)
@@ -1618,14 +1622,29 @@ static void *flush_run(void *arg)
 
 __attribute__((visibility("default"))) void n10g_begin(void)
 {
+    (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
 }
 
 __attribute__((visibility("default"))) void n10g_end(void)
 {
+    (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE))
         (void)on_thread(flush_run, &later);
+}
+
+__attribute__((visibility("default"))) void n10g_locked(void *texture)
+{
+    struct texture *t = texture;
+
+    if (t && t->kind == K_TEXTURE)
+        __atomic_store_n(&t->mine, 0u, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default"))) void n10g_test_live(uint32_t on)
+{
+    __atomic_store_n(&live_forced, on, __ATOMIC_RELEASE);
 }
 
 #ifndef N10_HOSTSW
@@ -1643,10 +1662,33 @@ static uint64_t now_ns(void)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
-/* v691 (105.3): once per surface and pass, not for every texture slot of every draw */
-static void sync_once(const struct n10g_pass *p, const void *texture, uint32_t dir, uint32_t done[64], unsigned *n)
+/*
+ * v693 (114.3): nothing to clean when the surface was drawn earlier in this command buffer, was cleaned earlier in it, or, in LIVE, is a target of
+ * the display's size that we drew and synced in this LIVE period (there only the GPU writes it). N10_SYNC=0 cleans every time.
+ */
+static int no_clean(const struct n10g_pass *p, struct texture *t, int target, uint32_t live)
 {
-    const struct texture *t = texture;
+    uint32_t seed = 0;
+
+    if (old_sync())
+        return 0;
+    /* v692 (109.3): we drew it last, synced it, and no CPU lock has written since */
+    if (t->synced && seed_of(p, t, &seed) && seed == t->seed)
+        return 1;
+    if (target && live && __atomic_load_n(&t->mine, __ATOMIC_ACQUIRE) == live && (live == ~0u || (t->width == 1125u && t->height == 2436u)))
+        return 1;
+    if (!__atomic_load_n(&later.open, __ATOMIC_ACQUIRE))
+        return 0;
+    for (uint32_t i = 0; i < later.n; i++)
+        if (later.t[i] == t)
+            return 1;
+    return t->cleaned == __atomic_load_n(&later.gen, __ATOMIC_ACQUIRE);
+}
+
+/* v691 (105.3): once per surface and pass, not for every texture slot of every draw */
+static void sync_once(const struct n10g_pass *p, const void *texture, uint32_t dir, int target, uint32_t live, uint32_t done[64], unsigned *n)
+{
+    struct texture *t = (struct texture *)texture;
 
     if (!t || t->kind != K_TEXTURE || !t->surface)
         return;
@@ -1655,28 +1697,29 @@ static void sync_once(const struct n10g_pass *p, const void *texture, uint32_t d
             return;
     if (*n < 64u)
         done[(*n)++] = t->surface;
-    /* v692 (109.3): we drew it last, synced it, and no CPU lock has written since: nothing to clean */
-    uint32_t seed = 0;
-
-    if (t->synced && !old_sync() && seed_of(p, t, &seed) && seed == t->seed) {
+    if (target)
+        t->drawn = live;
+    if (no_clean(p, t, target, live)) {
         counted[N10G_SKIP]++;
         return;
     }
     sync_one(t, dir);
+    t->cleaned = __atomic_load_n(&later.gen, __ATOMIC_ACQUIRE);
 }
 
 static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
 {
     const uint64_t t0 = now_ns();
+    const uint32_t forced = __atomic_load_n(&live_forced, __ATOMIC_ACQUIRE), live = forced ? ~0u : p->live;
     uint32_t done[64];
     unsigned n = 0;
 
     for (unsigned t = 0; t < N10G_TARGETS; t++)
-        sync_once(p, ps.target[t], dir, done, &n);
+        sync_once(p, ps.target[t], dir, 1, live, done, &n);
     for (uint32_t i = 0; i < p->ndraws; i++)
         for (unsigned s = 0; s < N10G_SLOTS; s++) {
-            sync_once(p, p->draws[i].vtex[s], dir, done, &n);
-            sync_once(p, p->draws[i].ftex[s], dir, done, &n);
+            sync_once(p, p->draws[i].vtex[s], dir, 0, live, done, &n);
+            sync_once(p, p->draws[i].ftex[s], dir, 0, live, done, &n);
         }
     sync_ns += now_ns() - t0;
 }
@@ -1996,6 +2039,7 @@ static void *blit_run(void *arg)
 #ifndef N10_HOSTSW
     if (d->surface) {
         d->seeded = 0;
+        d->drawn = 0;                   /* v693: a blit keeps no LIVE rule */
         after_gpu(d);
     }
     if (no_room() && n10_drm_nomem)

@@ -397,9 +397,10 @@ static inline uint32_t cs36_want(unsigned bpp, unsigned x, unsigned y, unsigned 
 }
 
 /* v691 C43 (gpu-port 105.4): loops. Constants: rounds, inner rounds, stop sum, shader (0 count, 1 texture sum with an early exit, 2 loop in a
- * loop, 3 two values that swap). Case 3 is case 0 with no round. */
-#define CS43_CASES      5u
-CS_DATA uint32_t cs43_u[CS43_CASES][4] = { { 37, 0, 0, 0 }, { 16, 0, 120, 1 }, { 5, 7, 0, 2 }, { 0, 0, 0, 0 }, { 5, 0, 0, 3 } };
+ * loop, 3 two values that swap). Case 3 is case 0 with no round. v693: 4 a vector read and 5 a vector written at an index from the loop. */
+#define CS43_CASES      7u
+CS_DATA uint32_t cs43_u[CS43_CASES][4] = { { 37, 0, 0, 0 }, { 16, 0, 120, 1 }, { 5, 7, 0, 2 }, { 0, 0, 0, 0 }, { 5, 0, 0, 3 },
+    { 13, 1, 0, 4 }, { 11, 0, 0, 5 } };
 
 /* the 16 x 1 texture of shader 1: red = 3 * i + 1 */
 static inline void cs43_texels(uint32_t px[16])
@@ -426,6 +427,18 @@ static inline uint32_t cs43_want(unsigned i)
                 break;
         }
         return 0xff000000u | (sum & 255) | (k & 255) << 8;
+    case 4: {
+        const uint32_t v[4] = { u[0] + 2, u[0] * 5, 77, 201 };
+        for (; k < u[0]; k++)
+            sum = (sum * 3 + v[(k + u[1]) & 3]) & 255;
+        return 0xff000000u | sum;
+    }
+    case 5: {
+        uint32_t v[4] = { 1, 2, 3, 4 };
+        for (; k < u[0]; k++)
+            v[k & 3] = (v[(k + 1) & 3] + k) & 255;
+        return v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24;
+    }
     case 2:
         for (; k < u[0]; k++)
             for (uint32_t j = 0; j < u[1]; j++)

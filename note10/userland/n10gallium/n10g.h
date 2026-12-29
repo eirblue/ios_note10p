@@ -90,10 +90,14 @@ struct n10g_pass {
     const void *const *seeded;
     const uint32_t *seeds;
     uint32_t nseeds;
+    uint32_t live;                      /* v693 (gpu-port 114.3): number of the running LIVE period, 0 = not live */
 };
 /* v692 (109.3): around a command buffer: the surfaces drawn into are made visible to the CPU once, by n10g_end (or by a failed pass) */
 void n10g_begin(void);
 void n10g_end(void);
+/* v693 (114.3): our code took a CPU lock on this surface texture, so it is cleaned again; and C47 (e): the LIVE rule forced on, any size */
+void n10g_locked(void *texture);
+void n10g_test_live(uint32_t on);
 /* 0 = done; returns at once when the GPU failed earlier in this process */
 int n10g_pass(struct n10g_pass *p);
 

@@ -23,8 +23,9 @@ static uint32_t n10_slow_n, n10_hist[2][N10_HIST];
 #define N10_SW_WINDOW 200u
 /* v691 (gpu-port 105.6): per command buffer pass, draw, blit, job, bo, tmp, ub, udyn, ukb, then us: thread handover, map, free, index, constants, emit, blit */
 /* v692 (gpu-port 109.4): and then gpu wait, us, pass, sync, cpu */
-#define N10_M 21u
+#define N10_M 22u
 static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
+static uint64_t n10_ca_us;                  // v693 (114.6): us from the last SwapEnd to this commit, in LIVE
 static uint32_t n10_m_n, n10_m_live, n10_m_k;
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
 static uint32_t n10_t_each[N10_SW_WINDOW], n10_t_n;
@@ -92,6 +93,22 @@ static uint64_t n10_sw_state(void)
 	uint64_t out[10] = { 0 };
 
 	return n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 10) == 0 ? out[0] : 0u;
+}
+
+// v693 (gpu-port 114.3): counts the LIVE periods seen by this process's passes
+uint32_t n10_live_period(void)
+{
+	static uint32_t period, was;
+
+	if (!n10_bb) {
+		return 0;
+	}
+	const uint32_t live = n10_sw_state() == 3u ? 1u : 0u;
+
+	if (__atomic_exchange_n(&was, live, __ATOMIC_ACQ_REL) == 0u && live != 0u) {
+		(void)__atomic_add_fetch(&period, 1u, __ATOMIC_ACQ_REL);
+	}
+	return live != 0u ? __atomic_load_n(&period, __ATOMIC_ACQUIRE) : 0u;
 }
 
 /*
@@ -345,6 +362,7 @@ void n10_sw_run_begin(void)
 			fault();
 		}
 	}
+	n10_ca_us = n10_m_live != 0u ? n10_sw_op(10u, 0u) : 0u;
 	if (n10_lib.times != NULL) {
 		n10_lib.times(n10_t_lib);
 	}
@@ -400,6 +418,7 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[18] = pass;
 	m[19] = sync;
 	m[20] = us > pass + sync + m[15] ? us - pass - sync - m[15] : 0u;
+	m[21] = n10_ca_us;
 }
 
 /* v692 (109.4): two lines with a running number; 60 pairs at most, of the 200 lines the kernel takes */
@@ -415,8 +434,8 @@ static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 	for (uint32_t i = 0; i < N10_M; i++) {
 		a[i] = m[i] / (div != 0u ? div : 1u);
 	}
-	(void)snprintf(b, sizeof(b), "N692B a k=%u n=%u pass=%llu draw=%llu blit=%llu job=%llu bo=%llu ub=%llu udyn=%llu ukb=%llu", k, n, a[0], a[1], a[2],
-	    a[3], a[4], a[6], a[7], a[8]);
+	(void)snprintf(b, sizeof(b), "N692B a k=%u n=%u pass=%llu draw=%llu blit=%llu job=%llu bo=%llu ub=%llu udyn=%llu ukb=%llu ca=%llu", k, n, a[0], a[1], a[2],
+	    a[3], a[4], a[6], a[7], a[8], a[21]);
 	n10_sw_note(b);
 	(void)snprintf(b, sizeof(b), "N692B b k=%u us=%llu pass=%llu gpu=%llu sync=%llu cpu=%llu map=%llu free=%llu ubo=%llu emit=%llu blit=%llu", k, a[17],
 	    a[18], a[16], a[19], a[20], a[10], a[11], a[13], a[14], a[15]);

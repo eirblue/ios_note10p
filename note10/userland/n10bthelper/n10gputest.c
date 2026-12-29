@@ -584,7 +584,6 @@ static const struct t_part t_plan[] = {
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
 static uint32_t t_new;                  /* C38 bit 0, C40 bit 1, C42 bit 2: live needs all three */
-int n10t_old_sync;                         /* v692: the next child runs with N10_SYNC=0 */
 static int t_passed, t_again;           /* the last part passed; t_again: a run that never counts for the arm (X9 at the top clock) */
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -745,13 +744,7 @@ t_x9_top(uint64_t want)
 		say(conn, "N690X9 clk=%u set=%d", T_TOP, set);
 		if (set) {
 			t_again = 1;
-			alive = t_one(&t_speed[0], want);
-			if (alive) {                            /* v692 (109.3 item 4): and the old cache sync */
-				say(conn, "N692X9 sync=0");
-				n10t_old_sync = 1;
-				alive = t_one(&t_speed[0], want);
-				n10t_old_sync = 0;
-			}
+			alive = t_one(&t_speed[0], want);       /* v693 (114.6): once; no run with the old cache sync */
 			t_again = 0;
 		}
 		(void)t_clk(conn, 156000u, out);
@@ -842,6 +835,7 @@ enum { SW_ARM = 1, SW_LIVE, SW_STATUS, SW_BAD, SW_SHOT, SW_OFF };
 struct sw_st { uint32_t state, reason, held, shown, req, ref, own, surf, slow, disp; uint64_t bytes, high; };     /* v688: ref = why | n << 8, own, surf in KB; v689: slow = count | longest ms << 16, disp = refused surfaces of the display's size */
 
 static uint32_t sw_a[SW_W * SW_H], sw_b[SW_W * SW_H], sw_c[SW_W * SW_H];
+static int sw_mode2;                            /* v693: not interrupt and clock mode (3) */
 
 static int
 sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
@@ -1157,7 +1151,11 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			if (live) {
 				const uint64_t hold = n10t_now_ms();
 
-				say(conn, "N681S23 hold equal=%d", eq);
+				uint64_t st[N10_STATS];
+
+				/* v693 (114.1): a tripped storm guard ends interrupt mode: LIVE figures then count as LIMITED */
+				sw_mode2 = sw_mode2 || (stats(conn, st) == 0 && st[N10_STAT_STORM] != 0u);
+				say(conn, "N681S23 hold equal=%d%s", eq, sw_mode2 ? " MODE2 LIMITED" : "");
 				while (live && (s.req & SW_REQ_DONE) == 0 && n10t_now_ms() - hold < SW_HOLD_MS && n10t_now_ms() - from < SW_LIVE_END_MS) {
 					n10t_sleep_ms(2000);
 					live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
@@ -1188,6 +1186,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		shadow = sw_arm(conn, 1u, &s);
 		ok = shadow && sw_wait_state(conn, 0u, 40000u, &s) && sw_new_pid("backboardd", bb) != 0 && sw_stable(conn, b, 0u, sw_c);
 		say(conn, "N681S25 ok=%d client=%d state=%u why=%u", ok, shadow, s.state, s.reason);
+	} else if (load || (brief && ok)) {        /* v693 (114.6): why it did not run */
+		say(conn, "N681S25 left load=%d back=%d late=%d", load, back, n10t_now_ms() >= T_SW_ARM_MS);
 	}
 }
 
@@ -1217,7 +1217,8 @@ sw_tests(uint64_t want)
 		uint64_t got = 0;
 
 		/* v690 (101.5): the G3D level (156 MHz, "gpu clk" in live) needs the clock mode; refused while any buffer lives, so before ours */
-		if (n10t_call(conn, N10_SEL_MODE, &want, 1, &got, 1, NULL, 0) != 0 || got != want) {
+		sw_mode2 = n10t_call(conn, N10_SEL_MODE, &want, 1, &got, 1, NULL, 0) != 0 || got != 3u;   /* v693 (114.1) */
+		if (sw_mode2 || got != want) {
 			say(conn, "N681S mode=%u want=%u", (uint32_t)got, (uint32_t)want);
 		}
 		if (!buf_new(conn, sizeof(sw_a), VA_SHOT, &b)) {
@@ -1457,7 +1458,7 @@ n10t_save(const char *name, const void *data, size_t bytes)
 int
 n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 {
-	char *const envp[] = { "CFLOG_FORCE_STDERR=YES", n10t_old_sync ? "N10_SYNC=0" : NULL, NULL };
+	char *const envp[] = { "CFLOG_FORCE_STDERR=YES", NULL };
 	pid_t pid = 0;
 	int st = 0;
 	uint32_t i;

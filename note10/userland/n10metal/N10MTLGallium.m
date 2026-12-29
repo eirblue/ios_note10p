@@ -3,6 +3,7 @@
 #import "N10Metal.h"
 #include <dlfcn.h>
 #include <stdio.h>
+#include <time.h>
 
 #define N10_DRAWS_MAX 4096u
 
@@ -407,6 +408,45 @@ static void n10_seed_add(id o, const void **seeded, uint32_t *seeds, uint32_t *n
 	seeds[(*n)++] = IOSurfaceGetSeed([(N10MTLTexture *)o iosurface]);
 }
 
+// v693 (gpu-port 114.6): in LIVE, the surfaces this process reads that changed over a gap of about 100 ms (F3); 6 lines, each surface once
+static void n10_changed(N10GPass *p, uint64_t run)
+{
+	static struct { uint32_t id, seed; } seen[32];
+	static uint64_t last_ms, gap_run, gap_ms;
+	static uint32_t told, next;
+	const uint64_t ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000u;
+
+	if (ms - last_ms >= 80u && ms - last_ms <= 150u) {
+		gap_run = run;
+		gap_ms = ms - last_ms;
+	}
+	last_ms = ms;
+	for (id o in p->keep) {
+		if (![o isKindOfClass:[N10MTLTexture class]] || [(N10MTLTexture *)o iosurface] == NULL) {
+			continue;
+		}
+		IOSurfaceRef s = [(N10MTLTexture *)o iosurface];
+		const uint32_t sid = IOSurfaceGetID(s), seed = IOSurfaceGetSeed(s);
+		uint32_t i = 0;
+
+		while (i < 32u && seen[i].id != sid) {
+			i++;
+		}
+		if (i < 32u && seen[i].id != 0u && seen[i].seed != seed && run == gap_run && told < 6u) {
+			char line[96];
+
+			told++;
+			(void)snprintf(line, sizeof(line), "N681B chg id=%u %zux%zu gap=%llu", sid, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s), gap_ms);
+			n10_sw_note(line);
+		}
+		if (i == 32u) {
+			i = next++ % 32u;
+			seen[i].id = sid;
+		}
+		seen[i].seed = seed;
+	}
+}
+
 // one pass of a command buffer (op->clear 2), v685: or one blit (3); 0 = done, else the job status (255 = not submitted)
 uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 {
@@ -446,6 +486,10 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 	g.seeded = seeded;
 	g.seeds = seeds;
 	g.nseeds = nseeds;
+	g.live = n10_live_period();             // v693 (gpu-port 114.3)
+	if (g.live != 0u) {
+		n10_changed(p, run);
+	}
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	const int rc = n10_lib.pass(&g);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1001,6 +1045,7 @@ static int n10_pipe_new(uint64_t pair)
 		{ "n10g_texture3", (void **)&n10_lib.texture3 }, { "n10g_write3", (void **)&n10_lib.write3 },
 		{ "n10g_slow", (void **)&n10_lib.slow }, { "n10g_counts", (void **)&n10_lib.counts },
 		{ "n10g_begin", (void **)&n10_lib.begin }, { "n10g_end", (void **)&n10_lib.end },
+		{ "n10g_locked", (void **)&n10_lib.locked },
 		{ "n10g_stats", (void **)&n10_lib.stats },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);

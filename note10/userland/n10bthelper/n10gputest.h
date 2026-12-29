@@ -34,7 +34,7 @@ void n10t_mark(uint32_t step);          /* the step in progress, for the evidenc
 /* how a ladder child ended; code = exit code or signal */
 enum { N10T_EXIT, N10T_SIGNAL, N10T_TIMEOUT, N10T_SPAWN };
 int n10t_child(const char *const *argv, uint32_t limit_ms, int *code);
-extern int n10t_old_sync;                       /* v692: the next child runs with N10_SYNC=0 */
+
 
 /* v681 (design 67.1 item 5, 67.4) */
 void n10t_see(const char *line);        /* a result line: its "ok=" counts for the child's exit code */

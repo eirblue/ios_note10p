@@ -404,6 +404,9 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	const NSUInteger bpp = n10_surf_bpp(_n10format);
 	const uint32_t how = write ? 0u : kIOSurfaceLockReadOnly;
 
+	if (n10_lib.locked != NULL && ![self n10IsCopy]) {
+		n10_lib.locked([self n10Object]);      // v693 (114.3): a CPU lock of our own ends the LIVE rule for it
+	}
 	if (IOSurfaceLock(_n10surf, how, NULL) != 0) {
 		return;
 	}

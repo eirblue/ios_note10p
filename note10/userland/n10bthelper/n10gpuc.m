@@ -964,6 +964,7 @@ s_into(id<MTLCommandBuffer> cb, id<MTLTexture> a, id<MTLTexture> b, id<MTLRender
 /*
  * v692 C47 (gpu-port 109.3): the surfaces' cache sync, 50 rounds, exact pixels: (a) the CPU writes, under the lock, a surface the GPU drew last,
  * (b) draw, then CPU read, (c) draw A, sample A into B in the same buffer, CPU read, (d) once, the same with the second pass failing.
+ * v693 (114.3) (e): two passes into one target, then CPU read, with the LIVE rule forced on.
  */
 static void
 c_surfaces(void)
@@ -975,12 +976,14 @@ c_surfaces(void)
 	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
 	uint64_t n0[N10G_COUNTS] = { 0 }, n1[N10G_COUNTS] = { 0 };
 	void (*counts)(uint64_t *) = NULL;
+	void (*forced)(uint32_t) = NULL;
 	void *mesa = dlopen(N10_BUNDLE "/n10mesa.dylib", RTLD_NOW);
 	uint32_t i = 0, bad = 0, seed = 1;
 	const uint64_t start = n10t_now_ms();
 
 	if (mesa != NULL) {
 		*(void **)&counts = dlsym(mesa, "n10g_counts");
+		*(void **)&forced = dlsym(mesa, "n10g_test_live");
 	}
 	if (counts != NULL) {
 		counts(n0);
@@ -1027,6 +1030,26 @@ c_surfaces(void)
 				bad += [cb status] != MTLCommandBufferStatusError ? 16u : 0u;
 			} else {
 				bad += s_count(b, v4) != 4096u ? 32u : 0u;
+			}
+			/* (e) v693: without the hook it counts as bad */
+			if (forced != NULL) {
+				forced(1u);
+				(void)s_clear(tb, red / 255.0, 0x11 / 255.0, 0x40 / 255.0);
+				cb = [c_q commandBuffer];
+				s_into(cb, tb, ta, ps, full, near);
+				[cb commit];
+				[cb waitUntilCompleted];
+				bad += s_count(a, v1) != 4096u ? 64u : 0u;
+				(void)s_clear(tb, red / 255.0, 0x51 / 255.0, 0x80 / 255.0);
+				cb = [c_q commandBuffer];
+				s_into(cb, tb, ta, ps, full, near);
+				s_into(cb, tb, ta, ps, full, near);
+				[cb commit];
+				[cb waitUntilCompleted];
+				bad += s_count(a, v2) != 4096u ? 64u : 0u;
+				forced(0u);
+			} else {
+				bad |= 64u;
 			}
 		}
 	}
@@ -2352,12 +2375,12 @@ c_cached(void)
 	[(id)ps release];
 }
 
-/* v691 C43 (gpu-port 105.4): the four loop shaders, five cases, against the CPU's model */
+/* v691 C43 (gpu-port 105.4): the six loop shaders, seven cases, against the CPU's model */
 static void
 c_loops(void)
 {
-	static NSString *const names[4] = { @"n10c43_a_fs", @"n10c43_b_fs", @"n10c43_c_fs", @"n10c43_e_fs" };
-	id<MTLRenderPipelineState> ps[4];
+	static NSString *const names[6] = { @"n10c43_a_fs", @"n10c43_b_fs", @"n10c43_c_fs", @"n10c43_e_fs", @"n10c43_f_fs", @"n10c43_g_fs" };
+	id<MTLRenderPipelineState> ps[6];
 	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
 	uint32_t texels[16], ok[CS43_CASES] = { 0 };
 	id<MTLTexture> t;
@@ -2365,7 +2388,7 @@ c_loops(void)
 
 	cs43_texels(texels);
 	t = c_texture(MTLPixelFormatRGBA8Unorm, 16, 1, texels, 64);
-	for (uint32_t i = 0; i < 4u; i++) {
+	for (uint32_t i = 0; i < 6u; i++) {
 		ps[i] = c_pipeline(@"n10c2_vs", names[i], 0, MTLPixelFormatRGBA8Unorm);
 	}
 	for (uint32_t i = 0; i < CS43_CASES; i++) {
@@ -2394,8 +2417,9 @@ c_loops(void)
 			ok[i] = [cb status] == MTLCommandBufferStatusCompleted && n == 4096u ? 1u : 0u;
 		}
 	}
-	n10g_say(c_conn, "N691C43 ok=%u a=%u b=%u c=%u d=%u e=%u", ok[0] & ok[1] & ok[2] & ok[3] & ok[4], ok[0], ok[1], ok[2], ok[3], ok[4]);
-	for (uint32_t i = 0; i < 4u; i++) {
+	n10g_say(c_conn, "N691C43 ok=%u a=%u b=%u c=%u d=%u e=%u f=%u g=%u", ok[0] & ok[1] & ok[2] & ok[3] & ok[4] & ok[5] & ok[6], ok[0], ok[1], ok[2],
+	    ok[3], ok[4], ok[5], ok[6]);
+	for (uint32_t i = 0; i < 6u; i++) {
 		[(id)ps[i] release];
 	}
 	[near release];

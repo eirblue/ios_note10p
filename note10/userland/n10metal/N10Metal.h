@@ -56,6 +56,7 @@ struct n10_gallium_api {
 	void (*counts)(uint64_t out[N10G_COUNTS]);                                            // v691 (105.6)
 	void (*begin)(void);                                                                  // v692 (109.3)
 	void (*end)(void);
+	void (*locked)(void *texture);                                                         // v693 (114.3)
 	void (*stats)(uint32_t *buffers, uint64_t *bytes);
 };
 extern struct n10_gallium_api n10_lib;
@@ -196,6 +197,7 @@ extern uint64_t n10_cop_us, n10_cop_bytes;	// v688: copies of surfaces that are 
 // v681 (GPU design 67.3): the driver inside backboardd. Every failure ends in n10_sw_bad: the kernel stops the switch and kills the
 // process, and its successor draws in software.
 extern int n10_bb;                                              // 1 = this process is backboardd
+uint32_t n10_live_period(void);                                 // v693 (114.3): the running LIVE period, 0 = none
 void n10_sw_init(uint32_t conn);
 void n10_sw_bad(uint32_t reason);
 void n10_sw_later(uint32_t reason);		// v689 (gpu-port 97.2): a refused item is counted; no stop, in shadow and in live

@@ -216,6 +216,28 @@ fragment float4 n10c40_fs(C40 in [[stage_in]], constant uint *u [[buffer(0)]])
 	return float4(in.v.x, in.v.y, float(u[2] & 255u) / 255.0, float(u[3] & 255u) / 255.0);
 }
 
+// v693 (gpu-port 114.4) C43 f, g: a vector read and written at an index from the loop. u = rounds, start
+fragment float4 n10c43_f_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]])
+{
+    const uint4 v = uint4(u[0] + 2u, u[0] * 5u, 77u, 201u);
+    uint sum = 0;
+
+    for (uint i = 0; i < u[0]; i++) {
+        sum = (sum * 3u + v[(i + u[1]) & 3u]) & 255u;
+    }
+    return float4(float(sum) / 255.0f, 0.0f, 0.0f, 1.0f);
+}
+
+fragment float4 n10c43_g_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]])
+{
+    uint4 v = uint4(1u, 2u, 3u, 4u);
+
+    for (uint i = 0; i < u[0]; i++) {
+        v[i & 3u] = (v[(i + 1u) & 3u] + i) & 255u;
+    }
+    return float4(v) / 255.0f;
+}
+
 // v691 C43 (gpu-port 105.4): loops whose round count only the GPU sees. u = rounds, inner rounds, stop sum
 fragment float4 n10c43_a_fs(Out in [[stage_in]], constant uint *u [[buffer(0)]])
 {

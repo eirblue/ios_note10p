@@ -95,6 +95,18 @@ static unsigned nreturns;
 static uint8_t state[MAX_BLOCKS], back_edge[MAX_BLOCKS][MAX_BLOCKS], member[MAX_BLOCKS][MAX_BLOCKS], header[MAX_BLOCKS], done[MAX_BLOCKS];
 static int looped;
 
+/* v693 (gpu-port 114.4): the mnemonic of an instruction, by its LLVM C number */
+static const char *opname(LLVMValueRef v)
+{
+    static const char *const names[] = { "value", "ret", "br", "switch", "indirectbr", "invoke", "?", "unreachable", "add", "fadd", "sub", "fsub",
+        "mul", "fmul", "udiv", "sdiv", "fdiv", "urem", "srem", "frem", "shl", "lshr", "ashr", "and", "or", "xor", "alloca", "load", "store",
+        "getelementptr", "trunc", "zext", "sext", "fptoui", "fptosi", "uitofp", "sitofp", "fptrunc", "fpext", "ptrtoint", "inttoptr", "bitcast",
+        "icmp", "fcmp", "phi", "call", "select", "userop1", "userop2", "va_arg", "extractelement", "insertelement", "shufflevector",
+        "extractvalue", "insertvalue", "fence", "cmpxchg", "atomicrmw", "resume", "landingpad", "addrspacecast" };
+    const unsigned op = (unsigned)LLVMGetInstructionOpcode(v);
+    return op < sizeof(names) / sizeof(names[0]) ? names[op] : op == 66 ? "fneg" : op == 68 ? "freeze" : "?";
+}
+
 #ifdef N10_AS_LIB
 static jmp_buf escape;
 static char stopped[160];
@@ -108,12 +120,15 @@ static void stop(const char *fmt, ...)
     longjmp(escape, 1);
 }
 
-/* no instruction text: it may be the system's code */
+/* no instruction text: it may be the system's code. v693: its mnemonic */
 static void stop_at(const char *why, LLVMValueRef v)
 {
-    (void)v;
-    stop("%s", why);
+    stop("%s: %s", why, opname(v));
 }
+
+/* v693 (114.4): the reasons of the gaps gone past, 3 at most */
+static char gaps[160];
+static unsigned ngaps;
 #else
 static void stop(const char *fmt, ...)
 {
@@ -242,6 +257,31 @@ static nir_def *vec_of(LLVMValueRef v)
             stop_at("operand", v);
     }
     return nir_vec(&b, c, n);
+}
+
+/*
+ * v693 (114.4): a missing instruction or function. The library goes on with an undefined value in its place, so that one boot shows every gap;
+ * the function still does not translate (n10air_nir). The host tool stops at once, as before.
+ */
+static void gap(LLVMValueRef inst, const char *fmt, const char *what)
+{
+#ifdef N10_AS_LIB
+    const size_t at = strlen(gaps);
+    char one[64];
+
+    snprintf(one, sizeof(one), fmt, what);
+    if (ngaps < 3 && !strstr(gaps, one)) {
+        snprintf(gaps + at, sizeof(gaps) - at, "%s%s", at ? "; " : "", one);
+        ngaps++;
+    }
+    const LLVMTypeRef t = LLVMTypeOf(inst);
+    if (LLVMGetTypeKind(t) != LLVMVoidTypeKind)
+        define(inst, nir_undef(&b, components(t), width(t)));
+#else
+    (void)fmt;
+    (void)what;
+    stop_at("instruction", inst);
+#endif
 }
 
 static unsigned const_index(LLVMValueRef v, unsigned below, LLVMValueRef inst)
@@ -674,8 +714,10 @@ static void call(LLVMValueRef inst)
         else if (!strcmp(f, "mix")) d = nir_flrp(&b, a[0], a[1], a[2]);
         else if (!strcmp(f, "fmuladd") || !strcmp(f, "fma")) d = nir_fadd(&b, nir_fmul(&b, a[0], a[1]), a[2]);
     }
-    if (!d)
-        stop("call %.80s", full);
+    if (!d) {
+        gap(inst, "call %.56s", full);
+        return;
+    }
     define(inst, d);
 }
 
@@ -850,16 +892,13 @@ static void instruction(LLVMValueRef inst)
         return;
     case LLVMExtractElement: {
         nir_def *v = vec_of(LLVMGetOperand(inst, 0));
-        define(inst, nir_channel(&b, v, const_index(LLVMGetOperand(inst, 1), v->num_components, inst)));
+        /* v693 (114.4): a computed index too; outside the vector the value is undefined (no memory is read) */
+        define(inst, nir_vector_extract(&b, v, nir_u2u32(&b, vec_of(LLVMGetOperand(inst, 1)))));
         return;
     }
     case LLVMInsertElement: {
-        unsigned n = components(LLVMTypeOf(inst));
         nir_def *v = vec_of(LLVMGetOperand(inst, 0)), *e = vec_of(LLVMGetOperand(inst, 1));
-        unsigned at = const_index(LLVMGetOperand(inst, 2), n, inst);
-        for (unsigned i = 0; i < n; i++)
-            c[i] = i == at ? e : nir_channel(&b, v, i);
-        define(inst, nir_vec(&b, c, n));
+        define(inst, nir_vector_insert(&b, v, e, nir_u2u32(&b, vec_of(LLVMGetOperand(inst, 2)))));
         return;
     }
     case LLVMShuffleVector: {
@@ -898,7 +937,7 @@ static void instruction(LLVMValueRef inst)
         return;
     }
     default:
-        stop_at("instruction", inst);
+        gap(inst, "instruction %s", opname(inst));
     }
 }
 
@@ -1482,19 +1521,26 @@ nir_shader *n10air_nir(const void *bc, size_t len, struct pipe_screen *screen, s
     module = NULL;
     nir = NULL;
     b.shader = NULL;
+    gaps[0] = 0;
+    ngaps = 0;
     if (setjmp(escape)) {
         ralloc_free(b.shader);
         if (module)
             LLVMDisposeModule(module);
         if (context)
             LLVMContextDispose(context);
-        snprintf(why, cap, "%s", stopped);
+        snprintf(why, cap, "%s%s%s", gaps, gaps[0] ? "; " : "", stopped);
         return NULL;
     }
     module = parse(bc, len, &context);
     nir = translate(module, screen_options, screen, link, NULL);
     LLVMDisposeModule(module);
     LLVMContextDispose(context);
+    if (ngaps) {
+        ralloc_free(nir);
+        snprintf(why, cap, "%s", gaps);
+        return NULL;
+    }
     return nir;
 }
 
@@ -1508,7 +1554,7 @@ void n10air_survey(const void *bc, size_t len, const char *name, struct pipe_scr
                                          "air.instance_id", "air.vertex_input", "air.fragment_input" };
     static LLVMContextRef context;
     static LLVMModuleRef module;
-    char line[120], why[96], args[64] = "";
+    char line[150], why[112], args[64] = "";
     unsigned blocks_seen = 0, insts = 0, half = 0, fc = 0, fcused = 0;
 
     if (setjmp(escape)) {
@@ -1561,7 +1607,7 @@ void n10air_survey(const void *bc, size_t len, const char *name, struct pipe_scr
     /* one function alone has no vertex outputs to match: no link, or every fragment input would stop it */
     (void)link;
     nir_shader *nir = n10air_nir(bc, len, screen, NULL, why, sizeof(why));
-    snprintf(line, sizeof(line), "N678S %.6s xl=%.90s", name, nir ? "ok" : why);
+    snprintf(line, sizeof(line), "N678S %.6s xl=%.110s", name, nir ? "ok" : why);
     say(line);
     ralloc_free(nir);
 }

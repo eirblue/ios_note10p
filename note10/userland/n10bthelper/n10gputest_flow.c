@@ -28,7 +28,7 @@ static uint32_t sw_stops;
 static uint32_t sw_jobfaults;                   /* v692: N10_STAT_JOBFAULT */
 static uint32_t sw_ref, sw_shadow_reads, sw_disp, sw_slow;
 static void *sw_buf;
-static uint32_t clk_lvl, clk_fail, clk_top, x9_runs, old_runs;
+static uint32_t clk_lvl, clk_fail, clk_top, x9_runs;
 /* the service, gpu-port 101.4: no mode change while any buffer lives; a level is applied only while the GPU is on (a job since the last close) */
 static uint32_t conns, opened, live[4096], mode_now, gpu_on;
 
@@ -231,7 +231,6 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	}
 	if (strcmp(name, " gpux:9") == 0 && *code == 0) {       /* 60 frames, the first one 1289 ms, the rest 12.2 ms each */
 		x9_runs++;
-		old_runs += n10t_old_sync != 0;
 		*code = x9_ok(60u, 60u, scenario == 14 || (scenario == 13 && x9_runs == 1u) ? 1u : 0u, 0u) ? 0 : 1;
 	}
 	if (strcmp(name, " gpux:12") == 0) {
@@ -254,7 +253,7 @@ main(void)
 {
 	for (scenario = 1; scenario <= 20; scenario++) {
 		clk_lvl = 156000u;
-		clk_fail = clk_top = x9_runs = old_runs = 0;
+		clk_fail = clk_top = x9_runs = 0;
 		opened = mode_now = gpu_on = 0;
 		memset(live, 0, sizeof(live));
 		now_ms = 60000;
@@ -277,10 +276,10 @@ main(void)
 		CHECK(strstr(children, " gpux:9") != NULL);
 		CHECK(sw_req != 0u || scenario >= 16 ? first_speed_ms < 100000u : first_speed_ms >= 400000u);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:47 gpuc:42 gpuc:42 gpux:9 gpux:9 gpux:9") != NULL &&
+			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:47 gpuc:42 gpuc:42 gpux:9 gpux:9") != NULL &&
 			    strstr(text, "ran=6 planned=6") != NULL);
 			CHECK(strstr(text, "N690X9 clk=433000 set=1") != NULL && clk_top == 433000u && clk_lvl == 156000u);
-			CHECK(strstr(text, "N692X9 sync=0") != NULL && old_runs == 1u && n10t_old_sync == 0);
+			CHECK(strstr(text, "N692X9") == NULL);                   /* v693: no second run */
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C38 rc=80") != NULL && strstr(children, " gpuc:40") != NULL);
 		} else if (scenario == 3) {

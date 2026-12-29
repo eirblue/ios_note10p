@@ -449,20 +449,20 @@ static void c40_check(void *target, void *positions)
     n10g_release(brief);
 }
 
-static const char *const c43_fs[4] = { "n10c43_a_fs", "n10c43_b_fs", "n10c43_c_fs", "n10c43_e_fs" };
+static const char *const c43_fs[6] = { "n10c43_a_fs", "n10c43_b_fs", "n10c43_c_fs", "n10c43_e_fs", "n10c43_f_fs", "n10c43_g_fs" };
 
 /* v691 C43 (gpu-port 105.4): the loop shaders against the CPU's model, the calls n10gpuc.m makes through Metal */
 static void c43_check(void *target, void *positions)
 {
     static uint32_t px[CS_SIZE * CS_SIZE], texels[16];
-    void *p[4];
+    void *p[6];
 
     cs43_texels(texels);
     void *t = texture(70, 16, 1, texels, 64);
     const struct n10g_sampler_desc nearest = { .lod_max = 16 };
     void *s = n10g_sampler(&nearest);
 
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 6; i++) {
         const struct n10g_pipeline_desc pd = desc("n10c2_vs", c43_fs[i]);
         if (!(p[i] = pipeline(&pd, c43_fs[i])))
             return;
@@ -581,7 +581,7 @@ int main(int argc, char **argv)
         pipeline(&d39, "c39");
         const struct n10g_pipeline_desc d40 = desc("n10c40_vs", "n10c40_fs");
         pipeline(&d40, "c40");
-        for (unsigned i = 0; i < 4; i++) {
+        for (unsigned i = 0; i < 6; i++) {
             const struct n10g_pipeline_desc d43 = desc("n10c2_vs", c43_fs[i]);
             pipeline(&d43, c43_fs[i]);
         }
