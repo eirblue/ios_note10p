@@ -2088,6 +2088,86 @@ c_account(void)
 	[(id)ps release];
 }
 
+/* v690 C40 (gpu-port 101.3): the words both stages read from buffer 0 come from where Metal bound it */
+static int
+c40_draw(id<MTLRenderPipelineState> ps, id<MTLBuffer> full, id<MTLBuffer> u, NSUInteger offset, const uint32_t *bytes, uint32_t want)
+{
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, MTLLoadActionClear, 0, 0, 1)];
+	uint32_t n = 0;
+
+	[enc setRenderPipelineState:ps];
+	if (bytes != NULL) {
+		[enc setVertexBytes:bytes length:16 atIndex:0];
+		[enc setFragmentBytes:bytes length:16 atIndex:0];
+	} else {
+		[enc setVertexBuffer:u offset:offset atIndex:0];
+		[enc setFragmentBuffer:u offset:offset atIndex:0];
+	}
+	[enc setVertexBuffer:full offset:0 atIndex:1];
+	[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	c_finish(cb, enc);
+	c_read();
+	for (uint32_t i = 0; i < 4096u; i++) {
+		n += c_px[i] == want ? 1u : 0u;
+	}
+	return [cb status] == MTLCommandBufferStatusCompleted && n == 4096u;
+}
+
+static void
+c_blocks(void)
+{
+	/* four words per case; the pixel is their low bytes, red first */
+	static const uint32_t w[6][4] = { { 11, 23, 37, 53 }, { 61, 73, 87, 103 }, { 111, 123, 137, 153 }, { 161, 173, 187, 203 },
+		{ 211, 223, 237, 253 }, { 19, 29, 39, 49 } };
+#define C40_PX(k) (w[k][0] | w[k][1] << 8 | w[k][2] << 16 | w[k][3] << 24)
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c40_vs", @"n10c40_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full)), u, brief;
+	uint32_t all[128] = { 0 }, ok[5] = { 0, 0, 0, 0, 0 };
+
+	memcpy(all, w[0], sizeof(w[0]));
+	memcpy(all + 64, w[1], sizeof(w[1]));                           /* at byte 256 */
+	u = c_buffer(all, sizeof(all));
+	brief = c_buffer(w[3], 8u);                                     /* words 2 and 3 are beyond its end: 0 */
+	if (ps != nil && full != nil && u != nil && brief != nil) {
+		ok[0] = (uint32_t)c40_draw(ps, full, u, 0, NULL, C40_PX(0));
+		ok[1] = (uint32_t)c40_draw(ps, full, u, 256, NULL, C40_PX(1));
+		ok[2] = (uint32_t)c40_draw(ps, full, nil, 0, w[2], C40_PX(2));
+		ok[3] = (uint32_t)c40_draw(ps, full, brief, 0, NULL, w[3][0] | w[3][1] << 8);
+		ok[4] = (uint32_t)c40_draw(ps, full, u, 0, NULL, C40_PX(0));
+		memcpy([u contents], w[4], sizeof(w[4]));               /* the CPU writes between the two passes */
+		ok[4] &= (uint32_t)c40_draw(ps, full, u, 0, NULL, C40_PX(4));
+	}
+#undef C40_PX
+	n10g_say(c_conn, "N690C40 ok=%u a=%u b=%u c=%u d=%u e=%u", ok[0] & ok[1] & ok[2] & ok[3] & ok[4], ok[0], ok[1], ok[2], ok[3], ok[4]);
+	[brief release];
+	[u release];
+	[full release];
+	[(id)ps release];
+}
+
+/* v690 C41 (gpu-port 101.4), at the level the parent set: S16's null and write job, one scene with exact pixels (S3) and C2's triangle */
+static void
+c_ladder(void)
+{
+	struct k_bo job, data;
+	uint32_t null_ok = 0, write_ok = 0;
+
+	if (k_new(0x4000u, 0, &job) && (job.p = n10t_map(c_conn, job.h, 0x4000u)) != NULL) {
+		null_ok = k_null(&job) ? 1u : 0u;
+		if (k_new(0x4000u, 0, &data) && (data.p = n10t_map(c_conn, data.h, 0x4000u)) != NULL) {
+			*(volatile uint64_t *)(void *)data.p = 0u;
+			n10_job_write((uint32_t *)(void *)job.p, 1u, 0u, data.va, 7u /* IMM64 */, 0x4444444444444444ull);
+			write_ok = k_run(&job) && *(volatile uint64_t *)(void *)data.p == 0x4444444444444444ull ? 1u : 0u;
+			(void)k_free(&data);
+		}
+		(void)k_free(&job);
+	}
+	n10g_say(c_conn, "N690C41J ok=%u null=%u write=%u", null_ok & write_ok, null_ok, write_ok);
+	s_sample();                     /* N679S3: every pixel exact */
+	s_sample();
+}
+
 int
 n10gpu_c(uint32_t part)
 {
@@ -2178,6 +2258,8 @@ n10gpu_c(uint32_t part)
 			case 37: c_limit(); break;
 			case 38: c_volume(); break;
 			case 39: c_account(); break;
+			case 40: c_blocks(); break;
+			case 41: c_ladder(); break;
 			default: break;
 			}
 		}

@@ -57,7 +57,8 @@ void n10_sw_note(const char *line)
 	}
 }
 
-// selector 13: op 3 = status, 4 = bad, 7 = one refused item (v689: arg 1 = a surface of the display's size), 8 = slow buffers; returns the requests
+// selector 13: op 3 = status, 4 = bad, 7 = one refused item (v689: arg 1 = a surface of the display's size), 8 = slow buffers, v690: 9 = one buffer's
+// pass | sync << 32 in us (the FPS line's parts); returns the requests
 static uint64_t n10_sw_op(uint64_t op, uint64_t arg)
 {
 	const uint64_t in[2] = { op, arg };
@@ -414,6 +415,9 @@ void n10_sw_run_end(int failed)
 		at++;
 	}
 	n10_hist[live][at]++;
+	if (live != 0u) {       // v690 (gpu-port 101.5)
+		(void)n10_sw_op(9u, (pass < 0xffffffffull ? pass : 0xffffffffull) | (sync < 0xffffffffull ? sync : 0xffffffffull) << 32);
+	}
 	if (ms > 100u) {
 		n10_sw_slow_line(ms, us, sync);
 	}

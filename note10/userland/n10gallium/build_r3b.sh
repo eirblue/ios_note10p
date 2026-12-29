@@ -10,7 +10,8 @@ echo '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  mesa-25.
 tar xf mesa-25.0.7.tar.xz
 mkdir mesa-25.0.7/src/n10
 cp "$here/n10r3b.c" "$here/n10g.c" "$here/n10g.h" "$here/n10gallium_draw.c" "$here/../n10air/n10air.c" "$here/../n10air/n10air.h" \
-   "$here/../n10bthelper/n10_gpu_caps.h" "$here/../n10bthelper/n10_gpu_abi.h" "$here/../n10bthelper/n10c_scenes.h" mesa-25.0.7/src/n10/
+   "$here/../n10bthelper/n10_gpu_caps.h" "$here/../n10bthelper/n10_gpu_abi.h" "$here/../n10bthelper/n10c_scenes.h" "$here/n10drm.h" mesa-25.0.7/src/n10/
+python3 "$here/n10cbuf0.py" mesa-25.0.7            # v690 (gpu-port 101.1): the same Mesa change as the device build
 sh "$here/../n10air/deriv.sh" mesa-25.0.7 mesa-25.0.7/src/n10/n10deriv.h
 cat >> mesa-25.0.7/src/meson.build <<'MESON'
 

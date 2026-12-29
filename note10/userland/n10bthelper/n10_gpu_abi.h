@@ -22,7 +22,11 @@
 #define N10_SEL_SURF_IMPORT     11u     /* v679, design 58.5: in surface id, flags 0; out handle, GPU address, bytes per row, bytes */
 #define N10_SEL_SURF_SYNC       12u     /* in handle, N10_SURF_*: CPU cache clean and invalidate over the surface range */
 #define N10_SEL_SWITCH          13u     /* v681: in op, arg; out state, reason, held, shown, bytes, high, requests, v688: (backboardd's why | refused n << 8 | caller's why << 32 | caller's own KB << 40), own KB | surf KB << 32, v689: slow count | longest ms << 16 | refused display-size surfaces << 32 */
-#define N10_SEL_COUNT           14u
+#define N10_SEL_CLOCK           14u     /* v690, design 101.4: in op, kHz; out confirmed level kHz, measured kHz, failed, temperature, top kHz */
+#define N10_SEL_COUNT           15u
+#define N10_CLK_QUERY           0u
+#define N10_CLK_SET             1u      /* 156000, 260000, 325000, 377000 or 433000; applied between two jobs */
+#define N10_CLK_TOP             2u      /* remember the highest passed level for "gpu clk top" */
 #define N10_SURF_BEFORE_GPU     1u
 #define N10_SURF_AFTER_GPU      2u
 

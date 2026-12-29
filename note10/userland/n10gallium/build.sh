@@ -14,10 +14,10 @@ if [ ! -d mesa-25.0.7 ]; then
   echo '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  mesa-25.0.7.tar.xz' > mesa.sha256
   if command -v sha256sum > /dev/null; then sha256sum -c mesa.sha256; else shasum -a 256 -c mesa.sha256; fi
   tar xf mesa-25.0.7.tar.xz
-  cp "$here/xf86drm.h" mesa-25.0.7/include/
+  cp "$here/xf86drm.h" "$here/n10drm.h" mesa-25.0.7/include/
   mkdir mesa-25.0.7/src/n10
   cp "$here/n10drm.c" "$here/n10k.h" "$here/n10k_iokit.c" "$here/n10k_mock.c" "$here/n10gallium_probe.c" "$here/n10drmtest.c" "$here/n10surftest.c" \
-     "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
+     "$here/n10r3b.c" "$here/../n10bthelper/n10c_scenes.h" "$here/../n10bthelper/n10_gpu_abi.h" mesa-25.0.7/src/n10/
   cp "$here/n10g.c" "$here/n10g.h" "$here/n10llvm.h" "$here/n10gallium_draw.c" "$here/../n10bthelper/n10_gpu_caps.h" \
      "$here/../n10air/n10air.c" "$here/../n10air/n10air.h" "$here/../n10mesa/n10mesa_probe.c" mesa-25.0.7/src/n10/
   sh "$here/../n10air/deriv.sh" mesa-25.0.7 mesa-25.0.7/src/n10/n10deriv.h
@@ -26,14 +26,17 @@ if [ ! -d mesa-25.0.7 ]; then
 for path, old, new in (
     ('src/panfrost/lib/kmod/pan_kmod.h', 'os_mmap(', 'n10_drm_mmap('),
     # v679 (GPU design 58.5): the size of an imported surface; the declaration goes where the function is first used
-    ('src/panfrost/lib/kmod/pan_kmod.c', 'size_t size = lseek(fd, 0, SEEK_END);', 'extern long long n10_drm_lseek(int, long long, int);\n      size_t size = n10_drm_lseek(fd, 0, SEEK_END);'),
+    ('src/panfrost/lib/kmod/pan_kmod.c', 'size_t size = lseek(fd, 0, SEEK_END);', 'size_t size = n10_drm_lseek(fd, 0, SEEK_END);'),
     ('src/gallium/drivers/panfrost/pan_bo.c', 'os_munmap(', 'n10_drm_unmap('),
     ('src/gallium/drivers/panfrost/pan_device.c', '128 * 1024 * 1024, PAN_BO_INVISIBLE', '16 * 1024 * 1024, PAN_BO_INVISIBLE'),
 ):
     path = 'mesa-25.0.7/' + path
     text = open(path).read()
     assert text.count(old) == 1, (path, old, text.count(old))
-    open(path, 'w').write(text.replace(old, new))
+    text = text.replace(old, new)
+    if path.endswith('pan_kmod.c'):
+        text = '#include "n10drm.h"\n' + text
+    open(path, 'w').write(text)
 PY
   # v689 (gpu-port 97.1): count the shader compiles at a draw (n10drm.c); the definition must be found exactly once
   python3 - <<'PY'
@@ -45,9 +48,11 @@ for path in sorted(glob.glob('mesa-25.0.7/src/gallium/drivers/panfrost/*.c')):
 assert len(found) == 1, [f[0] for f in found]
 path, text, m = found[0]
 text = (text[:m.end()] + '   unsigned long long n10_c __attribute__((cleanup(n10_comp_end))) = n10_comp_begin();\n' + text[m.end():])
-text = 'extern unsigned long long n10_comp_begin(void);\nextern void n10_comp_end(unsigned long long *);\n' + text
+text = '#include "n10drm.h"\n' + text
 open(path, 'w').write(text)
 PY
+  # v690 (gpu-port 101.1): constant block 0 from a real buffer
+  python3 "$here/n10cbuf0.py" mesa-25.0.7
   cat >> mesa-25.0.7/src/meson.build <<'MESON'
 
 n10_args = {
@@ -65,6 +70,9 @@ if host_machine.system() == 'darwin'
   # v681: surface textures over the mock kernel
   executable('n10gallium_surftest', files('n10/n10surftest.c', 'n10/n10g.c', 'n10/n10air.c', 'n10/n10drm.c', 'n10/n10k_mock.c'),
              c_args : ['-DN10_DEVICE', no_override_init_args], kwargs : n10_args)
+  # v690 (gpu-port 101.3): the C scenes through the panfrost driver over the mock kernel (no pixel check)
+  executable('n10gallium_scenes', files('n10/n10r3b.c', 'n10/n10g.c', 'n10/n10air.c', 'n10/n10drm.c', 'n10/n10k_mock.c'),
+             c_args : ['-DN10_DEVICE', '-DN10_SCENES', no_override_init_args], kwargs : n10_args)
   # v676: built only for its objects (the workflow links them into the dylib); n10mesa_probe.c has the main
   executable('n10gallium_lib', files('n10/n10g.c', 'n10/n10air.c', 'n10/n10mesa_probe.c', 'n10/n10drm.c', 'n10/n10k_iokit.c'),
              c_args : ['-DN10_DEVICE', no_override_init_args],
@@ -77,4 +85,7 @@ meson setup "$name" mesa-25.0.7 "$@" -Dbuildtype=debugoptimized -Dgallium-driver
   -Dvideo-codecs= -Dshader-cache=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dzlib=disabled -Dzstd=disabled \
   -Dlibunwind=disabled -Dvalgrind=disabled -Dtools=
 ninja -C "$name" "src/n10gallium_$kind"
-if [ "$kind" = mock ]; then ninja -C "$name" src/n10gallium_surftest; fi
+if [ "$kind" = mock ]; then
+  ninja -C "$name" src/n10gallium_surftest src/n10gallium_drmtest
+  if [ "$(uname)" = Darwin ]; then ninja -C "$name" src/n10gallium_scenes; fi
+fi

@@ -1,0 +1,41 @@
+/* n10drm.h (GPU design 101.6): everything n10drm.c shares with n10g.c and the patched Mesa files; included by the definer and by every user.
+ * xf86drm.h includes it for Mesa. The host check (n10r3b.c, real libdrm) defines the few counters it needs itself. */
+#ifndef N10DRM_H
+#define N10DRM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* patched into Mesa by build.sh instead of os_mmap / os_munmap / lseek on the DRM descriptor */
+void *n10_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, uint64_t offset);
+int n10_drm_unmap(void *addr, size_t length);
+long long n10_drm_lseek(int fd, long long offset, int whence);
+
+/* ours: connects to the GPU service and returns the descriptor the screen owns, or -1 */
+int n10_drm_open(void);
+extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines */
+uint32_t n10_drm_live(void);                             /* buffers this process holds */
+uint64_t n10_drm_bytes(void);                            /* their sizes */
+/* v679 (GPU design 58.2 / 58.5) */
+extern uint32_t n10_drm_nomem;
+extern uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
+extern uint32_t n10_drm_break_next;                      /* v680 (C12): the next job goes to an unmapped address */
+int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
+void n10_drm_import_end(uint32_t handle);
+int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
+extern uint32_t n10_drm_creates;
+int n10_drm_kstats(uint64_t *s);
+
+/* v689 (gpu-port 97.1): the times of the library's calls; also used by the patched panfrost_shader_get */
+void n10_drm_slow(uint64_t out[6]);
+unsigned long long n10_comp_begin(void);
+void n10_comp_end(unsigned long long *from);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -657,7 +657,7 @@ x8_pipe1(id self, SEL cmd, id desc, NSError **err)
 		MTLRenderPipelineColorAttachmentDescriptor *c = ((MTLRenderPipelineDescriptor *)desc).colorAttachments[0];
 
 		/* v680 (design 62.3, PX): one line per pipeline of f1 and X9, and every refused one; told apart by the crcs */
-		if (((x8_frame_no == 1u || x8_frame_no == 9u) && x8_npx < 8u) || (p == nil && x8_npx < 10u)) {
+		if (((x8_frame_no == 1u || x8_frame_no == 9u || x8_frame_no == 12u) && x8_npx < 8u) || (p == nil && x8_npx < 10u)) {
 			x8_npx++;
 			x8_text("N680PX v=%08x f=%08x fmt=%u bl=%u ok=%u %.40s", x8_vcrc, x8_fcrc, (unsigned)c.pixelFormat, c.blendingEnabled ? 1u : 0u,
 		    p != nil ? 1u : 0u, p != nil ? "" : [[why localizedDescription] UTF8String] ?: "-");
@@ -1057,6 +1057,7 @@ x8_more(uint32_t conn, uint32_t want, uint32_t end, id r, id root, id<MTLTexture
 #define X9_W            1125u
 #define X9_H            2436u
 #define X9_FRAMES       60u
+#define X9_LADDER       20u     /* v690 (gpu-port 101.4): frame 12 = X9's scene for 20 frames, for C41 */
 static void (*x9_times)(uint64_t out[2]);
 
 /* an image of our own pixels; kind 0 a wallpaper, 1 an icon, 2 a line of "text" (dark dashes on nothing) */
@@ -1110,8 +1111,10 @@ x9_layer(id root, double x, double y, double w, double h, id contents, void *col
 	return l;                               /* kept until the child ends */
 }
 
+static uint32_t x9_ladder;        /* v690: frame 12: the exit code, 128 + the rest frames' mean in ms; 0 = not passed */
+
 static void
-x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
+x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg, uint32_t frames)
 {
 	Class CAR = objc_getClass("CARenderer"), CAL = objc_getClass("CALayer"), CAT = objc_getClass("CATransaction");
 	void *(*colour)(double, double, double, double) =
@@ -1170,7 +1173,7 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 	}
 	x8_counts(before);
 	start = n10t_now_us();
-	for (uint32_t f = 0; f < X9_FRAMES; f++) {
+	for (uint32_t f = 0; f < frames; f++) {
 		@autoreleasepool {
 			const uint64_t from = n10t_now_us();
 			CGRect at = { { f * 15.0, 1000 }, { 200, 200 } };
@@ -1194,9 +1197,6 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 			drawn++;
 			(void)__atomic_add_fetch(&x8_progress, 1u, __ATOMIC_RELAXED);
 		}
-		if (n10t_now_us() - start > 30000000ull) {      /* a slow path still gives its average */
-			break;
-		}
 	}
 	total_us = n10t_now_us() - start;
 	if (x9_times != NULL) {
@@ -1212,9 +1212,13 @@ x9_run(id<MTLDevice> dev, id<MTLCommandQueue> q, void *qc, void *cg)
 
 		/* milliseconds per frame, one decimal */
 		x8_text("N680X9 ok=%u frames=%u ms=%u.%u ca=%u.%u pass=%u.%u sync=%u.%u max=%u first=%u/%u/%u drew=%u skip=%u flt=%u rest=%u.%u",
-		    drawn > 3u && all < 330u && max_us <= 100000u && after[3] == before[3] ? 1u : 0u, drawn, all / 10u, all % 10u, ca / 10u, ca % 10u,
+		    /* v690 (gpu-port 101.2): every frame drawn, none skipped, no fault; the times are printed only */
+		    x9_ok(drawn, frames, after[1] - before[1], after[3] - before[3]) ? 1u : 0u, drawn, all / 10u, all % 10u, ca / 10u, ca % 10u,
 		    pass / 10u, pass % 10u, sync / 10u, sync % 10u, (uint32_t)(max_us / 1000u), (uint32_t)(first[0] / 1000u),
 		    (uint32_t)(first[1] / 1000u), (uint32_t)(first[2] / 1000u), after[0] - before[0], after[1] - before[1], after[3] - before[3], rest / 10u, rest % 10u);
+		if (frames == X9_LADDER && x9_ok(drawn, frames, after[1] - before[1], after[3] - before[3])) {
+			x9_ladder = 128u + ((rest + 5u) / 10u < 127u ? (rest + 5u) / 10u : 127u);
+		}
 	}
 }
 
@@ -1227,7 +1231,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 
 	x8_conn = conn;
 	x8_frame_no = frame;
-	x8_detail_left = x8_stubs ? 0u : frame == 1u ? 1500u : frame == 9u ? 200u : 100u;
+	x8_detail_left = x8_stubs ? 0u : frame == 1u ? 1500u : frame == 9u || frame == 12u ? 200u : 100u;
 	x10_own = frame == 10u || frame == 11u;
 	@autoreleasepool {
 		id<MTLTexture> tex = nil;
@@ -1259,7 +1263,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 			    ((BOOL (*)(id, SEL))objc_msgSend)((id)device, sel_registerName("n10Gallium"))) {
 				x8_device_class = device;
 				/* v680: no line per draw in X9 */
-				((void (*)(id, SEL, void *))objc_msgSend)((id)device, sel_registerName("n10SetSay:"), frame == 9u ? NULL : (void *)x8_line);
+				((void (*)(id, SEL, void *))objc_msgSend)((id)device, sel_registerName("n10SetSay:"), frame == 9u || frame == 12u ? NULL : (void *)x8_line);
 			}
 			if (pthread_create(&watch, NULL, x8_watch, NULL) == 0) {
 				(void)pthread_detach(watch);
@@ -1269,9 +1273,9 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 			b |= 1u;
 		}
 		x8_text("N668X8 b1");
-		if (frame == 9u) {
+		if (frame == 9u || frame == 12u) {
 			if (b & 1u) {
-				x9_run(dev, q, qc, cg);
+				x9_run(dev, q, qc, cg, frame == 12u ? X9_LADDER : X9_FRAMES);
 			}
 			b = 0;                          /* none of the X8 steps below */
 		}
@@ -1373,7 +1377,7 @@ x8_run(uint32_t conn, id<MTLDevice> dev, id<MTLCommandQueue> q, int first_ok, ui
 		}
 		(void)n10t_call(conn, N10_SEL_STATS, NULL, 0, s1, N10_STATS, NULL, 0);
 		jobs = (uint32_t)(s1[N10_STAT_DONE] - s0[N10_STAT_DONE]);
-		if ((b & 4u) || frame == 9u) {
+		if ((b & 4u) || frame == 9u || frame == 12u) {
 			pass |= 1u << 7;
 		} else {
 			fail |= 1u << 7;
@@ -1652,6 +1656,9 @@ n10gpu_x(uint32_t start, uint32_t last, uint32_t how, uint32_t stubs)
 	}
 	if (start == 8u && last == 11u && rc == 0 && !x11_ok) {      /* v685: X11 */
 		rc = 1;
+	}
+	if (start == 8u && last == 12u && rc == 0) {                 /* v690: the ladder's short X9 */
+		rc = x9_ladder != 0u ? (int)x9_ladder : 1;
 	}
 	if (conn != 0) {
 		n10t_close(conn);

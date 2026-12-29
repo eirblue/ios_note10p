@@ -198,3 +198,20 @@ fragment float4 n10c39_fs(Uv in [[stage_in]])
 
     return float4(a, b, max(a, b) * 0.5f, 1.0f);
 }
+
+/* v690 C40 (gpu-port 101.3): fixed words of buffer 0 read by both stages; words 0 and 1 by the vertex shader, words 2 and 3 by the fragment shader */
+struct C40 { float4 p [[position]]; float2 v; };
+
+vertex C40 n10c40_vs(uint vid [[vertex_id]], constant float4 *pos [[buffer(1)]], constant uint *u [[buffer(0)]])
+{
+	C40 o;
+
+	o.p = pos[vid];
+	o.v = float2(float(u[0] & 255u), float(u[1] & 255u)) / 255.0;
+	return o;
+}
+
+fragment float4 n10c40_fs(C40 in [[stage_in]], constant uint *u [[buffer(0)]])
+{
+	return float4(in.v.x, in.v.y, float(u[2] & 255u) / 255.0, float(u[3] & 255u) / 255.0);
+}

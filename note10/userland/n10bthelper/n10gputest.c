@@ -575,11 +575,18 @@ struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
 	/*
-	 * v689 (gpu-port 97.5): the surface limit (C37, new caps), 3D textures (C38), the slow accounting (C39); X9 in the quiet time. Everything
-	 * else passed in v687 or v688 and its code is unchanged.
+	 * v690 (gpu-port 101.3): 3D textures (C38) and constants from a real buffer (C40), then the clock ladder C41 (below), X9 in the quiet
+	 * time at 156 MHz and at the highest passed clock. C36, C37 and C39 passed in v689 and their code is unchanged.
 	 */
-	{ 'C', "gpuc", 37 }, { 'C', "gpuc", 38 }, { 'C', "gpuc", 39 },
+	{ 'C', "gpuc", 38 }, { 'C', "gpuc", 40 },
 }, t_speed[] = { { 'X', "gpux", 9 } };
+
+/* v690 (gpu-port 101.4): the G3D levels of the ladder; the kernel accepts only these */
+static const uint32_t t_levels[] = { 156000u, 260000u, 325000u, 377000u, 433000u };
+#define T_LEVELS        (sizeof(t_levels) / sizeof(t_levels[0]))
+static uint32_t t_top = 156000u;        /* the last level that passed C41 */
+static uint32_t t_new;                  /* C38 bit 0, C40 bit 1: live needs both */
+static int t_passed, t_again;           /* the last part passed; t_again: a run that never counts for the arm (X9 at the top clock) */
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
 static int64_t
@@ -645,7 +652,11 @@ t_one(const struct t_part *p, uint64_t want)
 		argv[5] = "1";
 		r = n10t_child(argv, 60000u, &code);
 	}
-	for (uint32_t i = 0; !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
+	t_passed = !again && r == N10T_EXIT && code == 0;
+	if (t_passed && p->tag == 'C' && (p->num == 38u || p->num == 40u)) {
+		t_new |= p->num == 38u ? 1u : 2u;
+	}
+	for (uint32_t i = 0; !t_again && !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
 		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
 			t_good |= 1u << i;
 		}
@@ -669,6 +680,145 @@ t_one(const struct t_part *p, uint64_t want)
 
 static void sw_quiet(void);
 
+/* v690 (101.2): a part the arm or live needs; it is run a second time after 5 s when it fails */
+static int
+t_needed(const struct t_part *p)
+{
+	for (uint32_t i = 0; i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
+		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
+			return 1;
+		}
+	}
+	return p->tag == 'C' && (p->num == 38u || p->num == 40u);
+}
+
+static int
+t_run(const struct t_part *p, uint64_t want)
+{
+	int alive = t_one(p, want);
+
+	if (alive && !t_passed && t_needed(p)) {
+		n10t_sleep_ms(5000);
+		alive = t_one(p, want);
+	}
+	return alive;
+}
+
+/* v690 (101.4): asks for a G3D level and waits for it (the service changes it between jobs); 1 = it is set and nothing has failed */
+static int
+t_clk(uint32_t conn, uint32_t khz, uint64_t out[5])
+{
+	uint64_t in[2] = { N10_CLK_SET, khz };
+	const uint64_t t0 = n10t_now_ms();
+
+	for (;;) {
+		if (n10t_call(conn, N10_SEL_CLOCK, in, 2, out, 5, NULL, 0) != 0) {
+			return 0;
+		}
+		if ((uint32_t)out[0] == khz || out[2] != 0 || n10t_now_ms() - t0 >= 5000u) {
+			return (uint32_t)out[0] == khz && out[2] == 0;
+		}
+		in[0] = N10_CLK_QUERY;
+		n10t_sleep_ms(100);
+	}
+}
+
+/*
+ * C41: up the levels and back to 156 MHz. One connection stays open, so the GPU stays powered and the level holds for the children. At each
+ * level: a child with S16's null and write job and one exact scene (gpuc 41), and X9's scene for 20 frames (gpux 8 12; its exit code is
+ * 128 + the rest frames' mean in ms). The first wrong pixel, fault or refused level ends it. Returns the number of levels tried.
+ */
+static uint32_t
+t_ladder(uint64_t want, uint64_t t0)
+{
+	char khz[48] = "", rest[32] = "";
+	size_t nk = 0, nr = 0;
+	uint32_t tried = 0, temp = 0;
+	const int64_t first = faults();
+	const uint32_t conn = n10t_open();
+
+	if (conn == 0) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < T_LEVELS && n10t_now_ms() - t0 < T_BUDGET_MS; i++) {
+		const char *job[] = { "n10bthelper", "gpuc", "41", NULL }, *x9[] = { "n10bthelper", "gpux", "8", "12", "1", NULL };
+		const int64_t before = faults();
+		uint64_t out[5] = { 0 }, at[5] = { 0 };
+		int jc = 0, xc = 0, jr, xr = -1;
+		const int set = t_clk(conn, t_levels[i], out);
+
+		tried++;
+		if (!set) {
+			say(conn, "N690C41L khz=%u set=0 lvl=%u fail=%u t=%u", t_levels[i], (uint32_t)out[0], (uint32_t)out[2], (uint32_t)out[3]);
+			break;
+		}
+		jr = n10t_child(job, 60000u, &jc);
+		if (jr == N10T_EXIT && jc == 0) {
+			xr = n10t_child(x9, 60000u, &xc);
+		}
+		settle(want);
+		const uint64_t in[2] = { N10_CLK_QUERY, 0 };
+		(void)n10t_call(conn, N10_SEL_CLOCK, in, 2, at, 5, NULL, 0);
+		const int good = jr == N10T_EXIT && jc == 0 && xr == N10T_EXIT && xc >= 128 && faults() == before && at[2] == 0 &&
+		    (uint32_t)at[0] == t_levels[i];
+		temp = (uint32_t)at[3] > temp ? (uint32_t)at[3] : temp;
+		say(conn, "N690C41L khz=%u meas=%u job=%d/%d x9=%d/%d t=%u ok=%u", t_levels[i], (uint32_t)at[1], jr, jc, xr, xc, (uint32_t)at[3], good ? 1u : 0u);
+		if (nk + 8u < sizeof(khz)) {
+			nk += (size_t)snprintf(khz + nk, sizeof(khz) - nk, "%s%u", i ? "/" : "", (uint32_t)at[1]);
+		}
+		if (nr + 5u < sizeof(rest)) {
+			nr += (size_t)snprintf(rest + nr, sizeof(rest) - nr, "%s%d", i ? "/" : "", xr == N10T_EXIT && xc >= 128 ? xc - 128 : -1);
+		}
+		if (!good) {
+			break;
+		}
+		t_top = t_levels[i];
+	}
+	uint64_t out[5] = { 0 };
+	const uint64_t top[2] = { N10_CLK_TOP, t_top };
+
+	(void)t_clk(conn, 156000u, out);
+	(void)n10t_call(conn, N10_SEL_CLOCK, top, 2, out, 5, NULL, 0);
+	const int64_t last = faults();
+
+	say(conn, "N690C41 ok=%u top=%u khz=%s rest=%s t=%u flt=%u", t_top >= 260000u ? 1u : 0u, t_top, khz, rest, temp,
+	    last > first ? (uint32_t)(last - first) : 0u);
+	n10t_close(conn);
+	return tried;
+}
+
+/* v690: X9 once more at the highest passed clock; it never counts for the arm. 0 = the service is gone */
+static int
+t_x9_top(uint64_t want)
+{
+	const uint32_t conn = n10t_open();
+	uint64_t out[5] = { 0 };
+	int alive = conn != 0;
+
+	if (alive) {
+		struct tctx t = { .conn = conn };
+
+		/* a level is set only on a powered GPU: one null job; the open connection keeps it on */
+		if (buf_new(conn, 0x1000u, VA_JOB, &t.job)) {
+			const uint64_t h = t.job.h;
+
+			(void)null_job(&t, conn, &t.job, 0x000u);
+			(void)n10t_call(conn, N10_SEL_BO_FREE, &h, 1, NULL, 0, NULL, 0);        /* a live buffer refuses the mode changes */
+		}
+		const int set = t_clk(conn, t_top, out);
+
+		say(conn, "N690X9 clk=%u set=%d", t_top, set);
+		if (set) {
+			t_again = 1;
+			alive = t_one(&t_speed[0], want);
+			t_again = 0;
+		}
+		(void)t_clk(conn, 156000u, out);
+		n10t_close(conn);
+	}
+	return alive;
+}
+
 /* the two lists; *ran and *planned for the end line */
 static void
 t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
@@ -685,10 +835,20 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 	t_retries = 0;
 	t_good = SW_CARRIED;
 	t_live = SW_LIVE_CARRIED;
+	t_top = 156000u;
+	t_new = 0;
+	*planned += 1u;                         /* C41 */
 	for (uint32_t i = 0; i < n + ns; i++) {
 		const struct t_part *p = i < n ? &t_plan[i] : &t_speed[i - n];
 		int skip;
 
+		if (i == n) {                   /* v690: C41 after C38 and C40, before the quiet time */
+			if (alive && n10t_now_ms() - t0 < T_BUDGET_MS && t_ladder(want, t0) != 0u) {
+				*ran += 1u;
+			} else if (len + 6u < sizeof(left) - 20u) {
+				len += (size_t)snprintf(left + len, sizeof(left) - len, " C41");
+			}
+		}
 		if (i == n && n10t_now_ms() < T_QUIET_MS) {
 			const uint64_t from = n10t_now_ms();
 
@@ -697,13 +857,17 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 		}
 		skip = !alive || (i < n ? n10t_now_ms() - t0 - waited >= T_BUDGET_MS : n10t_now_ms() >= T_LATE_MS);
 		if (!skip) {
-			alive = t_one(p, want);
+			alive = t_run(p, want);
 			*ran += alive ? 1u : 0u;
 			skip = !alive;
 		}
 		if (skip && len + 6u < sizeof(left) - 20u) {
 			len += (size_t)snprintf(left + len, sizeof(left) - len, " %c%u", p->tag, p->num);
 		}
+	}
+	if (alive && t_top > 156000u && n10t_now_ms() < T_LATE_MS) {
+		*planned += 1u;
+		*ran += t_x9_top(want) ? 1u : 0u;
 	}
 	if (len != 0) {
 		const uint32_t conn = n10t_open();
@@ -1014,8 +1178,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	}
 	/* S23: live, only when asked for */
 	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
-		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED) {
-			say(conn, "N681S23 refused shadow=%d good=%x live=%x", load, t_good, t_live);
+		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED || t_new != 3u) {    /* v690: C38 and C40 */
+			say(conn, "N681S23 refused shadow=%d good=%x live=%x new=%x", load, t_good, t_live, t_new);
 		} else {
 			const uint32_t shown = s.shown;
 
@@ -1066,7 +1230,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 }
 
 static void
-sw_tests(void)
+sw_tests(uint64_t want)
 {
 	struct sw_st s = { 0 };
 	struct tbuf b;
@@ -1087,14 +1251,26 @@ sw_tests(void)
 	}
 	if ((s.req & 1u) == 0) {
 		say(conn, "N681S not requested%s", (s.req & 2u) != 0 ? " (live refused: no shadow)" : "");
-	} else if (!buf_new(conn, sizeof(sw_a), VA_SHOT, &b)) {
-		say(conn, "N681S no buffer");
 	} else {
-		sw_run(conn, &b);
-		if (sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state != 0u) {
-			(void)sw_op(conn, SW_OFF, 0, &s);
+		uint64_t got = 0;
+
+		/* v690 (101.5): the G3D level (156 MHz, "gpu clk" in live) needs the clock mode; refused while any buffer lives, so before ours */
+		if (n10t_call(conn, N10_SEL_MODE, &want, 1, &got, 1, NULL, 0) != 0 || got != want) {
+			say(conn, "N681S mode=%u want=%u", (uint32_t)got, (uint32_t)want);
 		}
-		say(conn, "N681S end state=%u why=%u", s.state, s.reason);
+		if (!buf_new(conn, sizeof(sw_a), VA_SHOT, &b)) {
+			say(conn, "N681S no buffer");
+		} else {
+			const uint64_t h = b.h;
+
+			sw_run(conn, &b);
+			if (sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state != 0u) {
+				(void)sw_op(conn, SW_OFF, 0, &s);
+			}
+			(void)n10t_call(conn, N10_SEL_BO_FREE, &h, 1, NULL, 0, NULL, 0);
+			say(conn, "N681S end state=%u why=%u", s.state, s.reason);
+		}
+		(void)mode(conn, 0);
 	}
 	n10t_close(conn);
 }
@@ -1148,13 +1324,13 @@ n10gpu_test(void)
 
 		(void)mode(conn, 0);
 		(void)stats(conn, st);
-		say(conn, "N668T end v=689 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
+		say(conn, "N668T end v=690 jobs=%u flt=%u/%u rst=%u pw=%u ran=%u planned=%u", (uint32_t)st[N10_STAT_DONE], (uint32_t)st[N10_STAT_JOBFAULT],
 		    (uint32_t)st[N10_STAT_MMUFAULT], (uint32_t)st[N10_STAT_RESETS], (uint32_t)st[N10_STAT_POWER], ran, planned);
 		n10t_close(conn);
 	} else {
-		say(0, "N668T end v=689 open");
+		say(0, "N668T end v=690 open");
 	}
-	sw_tests();
+	sw_tests(want);
 	return 0;
 }
 

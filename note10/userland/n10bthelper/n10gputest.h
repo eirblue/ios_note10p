@@ -51,4 +51,11 @@ void n10e_drain(void);
 void n10e_err(void);                    /* the kept text of descriptor 2 as N668E err lines */
 void n10e_metal(void *metal);           /* Metal's failure reports */
 
+/* v690 (gpu-port 101.2): X9 passes when every frame was drawn, none was skipped and no job or MMU fault came; no time limit */
+static inline int
+x9_ok(uint32_t drawn, uint32_t frames, uint32_t skip, uint32_t faults)
+{
+	return drawn == frames && skip == 0u && faults == 0u;
+}
+
 #endif

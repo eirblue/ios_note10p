@@ -26,6 +26,7 @@ static void die(int line)
 #include "n10gallium_draw.c"
 #include "n10_gpu_abi.h"
 #include "n10air.h"
+#include "n10drm.h"             /* the libdrm stand-in (n10drm.c); over real libdrm the host check defines what is used */
 #include "util/format/u_format.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/u_gen_mipmap.h"
@@ -40,12 +41,6 @@ static void die(int line)
 #include "gallium/winsys/sw/null/null_sw_winsys.h"
 #endif
 
-#ifdef N10_HOSTSW
-/* the libdrm stand-in's counters: the host check defines them (the Linux build has the real xf86drm.h) */
-extern uint32_t n10_drm_jobs, n10_drm_last_status;
-uint32_t n10_drm_live(void);
-uint64_t n10_drm_bytes(void);
-#endif
 
 static struct pipe_screen *gpu;
 static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cache work) and in the surfaces' cache work */
@@ -53,9 +48,6 @@ static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cac
 static __thread uint64_t mine[7];
 #ifndef N10_HOSTSW
 static uint64_t now_ns(void);
-void n10_drm_slow(uint64_t out[6]);
-unsigned long long n10_comp_begin(void);
-void n10_comp_end(unsigned long long *from);
 #endif
 static int test_fault;                  /* v680 (C12, host test): the next pass gets a wanted fault */
 static struct pipe_context *gctx;
@@ -70,15 +62,6 @@ static void note(const char *text)
 }
 
 #ifndef N10_HOSTSW
-/* the libdrm stand-in (n10drm.c) */
-extern uint32_t n10_drm_nomem;
-extern uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
-extern uint64_t n10_drm_bytes(void);
-extern uint32_t n10_drm_break_next;
-int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
-void n10_drm_import_end(uint32_t handle);
-int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
-
 /* GPU design 58.2: before a pass the stand-in must have 16 free handles and 1 MiB, else the pass fails before the first Mesa call */
 static int no_room(void)
 {

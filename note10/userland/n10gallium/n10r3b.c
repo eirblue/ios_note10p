@@ -2,20 +2,26 @@
  * n10air.c and drawn through n10g.c on softpipe: the draws of the device's parts C2..C7 (n10c_scenes.h) against the same expected
  * pictures, then the two shaders that must be refused with a reason while the process stays usable.
  * usage: n10r3b <dir with <function>.bc> [translate]     translate: build the pipelines only (with N10_R3B=drm: Mali compile, no
- * picture, on the panfrost no-op shim) */
+ * picture, on the panfrost no-op shim)
+ * v690 (gpu-port 101.3), built with -DN10_SCENES as n10gallium_scenes: the same scenes drawn by the panfrost driver over the mock kernel
+ * (n10drm.c, n10k_mock.c), which draws nothing, so no pixel is looked at: only "no assertion, no refusal" */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "n10g.h"
 #include "n10c_scenes.h"
+#include "n10drm.h"
 
+#ifdef N10_SCENES
+#define PX(bad) ((void)(bad), 0)        /* the mock kernel draws nothing */
+#else
+#define PX(bad) (bad)
 /* what n10drm.c provides on the device; softpipe has no jobs */
 uint32_t n10_drm_jobs, n10_drm_last_status = 1;
-uint32_t n10_drm_live(void);
-uint64_t n10_drm_bytes(void);
 uint32_t n10_drm_live(void) { return 0; }
 uint64_t n10_drm_bytes(void) { return 0; }
+#endif
 
 static const char *dir;
 static unsigned failed;
@@ -122,7 +128,7 @@ static void judge(void *target, enum cs_scene scene, const char *what)
     const unsigned bad = cs_bad(scene, px);
     printf("R3b %s px=%u/%u p=%08x/%08x want=%08x/%08x\n", what, CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE, px[20 * 64 + 20],
            px[44 * 64 + 44], cs_want(scene, 20, 20), cs_want(scene, 44, 44));
-    failed += bad != 0;
+    failed += PX(bad != 0);
 }
 
 /* v682 (gpu-port 71.6): C22..C27. formats[t] 0 = the pipeline has none; masks[t] = Metal's write mask */
@@ -169,7 +175,7 @@ static void halves(void *target, uint32_t l, uint32_t r, const char *what)
     const unsigned bad = cs_halves_bad(px, l, r);
     printf("R3b %s px=%u/%u p=%08x/%08x want=%08x/%08x\n", what, CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE, px[10 * 64 + 10],
            px[10 * 64 + 50], l, r);
-    failed += bad != 0;
+    failed += PX(bad != 0);
 }
 
 static const uint32_t two[3] = { 70, 70, 0 }, full[3] = { 15, 15, 0 }, only1[3] = { 0, 15, 0 }, only0[3] = { 15, 0, 0 },
@@ -296,7 +302,7 @@ static void levels_check(uint32_t format, void *target, void *positions)
         dd += level_bad(d, format, k, -1);
     }
     printf("R3b c33-%u a=%u b=%u c=%u d=%u red=%08x\n", format, a, b, c, dd, red);
-    failed += a || b || c || dd || (format == 43 && red != 0xfc00);
+    failed += PX(a || b || c || dd || (format == 43 && red != 0xfc00));
     n10g_release(t);
     n10g_release(m);
     n10g_release(d);
@@ -327,9 +333,9 @@ static void copies_check(void)
     bad += n10g_copy(s, 0, 0, 0, 8, 8, other, 0, 0, 0) != -1;
     bad += n10g_copy(s, 0, 0, 0, 8, 8, d, 2, 12, 0) != -1;
     bad += n10g_read(d, 0, 0, 0, 64, 64, px, 256) != 0;
-    bad += cs34_bad(px, 64, 64, 30, 40, 20, 10, 4, 6, 2, 3);
+    bad += PX(cs34_bad(px, 64, 64, 30, 40, 20, 10, 4, 6, 2, 3));
     bad += n10g_read(d, 2, 0, 0, 16, 16, px, 64) != 0;
-    bad += cs34_bad(px, 16, 16, 4, 4, 8, 8, 10, 12, 1, 4);
+    bad += PX(cs34_bad(px, 16, 16, 4, 4, 8, 8, 10, 12, 1, 4));
     printf("R3b c34 bad=%u\n", bad);
     failed += bad != 0;
     n10g_release(s);
@@ -385,9 +391,102 @@ static void volume_check(void *target, void *positions)
                                  ? CS_SIZE * CS_SIZE
                                  : cs38_bad(px, k[i].d, z, k[i].linear, k[i].repeat, k[i].black);
         printf("R3b c38-%u bad=%u\n", i, bad);
-        failed += bad != 0;
+        failed += PX(bad != 0);
     }
 }
+
+/* v690 C40 (gpu-port 101.3), the calls n10gpuc.m makes through Metal: both stages read words of buffer 0 from a buffer at offset 0 and 256,
+ * from bytes, from a buffer too short for the fragment's words, and from a buffer the CPU changed between two passes */
+static void c40_check(void *target, void *positions)
+{
+    static const uint32_t w[5][4] = { { 11, 23, 37, 53 }, { 61, 73, 87, 103 }, { 111, 123, 137, 153 }, { 161, 173, 187, 203 },
+                                      { 211, 223, 237, 253 } };
+    static uint32_t px[CS_SIZE * CS_SIZE];
+    struct n10g_pipeline_desc pd = desc("n10c40_vs", "n10c40_fs");
+    void *p = pipeline(&pd, "c40"), *map = NULL, *u = n10g_buffer(512, &map), *brief = buffer(w[3], 8);
+    const struct { unsigned word, offset; int bytes, brief; } k[] = { { 0, 0, 0, 0 }, { 1, 256, 0, 0 }, { 2, 0, 1, 0 }, { 3, 0, 0, 1 },
+                                                                     { 0, 0, 0, 0 }, { 4, 0, 0, 0 } };
+
+    if (!p || !u) {
+        puts("R3b FAIL c40 objects");
+        failed++;
+        return;
+    }
+    memset(map, 0, 512);
+    memcpy(map, w[0], 16);
+    memcpy((uint8_t *)map + 256, w[1], 16);
+    for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        struct n10g_draw d = quad(p, NULL, NULL);
+        unsigned bad = 0;
+
+        if (k[i].word == 4)
+            memcpy(map, w[4], 16);                  /* the CPU writes between the two passes */
+        d.vbuf[1].buffer = positions;
+        for (unsigned s = 0; s < 2; s++) {
+            struct n10g_bind *b = s ? &d.fbuf[0] : &d.vbuf[0];
+
+            if (k[i].bytes) {
+                b->bytes = w[2];
+                b->length = 16;
+            } else {
+                b->buffer = k[i].brief ? brief : u;
+                b->offset = k[i].offset;
+            }
+        }
+        run(target, 0, (const float[4]){ 0, 0, 1, 1 }, &d, 1, "c40");
+        const uint32_t *q = w[k[i].word];
+        const uint32_t want = q[0] | q[1] << 8 | (k[i].brief ? 0 : q[2] << 16 | q[3] << 24);
+
+        if (n10g_read(target, 0, 0, 0, CS_SIZE, CS_SIZE, px, CS_SIZE * 4))
+            bad = CS_SIZE * CS_SIZE;
+        else
+            for (unsigned j = 0; j < CS_SIZE * CS_SIZE; j++)
+                bad += px[j] != want;
+        printf("R3b c40-%u bad=%u p=%08x want=%08x\n", i, bad, px[0], want);
+        failed += PX(bad != 0);
+    }
+    n10g_release(u);
+    n10g_release(brief);
+}
+
+#ifdef N10_SCENES
+/* the C scenes whose shaders softpipe cannot run (a target read in the shader) or that the host does not judge: one draw each */
+static void scenes_more(void *t4, void *nearest)
+{
+    static const uint32_t cover[3] = { 70, 0, 55 };
+    static const uint8_t zero[4096];
+    void *blob = buffer(zero, sizeof(zero)), *whole = buffer(cs_full, sizeof(cs_full));
+    struct n10g_pipeline_desc list[] = { tdesc("n10c24_read_fs", cover, only0), tdesc("n10c25_fs", two, only0), tdesc("n10c29_fs", bgra, all),
+                                         desc("n10c5_vs", "n10c33_fs"), desc("n10c39_vs", "n10c39_fs") };
+    const uint32_t *const formats[] = { cover, two, bgra, NULL, NULL };
+    static const char *const names[] = { "c24b", "c25", "c29", "c33", "c39" };
+
+    for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+        void *p = pipeline(&list[i], names[i]), *target[3] = { NULL, NULL, NULL };
+
+        for (unsigned t = 0; t < 3; t++) {
+            const uint32_t format = formats[i] ? formats[i][t] : t ? 0 : 70;
+
+            if (format)
+                target[t] = texture(format, CS_SIZE, CS_SIZE, NULL, 0);
+        }
+        if (!p)
+            continue;
+        struct n10g_draw d = quad(p, whole, whole);
+        for (unsigned s = 0; s < 4; s++) {
+            if (s >= 1)
+                d.vbuf[s].buffer = blob;
+            d.fbuf[s].buffer = blob;
+        }
+        d.ftex[0] = d.ftex[1] = t4;
+        d.fsmp[0] = d.fsmp[1] = nearest;
+        targets_pass(target, &d, 1, names[i]);
+        for (unsigned t = 0; t < 3; t++)
+            if (target[t])
+                n10g_release(target[t]);
+    }
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -440,6 +539,8 @@ int main(int argc, char **argv)
         const struct n10g_pipeline_desc d38 = desc("n10c5_vs", "n10c38_fs"), d39 = desc("n10c39_vs", "n10c39_fs");
         pipeline(&d38, "c38");
         pipeline(&d39, "c39");
+        const struct n10g_pipeline_desc d40 = desc("n10c40_vs", "n10c40_fs");
+        pipeline(&d40, "c40");
         printf("R3b sum fail=%u\n", failed);
         return failed != 0;
     }
@@ -449,6 +550,7 @@ int main(int argc, char **argv)
 
     levels_check(80, target, buffer(cs_full, sizeof(cs_full)));
     volume_check(target, buffer(cs_full, sizeof(cs_full)));
+    c40_check(target, buffer(cs_full, sizeof(cs_full)));
     levels_check(43, target, buffer(cs_full, sizeof(cs_full)));
     copies_check();
 
@@ -566,7 +668,7 @@ int main(int argc, char **argv)
                 bad += off > 0.001f || off < -0.001f;
             }
         printf("R3b c24-add px=%u/%u\n", CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE);
-        failed += bad != 0;
+        failed += PX(bad != 0);
         /* 71.3: N10_MRT=0 draws target 0 only; target 1 keeps what it had */
         setenv("N10_MRT", "0", 1);
         void *old = pipeline(&d22, "c22 mrt=0");
@@ -606,7 +708,7 @@ int main(int argc, char **argv)
                 bad += x80[i] != ((x70[i] & 0xff00ff00u) | (x70[i] & 0xffu) << 16 | (x70[i] >> 16 & 0xffu));
         }
         printf("R3b format80 px=%u/%u p=%08x/%08x\n", CS_SIZE * CS_SIZE - bad, CS_SIZE * CS_SIZE, x70[0], x80[0]);
-        failed += bad != 0;
+        failed += PX(bad != 0);
     }
 
     /* v684 (gpu-port 79.3, C31): draw into 80 and sample through an 81 view; sample format 10 through a format 1 view, also after its parent went */
@@ -648,10 +750,13 @@ int main(int argc, char **argv)
                     exact += px[i] == cs_rgba(0, 0, 0, ramp8[i]);
         }
         printf("R3b views srgb=%u/%u a8=%u/%u\n", near, CS_SIZE * CS_SIZE, exact, CS_SIZE * CS_SIZE);
-        failed += near != CS_SIZE * CS_SIZE || exact != CS_SIZE * CS_SIZE;
+        failed += PX(near != CS_SIZE * CS_SIZE || exact != CS_SIZE * CS_SIZE);
     }
 
     /* v680 (design 62.2 / 62.6): a failed pass loses the context; objects made before it draw right in the new one */
+#ifdef N10_SCENES
+    scenes_more(t4, snear);
+#else
     for (unsigned k = 0; k < 4; k++) {
         struct n10g_pass lost = { .target = { target }, .draws = &sixb, .ndraws = 1 };
         n10g_test_fault();
@@ -675,6 +780,7 @@ int main(int argc, char **argv)
         run(target, 0, blue, &five, 1, "c5 again");
         judge(target, CS_LINEAR, "c5 again");
     }
+#endif
 
 refused:;
     const char *const bad[2] = { "n10c_loop_fs", "n10c_bits_fs" };
