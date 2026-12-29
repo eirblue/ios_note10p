@@ -6,7 +6,7 @@
 #define N10_GPU_ABI_H
 
 #define N10_GPU_SERVICE         "IOAcceleratorES"
-#define N10_GPU_ABI_VERSION     4u      /* v688, GPU design 93.1: separate surface limit, 512 handles, 9 values of selector 13 */
+#define N10_GPU_ABI_VERSION     5u      /* v692, GPU design 109.1: larger memory limits */
 
 #define N10_SEL_PARAM           0u      /* in id; out value */
 #define N10_SEL_BO_CREATE       1u      /* in bytes, flags, address hint or 0; out handle, GPU address */
@@ -67,9 +67,9 @@
 #define N10_BOS                 512u            /* per client */
 #define N10_QUEUE               16u             /* unfinished jobs per client */
 #define N10_BO_MAX              0x1000000u      /* 16 MiB */
-#define N10_CLIENT_MAX          0xa000000u      /* v689: 160 MiB of own buffers */
-#define N10_TOTAL_MAX           0xc000000u      /* v689: 192 MiB of own buffers, all clients */
-#define N10_SURF_BYTES_MAX      0xa000000u      /* v689: 160 MiB of imported surfaces per client, not in the two limits above */
+#define N10_CLIENT_MAX          0xf000000u      /* v692: 240 MiB of own buffers */
+#define N10_TOTAL_MAX           0x11000000u     /* v692: 272 MiB of own buffers, all clients */
+#define N10_SURF_BYTES_MAX      0x8000000u      /* v692: 128 MiB of imported surfaces per client, not in the two limits above */
 #define N10_LOG_MAX             120u
 #define N10_STATS               15u
 /* STATS order */

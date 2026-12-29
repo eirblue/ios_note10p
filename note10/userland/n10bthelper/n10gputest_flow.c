@@ -23,9 +23,12 @@ static int bad;
 /* the stand-in kernel switch (selector 13) and processes, v681 */
 static uint32_t sw_why, sw_state, sw_req, sw_bbpid, sw_sbpid, sw_kills, sw_arms, sw_lives, sw_fault;
 static uint64_t sw_fault_at;
+static uint64_t sw_stop_at;                     /* v692: a shadow that stops itself */
+static uint32_t sw_stops;
+static uint32_t sw_jobfaults;                   /* v692: N10_STAT_JOBFAULT */
 static uint32_t sw_ref, sw_shadow_reads, sw_disp, sw_slow;
 static void *sw_buf;
-static uint32_t clk_lvl, clk_fail, clk_top, x9_runs;
+static uint32_t clk_lvl, clk_fail, clk_top, x9_runs, old_runs;
 /* the service, gpu-port 101.4: no mode change while any buffer lives; a level is applied only while the GPU is on (a job since the last close) */
 static uint32_t conns, opened, live[4096], mode_now, gpu_on;
 
@@ -112,13 +115,26 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 		}
 		out[0] = mode_now;
 	}
+	if (sel == N10_SEL_STATS && out != NULL && nout > N10_STAT_JOBFAULT) {
+		out[N10_STAT_JOBFAULT] = sw_jobfaults;
+	}
 	if (sel == N10_SEL_SWITCH) {
 		if (sw_fault_at != 0u && now_ms >= sw_fault_at) {
 			sw_state = 0;
 			sw_fault_at = 0;
 			sw_bbpid += 2u;
 		}
+		if (sw_stop_at != 0u && now_ms >= sw_stop_at && sw_state == 2u) {
+			sw_state = 0;
+			sw_stop_at = 0;
+			sw_why = scenario == 19 ? 0x904u : 0x204u;
+			sw_req = 0;                     /* the kernel clears the requests */
+			sw_bbpid += 2u;
+			sw_stops++;
+			sw_jobfaults += scenario == 20;
+		}
 		if (in[0] == 1) {
+			sw_stop_at = scenario == 18 || ((scenario == 16 || scenario == 19 || scenario == 20) && sw_stops == 0u) ? now_ms + 25000u : 0u;
 			CHECK(sw_state == 0 && (uint32_t)in[1] == sw_bbpid);
 			CHECK((mode_now & N10_MODE_CLOCK) != 0u);        /* the switch runs with the clock mode */
 			sw_state = 1;
@@ -215,6 +231,7 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	}
 	if (strcmp(name, " gpux:9") == 0 && *code == 0) {       /* 60 frames, the first one 1289 ms, the rest 12.2 ms each */
 		x9_runs++;
+		old_runs += n10t_old_sync != 0;
 		*code = x9_ok(60u, 60u, scenario == 14 || (scenario == 13 && x9_runs == 1u) ? 1u : 0u, 0u) ? 0 : 1;
 	}
 	if (strcmp(name, " gpux:12") == 0) {
@@ -226,9 +243,6 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	if (scenario == 17 && strcmp(name, " gpuc:42") == 0) {
 		*code = 1;
 	}
-	if (scenario == 16 && strcmp(name, " gpuc:43") == 0) {
-		*code = 1;                                      /* v691: no loops: live runs, S23 is LIMITED */
-	}
 	if (scenario == 7 && strcmp(name, " gpux:9") == 0 && argv[5] == NULL) {
 		*code = 81;                                     /* passes only in its retry */
 	}
@@ -238,9 +252,9 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 int
 main(void)
 {
-	for (scenario = 1; scenario <= 17; scenario++) {
+	for (scenario = 1; scenario <= 20; scenario++) {
 		clk_lvl = 156000u;
-		clk_fail = clk_top = x9_runs = 0;
+		clk_fail = clk_top = x9_runs = old_runs = 0;
 		opened = mode_now = gpu_on = 0;
 		memset(live, 0, sizeof(live));
 		now_ms = 60000;
@@ -248,25 +262,29 @@ main(void)
 		sw_ref = sw_shadow_reads = sw_disp = sw_slow = 0;
 		sw_why = sw_state = sw_kills = sw_arms = sw_lives = sw_fault = 0;
 		sw_fault_at = 0;
+		sw_stop_at = 0;
+		sw_stops = 0;
+		sw_jobfaults = 0;
 		sw_bbpid = 100;
 		sw_sbpid = 101;
 		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 || scenario == 13 || scenario == 14 ? 1u :
-		    scenario == 6 || scenario == 10 || scenario == 12 || scenario == 16 ? 11u : scenario == 8 || scenario == 11 || scenario == 15 || scenario == 17 ? 3u : 0u;
+		    scenario == 6 || scenario == 10 || scenario == 12 ? 11u : scenario == 8 || scenario == 11 || scenario == 15 || scenario >= 16 ? 3u : 0u;
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
 		first_speed_ms = 0;
 		CHECK(n10gpu_test() == 0);
 		CHECK(strstr(children, " gpux:9") != NULL);
-		CHECK(sw_req != 0u ? first_speed_ms < 100000u : first_speed_ms >= 400000u);
+		CHECK(sw_req != 0u || scenario >= 16 ? first_speed_ms < 100000u : first_speed_ms >= 400000u);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:42 gpuc:42 gpuc:43 gpuc:44 gpuc:45 gpuc:46 gpux:9 gpux:9") != NULL &&
-			    strstr(text, "ran=9 planned=9") != NULL);
+			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:47 gpuc:42 gpuc:42 gpux:9 gpux:9 gpux:9") != NULL &&
+			    strstr(text, "ran=6 planned=6") != NULL);
 			CHECK(strstr(text, "N690X9 clk=433000 set=1") != NULL && clk_top == 433000u && clk_lvl == 156000u);
+			CHECK(strstr(text, "N692X9 sync=0") != NULL && old_runs == 1u && n10t_old_sync == 0);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C38 rc=80") != NULL && strstr(children, " gpuc:40") != NULL);
 		} else if (scenario == 3) {
-			CHECK(strstr(text, "N668T left (time): C43 C44 C45 C46") != NULL);
+			CHECK(strstr(text, "N668T left (time): C42") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
 		} else if (scenario == 5 || scenario == 7) {
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && sw_arms == 0 && sw_kills == 1);
@@ -279,8 +297,17 @@ main(void)
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S refused new=5 missing: C40") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 17) {
 			CHECK(strstr(text, "N681S refused new=3 missing: C42") != NULL && sw_arms == 0 && sw_lives == 0);
-		} else if (scenario == 16) {
-			CHECK(sw_lives == 1 && strstr(text, "N681S23 ok=0") != NULL && strstr(text, "ref=0 LIMITED") != NULL);
+		} else if (scenario == 16) {                            /* v692: a stop by memory arms again once, the live request is kept */
+			CHECK(strstr(text, "N681S22 ok=0 state=0 why=516") != NULL && strstr(text, "N692S again why=516") != NULL);
+			CHECK(strstr(text, "N681S22 ok=1") != NULL && sw_lives == 1 && sw_stops == 1);
+		} else if (scenario == 18) {                            /* v692: the second stop is final */
+			CHECK(strstr(text, "N692S again why=516") != NULL && sw_stops == 2 && sw_arms == 2 && sw_lives == 0);
+			CHECK(strstr(text, "N681S23 refused") != NULL && strstr(text, "N681S25") == NULL);
+		} else if (scenario == 19) {                            /* v692: not after bad(9) */
+			CHECK(strstr(text, "N692S again") == NULL && sw_stops == 1 && sw_arms == 1 && sw_lives == 0);
+		} else if (scenario == 20) {                            /* v692: a stop by memory with a new fault does not arm again */
+			CHECK(strstr(text, "N681S22 ok=0 state=0 why=516") != NULL && strstr(text, "N692S again") == NULL);
+			CHECK(sw_stops == 1 && sw_arms == 1 && sw_lives == 0);
 		} else if (scenario == 9) {                             /* the client opened and was gone: said, and no second arm */
 			CHECK(strstr(text, "N681S21 ok=0 client=2") != NULL && strstr(text, "why=2") != NULL && strstr(text, "N681S24 ok=1") != NULL);
 			CHECK(strstr(text, "N681S25") == NULL && sw_arms == 1);

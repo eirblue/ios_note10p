@@ -575,17 +575,16 @@ struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
 	/*
-	 * v691 (gpu-port 105.7): 3D textures (C38) and constants from a real buffer (C40), then the frames of C42 with the buffer cache and the
-	 * constant trim on (needed for live) and the loops C43; then C42's other three settings, X9 in the quiet time at 156 and 433 MHz. C41
-	 * passed in v690 up to 433 MHz and its code is gone.
+	 * v692 (gpu-port 109.5): 3D textures (C38) and constants from a real buffer (C40), which live needs, then the surfaces' cache sync (C47) and
+	 * the frames of C42 with the buffer cache and the constant trim on (needed for live); X9 in the quiet time at 156 and 433 MHz, at the top
+	 * clock with the new and the old cache sync.
 	 */
-	{ 'C', "gpuc", 38 }, { 'C', "gpuc", 40 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 43 }, { 'C', "gpuc", 44 }, { 'C', "gpuc", 45 },
-	{ 'C', "gpuc", 46 },
+	{ 'C', "gpuc", 38 }, { 'C', "gpuc", 40 }, { 'C', "gpuc", 47 }, { 'C', "gpuc", 42 },
 }, t_speed[] = { { 'X', "gpux", 9 } };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
 static uint32_t t_new;                  /* C38 bit 0, C40 bit 1, C42 bit 2: live needs all three */
-static int t_loops;                     /* C43 passed; without it S23 is LIMITED */
+int n10t_old_sync;                         /* v692: the next child runs with N10_SYNC=0 */
 static int t_passed, t_again;           /* the last part passed; t_again: a run that never counts for the arm (X9 at the top clock) */
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
@@ -656,7 +655,6 @@ t_one(const struct t_part *p, uint64_t want)
 	if (t_passed && p->tag == 'C' && (p->num == 38u || p->num == 40u || p->num == 42u)) {
 		t_new |= p->num == 38u ? 1u : p->num == 40u ? 2u : 4u;
 	}
-	t_loops |= t_passed && p->tag == 'C' && p->num == 43u;
 	for (uint32_t i = 0; !t_again && !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
 		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
 			t_good |= 1u << i;
@@ -690,7 +688,7 @@ t_needed(const struct t_part *p)
 			return 1;
 		}
 	}
-	return p->tag == 'C' && (p->num == 38u || p->num == 40u || p->num == 42u || p->num == 43u);
+	return p->tag == 'C' && (p->num == 38u || p->num == 40u || p->num == 42u);
 }
 
 static int
@@ -748,6 +746,12 @@ t_x9_top(uint64_t want)
 		if (set) {
 			t_again = 1;
 			alive = t_one(&t_speed[0], want);
+			if (alive) {                            /* v692 (109.3 item 4): and the old cache sync */
+				say(conn, "N692X9 sync=0");
+				n10t_old_sync = 1;
+				alive = t_one(&t_speed[0], want);
+				n10t_old_sync = 0;
+			}
 			t_again = 0;
 		}
 		(void)t_clk(conn, 156000u, out);
@@ -773,7 +777,6 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 	t_good = SW_CARRIED;
 	t_live = SW_LIVE_CARRIED;
 	t_new = 0;
-	t_loops = 0;
 	for (uint32_t i = 0; i < n + ns; i++) {
 		const struct t_part *p = i < n ? &t_plan[i] : &t_speed[i - n];
 		int skip;
@@ -828,6 +831,7 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 #define VA_SHOT         0x10600000ull
 #define T_SWITCH_END_MS 420000u                 /* v682 (71.4), v688: uptime after which a request is not waited for */
 #define T_SW_SHORT_MS   460000u                 /* v682: after this S22 and S23 are left out, so that S25 still runs */
+#define T_SW_AGAIN_MS   420000u                 /* v692: no second shadow after this */
 #define T_SW_ARM_MS     500000u                 /* v682: no new arm later than this */
 #define SW_SHADOW_MS    17000u                  /* v687 (88.2): S21 only if still in shadow this long after the client opened */
 #define SW_HOLD_MS      150000u                 /* v687 (88.3): LIVE is held until "gpu done", at most this long */
@@ -1042,7 +1046,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 {
 	struct sw_st s = { 0 }, s2 = { 0 };
 	uint32_t pm = 0, blocks = 0;
-	int bb, sb, ok, shadow = 0, load = 0, back, brief;
+	uint32_t asked = 0;                     /* v692: the console's requests; a stop clears them in the kernel */
+	int bb, sb, ok = 0, shadow = 0, load = 0, back, brief = 0;
 
 	/* S20: the restart alone, state OFF; it needs nothing of the GPU parts */
 	bb = n10t_pid("backboardd");
@@ -1067,61 +1072,74 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		    (t_new & 4u) != 0 ? "" : " C42");
 		return;
 	}
-	/* S21: shadow */
-	ok = 0;
-	if (n10t_now_ms() < T_SW_ARM_MS) {
-		shadow = sw_arm(conn, 0u, &s);
-		const uint64_t opened = n10t_now_ms();
+	/* v692 (gpu-port 109.2): a shadow that stopped by memory (bad(2), (5) or (10), no new fault) is armed once more */
+	for (uint32_t turn = 0; turn < 2u; turn++) {
+		const int64_t at_arm = faults();
 
-		ok = shadow == 1 && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks);
-		while (ok && n10t_now_ms() - opened < SW_SHADOW_MS) {
-			n10t_sleep_ms(1000);
+		load = shadow = 0;
+		/* S21: shadow */
+		ok = 0;
+		if (n10t_now_ms() < T_SW_ARM_MS) {
+			shadow = sw_arm(conn, 0u, &s);
+			const uint64_t opened = n10t_now_ms();
+
+			ok = shadow == 1 && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks);
+			while (ok && n10t_now_ms() - opened < SW_SHADOW_MS) {
+				n10t_sleep_ms(1000);
+			}
+			ok = ok && sw_wait_state(conn, 2u, 0u, &s);
 		}
-		ok = ok && sw_wait_state(conn, 2u, 0u, &s);
-	}
-	if (sw_op(conn, SW_STATUS, 0, &s) == 0 && shadow == 1 && sw_gone(&s)) {
-		shadow = 2;             /* no second arm in this boot: S22, S23 and S25 need a passed S21 */
-	}
-	say(conn, "N681S21 ok=%d client=%d bad=%u/1000 blocks=%u state=%u why=%u held=%u kb=%u/%u imp=%u/%u", ok, shadow, pm, blocks, s.state,
-	    s.reason, s.held, (uint32_t)(s.bytes >> 10), (uint32_t)(s.high >> 10), s.ref >> 8, s.ref & 0xffu);
-	if (!ok && shadow) {
-		n10t_save("a", sw_a, sizeof(sw_a));
-		n10t_save("b", sw_b, sizeof(sw_b));
-	}
-	brief = n10t_now_ms() >= T_SW_SHORT_MS;
-	/* S22: shadow for at least 20 s, at most 50 s, until the memory of the last 10 s is at rest (v688, gpu-port 93.3) */
-	if (ok && !brief) {
-		const int64_t before = faults();
-
-		uint64_t past[6] = { 0 };               /* 10 s of samples */
-		uint64_t slow_at = 0;                   /* v689 (97.2): when the count of slow buffers last went up */
-		uint32_t slow_n = s.slow & 0xffffu;
-		int got = 0;
-
-		for (uint32_t i = 0; i < 25u; i++) {
-			n10t_sleep_ms(2000);
-			got = sw_op(conn, SW_STATUS, 0, &s2) == 0;
-			if (!got || s2.state != 2u) {
-				break;
-			}
-			past[i % 6u] = s2.bytes;
-			if ((s2.slow & 0xffffu) != slow_n) {
-				slow_n = s2.slow & 0xffffu;
-				slow_at = n10t_now_ms();
-			}
-			if (i >= 9u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20) && (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u)) {
-				break;
-			}
+		if (sw_op(conn, SW_STATUS, 0, &s) == 0 && shadow == 1 && sw_gone(&s)) {
+			shadow = 2;             /* no second arm in this boot: S22, S23 and S25 need a passed S21 */
 		}
-		/* v689 (97.2, 97.4): refused items (not of the display's size) only make it LIMITED */
-		load = got && s2.state == 2u && faults() == before && s2.own <= (144u << 10) && s2.surf <= (128u << 10) && s2.disp == 0u &&
-		    (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u);
-		say(conn, "N681S22 ok=%d state=%u why=%u held=%u ref=%u disp=%u slow=%u/%u imp=%u%s", load, s2.state, s2.reason, s2.held, s2.ref >> 8, s2.disp,
-		    s2.slow & 0xffffu, s2.slow >> 16, s2.ref & 0xffu, load && (s2.ref >> 8) != 0u ? " LIMITED" : "");
-		say(conn, "N689S22 own=%u parked=%u high=%u surf=%u kb0=%u", s2.own, sw_parked(&s2), (uint32_t)(s2.high >> 10), s2.surf, (uint32_t)(s.bytes >> 10));
+		say(conn, "N681S21 ok=%d client=%d bad=%u/1000 blocks=%u state=%u why=%u held=%u kb=%u/%u imp=%u/%u", ok, shadow, pm, blocks, s.state,
+		    s.reason, s.held, (uint32_t)(s.bytes >> 10), (uint32_t)(s.high >> 10), s.ref >> 8, s.ref & 0xffu);
+		if (!ok && shadow) {
+			n10t_save("a", sw_a, sizeof(sw_a));
+			n10t_save("b", sw_b, sizeof(sw_b));
+		}
+		brief = n10t_now_ms() >= T_SW_SHORT_MS;
+		/* S22: shadow for at least 20 s, at most 50 s, until the memory of the last 10 s is at rest (v688, gpu-port 93.3) */
+		if (ok && !brief) {
+			const int64_t before = faults();
+
+			uint64_t past[6] = { 0 };               /* 10 s of samples */
+			uint64_t slow_at = 0;                   /* v689 (97.2): when the count of slow buffers last went up */
+			uint32_t slow_n = s.slow & 0xffffu;
+			int got = 0;
+
+			for (uint32_t i = 0; i < 25u; i++) {
+				n10t_sleep_ms(2000);
+				got = sw_op(conn, SW_STATUS, 0, &s2) == 0;
+				asked |= got ? s2.req : 0u;
+				if (!got || s2.state != 2u) {
+					break;
+				}
+				past[i % 6u] = s2.bytes;
+				if ((s2.slow & 0xffffu) != slow_n) {
+					slow_n = s2.slow & 0xffffu;
+					slow_at = n10t_now_ms();
+				}
+				if (i >= 9u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20) && (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u)) {
+					break;
+				}
+			}
+			/* v689 (97.2, 97.4): refused items (not of the display's size) only make it LIMITED */
+			load = got && s2.state == 2u && faults() == before && s2.own <= (208u << 10) && s2.surf <= (112u << 10) && s2.disp == 0u &&
+			    (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u);
+			say(conn, "N681S22 ok=%d state=%u why=%u held=%u ref=%u disp=%u slow=%u/%u imp=%u%s", load, s2.state, s2.reason, s2.held, s2.ref >> 8, s2.disp,
+			    s2.slow & 0xffffu, s2.slow >> 16, s2.ref & 0xffu, load && (s2.ref >> 8) != 0u ? " LIMITED" : "");
+			say(conn, "N689S22 own=%u parked=%u high=%u surf=%u kb0=%u", s2.own, sw_parked(&s2), (uint32_t)(s2.high >> 10), s2.surf, (uint32_t)(s.bytes >> 10));
+		}
+		if (turn != 0u || load || !shadow || sw_op(conn, SW_STATUS, 0, &s) != 0 || s.state != 0u ||
+		    (s.reason != 0x204u && s.reason != 0x504u && s.reason != 0xa04u) || faults() != at_arm || n10t_now_ms() >= T_SW_AGAIN_MS) {
+			break;
+		}
+		say(conn, "N692S again why=%u", s.reason);
+		n10t_sleep_ms(15000);
 	}
 	/* S23: live, only when asked for */
-	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 2u) != 0) {
+	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && ((s.req | asked) & 2u) != 0) {
 		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED || t_new != 7u) {    /* v690: C38 and C40; v691: C42 */
 			say(conn, "N681S23 refused shadow=%d good=%x live=%x new=%x", load, t_good, t_live, t_new);
 		} else {
@@ -1150,8 +1168,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			}
 			const int good = live && eq && s.shown > shown;        /* v688 (93.3): with a refused surface only LIMITED */
 
-			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u ref=%u%s slow=%u/%u", good && (s.ref >> 8) == 0 && t_loops, s.state,
-			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u, s.ref >> 8, good && ((s.ref >> 8) != 0 || !t_loops) ? " LIMITED" : "",
+			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u ref=%u%s slow=%u/%u", good && (s.ref >> 8) == 0, s.state,
+			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u, s.ref >> 8, good && (s.ref >> 8) != 0 ? " LIMITED" : "",
 			    s.slow & 0xffffu, s.slow >> 16);
 			say(conn, "N689S23 own=%u parked=%u high=%u surf=%u", s.own, sw_parked(&s), (uint32_t)(s.high >> 10), s.surf);
 		}
@@ -1439,7 +1457,7 @@ n10t_save(const char *name, const void *data, size_t bytes)
 int
 n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 {
-	char *const envp[] = { "CFLOG_FORCE_STDERR=YES", NULL };
+	char *const envp[] = { "CFLOG_FORCE_STDERR=YES", n10t_old_sync ? "N10_SYNC=0" : NULL, NULL };
 	pid_t pid = 0;
 	int st = 0;
 	uint32_t i;

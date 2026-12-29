@@ -101,11 +101,13 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 			_n10g = n10_lib.buffer(length, &_n10bo.map);
 		}
 		if (_n10g == NULL) {
+			n10_mem_list();                 // v692 (109.1)
 			[self release];
 			return nil;
 		}
 		_n10bo.bytes = length;
 		[(N10MTLDevice *)device n10Account:(int64_t)length];
+		n10_mem_step();
 		return self;
 	}
 	if (length == 0u || length > N10_BO_MAX || !n10_bo_new([(N10MTLDevice *)device n10Conn], (length + 4095u) & ~(NSUInteger)4095u, &_n10bo)) {
@@ -184,6 +186,8 @@ N10_RESOURCE_METHODS
 			_n10bo.bytes += (lw != 0u ? lw : 1u) * (lh != 0u ? lh : 1u) * bpp * (_n10d != 0u ? _n10d : 1u);
 		}
 		[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
+		_n10listed = YES;
+		n10_mem_texture((uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)f, (uint32_t)_n10usage, _n10bo.bytes, 1);
 		return self;
 	}
 	// 2D (2), RGBA8Unorm (70), one level, one sample, depth 1, one slice, 1..2048
@@ -293,6 +297,10 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	n10_sw_surface((uint32_t)f, (uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)_n10stride);
 	_n10bo.bytes = _n10copy ? _n10w * _n10h * bpp : _n10stride * _n10h;
 	[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
+	if (_n10copy) {                         // a direct surface is not our memory
+		_n10listed = YES;
+		n10_mem_texture((uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)f, (uint32_t)_n10usage, _n10bo.bytes, 1);
+	}
 	return self;
 }
 
@@ -313,6 +321,8 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	}
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
+	n10_lib.end();                          // v692 (109.3): what the GPU drew is synced before the CPU reads
+	n10_lib.begin();
 	if (IOSurfaceLock(_n10surf, kIOSurfaceLockReadOnly, NULL) != 0) {
 		return;
 	}
@@ -328,6 +338,10 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 
 - (void)n10Drop
 {
+	if (_n10listed) {                       // v692: a view is never listed
+		n10_mem_texture((uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)_n10format, (uint32_t)_n10usage, _n10bo.bytes, -1);
+		_n10listed = NO;
+	}
 	if (_n10surf != NULL) {
 		CFRelease(_n10surf);
 		_n10surf = NULL;

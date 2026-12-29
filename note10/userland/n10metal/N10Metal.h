@@ -54,6 +54,9 @@ struct n10_gallium_api {
 	    size_t image);
 	void (*slow)(uint64_t out[7]);                                                        // v689 (97.1)
 	void (*counts)(uint64_t out[N10G_COUNTS]);                                            // v691 (105.6)
+	void (*begin)(void);                                                                  // v692 (109.3)
+	void (*end)(void);
+	void (*stats)(uint32_t *buffers, uint64_t *bytes);
 };
 extern struct n10_gallium_api n10_lib;
 
@@ -164,6 +167,7 @@ uint32_t n10_blit_op(id blit, uint64_t run);	// N10_ST_DONE, else the command bu
 	BOOL _n10copy;				// v688 (93.2): a surface that cannot be a direct image: a library texture, filled before a pass
 	NSUInteger _n10plane;
 	uint64_t _n10copied;			// the command buffer run it was filled for
+	BOOL _n10listed;			// v692: counted in the "N692B mem" list
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
@@ -171,6 +175,7 @@ uint32_t n10_blit_op(id blit, uint64_t run);	// N10_ST_DONE, else the command bu
 - (uint64_t)n10Address;
 - (BOOL)n10IsCopy;
 - (void)n10CopyIn:(uint64_t)run;		// v688: no-op unless n10IsCopy; once per run
+- (IOSurfaceRef)iosurface;		// v692: the seed is read in N10MTLGallium.m
 - (NSUInteger)n10Stride;
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -198,6 +203,10 @@ uint32_t n10_connection(void);		// v685 (83.1): the process's one connection, 0 
 void n10_sw_note(const char *line);
 void n10_sw_run_begin(void);
 void n10_sw_run_end(int failed);
+// v692 (gpu-port 109.1 item 5): the live textures of the library by size, format and use; the 8 largest groups as "N692B mem" lines (12 at most)
+void n10_mem_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t usage, uint64_t bytes, int delta);
+void n10_mem_list(void);
+void n10_mem_step(void);
 void n10_sw_refused(uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes);
 void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t row);
 // v684 (gpu-port 79.2): a stage reached (once each), a refused texture without a surface, a draw that a stand-in took

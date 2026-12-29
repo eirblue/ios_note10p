@@ -47,6 +47,8 @@ static void die(int line)
 
 static struct pipe_screen *gpu;
 static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cache work) and in the surfaces' cache work */
+static void flush_later(void);         /* v692 (109.3) */
+static int reserve_left(uint64_t need);        /* v692 (109.1) */
 /* v689 (gpu-port 97.1), the calling thread's own: lock wait ns, then what n10_drm_slow counts during its calls */
 static __thread uint64_t mine[7];
 #ifndef N10_HOSTSW
@@ -72,7 +74,7 @@ static void note(const char *text)
 }
 
 #ifndef N10_HOSTSW
-/* GPU design 58.2: before a pass the stand-in must have 16 free handles and 1 MiB, else the pass fails before the first Mesa call */
+/* GPU design 58.2 (v692: 109.1): before a pass the stand-in must have 16 free handles and 256 KiB, else the pass fails before the first Mesa call */
 static int no_room(void)
 {
     static int said;
@@ -81,12 +83,12 @@ static int no_room(void)
 
 #ifndef N10_HOSTSW
     /* v691 (105.1): the buffers Mesa keeps count too; they are given back before a pass is refused */
-    if (!n10_drm_nomem && !failed_before && (live + 16u > N10_BOS || n10_drm_bytes() + (1u << 20) > N10_CLIENT_MAX)) {
+    if (!n10_drm_nomem && !failed_before && (live + 16u > N10_BOS || n10_drm_bytes() + (256u << 10) > N10_CLIENT_MAX)) {
         n10_bo_evict_all();
         live = n10_drm_live();
     }
 #endif
-    if (!n10_drm_nomem && !failed_before && live + 16u <= N10_BOS && n10_drm_bytes() + (1u << 20) <= N10_CLIENT_MAX)
+    if (!n10_drm_nomem && !failed_before && live + 16u <= N10_BOS && n10_drm_bytes() + (256u << 10) <= N10_CLIENT_MAX)
         return 0;
     if (!said++) {
         snprintf(text, sizeof(text), "N679G pass refused: %s live=%u asked=%llu kernel live=%llu parked=%llu",
@@ -332,6 +334,7 @@ struct texture {
     uint32_t format;                    /* v682: MTLPixelFormat */
     uint32_t levels;                    /* v685: mip levels of the resource */
     uint32_t depth;                     /* v689 (gpu-port 97.3): a 3D texture's depth, else 0 */
+    uint32_t synced, seeded, seed;      /* v692: drawn into by us and synced since, with the surface's seed of that draw */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -415,7 +418,7 @@ static void *buffer_run(void *arg)
     struct buffer *o;
     struct pipe_box box;
 
-    if (!c->bytes || c->bytes > 16u << 20 || up() || !(o = calloc(1, sizeof(*o))))
+    if (!c->bytes || c->bytes > 16u << 20 || up() || !reserve_left(c->bytes) || !(o = calloc(1, sizeof(*o))))
         return NULL;
     o->kind = K_BUFFER;
     o->bytes = c->bytes;
@@ -454,6 +457,20 @@ static uint32_t targets_used(void)
     const char *s = getenv("N10_MRT");
 
     return s && !strcmp(s, "0") ? 1u : N10G_TARGETS;
+}
+
+/* v692 (gpu-port 109.1 item 3): a new buffer or texture leaves 8 MiB of the client's limit for the passes, else it is refused */
+static int reserve_left(uint64_t need)
+{
+#ifndef N10_HOSTSW
+    if (n10_drm_bytes() + need + (8u << 20) > N10_CLIENT_MAX) {
+        n10_bo_evict_all();
+        return n10_drm_bytes() + need + (8u << 20) <= N10_CLIENT_MAX;
+    }
+#else
+    (void)need;
+#endif
+    return 1;
 }
 
 static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
@@ -500,7 +517,11 @@ static void *texture_run(void *arg)
 {
     struct make_call *c = arg;
 
-    if (!up())
+    uint32_t bpp = 0;
+
+    (void)format_of(c->format, &bpp);
+    /* mip levels add at most a third */
+    if (!up() && reserve_left((uint64_t)c->width * (c->height ? c->height : 1u) * bpp * (c->levels > 1u ? 4u : 3u) / 3u))
         c->result = texture_new(c->format, c->width, c->height, c->levels);
     return NULL;
 }
@@ -553,7 +574,7 @@ static void *texture3_run(void *arg)
 {
     struct make3_call *c = arg;
 
-    if (!up())
+    if (!up() && reserve_left((uint64_t)c->width * c->height * c->depth * 4u))
         c->result = texture3_new(c->format, c->width, c->height, c->depth);
     return NULL;
 }
@@ -1130,6 +1151,8 @@ static void *release_run(void *arg)
     }
     case K_TEXTURE: {
         struct texture *o = arg;
+        if (o->surface)
+            flush_later();              /* v692: the list holds no released texture */
         pipe_sampler_view_reference(&o->view, NULL);
         pipe_resource_reference(&o->r, NULL);
         break;
@@ -1463,6 +1486,8 @@ static void context_again(void)
 {
     char text[96];
 
+    flush_later();                      /* v692 (109.3): an error path empties the list with the sync done */
+
     if (rebuilds >= 3) {
         snprintf(text, sizeof(text), "N680G context lost: rebuild limit");
     } else {
@@ -1511,6 +1536,98 @@ static void context_again(void)
 
 struct pass_call { struct n10g_pass *p; int result; };
 
+/*
+ * v692 (gpu-port 109.3): between n10g_begin and n10g_end a surface the GPU drew into is synced for the CPU once, at the end. The list and the
+ * textures' flags belong to the worker thread. N10_SYNC=0: every pass syncs before and after, as before.
+ */
+static struct {
+    uint32_t open, n;
+    struct texture *t[64];
+} later;
+
+#ifndef N10_HOSTSW
+static int old_sync(void)
+{
+    static int old = -1;
+
+    if (old < 0) {
+        const char *e = getenv("N10_SYNC");
+        old = e && !strcmp(e, "0");
+    }
+    return old;
+}
+
+static void after_sync(struct texture *t)
+{
+    (void)n10_drm_surf_sync(t->surface, N10_SURF_AFTER_GPU);
+    t->synced = t->seeded;
+}
+#endif
+
+static void flush_later(void)
+{
+#ifndef N10_HOSTSW
+    if (later.n) {
+        const uint64_t t0 = now_ns();
+
+        for (uint32_t i = 0; i < later.n; i++)
+            after_sync(later.t[i]);
+        later.n = 0;
+        sync_ns += now_ns() - t0;
+    }
+#endif
+}
+
+#ifndef N10_HOSTSW
+/* the GPU has drawn into this surface; seeded and seed are set by the caller */
+static void after_gpu(struct texture *t)
+{
+    t->synced = 0;
+    if (!old_sync() && __atomic_load_n(&later.open, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0; i < later.n; i++)
+            if (later.t[i] == t)
+                return;
+        if (later.n < 64u) {
+            later.t[later.n++] = t;
+            return;
+        }
+    }
+    const uint64_t t0 = now_ns();
+
+    after_sync(t);
+    sync_ns += now_ns() - t0;
+}
+
+static int seed_of(const struct n10g_pass *p, const void *texture, uint32_t *seed)
+{
+    for (uint32_t i = 0; i < p->nseeds; i++)
+        if (p->seeded[i] == texture) {
+            *seed = p->seeds[i];
+            return 1;
+        }
+    return 0;
+}
+#endif
+
+static void *flush_run(void *arg)
+{
+    (void)arg;
+    flush_later();
+    return NULL;
+}
+
+__attribute__((visibility("default"))) void n10g_begin(void)
+{
+    (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
+}
+
+__attribute__((visibility("default"))) void n10g_end(void)
+{
+    (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE))
+        (void)on_thread(flush_run, &later);
+}
+
 #ifndef N10_HOSTSW
 /* v679 (design 58.5): CPU caches of the pass's surfaces: the target and every sampled one, before the GPU reads or writes */
 static void sync_one(const void *texture, uint32_t dir)
@@ -1527,7 +1644,7 @@ static uint64_t now_ns(void)
 }
 
 /* v691 (105.3): once per surface and pass, not for every texture slot of every draw */
-static void sync_once(const void *texture, uint32_t dir, uint32_t done[64], unsigned *n)
+static void sync_once(const struct n10g_pass *p, const void *texture, uint32_t dir, uint32_t done[64], unsigned *n)
 {
     const struct texture *t = texture;
 
@@ -1538,6 +1655,13 @@ static void sync_once(const void *texture, uint32_t dir, uint32_t done[64], unsi
             return;
     if (*n < 64u)
         done[(*n)++] = t->surface;
+    /* v692 (109.3): we drew it last, synced it, and no CPU lock has written since: nothing to clean */
+    uint32_t seed = 0;
+
+    if (t->synced && !old_sync() && seed_of(p, t, &seed) && seed == t->seed) {
+        counted[N10G_SKIP]++;
+        return;
+    }
     sync_one(t, dir);
 }
 
@@ -1548,11 +1672,11 @@ static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
     unsigned n = 0;
 
     for (unsigned t = 0; t < N10G_TARGETS; t++)
-        sync_once(ps.target[t], dir, done, &n);
+        sync_once(p, ps.target[t], dir, done, &n);
     for (uint32_t i = 0; i < p->ndraws; i++)
         for (unsigned s = 0; s < N10G_SLOTS; s++) {
-            sync_once(p->draws[i].vtex[s], dir, done, &n);
-            sync_once(p->draws[i].ftex[s], dir, done, &n);
+            sync_once(p, p->draws[i].vtex[s], dir, done, &n);
+            sync_once(p, p->draws[i].ftex[s], dir, done, &n);
         }
     sync_ns += now_ns() - t0;
 }
@@ -1642,8 +1766,9 @@ static void *pass_run(void *arg)
     if (up() || no_room())
         return NULL;
 #endif
-    const int wanted = test_fault;
-    test_fault = 0;
+    const int wanted = test_fault == 1;         /* v692: n10g_test_fault called twice = the second pass from now */
+    if (test_fault)
+        test_fault--;
 #ifndef N10_HOSTSW
     if (wanted)
         n10_drm_break_next = 1;             /* v680 (C12): the pass's fragment job is sent to an unmapped address */
@@ -1768,10 +1893,10 @@ static void *pass_run(void *arg)
     pass_ns += now_ns() - t0;
     for (unsigned t = 0; t < N10G_TARGETS; t++)
         if (ps.target[t] && ps.target[t]->surface) {
-            const uint64_t t1 = now_ns();
+            struct texture *s = ps.target[t];
 
-            (void)n10_drm_surf_sync(ps.target[t]->surface, N10_SURF_AFTER_GPU);
-            sync_ns += now_ns() - t1;
+            s->seeded = (uint32_t)seed_of(p, s, &s->seed);
+            after_gpu(s);
         }
     if (no_room() && n10_drm_nomem) {   /* an allocation failed inside this pass: whatever was drawn is not the picture */
         failed_before = 1;
@@ -1869,7 +1994,10 @@ static void *blit_run(void *arg)
     finish_frame(gctx);
     failed_before = n10_drm_last_status != N10_ST_DONE;
 #ifndef N10_HOSTSW
-    sync_one(d, N10_SURF_AFTER_GPU);
+    if (d->surface) {
+        d->seeded = 0;
+        after_gpu(d);
+    }
     if (no_room() && n10_drm_nomem)
         failed_before = 1;
 #endif
@@ -1929,7 +2057,8 @@ __attribute__((visibility("default"))) uint32_t n10g_opens(void)
 
 __attribute__((visibility("default"))) void n10g_test_fault(void)
 {
-    test_fault = 1;
+    if (test_fault < 2)
+        test_fault++;
 }
 
 __attribute__((visibility("default"))) void n10g_set_say(n10g_say_fn say)

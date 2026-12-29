@@ -86,17 +86,24 @@ struct n10g_pass {
     const struct n10g_draw *draws;
     uint32_t ndraws;
     uint32_t jobs, status, refused;                     /* out: GPU jobs, the last job's status (1 = done), draws not made */
+    /* v692 (gpu-port 109.3): surface textures of this pass and their IOSurfaceGetSeed; 0 = none, then every one is cleaned before the pass */
+    const void *const *seeded;
+    const uint32_t *seeds;
+    uint32_t nseeds;
 };
+/* v692 (109.3): around a command buffer: the surfaces drawn into are made visible to the CPU once, by n10g_end (or by a failed pass) */
+void n10g_begin(void);
+void n10g_end(void);
 /* 0 = done; returns at once when the GPU failed earlier in this process */
 int n10g_pass(struct n10g_pass *p);
 
 /* v691 (gpu-port 105.6): totals since the process started: passes, draws, blits, GPU jobs, buffers made for set...Bytes vertex data, constant
  * copies, those with a computed offset, their bytes; then ns in the thread handover, map, unmap and free, index scan, constants, blits */
 enum { N10G_PASS, N10G_DRAW, N10G_BLIT, N10G_JOB, N10G_TMP, N10G_UB, N10G_UB_COMPUTED, N10G_UB_BYTES, N10G_NS_THREAD, N10G_NS_MAP,
-       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_COUNTS };
+       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_SKIP, N10G_COUNTS };  /* v692: surface cleans left out */
 void n10g_counts(uint64_t out[N10G_COUNTS]);
 
-/* v680 (C12, host test): the next pass ends with a fault */
+/* v680 (C12, host test): the next pass ends with a fault; v692: called twice, the pass after the next one */
 void n10g_test_fault(void);
 /* v680 (design 62.1): where die() and notes go */
 void n10g_set_say(n10g_say_fn say);

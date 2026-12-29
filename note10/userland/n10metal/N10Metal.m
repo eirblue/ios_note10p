@@ -22,8 +22,10 @@ static uint64_t n10_s0[7], n10_s0_cop, n10_hist_at, n10_slow_max;
 static uint32_t n10_slow_n, n10_hist[2][N10_HIST];
 #define N10_SW_WINDOW 200u
 /* v691 (gpu-port 105.6): per command buffer pass, draw, blit, job, bo, tmp, ub, udyn, ukb, then us: thread handover, map, free, index, constants, emit, blit */
-#define N10_M 16u
+/* v692 (gpu-port 109.4): and then gpu wait, us, pass, sync, cpu */
+#define N10_M 21u
 static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
+static uint32_t n10_m_n, n10_m_live, n10_m_k;
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
 static uint32_t n10_t_each[N10_SW_WINDOW], n10_t_n;
 
@@ -135,9 +137,14 @@ void n10_sw_tex_refused(unsigned long format, unsigned long width, unsigned long
 	static uint32_t told;
 	char b[128];
 
-	if (n10_bb && __atomic_add_fetch(&told, 1u, __ATOMIC_RELAXED) <= 16u) {
+	const uint32_t n = n10_bb ? __atomic_add_fetch(&told, 1u, __ATOMIC_RELAXED) : 0u;
+
+	if (n != 0u && n <= 16u) {
 		(void)snprintf(b, sizeof(b), "N681B tex refused f=%lu %lux%lu mips=%lu type=%lu use=%lu", format, width, height, mips, type, usage);
 		n10_sw_note(b);
+		if (n == 1u) {
+			n10_mem_list();
+		}
 	}
 	n10_sw_later(10u);
 }
@@ -353,7 +360,7 @@ void n10_sw_run_begin(void)
 }
 
 /* v691 (105.6): this command buffer's figures; "emit" is the rest of the draw time, mostly Mesa itself */
-static void n10_measure(uint64_t us, uint64_t sync, uint64_t m[N10_M])
+static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N10_M])
 {
 	uint64_t c[N10G_COUNTS], v[7];
 	uint64_t cop = __atomic_load_n(&n10_cop_us, __ATOMIC_RELAXED), known;
@@ -388,19 +395,130 @@ static void n10_measure(uint64_t us, uint64_t sync, uint64_t m[N10_M])
 	m[15] = c[N10G_NS_BLIT] / 1000u;
 	known = (v[0] + v[1] + v[2] + v[6]) / 1000u + cop + sync + m[9] + m[10] + m[11] + m[12] + m[13] + m[15];
 	m[14] = us > known ? us - known : 0u;
+	m[16] = v[1] / 1000u;
+	m[17] = us;
+	m[18] = pass;
+	m[19] = sync;
+	m[20] = us > pass + sync + m[15] ? us - pass - sync - m[15] : 0u;
 }
 
+/* v692 (109.4): two lines with a running number; 60 pairs at most, of the 200 lines the kernel takes */
 static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 {
 	uint64_t a[N10_M];
 	char b[149];
+	const uint32_t k = __atomic_add_fetch(&n10_m_k, 1u, __ATOMIC_RELAXED);
 
+	if (k > 60u) {
+		return;
+	}
 	for (uint32_t i = 0; i < N10_M; i++) {
 		a[i] = m[i] / (div != 0u ? div : 1u);
 	}
-	(void)snprintf(b, sizeof(b), "N691B cb n=%u pass=%llu draw=%llu blit=%llu job=%llu bo=%llu tmp=%llu ub=%llu udyn=%llu ukb=%llu us=%llu/%llu/%llu/%llu/%llu/%llu/%llu",
-	    n, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+	(void)snprintf(b, sizeof(b), "N692B a k=%u n=%u pass=%llu draw=%llu blit=%llu job=%llu bo=%llu ub=%llu udyn=%llu ukb=%llu", k, n, a[0], a[1], a[2],
+	    a[3], a[4], a[6], a[7], a[8]);
 	n10_sw_note(b);
+	(void)snprintf(b, sizeof(b), "N692B b k=%u us=%llu pass=%llu gpu=%llu sync=%llu cpu=%llu map=%llu free=%llu ubo=%llu emit=%llu blit=%llu", k, a[17],
+	    a[18], a[16], a[19], a[20], a[10], a[11], a[13], a[14], a[15]);
+	n10_sw_note(b);
+}
+
+/* v692 (109.1 item 5): groups of the library's live textures; the list is never longer than the table */
+#define N10_MEM_GROUPS 96u
+static struct {
+	uint32_t w, h, format, usage, count;
+	uint64_t bytes;
+} n10_mem[N10_MEM_GROUPS];
+static pthread_mutex_t n10_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t n10_mem_lines;
+
+void n10_mem_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t usage, uint64_t bytes, int delta)
+{
+	uint32_t at = N10_MEM_GROUPS, i;
+
+	if (!n10_bb) {
+		return;
+	}
+	pthread_mutex_lock(&n10_mem_lock);
+	for (i = 0; i < N10_MEM_GROUPS; i++) {
+		if (n10_mem[i].count != 0u && n10_mem[i].w == w && n10_mem[i].h == h && n10_mem[i].format == format && n10_mem[i].usage == usage) {
+			break;
+		}
+		if (n10_mem[i].count == 0u && at == N10_MEM_GROUPS) {
+			at = i;
+		}
+	}
+	if (i < N10_MEM_GROUPS) {
+		n10_mem[i].count = delta > 0 ? n10_mem[i].count + 1u : n10_mem[i].count - 1u;
+		n10_mem[i].bytes = delta > 0 ? n10_mem[i].bytes + bytes : n10_mem[i].count != 0u ? n10_mem[i].bytes - bytes : 0u;
+	} else if (delta > 0 && at < N10_MEM_GROUPS) {
+		n10_mem[at].w = w;
+		n10_mem[at].h = h;
+		n10_mem[at].format = format;
+		n10_mem[at].usage = usage;
+		n10_mem[at].count = 1u;
+		n10_mem[at].bytes = bytes;
+	}
+	pthread_mutex_unlock(&n10_mem_lock);
+	if (delta > 0) {
+		n10_mem_step();
+	}
+}
+
+void n10_mem_list(void)
+{
+	uint32_t buffers = 0, total = 0, i, k, len;
+	uint64_t own = 0, last;
+	uint8_t used[N10_MEM_GROUPS] = { 0 };
+	char b[149];
+
+	if (!n10_bb || n10_lib.stats == NULL || __atomic_add_fetch(&n10_mem_lines, 1u, __ATOMIC_RELAXED) > 12u) {
+		return;
+	}
+	n10_lib.stats(&buffers, &own);
+	pthread_mutex_lock(&n10_mem_lock);
+	for (i = 0; i < N10_MEM_GROUPS; i++) {
+		total += n10_mem[i].count;
+	}
+	len = (uint32_t)snprintf(b, sizeof(b), "N692B mem own=%llu n=%u", own >> 10, total);
+	for (k = 0; k < 8u; k++) {
+		uint32_t best = N10_MEM_GROUPS;
+
+		last = 0;
+		for (i = 0; i < N10_MEM_GROUPS; i++) {
+			if (n10_mem[i].count != 0u && !used[i] && n10_mem[i].bytes >= last) {
+				best = i;
+				last = n10_mem[i].bytes;
+			}
+		}
+		if (best == N10_MEM_GROUPS || len + 1u >= sizeof(b)) {
+			break;
+		}
+		used[best] = 1u;
+		len += (uint32_t)snprintf(b + len, sizeof(b) - len, " %ux%ux%u.%u:%u", n10_mem[best].w, n10_mem[best].h, n10_mem[best].format,
+		    n10_mem[best].usage, n10_mem[best].count);
+	}
+	pthread_mutex_unlock(&n10_mem_lock);
+	n10_sw_note(b);
+}
+
+// a list at each new 32 MiB of own memory
+void n10_mem_step(void)
+{
+	static uint32_t step;
+	uint32_t buffers = 0;
+	uint64_t own = 0;
+
+	if (!n10_bb || n10_lib.stats == NULL) {
+		return;
+	}
+	n10_lib.stats(&buffers, &own);
+	const uint32_t now = (uint32_t)(own >> 25);
+	uint32_t old = __atomic_load_n(&step, __ATOMIC_RELAXED);
+
+	if (now > old && __atomic_compare_exchange_n(&step, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		n10_mem_list();
+	}
 }
 
 // v689 (97.1): where the time of one command buffer over 100 ms went; us total, "sync" the surfaces' cache work
@@ -477,15 +595,29 @@ void n10_sw_run_end(int failed)
 	}
 	uint64_t m[N10_M];
 
-	n10_measure(us, sync, m);
+	n10_measure(us, pass, sync, m);
 	if (ms > 100u) {
 		n10_sw_slow_line(ms, us, sync);
 		if (n10_slow_n <= 12u) {
 			n10_measure_line(n10_slow_n, m, 1u);
 		}
 	}
+	if (live != n10_m_live) {               // v692 (109.4): a mean never mixes shadow and live
+		n10_m_live = live;
+		n10_m_n = 0;
+		memset(n10_m_sum, 0, sizeof(n10_m_sum));
+		if (live != 0u) {
+			n10_mem_list();                 // v692 (109.1): shadow, and with it S22, is over
+		}
+	}
 	for (uint32_t i = 0; i < N10_M; i++) {
 		n10_m_sum[i] += m[i];
+	}
+	n10_m_n++;
+	if (n10_m_n >= (live != 0u ? 50u : 200u) || run == 3u) {
+		n10_measure_line(run, n10_m_sum, n10_m_n);
+		n10_m_n = 0;
+		memset(n10_m_sum, 0, sizeof(n10_m_sum));
 	}
 	n10_t_sum[0] += pass;
 	n10_t_sum[1] += sync;
@@ -509,8 +641,6 @@ void n10_sw_run_end(int failed)
 		    n10_t_sum[0] / n10_t_n, n10_t_sum[1] / n10_t_n, n10_t_sum[2] / n10_t_n, sorted[(n * 9u - 1u) / 10u], sorted[n - 1u],
 		    __atomic_exchange_n(&n10_cop_us, 0u, __ATOMIC_RELAXED), __atomic_exchange_n(&n10_cop_bytes, 0u, __ATOMIC_RELAXED) >> 10);
 		n10_sw_note(b);
-		n10_measure_line(n10_t_n, n10_m_sum, n10_t_n);
-		memset(n10_m_sum, 0, sizeof(n10_m_sum));
 		n10_t_sum[0] = n10_t_sum[1] = n10_t_sum[2] = 0;
 		n10_t_n = 0;
 	}

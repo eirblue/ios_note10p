@@ -368,6 +368,45 @@ uint32_t n10_blit_op(id blit, uint64_t run)
 - (NSUInteger)protectionOptions { return _n10protect; }
 @end
 
+// v692 (109.3): a CPU write under a lock must change the surface's seed, else no clean is ever left out
+static int n10_seed_works(void)
+{
+	static int works = -1;
+
+	if (works < 0) {
+		NSDictionary *d = @{ (id)kIOSurfaceWidth : @16, (id)kIOSurfaceHeight : @16, (id)kIOSurfaceBytesPerElement : @4 };
+		IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)d);
+
+		works = 0;
+		if (s != NULL) {
+			const uint32_t before = IOSurfaceGetSeed(s);
+
+			if (IOSurfaceLock(s, 0, NULL) == 0) {
+				(void)IOSurfaceUnlock(s, 0, NULL);
+				works = IOSurfaceGetSeed(s) != before;
+			}
+			CFRelease(s);
+		}
+	}
+	return works;
+}
+
+static void n10_seed_add(id o, const void **seeded, uint32_t *seeds, uint32_t *n)
+{
+	if (*n >= 64u || ![o isKindOfClass:[N10MTLTexture class]] || [(N10MTLTexture *)o n10IsCopy] || [(N10MTLTexture *)o iosurface] == NULL) {
+		return;
+	}
+	const void *object = [(N10MTLTexture *)o n10Object];
+
+	for (uint32_t i = 0; i < *n; i++) {
+		if (seeded[i] == object) {
+			return;
+		}
+	}
+	seeded[*n] = object;
+	seeds[(*n)++] = IOSurfaceGetSeed([(N10MTLTexture *)o iosurface]);
+}
+
 // one pass of a command buffer (op->clear 2), v685: or one blit (3); 0 = done, else the job status (255 = not submitted)
 uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 {
@@ -393,6 +432,20 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 	memcpy(g.level, p->level, sizeof(g.level));
 	g.draws = (const struct n10g_draw *)[p->draws bytes];
 	g.ndraws = (uint32_t)([p->draws length] / sizeof(struct n10g_draw));
+	const void *seeded[64];                 // v692 (109.3): the direct surface textures of this pass and their seeds
+	uint32_t seeds[64], nseeds = 0;
+
+	if (n10_seed_works()) {
+		for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+			n10_seed_add(p->textures[i], seeded, seeds, &nseeds);
+		}
+		for (id o in p->keep) {
+			n10_seed_add(o, seeded, seeds, &nseeds);
+		}
+	}
+	g.seeded = seeded;
+	g.seeds = seeds;
+	g.nseeds = nseeds;
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	const int rc = n10_lib.pass(&g);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -947,6 +1000,8 @@ static int n10_pipe_new(uint64_t pair)
 		{ "n10g_connect", (void **)&n10_lib.connect }, { "n10g_times", (void **)&n10_lib.times },
 		{ "n10g_texture3", (void **)&n10_lib.texture3 }, { "n10g_write3", (void **)&n10_lib.write3 },
 		{ "n10g_slow", (void **)&n10_lib.slow }, { "n10g_counts", (void **)&n10_lib.counts },
+		{ "n10g_begin", (void **)&n10_lib.begin }, { "n10g_end", (void **)&n10_lib.end },
+		{ "n10g_stats", (void **)&n10_lib.stats },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);
 

@@ -949,6 +949,106 @@ s_sample(void)
 	}
 }
 
+/* one pass of an open command buffer: a into b, over the whole target */
+static void
+s_into(id<MTLCommandBuffer> cb, id<MTLTexture> a, id<MTLTexture> b, id<MTLRenderPipelineState> ps, id<MTLBuffer> full, id<MTLSamplerState> near)
+{
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(b, MTLLoadActionClear, 0, 0, 0)];
+
+	[enc setFragmentTexture:a atIndex:0];
+	[enc setFragmentSamplerState:near atIndex:0];
+	c_strip(enc, ps, full, nil);
+	[enc endEncoding];
+}
+
+/*
+ * v692 C47 (gpu-port 109.3): the surfaces' cache sync, 50 rounds, exact pixels: (a) the CPU writes, under the lock, a surface the GPU drew last,
+ * (b) draw, then CPU read, (c) draw A, sample A into B in the same buffer, CPU read, (d) once, the same with the second pass failing.
+ */
+static void
+c_surfaces(void)
+{
+	IOSurfaceRef a = s_new(64, 64), b = s_new(64, 64);
+	id<MTLTexture> ta = a != NULL ? s_texture(a) : nil, tb = b != NULL ? s_texture(b) : nil;
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0, MTLPixelFormatBGRA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
+	uint64_t n0[N10G_COUNTS] = { 0 }, n1[N10G_COUNTS] = { 0 };
+	void (*counts)(uint64_t *) = NULL;
+	void *mesa = dlopen(N10_BUNDLE "/n10mesa.dylib", RTLD_NOW);
+	uint32_t i = 0, bad = 0, seed = 1;
+	const uint64_t start = n10t_now_ms();
+
+	if (mesa != NULL) {
+		*(void **)&counts = dlsym(mesa, "n10g_counts");
+	}
+	if (counts != NULL) {
+		counts(n0);
+	}
+	for (; i < 50u && ta != nil && tb != nil && ps != nil && full != nil && n10t_now_ms() - start < 40000u; i++) {
+		@autoreleasepool {
+			const uint32_t red = i * 5u + 1u, v1 = 0xff000000u | red << 16 | 0x1140u, v2 = 0xff000000u | red << 16 | 0x5180u;
+			const uint32_t v3 = 0xff000000u | red << 16 | 0x91c0u, v4 = 0xff000000u | red << 16 | 0xd1f0u;
+			id<MTLCommandBuffer> cb;
+
+			/* (a) */
+			(void)s_clear(ta, red / 255.0, 0x11 / 255.0, 0x40 / 255.0);
+			cb = [c_q commandBuffer];
+			s_into(cb, ta, tb, ps, full, near);
+			[cb commit];
+			[cb waitUntilCompleted];
+			bad += s_count(b, v1) != 4096u ? 1u : 0u;
+			const uint32_t before = IOSurfaceGetSeed(a);
+
+			s_cpu(a, v2);
+			seed &= IOSurfaceGetSeed(a) != before ? 1u : 0u;
+			cb = [c_q commandBuffer];
+			s_into(cb, ta, tb, ps, full, near);
+			[cb commit];
+			[cb waitUntilCompleted];
+			bad += s_count(b, v2) != 4096u ? 2u : 0u;
+			/* (b) */
+			(void)s_clear(ta, red / 255.0, 0x91 / 255.0, 0xc0 / 255.0);
+			bad += s_count(a, v3) != 4096u ? 4u : 0u;
+			/* (c), and once (d): the second pass goes to an unmapped address */
+			if (i == 25u && c_fault != NULL) {
+				c_fault();
+				c_fault();
+			}
+			cb = [c_q commandBuffer];
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(ta, MTLLoadActionClear, red / 255.0, 0xd1 / 255.0, 0xf0 / 255.0)];
+
+			[enc endEncoding];
+			s_into(cb, ta, tb, ps, full, near);
+			[cb commit];
+			[cb waitUntilCompleted];
+			bad += s_count(a, v4) != 4096u ? 8u : 0u;
+			if (i == 25u && c_fault != NULL) {
+				bad += [cb status] != MTLCommandBufferStatusError ? 16u : 0u;
+			} else {
+				bad += s_count(b, v4) != 4096u ? 32u : 0u;
+			}
+		}
+	}
+	if (counts != NULL) {
+		counts(n1);
+	}
+	n10g_say(c_conn, "N692C47 ok=%u seed=%u skipped=%u bad=%u rounds=%u", i == 50u && bad == 0u ? 1u : 0u, seed,
+	    (uint32_t)(n1[N10G_SKIP] - n0[N10G_SKIP]), bad, i);
+	c_bad = i != 50u || bad != 0u;
+	[near release];
+	[full release];
+	[(id)ps release];
+	[ta release];
+	[tb release];
+	if (a != NULL) {
+		CFRelease(a);
+	}
+	if (b != NULL) {
+		CFRelease(b);
+	}
+}
+
 /* S4: 200 rounds; the surface is released before the texture */
 static void
 s_rounds(void)
@@ -2402,6 +2502,7 @@ n10gpu_c(uint32_t part)
 			case 41: c_ladder(); break;
 			case 42: case 44: case 45: case 46: c_cached(); break;
 			case 43: c_loops(); break;
+			case 47: c_surfaces(); break;
 			default: break;
 			}
 		}
@@ -2417,5 +2518,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return c_part == 35u && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }
