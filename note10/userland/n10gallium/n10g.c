@@ -51,8 +51,8 @@ static struct pipe_screen *gpu;
 static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cache work) and in the surfaces' cache work */
 /* v689 (gpu-port 97.1), the calling thread's own: lock wait ns, then what n10_drm_slow counts during its calls */
 static __thread uint64_t mine[7];
-static uint64_t now_ns(void);
 #ifndef N10_HOSTSW
+static uint64_t now_ns(void);
 void n10_drm_slow(uint64_t out[6]);
 unsigned long long n10_comp_begin(void);
 void n10_comp_end(unsigned long long *from);
@@ -160,11 +160,13 @@ static int on_thread(void *(*fn)(void *), void *arg)
     pthread_t t;
     int r = -1;
 
+#ifndef N10_HOSTSW
     const uint64_t w0 = now_ns();
+#endif
 
     pthread_mutex_lock(&lock);
-    mine[0] += now_ns() - w0;
 #ifndef N10_HOSTSW
+    mine[0] += now_ns() - w0;
     uint64_t before[6], after[6];
 
     n10_drm_slow(before);

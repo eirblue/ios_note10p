@@ -38,6 +38,11 @@ static uint64_t slow_ns(void)
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+/* also declared by their callers (n10g.c, the patched panfrost_shader_get); the build has -Werror=missing-prototypes */
+void n10_drm_slow(uint64_t out[6]);
+unsigned long long n10_comp_begin(void);
+void n10_comp_end(unsigned long long *from);
+
 void n10_drm_slow(uint64_t out[6])
 {
     memcpy(out, slow_v, sizeof(slow_v));
