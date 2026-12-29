@@ -1,8 +1,13 @@
 name: Note10 v342 XNU iOS 16 root (HFS + n10_ufs + n10_wdt + static trust caches) compile and link
 # v665: rebuild of the v664 kernel (patch 0327, unchanged); the one artifact download of the v664 run was cut off by the network.
+run-name: Note10 ${{ inputs.build }} XNU iOS 16 kernel
 on:
   workflow_dispatch:
     inputs:
+      build:
+        description: Build version shown in the run title, for example v695
+        required: true
+        type: string
       recipient_public_key_b64:
         description: Public RSA3072 recipient only; private key stays local
         required: true

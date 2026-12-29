@@ -15,6 +15,8 @@ uint64_t mock_freed;
 uint32_t mock_live, mock_peak;
 uint64_t mock_bytes, mock_peak_bytes;
 uint32_t mock_fail_create, mock_creates, mock_submits, mock_syncs;      /* mock_fail_create: the mock_creates'th create fails */
+/* v695 (119.3): a submitted job is unfinished until it is waited for; job ids count up, mock_bad_id gets a job fault */
+uint32_t mock_pending, mock_next_id, mock_bad_id, mock_done_us = 7;
 
 static const struct { uint32_t off, v; } regs[] = {
     { 0x0, 0x72110000 }, { 0x4, 0x07120206 }, { 0x8, 0 }, { 0xc, 0x809 }, { 0x10, 0x301 }, { 0x14, 0x2830 }, { 0x18, 0xff },
@@ -96,7 +98,7 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
         next_va += bo[h].bytes;
         return 0;
     case N10_SEL_BO_FREE:
-        if (in[0] >= N10_BOS || !bo[in[0]].p || bo[in[0]].parked)
+        if (mock_pending || in[0] >= N10_BOS || !bo[in[0]].p || bo[in[0]].parked)
             return -1;
         bo[in[0]].parked = 1;
         held[bo[in[0]].surf] -= bo[in[0]].bytes;
@@ -109,11 +111,17 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
         reap();
         mock_slot = (uint32_t)in[1];
         mock_submits++;
-        out[0] = 1;
+        if (mock_pending == N10_QUEUE)
+            return -1;
+        mock_pending++;
+        out[0] = ++mock_next_id;
         return 0;
     case N10_SEL_WAIT:
-        out[0] = mock_status;
-        out[1] = out[2] = out[3] = 0;
+        if (mock_pending)
+            mock_pending--;
+        out[0] = in[0] == mock_bad_id ? N10_ST_JOB_FAULT : mock_status;
+        out[1] = out[3] = 0;
+        out[2] = out[0] == N10_ST_DONE ? mock_done_us : 0;
         return 0;
     case N10_SEL_STATS:
         memset(out, 0, nout * sizeof(out[0]));

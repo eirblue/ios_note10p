@@ -265,13 +265,16 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 		h = planes != 0u ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
 		row = planes != 0u ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
 	}
+	uint32_t stage = 1u;                    // v695 (gpu-port 119.1): 1 descriptor, 2 library, 3 kernel
 	if (d != nil && bpp != 0u && w != 0u && h != 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u &&
 	    [d depth] == 1u && [d arrayLength] == 1u && [d width] == w && [d height] == h) {
 		if (planes == 0u && bpp >= 4u && row % 64u == 0u) {
 			_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)w, (uint32_t)h);
+			stage = _n10g == NULL ? n10_lib.refusal() : 0u;
 		} else if (([d usage] & 6u) == 0u && w <= 4096u && h <= 4096u && row >= w * bpp) {       // no shader write, no render target
 			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)w, (uint32_t)h, 1u);
 			_n10copy = _n10g != NULL;
+			stage = 2u;
 			if (_n10copy) {
 				n10_copy_note((uint32_t)f, (uint32_t)w, (uint32_t)h, (uint32_t)row, (uint32_t)plane);
 			}
@@ -280,8 +283,9 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	if (_n10g == NULL) {
 		NSLog(@"N10Metal: surface texture refused: format %lu plane %lu", (unsigned long)f, (unsigned long)plane);
 		if (surface != NULL) {
-			n10_sw_refused((uint32_t)f, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
-			    (uint32_t)IOSurfaceGetBytesPerRow(surface), (uint32_t)planes);
+			n10_sw_refused(stage, (uint32_t)f, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
+			    (uint32_t)IOSurfaceGetBytesPerRow(surface), (uint32_t)planes, d != nil ? (uint32_t)[d usage] : 0u,
+			    d != nil ? (uint32_t)[d textureType] : 0u, d != nil ? (uint32_t)[d mipmapLevelCount] : 0u);
 		}
 		[self release];
 		return nil;
@@ -321,8 +325,7 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	}
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
-	n10_lib.end();                          // v692 (109.3): what the GPU drew is synced before the CPU reads
-	n10_lib.begin();
+	n10_lib.drain();                        // v692 (109.3), v695 (119.3): what the GPU drew is done and synced before the CPU reads
 	if (IOSurfaceLock(_n10surf, kIOSurfaceLockReadOnly, NULL) != 0) {
 		return;
 	}

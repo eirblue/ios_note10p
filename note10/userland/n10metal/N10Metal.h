@@ -21,6 +21,7 @@ struct __IOSurface;
 int n10m_open(mach_port_t service, uint32_t *conn);
 void n10m_close(uint32_t conn);
 int n10m_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout);
+void n10m_log(uint32_t conn, uint32_t sel, const char *text, size_t len);           // v695: a struct-in call
 void *n10m_map(uint32_t conn, uint32_t handle, uint64_t bytes);
 void n10m_unmap(uint32_t conn, void *p);
 
@@ -55,7 +56,9 @@ struct n10_gallium_api {
 	void (*slow)(uint64_t out[7]);                                                        // v689 (97.1)
 	void (*counts)(uint64_t out[N10G_COUNTS]);                                            // v691 (105.6)
 	void (*begin)(void);                                                                  // v692 (109.3)
-	void (*end)(void);
+	int (*end)(void);                                                                     // v695: -1 = a job failed
+	void (*drain)(void);                                                                  // v695 (gpu-port 119.3)
+	uint32_t (*refusal)(void);                                                            // v695 (gpu-port 119.1)
 	void (*locked)(void *texture);                                                         // v693 (114.3)
 	void (*stats)(uint32_t *buffers, uint64_t *bytes);
 };
@@ -209,7 +212,8 @@ void n10_sw_run_end(int failed);
 void n10_mem_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t usage, uint64_t bytes, int delta);
 void n10_mem_list(void);
 void n10_mem_step(void);
-void n10_sw_refused(uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes);
+void n10_sw_refused(uint32_t stage, uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes, uint32_t usage,
+    uint32_t type, uint32_t levels);
 void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t row);
 // v684 (gpu-port 79.2): a stage reached (once each), a refused texture without a surface, a draw that a stand-in took
 enum { N10_STAGE_QUEUE, N10_STAGE_PASS, N10_STAGE_COMMIT };

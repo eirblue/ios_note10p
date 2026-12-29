@@ -84,6 +84,7 @@ static int no_room(void)
 #ifndef N10_HOSTSW
     /* v691 (105.1): the buffers Mesa keeps count too; they are given back before a pass is refused */
     if (!n10_drm_nomem && !failed_before && (live + 16u > N10_BOS || n10_drm_bytes() + (256u << 10) > N10_CLIENT_MAX)) {
+        (void)n10_drm_drain();          /* v695: a free is deferred while a job is queued */
         n10_bo_evict_all();
         live = n10_drm_live();
     }
@@ -259,6 +260,9 @@ static int probe_scene(struct probe_call *c, enum scene scene, unsigned frames, 
              n10_drm_jobs - before, right, frames, SIZE * SIZE - first, SIZE * SIZE, live, n10_drm_live());
     c->say(line);
     failed_before = n10_drm_last_status != N10_ST_DONE;
+#ifndef N10_HOSTSW
+    (void)n10_drm_take();
+#endif
     /* + 1: the context's shader pool may start a new slab */
     return right != frames || failed_before || n10_drm_live() > live + 1;
 }
@@ -465,6 +469,7 @@ static int reserve_left(uint64_t need)
 {
 #ifndef N10_HOSTSW
     if (n10_drm_bytes() + need + (8u << 20) > N10_CLIENT_MAX) {
+        (void)n10_drm_drain();
         n10_bo_evict_all();
         return n10_drm_bytes() + need + (8u << 20) <= N10_CLIENT_MAX;
     }
@@ -672,6 +677,10 @@ static void *copy_run(void *arg)
     struct copy_call *c = arg;
     struct texture *t = c->t;
     struct pipe_box box;
+
+#ifndef N10_HOSTSW
+    (void)n10_drm_drain();                  /* v695 (119.3): the CPU reads and writes what queued jobs use */
+#endif
 
     if (t && t->kind == K_TEXTURE && t->height == 1 && c->h == 1 && !c->row)
         c->row = (size_t)c->w * t->bpp;                     /* v687 (88.1): bytesPerRow 0 is legal for one row */
@@ -1487,7 +1496,13 @@ static void context_again(void)
 {
     char text[96];
 
+#ifndef N10_HOSTSW
+    (void)n10_drm_drain();              /* v695 (119.3): no job of the old context is left queued */
+#endif
     flush_later();                      /* v692 (109.3): an error path empties the list with the sync done */
+#ifndef N10_HOSTSW
+    (void)n10_drm_take();
+#endif
 
     if (rebuilds >= 3) {
         snprintf(text, sizeof(text), "N680G context lost: rebuild limit");
@@ -1561,9 +1576,9 @@ static int old_sync(void)
 
 static void after_sync(struct texture *t)
 {
-    (void)n10_drm_surf_sync(t->surface, N10_SURF_AFTER_GPU);
-    t->synced = t->seeded;
-    t->mine = t->drawn;
+    (void)n10_drm_surf_sync(t->surface, N10_SURF_AFTER_GPU);  /* v695: waits for a queued job that uses the surface */
+    t->synced = n10_drm_queue_bad ? 0 : t->seeded;            /* v695: seeded and drawn count only after good jobs */
+    t->mine = n10_drm_queue_bad ? 0 : t->drawn;
 }
 #endif
 
@@ -1613,12 +1628,38 @@ static int seed_of(const struct n10g_pass *p, const void *texture, uint32_t *see
 }
 #endif
 
-static void *flush_run(void *arg)
+static void *drain_run(void *arg)
 {
     (void)arg;
+#ifndef N10_HOSTSW
+    (void)n10_drm_drain();
+#endif
     flush_later();
     return NULL;
 }
+
+#ifndef N10_HOSTSW
+static void *end_run(void *arg)
+{
+    (void)drain_run(NULL);
+    if (n10_drm_take()) {
+        *(int *)arg = 1;
+        failed_before = 1;
+        context_again();
+    }
+    return NULL;
+}
+
+/* inside n10g_begin/n10g_end a pass's fence wait only flushes: the next pass's jobs are queued behind */
+static void finish_queued(void)
+{
+    n10_drm_flush_only = __atomic_load_n(&later.open, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    finish_frame(gctx);
+    n10_drm_flush_only = 0;
+}
+#else
+#define finish_queued() finish_frame(gctx)
+#endif
 
 __attribute__((visibility("default"))) void n10g_begin(void)
 {
@@ -1626,12 +1667,24 @@ __attribute__((visibility("default"))) void n10g_begin(void)
     (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
 }
 
-__attribute__((visibility("default"))) void n10g_end(void)
+/* v695 (119.3): waits for the queued jobs and syncs what they drew; the first bad status stays for the pass or the end that reports it */
+__attribute__((visibility("default"))) void n10g_drain(void)
 {
+    (void)on_thread(drain_run, &later);
+}
+
+/* 0 = every job of this command buffer ended well */
+__attribute__((visibility("default"))) int n10g_end(void)
+{
+    int bad = 0;
+
     (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE))
-        (void)on_thread(flush_run, &later);
+#ifndef N10_HOSTSW
+    if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE) || n10_drm_queued() || n10_drm_queue_bad)
+        (void)on_thread(end_run, &bad);
+#endif
+    return bad ? -1 : 0;
 }
 
 __attribute__((visibility("default"))) void n10g_locked(void *texture)
@@ -1726,6 +1779,8 @@ static void sync_surfaces(const struct n10g_pass *p, uint32_t dir)
 
 /* ---- v679 (design 58.5): a texture over an IOSurface's memory ---- */
 
+static uint32_t refused_stage;          /* v695 (119.1) */
+
 static void *surface_run(void *arg)
 {
     struct make_call *c = arg;
@@ -1738,11 +1793,13 @@ static void *surface_run(void *arg)
     char text[96];
     const enum pipe_format f = format_of(c->format, &bpp);
 
+    refused_stage = 2;
     if ((c->format != 70 && c->format != 80 && c->format != 81 && c->format != 115) || !c->width || !c->height ||
         c->width > 4096 || c->height > 4096 || up() || !(o = calloc(1, sizeof(*o))))
         return NULL;
     if (n10_drm_import((uint32_t)c->bytes, &handle, &bpr, &bytes, &fd)) {
         note("N679G surface import refused by the kernel");
+        refused_stage = 3;
         free(o);
         return NULL;
     }
@@ -1782,7 +1839,28 @@ static void *surface_run(void *arg)
     c->result = o;
     return NULL;
 }
+
+/* v695 (119.1): once more with every kept buffer given back */
+static void *surface_again(void *arg)
+{
+    struct make_call *c = arg;
+
+    (void)n10_drm_drain();
+    n10_bo_evict_all();
+    (void)surface_run(c);
+    note(c->result ? "N695B import retry ok=1" : "N695B import retry ok=0");
+    return NULL;
+}
 #endif
+
+__attribute__((visibility("default"))) uint32_t n10g_refusal(void)
+{
+#ifdef N10_HOSTSW
+    return 2;
+#else
+    return refused_stage;
+#endif
+}
 
 __attribute__((visibility("default"))) void *n10g_surface(uint32_t surface, uint32_t format, uint32_t width, uint32_t height)
 {
@@ -1792,7 +1870,11 @@ __attribute__((visibility("default"))) void *n10g_surface(uint32_t surface, uint
 #else
     struct make_call c = { .bytes = surface, .format = format, .width = width, .height = height };
 
-    return on_thread(surface_run, &c) ? NULL : c.result;
+    if (on_thread(surface_run, &c))
+        return NULL;
+    if (!c.result && on_thread(surface_again, &c))
+        return NULL;
+    return c.result;
 #endif
 }
 
@@ -1920,11 +2002,15 @@ static void *pass_run(void *arg)
         }
     for (uint32_t i = 0; i < p->ndraws; i++)
         p->refused += !one_draw(&p->draws[i]);
-    finish_frame(gctx);
+    finish_queued();
     p->jobs = n10_drm_jobs - before;
     counted[N10G_PASS]++;
     counted[N10G_JOB] += p->jobs;
     p->status = n10_drm_last_status;
+#ifndef N10_HOSTSW
+    if (n10_drm_queue_bad)
+        p->status = n10_drm_queue_bad;      /* v695: a job of an earlier pass in this command buffer */
+#endif
 #ifdef N10_HOSTSW
     if (wanted)                             /* the host has no job to break */
         p->status = ~0u;
@@ -1941,6 +2027,8 @@ static void *pass_run(void *arg)
             s->seeded = (uint32_t)seed_of(p, s, &s->seed);
             after_gpu(s);
         }
+    if (!__atomic_load_n(&later.open, __ATOMIC_ACQUIRE))
+        (void)n10_drm_take();
     if (no_room() && n10_drm_nomem) {   /* an allocation failed inside this pass: whatever was drawn is not the picture */
         failed_before = 1;
         p->status = ~0u;
@@ -2034,8 +2122,11 @@ static void *blit_run(void *arg)
         b.filter = PIPE_TEX_FILTER_NEAREST;
         gctx->blit(gctx, &b);
     }
-    finish_frame(gctx);
+    finish_queued();
     failed_before = n10_drm_last_status != N10_ST_DONE;
+#ifndef N10_HOSTSW
+    failed_before = failed_before || n10_drm_queue_bad != 0;
+#endif
 #ifndef N10_HOSTSW
     if (d->surface) {
         d->seeded = 0;
@@ -2049,8 +2140,36 @@ static void *blit_run(void *arg)
         context_again();
         return NULL;
     }
+#ifndef N10_HOSTSW
+    if (!__atomic_load_n(&later.open, __ATOMIC_ACQUIRE))
+        (void)n10_drm_take();
+#endif
     c->result = made ? 0 : -1;
     return NULL;
+}
+
+/* v695 (119.4): the first six different blits */
+static void blit_note(const struct blit_call *c, uint32_t jobs, uint64_t ns)
+{
+    static uint64_t seen[6];
+    const struct texture *d = c->target;
+    char text[96];
+
+    if (!d || d->kind != K_TEXTURE)
+        return;
+    const uint64_t key = 1ull | (uint64_t)(c->mipmaps != 0) << 1 | (uint64_t)d->width << 8 | (uint64_t)d->height << 24 |
+                         (uint64_t)d->levels << 40;
+    for (unsigned i = 0; i < 6u; i++) {
+        if (seen[i] == key)
+            return;
+        if (!seen[i]) {
+            seen[i] = key;
+            snprintf(text, sizeof(text), "N695B blit kind=%s %ux%u levels=%u jobs=%u us=%llu", c->mipmaps ? "mips" : "copy", d->width,
+                     d->height, d->levels, jobs, (unsigned long long)(ns / 1000u));
+            note(text);
+            return;
+        }
+    }
 }
 
 static void *blit_timed(void *arg)
@@ -2062,6 +2181,7 @@ static void *blit_timed(void *arg)
     counted[N10G_BLIT]++;
     counted[N10G_JOB] += n10_drm_jobs - before;
     counted[N10G_NS_BLIT] += T_NS() - t0;
+    blit_note(arg, n10_drm_jobs - before, T_NS() - t0);
     return NULL;
 }
 
@@ -2122,6 +2242,7 @@ __attribute__((visibility("default"))) void n10g_counts(uint64_t out[N10G_COUNTS
 #ifndef N10_HOSTSW
     out[N10G_NS_MAP] = n10_drm_map_ns;
     out[N10G_NS_FREE] = n10_drm_free_ns;
+    out[N10G_US_HW] = n10_drm_hw_us;       /* v695 (119.5) */
 #endif
 }
 

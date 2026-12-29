@@ -1,6 +1,12 @@
 name: Note10 Mesa gallium draw (R2c, no device; gate for gallium drawing on the device)
+run-name: Note10 ${{ inputs.build }} Mesa gallium draw
 on:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Build version shown in the run title, for example v695
+        required: true
+        type: string
 permissions:
   contents: read
 defaults:

@@ -84,8 +84,8 @@
 				n10_lib.begin();        // v692 (gpu-port 109.3): one cache sync after the whole buffer
 			}
 			error = [b n10Run];
-			if (n10_gallium) {
-				n10_lib.end();
+			if (n10_gallium && n10_lib.end() != 0 && error == nil) {        // v695 (gpu-port 119.3): a queued job failed
+				error = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
 			}
 			n10_sw_run_end(error != nil);
 			// v681 (design 66.2): "scheduled" only after the GPU is done: the swap copies the surface at once

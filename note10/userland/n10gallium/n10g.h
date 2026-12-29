@@ -94,7 +94,9 @@ struct n10g_pass {
 };
 /* v692 (109.3): around a command buffer: the surfaces drawn into are made visible to the CPU once, by n10g_end (or by a failed pass) */
 void n10g_begin(void);
-void n10g_end(void);
+int n10g_end(void);              /* v695: -1 = a job of the command buffer failed */
+/* v695 (gpu-port 119.3): waits for the queued jobs; a bad status stays for the next pass or end */
+void n10g_drain(void);
 /* v693 (114.3): our code took a CPU lock on this surface texture, so it is cleaned again; and C47 (e): the LIVE rule forced on, any size */
 void n10g_locked(void *texture);
 void n10g_test_live(uint32_t on);
@@ -104,8 +106,10 @@ int n10g_pass(struct n10g_pass *p);
 /* v691 (gpu-port 105.6): totals since the process started: passes, draws, blits, GPU jobs, buffers made for set...Bytes vertex data, constant
  * copies, those with a computed offset, their bytes; then ns in the thread handover, map, unmap and free, index scan, constants, blits */
 enum { N10G_PASS, N10G_DRAW, N10G_BLIT, N10G_JOB, N10G_TMP, N10G_UB, N10G_UB_COMPUTED, N10G_UB_BYTES, N10G_NS_THREAD, N10G_NS_MAP,
-       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_SKIP, N10G_COUNTS };  /* v692: surface cleans left out */
+       N10G_NS_FREE, N10G_NS_INDEX, N10G_NS_UBO, N10G_NS_BLIT, N10G_SKIP, N10G_US_HW, N10G_COUNTS };  /* v692: surface cleans left out */
 void n10g_counts(uint64_t out[N10G_COUNTS]);
+/* v695 (gpu-port 119.1): where the last n10g_surface that returned NULL was refused: 2 = library, 3 = kernel */
+uint32_t n10g_refusal(void);
 
 /* v680 (C12, host test): the next pass ends with a fault; v692: called twice, the pass after the next one */
 void n10g_test_fault(void);

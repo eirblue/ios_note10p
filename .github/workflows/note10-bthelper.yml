@@ -1,6 +1,12 @@
 name: Note10 bthelper build (iphoneos arm64, ad-hoc signed)
+run-name: Note10 ${{ inputs.build }} bthelper
 on:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Build version shown in the run title, for example v695
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:

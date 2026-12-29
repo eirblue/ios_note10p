@@ -16,6 +16,12 @@ extern kern_return_t IOConnectUnmapMemory64(mach_port_t connect, uint32_t type, 
 static struct { void *p; uint32_t conn, handle; } maps[N10_MAPS];
 static os_unfair_lock maps_lock = OS_UNFAIR_LOCK_INIT;
 
+// v695 (gpu-port 119.1): a line for the kernel's result text
+void n10m_log(uint32_t conn, uint32_t sel, const char *text, size_t len)
+{
+	(void)IOConnectCallMethod(conn, sel, NULL, 0, text, len, NULL, NULL, NULL, NULL);
+}
+
 int n10m_open(mach_port_t service, uint32_t *conn)
 {
 	mach_port_t c = 0;

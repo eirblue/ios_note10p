@@ -41212,10 +41212,10 @@ index 7d74612..414e1e6 100644
  /*
 diff --git a/osfmk/arm64/note10/n10_gpu.c b/osfmk/arm64/note10/n10_gpu.c
 new file mode 100644
-index 0000000..39edfb3
+index 0000000..6649daa
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_gpu.c
-@@ -0,0 +1,3125 @@
+@@ -0,0 +1,3126 @@
 +/*
 + * v666 (0328, ios16_wifi7a_0328), GPU design section 21 (GB1), handoff/V664-GPU-METAL-STANDING-APPROVAL-RECORD-20261225: polled bring-up chain of the Mali GPU.
 + *
@@ -43514,6 +43514,7 @@ index 0000000..39edfb3
 +	} else if ((raw & ok_bit) != 0u) {
 +		status = N10_ST_DONE;
 +		done_us = (uint32_t)(sv.e->now_us() - t0);
++		job->info[1] = done_us;           /* v695 (119.5): WAIT out[2] of a done job = its GPU time, us */
 +		wr(c, N10_G_JOB_CLEAR, ok_bit);
 +		c->running = 0;
 +		sv.stats[N10_STAT_DONE]++;
@@ -47921,10 +47922,10 @@ index a26f4f8..e68bb11 100644
          /* v412: not ours; keep it from firing again */
          (void)n10_gic_set_enabled(&note10_io,note10_irq_count,irq.intid,0);
 diff --git a/security/mac_base.c b/security/mac_base.c
-index 18efafa..9b2904a 100644
+index 18efafa..ff36179 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1561,20 +1561,94 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+@@ -1561,20 +1561,106 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
   *
   */
  #if defined(ARM64_BOARD_CONFIG_EXYNOS9825)
@@ -47973,34 +47974,49 @@ index 18efafa..9b2904a 100644
 +}
 +
 +/*
-+ * v684 (DESIGN 260 F 1-2): tccd allows an app the media library, asks for a sandbox token (call 5) and turns its yes into a no when that call
-+ * fails. For exactly tccd and that one class the token buffer gets "invalid", which libsandbox takes as "no token needed". Every other class
-+ * keeps the error and is printed once. The argument block is {class, type, path, flags, token buffer, pid, pid version}. 0 = answered.
++ * v684 (DESIGN 260 F 1-2): tccd allows an app a class, asks for a sandbox token (call 5) and turns its yes into a no when that call fails. For exactly
++ * tccd and the media library class and, v695 (269 F, 0357, ios16_wifi7a_0357), Photos and PhotosAdd, the token buffer gets "invalid", which libsandbox
++ * takes as "no token needed". Every other class keeps the error. Each class is printed once. The argument block is {class, type, path, flags, token
++ * buffer, pid, pid version}. 0 = answered.
 + */
 +#define N684_CLASS_MAX          96u
++extern void n10_dsslog_final(const char *s, int n);
++static void
++n684_line(const char *what, const char *cls)
++{
++	char b[96];
++	int n = snprintf(b, sizeof(b), "N684T tccd %s %.60s\n", what, strncmp(cls, "com.apple.tcc.", 14) == 0 ? cls + 14 : cls);
++
++	if (n > 0) {
++		n10_dsslog_final(b, n < (int)sizeof(b) ? n : (int)sizeof(b) - 1);
++	}
++}
 +static int
 +n684_tccd(proc_t p, user_addr_t arg)
 +{
 +	static const char token[8] = "invalid";
-+	static uint32_t ok_lines, seen[8];
++	static const char *const allowed[3] = { "com.apple.tcc.kTCCServiceMediaLibrary", "com.apple.tcc.kTCCServicePhotos",
++		"com.apple.tcc.kTCCServicePhotosAdd" };
++	static uint32_t ok_said, seen[8];
 +	uint64_t a[7] = { 0 };
 +	char cls[N684_CLASS_MAX];
 +	size_t len = 0;
-+	const char *name = cls;
 +	uint32_t h = 2166136261u, k;
 +
 +	if (strcmp(p->p_comm, "tccd") != 0 || copyin(arg, a, sizeof(a)) != 0 ||
 +	    copyinstr((user_addr_t)a[0], cls, sizeof(cls), &len) != 0) {
 +		return ENOPOLICY;
 +	}
-+	if (strcmp(cls, "com.apple.tcc.kTCCServiceMediaLibrary") == 0) {
-+		if (a[4] == 0 || copyout(token, (user_addr_t)a[4], sizeof(token)) != 0) {
-+			return ENOPOLICY;
++	for (k = 0; k < 3u; k++) {
++		if (strcmp(cls, allowed[k]) == 0) {
++			if (a[4] == 0 || copyout(token, (user_addr_t)a[4], sizeof(token)) != 0) {
++				return ENOPOLICY;
++			}
++			if ((__atomic_fetch_or(&ok_said, 1u << k, __ATOMIC_RELAXED) & 1u << k) == 0) {
++				n684_line("ok", cls);
++			}
++			return 0;
 +		}
-+		if (__atomic_fetch_add(&ok_lines, 1u, __ATOMIC_RELAXED) < 8u) {
-+			n10_dsslog_trace("N684T tccd media ok");
-+		}
-+		return 0;
 +	}
 +	for (k = 0; cls[k] != '\0'; k++) {
 +		h = (h ^ (uint8_t)cls[k]) * 16777619u;
@@ -48010,10 +48026,7 @@ index 18efafa..9b2904a 100644
 +	}
 +	if (k < 8u && seen[k] == 0) {
 +		seen[k] = h;
-+		if (strncmp(cls, "com.apple.tcc.", 14) == 0) {
-+			name = cls + 14;
-+		}
-+		n10_dsslog_trace("N684T tccd refuse %.60s", name);
++		n684_line("refuse", cls);
 +	}
 +	return ENOPOLICY;
 +}
@@ -48022,7 +48035,7 @@ index 18efafa..9b2904a 100644
  int
  __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  {
-@@ -1660,6 +1734,9 @@ done:
+@@ -1660,6 +1746,9 @@ done:
  	if (error == ENOPOLICY && (uap->call == 1 || uap->call == 22 || uap->call == 261) &&
  	    strcmp(target, "Sandbox") == 0) {
  		error = 0;
@@ -48032,7 +48045,7 @@ index 18efafa..9b2904a 100644
  		if (__atomic_fetch_add(&n10_sbp_lines, 1u, __ATOMIC_RELAXED) < N10_SBP_MAX) {
  			n10_dsslog_trace("N410K pid=%d %.16s sandbox call=%d done", proc_getpid(p), p->p_comm, uap->call);
  		}
-@@ -1682,6 +1759,53 @@ done:
+@@ -1682,6 +1771,53 @@ done:
  			    uap->call);
  		}
  	}

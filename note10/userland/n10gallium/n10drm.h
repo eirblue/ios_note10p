@@ -18,6 +18,12 @@ long long n10_drm_lseek(int fd, long long offset, int whence);
 /* ours: connects to the GPU service and returns the descriptor the screen owns, or -1 */
 int n10_drm_open(void);
 extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines */
+/* v695 (gpu-port 119.3): the job queue */
+int n10_drm_drain(void);
+uint32_t n10_drm_take(void);
+uint32_t n10_drm_queued(void);
+extern uint32_t n10_drm_queue_bad, n10_drm_flush_only;
+extern uint64_t n10_drm_hw_us;                           /* 119.5 */
 uint32_t n10_drm_live(void);                             /* buffers this process holds */
 uint64_t n10_drm_bytes(void);                            /* their sizes */
 /* v679 (GPU design 58.2 / 58.5) */

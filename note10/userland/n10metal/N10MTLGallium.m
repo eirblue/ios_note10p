@@ -263,6 +263,7 @@ uint32_t n10_blit_op(id blit, uint64_t run)
 		if (o->from > have || o->length > have - o->from || o->to > room || o->length > room - o->to) {
 			rc = -1;
 		} else {
+			n10_lib.drain();            // v695 (gpu-port 119.3): the GPU may still write the source
 			memmove((uint8_t *)[(N10MTLBuffer *)o->b contents] + o->to, (const uint8_t *)[(N10MTLBuffer *)o->a contents] + o->from, o->length);
 		}
 	}
@@ -1046,6 +1047,7 @@ static int n10_pipe_new(uint64_t pair)
 		{ "n10g_slow", (void **)&n10_lib.slow }, { "n10g_counts", (void **)&n10_lib.counts },
 		{ "n10g_begin", (void **)&n10_lib.begin }, { "n10g_end", (void **)&n10_lib.end },
 		{ "n10g_locked", (void **)&n10_lib.locked },
+		{ "n10g_drain", (void **)&n10_lib.drain }, { "n10g_refusal", (void **)&n10_lib.refusal },
 		{ "n10g_stats", (void **)&n10_lib.stats },
 	};
 	void *lib = dlopen(N10MESA_PATH, RTLD_NOW);

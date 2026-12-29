@@ -3,10 +3,7 @@
  * ends with 80 leaves its line; the time budget names what it left out; the speed parts start after "gpu shadow" or at the quiet time.
  * v689 (gpu-port 97.2): a refused surface of the display's size fails S22 (scenario 8); other refusals make it LIMITED (10, 12) and S23 too; a slow
  * buffer in the last 10 s fails S22 (11).
- * v690 (gpu-port 101): C38, C40 and X9 at the top clock; X9's verdict is x9_ok (13: X9 passes only in its second run;
- * 14: a skipped frame never arms; 4: first=1289 rest=12.2 arms, no time is looked at); a failed C40 arms nothing (15).
- * v691: a failed C43 makes S23 LIMITED (16); a failed C42 arms nothing (17).
- * cc -DN10T_HOST -I ../n10gallium n10gputest.c n10gputest_flow.c
+ * v695 (gpu-port 119.7.3): C47, C43, C48 and C42 run; C38, C40 and X9 are carried.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +15,7 @@
 static uint64_t now_ms, child_ms;
 static char text[1 << 17], children[4096];
 static size_t ntext;
-static uint32_t scenario, first_speed_ms;
+static uint32_t scenario;
 static int bad;
 /* the stand-in kernel switch (selector 13) and processes, v681 */
 static uint32_t sw_why, sw_state, sw_req, sw_bbpid, sw_sbpid, sw_kills, sw_arms, sw_lives, sw_fault;
@@ -28,7 +25,7 @@ static uint32_t sw_stops;
 static uint32_t sw_jobfaults;                   /* v692: N10_STAT_JOBFAULT */
 static uint32_t sw_ref, sw_shadow_reads, sw_disp, sw_slow;
 static void *sw_buf;
-static uint32_t clk_lvl, clk_fail, clk_top, x9_runs;
+static uint32_t clk_lvl, clk_fail, clk_top;
 /* the service, gpu-port 101.4: no mode change while any buffer lives; a level is applied only while the GPU is on (a job since the last close) */
 static uint32_t conns, opened, live[4096], mode_now, gpu_on;
 
@@ -216,34 +213,18 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 	}
 	(void)snprintf(name, sizeof(name), " %s:%s", argv[1], num);
 	strncat(children, name, sizeof(children) - strlen(children) - 1u);
-	if (first_speed_ms == 0 && strcmp(name, " gpux:9") == 0) {
-		first_speed_ms = (uint32_t)now_ms;
-	}
-	now_ms += scenario == 3 && atoi(num) == 9 ? 500u : child_ms;
-	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && (atoi(num) == 38 || atoi(num) == 40 || atoi(num) == 42)) {
+	now_ms += child_ms;
+	if (scenario == 1 && strcmp(argv[1], "gpuc") == 0 && atoi(num) == 42) {
 		*code = 1;
 	}
-	if (scenario == 2 && strcmp(name, " gpuc:38") == 0) {
+	if (scenario == 2 && strcmp(name, " gpuc:48") == 0) {
 		*code = 80;
-	}
-	if (scenario == 5 && strcmp(name, " gpux:9") == 0) {
-		*code = 1;                                      /* X9 not ok: nothing is armed */
-	}
-	if (strcmp(name, " gpux:9") == 0 && *code == 0) {       /* 60 frames, the first one 1289 ms, the rest 12.2 ms each */
-		x9_runs++;
-		*code = x9_ok(60u, 60u, scenario == 14 || (scenario == 13 && x9_runs == 1u) ? 1u : 0u, 0u) ? 0 : 1;
 	}
 	if (strcmp(name, " gpux:12") == 0) {
 		*code = 128 + 12;
 	}
-	if (scenario == 15 && strcmp(name, " gpuc:40") == 0) {
-		*code = 1;
-	}
 	if (scenario == 17 && strcmp(name, " gpuc:42") == 0) {
 		*code = 1;
-	}
-	if (scenario == 7 && strcmp(name, " gpux:9") == 0 && argv[5] == NULL) {
-		*code = 81;                                     /* passes only in its retry */
 	}
 	return N10T_EXIT;
 }
@@ -252,8 +233,11 @@ int
 main(void)
 {
 	for (scenario = 1; scenario <= 20; scenario++) {
+		if (scenario == 5 || scenario == 7 || (scenario >= 13 && scenario <= 15)) {
+			continue;       /* v695: the X9, C38 and C40 cases went with those parts (carried) */
+		}
 		clk_lvl = 156000u;
-		clk_fail = clk_top = x9_runs = 0;
+		clk_fail = clk_top = 0;
 		opened = mode_now = gpu_on = 0;
 		memset(live, 0, sizeof(live));
 		now_ms = 60000;
@@ -271,29 +255,16 @@ main(void)
 		ntext = 0;
 		memset(text, 0, sizeof(text));
 		children[0] = 0;
-		first_speed_ms = 0;
 		CHECK(n10gpu_test() == 0);
-		CHECK(strstr(children, " gpux:9") != NULL);
-		CHECK(sw_req != 0u || scenario >= 16 ? first_speed_ms < 100000u : first_speed_ms >= 400000u);
+		CHECK(strstr(children, " gpux:9") == NULL && strstr(children, " gpuc:38") == NULL && strstr(children, " gpuc:40") == NULL);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:38 gpuc:38 gpuc:40 gpuc:40 gpuc:47 gpuc:42 gpuc:42 gpux:9 gpux:9") != NULL &&
-			    strstr(text, "ran=6 planned=6") != NULL);
-			CHECK(strstr(text, "N690X9 clk=433000 set=1") != NULL && clk_top == 433000u && clk_lvl == 156000u);
-			CHECK(strstr(text, "N692X9") == NULL);                   /* v693: no second run */
+			CHECK(strstr(children, " gpuc:47 gpuc:43 gpuc:48 gpuc:42 gpuc:42") != NULL && strstr(text, "ran=4 planned=4") != NULL);
+			CHECK(clk_top == 433000u && clk_lvl == 156000u);
 		} else if (scenario == 2) {
-			CHECK(strstr(text, "part=C38 rc=80") != NULL && strstr(children, " gpuc:40") != NULL);
+			CHECK(strstr(text, "part=C48 rc=80") != NULL && strstr(children, " gpuc:42") != NULL);
 		} else if (scenario == 3) {
 			CHECK(strstr(text, "N668T left (time): C42") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
-		} else if (scenario == 5 || scenario == 7) {
-			CHECK(strstr(text, "N681S20 ok=1") != NULL && sw_arms == 0 && sw_kills == 1);
-			CHECK(strstr(text, "missing: X9") != NULL);
-		} else if (scenario == 13) {
-			CHECK(strstr(text, "N681S21 ok=1") != NULL && sw_arms == 2);
-		} else if (scenario == 14) {
-			CHECK(strstr(text, "missing: X9") != NULL && sw_arms == 0);
-		} else if (scenario == 15) {
-			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S refused new=5 missing: C40") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 17) {
 			CHECK(strstr(text, "N681S refused new=3 missing: C42") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 16) {                            /* v692: a stop by memory arms again once, the live request is kept */

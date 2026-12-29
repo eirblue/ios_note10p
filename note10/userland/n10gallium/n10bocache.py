@@ -32,6 +32,10 @@ once(r'(if \(bo->flags & PAN_BO_SHARED \|\| dev->debug & PAN_DBG_NO_CACHE)\)(\s+
      lambda m: m.group(1) + ' || !n10_pool(bo->label))' + m.group(2) + '\n   n10_cache_dev = dev;')
 once(r'(panfrost_bo_cache_fetch\(struct panfrost_device \*dev, size_t size,\s+uint32_t flags, const char \*label, bool dontwait\)\s*\{\n)',
      lambda m: m.group(1) + '   if (!n10_pool(label))\n      return NULL;\n')
+# v695 (gpu-port 119.2): a cached buffer keeps its mapping; panfrost_bo_mmap returns at once for it. One the cache refuses is unmapped as before.
+once(r'[ \t]+panfrost_bo_munmap\(bo\);\n(?=\s+if \(dev->debug & \(PAN_DBG_TRACE)', lambda m: '')
+once(r'if \(!panfrost_bo_cache_put\(bo\)\)\s+panfrost_bo_free\(bo\);',
+     lambda m: 'if (!panfrost_bo_cache_put(bo)) {\n         panfrost_bo_munmap(bo);\n         panfrost_bo_free(bo);\n      }')
 once(r'time\.tv_sec - entry->last_used <= 2\b', lambda m: 'time.tv_sec - entry->last_used <= 30')
 text = '#include <string.h>\n#include "n10drm.h"\n' + text
 text += """

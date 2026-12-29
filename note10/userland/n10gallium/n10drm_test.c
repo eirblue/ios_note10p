@@ -1,4 +1,5 @@
 /* H20 (GPU design 43.8): the libdrm stand-in against the mock kernel. */
+#include <errno.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include "xf86drm.h"
@@ -7,6 +8,7 @@
 
 extern uint32_t mock_status, mock_fail_map, mock_unmaps, mock_frees, mock_slot;
 extern uint64_t mock_freed;
+extern uint32_t mock_pending, mock_next_id, mock_bad_id;
 
 #define CHECK(x) do { if (!(x)) { printf("H20 FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
@@ -45,7 +47,34 @@ int main(void)
     s.requirements = PANFROST_JD_REQ_FS;
     CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && mock_slot == 0);
     mock_status = N10_ST_JOB_FAULT;
-    CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && n10_drm_last_status == N10_ST_JOB_FAULT && n10_drm_jobs == 3);
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && mock_pending == 3);
+    CHECK(!drmSyncobjWait(fd, NULL, 0, 0, 0, NULL) && mock_pending == 0 && n10_drm_last_status == N10_ST_JOB_FAULT && n10_drm_jobs == 3);
+    CHECK(n10_drm_take() == N10_ST_JOB_FAULT && !n10_drm_take());
+    mock_status = N10_ST_DONE;
+
+    /* v695 (119.3): a wait for a buffer, a free while jobs are queued, a fault in the middle */
+    struct drm_panfrost_create_bo b = { .size = 4096 };
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &c) && !drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &b));
+    uint32_t used[1] = { c.handle };
+    s.bo_handles = (uintptr_t)used;
+    s.bo_handle_count = 1;
+    mock_bad_id = mock_next_id + 2;
+    const uint64_t hw = n10_drm_hw_us;
+    for (int k = 0; k < 3; k++)
+        CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s));
+    struct drm_panfrost_wait_bo w = { .handle = b.handle };
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_WAIT_BO, &w) && mock_pending == 3);      /* not used by a job */
+    w.handle = c.handle;
+    CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_WAIT_BO, &w) && errno == ETIMEDOUT && mock_pending == 3);
+    const uint32_t frees = mock_frees;
+    CHECK(!drmCloseBufferHandle(fd, b.handle) && mock_frees == frees);
+    w.timeout_ns = 1;
+    CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_WAIT_BO, &w) && !mock_pending && mock_frees == frees + 1);
+    CHECK(n10_drm_take() == N10_ST_JOB_FAULT && n10_drm_hw_us == hw + 14);
+    /* the queue holds N10_QUEUE jobs */
+    for (int k = 0; k < 40; k++)
+        CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && mock_pending <= N10_QUEUE);
+    CHECK(!drmSyncobjWait(fd, NULL, 0, 0, 0, NULL) && !n10_drm_take() && !drmCloseBufferHandle(fd, c.handle));
 
     printf("H20 PASS\n");
     return 0;

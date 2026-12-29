@@ -1,6 +1,12 @@
 name: Note10 Metal bitcode to NIR and pictures (R3a / R3b, our own shaders, no device; gate for the Metal parts on the device)
+run-name: Note10 ${{ inputs.build }} Metal bitcode to NIR
 on:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Build version shown in the run title, for example v695
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:

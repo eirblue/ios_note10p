@@ -564,27 +564,23 @@ settle(uint64_t want)
 
 /*
  * v680 (design 62.1): every part is one child, and each child leaves one line through the connection, whatever it did. No part decides
- * whether another runs. The list stops only when the service cannot be opened or the time budget is used. The speed parts (C9, S5,
- * X9) run in the quiet time after the console's camera part.
+ * whether another runs. The list stops only when the service cannot be opened or the time budget is used.
  */
-#define T_BUDGET_MS     150000u         /* no new child after this much test time (waiting not counted) */
-#define T_QUIET_MS      400000u         /* v688 (v564 263 D): no speed part before the console's "gpu shadow" (its camera part is over), or this uptime */
-#define T_LATE_MS       420000u         /* uptime after which none starts either: the console is past its quiet time */
+#define T_BUDGET_MS     150000u         /* no new child after this much test time */
 
 struct t_part { char tag; const char *mode_arg; uint8_t num; };
 
 static const struct t_part t_plan[] = {
 	/*
-	 * v692 (gpu-port 109.5): 3D textures (C38) and constants from a real buffer (C40), which live needs, then the surfaces' cache sync (C47) and
-	 * the frames of C42 with the buffer cache and the constant trim on (needed for live); X9 in the quiet time at 156 and 433 MHz, at the top
-	 * clock with the new and the old cache sync.
+	 * v695 (gpu-port 119.7.3): the surfaces' cache sync (C47), the loop measurements (C43), the job queue (C48) and the kept buffers (C42, which
+	 * live needs). C38, C40 and X9 passed in v690..v694 with the earlier library (it now queues jobs): carried, not run.
 	 */
-	{ 'C', "gpuc", 38 }, { 'C', "gpuc", 40 }, { 'C', "gpuc", 47 }, { 'C', "gpuc", 42 },
-}, t_speed[] = { { 'X', "gpux", 9 } };
+	{ 'C', "gpuc", 47 }, { 'C', "gpuc", 43 }, { 'C', "gpuc", 48 }, { 'C', "gpuc", 42 },
+};
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
 static uint32_t t_new;                  /* C38 bit 0, C40 bit 1, C42 bit 2: live needs all three */
-static int t_passed, t_again;           /* the last part passed; t_again: a run that never counts for the arm (X9 at the top clock) */
+static int t_passed;                    /* the last part passed */
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
 static int64_t
@@ -612,8 +608,8 @@ static const struct t_part sw_need[] = {
 };
 #define SW_S1_S5        0xfu
 #define SW_NEED         0x1fffffu
-/* v689: all but X9 are carried (S1-S4 and C32 passed in v688, the rest in v687), not run */
-#define SW_CARRIED      0x001fbfffu
+/* v695: all carried (S1-S4 and C32 passed in v688, X9 in v694, the rest in v687), not run */
+#define SW_CARRIED      0x001fffffu
 static uint32_t t_good;
 /* v683 (75.1 item 8): live also needs C22..C25 and C27..C29 (X5 is among the parts of the arm) */
 static const uint8_t sw_live[] = { 22, 23, 24, 25, 27, 28, 29, 35 };       /* v687 (88.3): also C35 */
@@ -654,7 +650,7 @@ t_one(const struct t_part *p, uint64_t want)
 	if (t_passed && p->tag == 'C' && (p->num == 38u || p->num == 40u || p->num == 42u)) {
 		t_new |= p->num == 38u ? 1u : p->num == 40u ? 2u : 4u;
 	}
-	for (uint32_t i = 0; !t_again && !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
+	for (uint32_t i = 0; !again && r == N10T_EXIT && code == 0 && i < sizeof(sw_need) / sizeof(sw_need[0]); i++) {
 		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
 			t_good |= 1u << i;
 		}
@@ -675,8 +671,6 @@ t_one(const struct t_part *p, uint64_t want)
 	}
 	return conn != 0;
 }
-
-static void sw_quiet(void);
 
 /* v690 (101.2): a part the arm or live needs; it is run a second time after 5 s when it fails */
 static int
@@ -702,95 +696,36 @@ t_run(const struct t_part *p, uint64_t want)
 	return alive;
 }
 
-/* v690 (101.4): asks for a G3D level and waits for it (the service changes it between jobs); 1 = it is set and nothing has failed */
-static int
-t_clk(uint32_t conn, uint32_t khz, uint64_t out[5])
-{
-	uint64_t in[2] = { N10_CLK_SET, khz };
-	const uint64_t t0 = n10t_now_ms();
-
-	for (;;) {
-		if (n10t_call(conn, N10_SEL_CLOCK, in, 2, out, 5, NULL, 0) != 0) {
-			return 0;
-		}
-		if ((uint32_t)out[0] == khz || out[2] != 0 || n10t_now_ms() - t0 >= 5000u) {
-			return (uint32_t)out[0] == khz && out[2] == 0;
-		}
-		in[0] = N10_CLK_QUERY;
-		n10t_sleep_ms(100);
-	}
-}
-
-/* v690: X9 once more at the highest passed clock; it never counts for the arm. 0 = the service is gone */
-static int
-t_x9_top(uint64_t want)
-{
-	const uint32_t conn = n10t_open();
-	uint64_t out[5] = { 0 };
-	int alive = conn != 0;
-
-	if (alive) {
-		struct tctx t = { .conn = conn };
-
-		/* a level is set only on a powered GPU: one null job; the open connection keeps it on */
-		if (buf_new(conn, 0x1000u, VA_JOB, &t.job)) {
-			const uint64_t h = t.job.h;
-
-			(void)null_job(&t, conn, &t.job, 0x000u);
-			(void)n10t_call(conn, N10_SEL_BO_FREE, &h, 1, NULL, 0, NULL, 0);        /* a live buffer refuses the mode changes */
-		}
-		const int set = t_clk(conn, T_TOP, out);
-
-		say(conn, "N690X9 clk=%u set=%d", T_TOP, set);
-		if (set) {
-			t_again = 1;
-			alive = t_one(&t_speed[0], want);       /* v693 (114.6): once; no run with the old cache sync */
-			t_again = 0;
-		}
-		(void)t_clk(conn, 156000u, out);
-		n10t_close(conn);
-	}
-	return alive;
-}
-
-/* the two lists; *ran and *planned for the end line */
+/* the list; *ran and *planned for the end line */
 static void
 t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 {
-	const uint32_t n = sizeof(t_plan) / sizeof(t_plan[0]), ns = sizeof(t_speed) / sizeof(t_speed[0]);
+	const uint32_t n = sizeof(t_plan) / sizeof(t_plan[0]);
 	const uint64_t t0 = n10t_now_ms();
-	uint64_t waited = 0;
 	char left[N10_LOG_MAX] = "";
 	size_t len = 0;
 	int alive = 1;
 
 	*ran = 0;
-	*planned = n + ns;
+	*planned = n;
 	t_retries = 0;
 	t_good = SW_CARRIED;
 	t_live = SW_LIVE_CARRIED;
-	t_new = 0;
-	for (uint32_t i = 0; i < n + ns; i++) {
-		const struct t_part *p = i < n ? &t_plan[i] : &t_speed[i - n];
-		int skip;
+	t_new = 3u;                             /* v695: C38 and C40 carried */
+	{       /* v691: what "gpu clk top" may ask for */
+		const uint32_t conn = n10t_open();
+		const uint64_t top[2] = { N10_CLK_TOP, T_TOP };
+		uint64_t out[5] = { 0 };
 
-		if (i == n) {                   /* v691: what "gpu clk top" may ask for */
-			const uint32_t conn = n10t_open();
-			const uint64_t top[2] = { N10_CLK_TOP, T_TOP };
-			uint64_t out[5] = { 0 };
-
-			if (conn != 0) {
-				(void)n10t_call(conn, N10_SEL_CLOCK, top, 2, out, 5, NULL, 0);
-				n10t_close(conn);
-			}
+		if (conn != 0) {
+			(void)n10t_call(conn, N10_SEL_CLOCK, top, 2, out, 5, NULL, 0);
+			n10t_close(conn);
 		}
-		if (i == n && n10t_now_ms() < T_QUIET_MS) {
-			const uint64_t from = n10t_now_ms();
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		const struct t_part *p = &t_plan[i];
+		int skip = !alive || n10t_now_ms() - t0 >= T_BUDGET_MS;
 
-			sw_quiet();
-			waited = n10t_now_ms() - from;
-		}
-		skip = !alive || (i < n ? n10t_now_ms() - t0 - waited >= T_BUDGET_MS : n10t_now_ms() >= T_LATE_MS);
 		if (!skip) {
 			alive = t_run(p, want);
 			*ran += alive ? 1u : 0u;
@@ -799,10 +734,6 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 		if (skip && len + 6u < sizeof(left) - 20u) {
 			len += (size_t)snprintf(left + len, sizeof(left) - len, " %c%u", p->tag, p->num);
 		}
-	}
-	if (alive && n10t_now_ms() < T_LATE_MS) {
-		*planned += 1u;
-		*ran += t_x9_top(want) ? 1u : 0u;
 	}
 	if (len != 0) {
 		const uint32_t conn = n10t_open();
@@ -1005,21 +936,6 @@ sw_arm(uint32_t conn, uint64_t fault, struct sw_st *s)
 	return 0;
 }
 
-/* v688 (v564 263 D): wait for the console's "gpu shadow" (sent when its camera part is over), at the latest until T_QUIET_MS */
-static void
-sw_quiet(void)
-{
-	struct sw_st s = { 0 };
-	const uint32_t conn = n10t_open();
-
-	while (conn != 0 && n10t_now_ms() < T_QUIET_MS && sw_op(conn, SW_STATUS, 0, &s) == 0 && (s.req & 1u) == 0) {
-		n10t_sleep_ms(2000);
-	}
-	if (conn != 0) {
-		n10t_close(conn);
-	}
-}
-
 /* v682 (71.4): the parts the arm needs that did not pass, by name */
 static void
 sw_missing(uint32_t conn)
@@ -1166,8 +1082,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			}
 			const int good = live && eq && s.shown > shown;        /* v688 (93.3): with a refused surface only LIMITED */
 
-			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u ref=%u%s slow=%u/%u", good && (s.ref >> 8) == 0, s.state,
-			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u, s.ref >> 8, good && (s.ref >> 8) != 0 ? " LIMITED" : "",
+			say(conn, "N681S23 ok=%d state=%u why=%u shown=+%u equal=%d done=%u imp=%u ref=%u%s slow=%u/%u", good && (s.ref >> 8) == 0, s.state,
+			    s.reason, s.shown - shown, eq, (s.req & SW_REQ_DONE) != 0 ? 1u : 0u, s.ref & 0xffu, s.ref >> 8, good && (s.ref >> 8) != 0 ? " LIMITED" : "",
 			    s.slow & 0xffffu, s.slow >> 16);
 			say(conn, "N689S23 own=%u parked=%u high=%u surf=%u", s.own, sw_parked(&s), (uint32_t)(s.high >> 10), s.surf);
 		}

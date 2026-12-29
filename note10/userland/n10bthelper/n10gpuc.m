@@ -1072,6 +1072,129 @@ c_surfaces(void)
 	}
 }
 
+/* v695: one command buffer of passes; pass i fills the 8x8 tile i % 64 with a colour of i. 1 = completed */
+static int
+q_cb(id<MTLRenderPipelineState> ps, uint32_t first, uint32_t passes, MTLCommandBufferStatus *st)
+{
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+
+	for (uint32_t i = first; i < first + passes; i++) {
+		uint32_t w[4];
+		const MTLScissorRect r = { i % 8u * 8u, i / 8u % 8u * 8u, 8u, 8u };
+		id<MTLRenderCommandEncoder> enc =
+		    [cb renderCommandEncoderWithDescriptor:c_pass(c_target, i != first ? MTLLoadActionLoad : MTLLoadActionClear, 0, 0, 1)];
+
+		for (uint32_t k = 0; k < 4u; k++) {
+			w[k] = (i * 5u + k * 61u + 7u) & 255u;
+		}
+		[enc setRenderPipelineState:ps];
+		[enc setVertexBytes:cs_full length:sizeof(cs_full) atIndex:1];
+		[enc setVertexBytes:w length:sizeof(w) atIndex:0];
+		[enc setFragmentBytes:w length:sizeof(w) atIndex:0];
+		[enc setScissorRect:r];
+		[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[enc endEncoding];
+	}
+	[cb commit];
+	[cb waitUntilCompleted];
+	*st = [cb status];
+	return *st == MTLCommandBufferStatusCompleted;
+}
+
+/* the picture after q_cb(first, passes): wrong pixels */
+static uint32_t
+q_bad(uint32_t first, uint32_t passes)
+{
+	uint32_t bad = 0;
+
+	c_read();
+	for (uint32_t p = 0; p < 4096u; p++) {
+		const uint32_t tile = p / 64u / 8u * 8u + p % 64u / 8u;
+		uint32_t want = C_BACK;
+
+		for (uint32_t i = first; i < first + passes; i++) {
+			if (i % 64u == tile) {
+				want = ((i * 5u + 7u) & 255u) | ((i * 5u + 68u) & 255u) << 8 | ((i * 5u + 129u) & 255u) << 16 |
+				    ((i * 5u + 190u) & 255u) << 24;
+			}
+		}
+		bad += c_px[p] != want ? 1u : 0u;
+	}
+	return bad;
+}
+
+/*
+ * v695 C48 (gpu-port 119.3): the job queue. (a) 60 passes in one command buffer (more than 16 jobs), pixels equal to N10_QUEUE_JOBS=0;
+ * (b) per-pass buffers are freed while later passes are queued and the library keeps no more buffers each time; (c) 1000 small passes,
+ * pool buffers used again; (d) a fault in pass 2 of 5: the command buffer reports it, the next one works.
+ */
+static void
+c_queue(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c40_vs", @"n10c40_fs", 0, MTLPixelFormatRGBA8Unorm);
+	static uint32_t old[4096];
+	uint32_t a = 0, b = 0, c = 0, d = 0, bad = 0, i = 0;
+	const uint64_t start = n10t_now_ms();
+	MTLCommandBufferStatus st = (MTLCommandBufferStatus)0;
+
+	if (ps != nil) {
+		@autoreleasepool {
+			(void)setenv("N10_QUEUE_JOBS", "0", 1);
+			a = (uint32_t)q_cb(ps, 0u, 60u, &st);
+			(void)unsetenv("N10_QUEUE_JOBS");
+			bad += q_bad(0u, 60u);
+			memcpy(old, c_px, sizeof(old));
+			a &= (uint32_t)q_cb(ps, 0u, 60u, &st);
+			bad += q_bad(0u, 60u);
+			a &= memcmp(old, c_px, sizeof(old)) == 0 && bad == 0u ? 1u : 0u;
+		}
+		uint32_t live0 = 0, live1 = 0;
+		uint64_t bytes = 0;
+
+		b = 1u;
+		for (uint32_t k = 0; k < 6u; k++) {
+			@autoreleasepool {
+				b &= (uint32_t)q_cb(ps, k, 40u, &st);
+				const uint32_t w = q_bad(k, 40u);
+
+				bad += w;
+				b &= w == 0u ? 1u : 0u;
+			}
+			if (c_stats != NULL) {
+				c_stats(k == 2u ? &live0 : &live1, &bytes);
+			}
+		}
+		b &= live1 <= live0 + 8u ? 1u : 0u;
+		c = 1u;
+		for (; i < 10u && n10t_now_ms() - start < 45000u; i++) {
+			@autoreleasepool {
+				c &= (uint32_t)q_cb(ps, i * 100u, 100u, &st);
+				const uint32_t w = q_bad(i * 100u, 100u);
+
+				bad += w;
+				c &= w == 0u ? 1u : 0u;
+			}
+		}
+		c &= i == 10u ? 1u : 0u;
+		if (c_fault != NULL) {
+			@autoreleasepool {
+				c_fault();
+				c_fault();
+				(void)q_cb(ps, 0u, 5u, &st);
+				d = st == MTLCommandBufferStatusError ? 1u : 0u;
+				d &= (uint32_t)q_cb(ps, 3u, 5u, &st);
+				const uint32_t w = q_bad(3u, 5u);
+
+				bad += w;
+				d &= w == 0u ? 1u : 0u;
+			}
+		}
+	}
+	n10g_say(c_conn, "N695C48 ok=%u a=%u b=%u c=%u d=%u bad=%u ms=%u", a & b & c & d, a, b, c, d, bad, (uint32_t)(n10t_now_ms() - start));
+	c_bad = (a & b & c & d) == 0u;
+	[(id)ps release];
+}
+
 /* S4: 200 rounds; the surface is released before the texture */
 static void
 s_rounds(void)
@@ -2527,6 +2650,7 @@ n10gpu_c(uint32_t part)
 			case 42: case 44: case 45: case 46: c_cached(); break;
 			case 43: c_loops(); break;
 			case 47: c_surfaces(); break;
+			case 48: c_queue(); break;
 			default: break;
 			}
 		}
@@ -2542,5 +2666,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

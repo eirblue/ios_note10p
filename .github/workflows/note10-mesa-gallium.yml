@@ -1,6 +1,12 @@
 name: Note10 Mesa gallium driver for iOS (R2b, no device; does not gate a build)
+run-name: Note10 ${{ inputs.build }} Mesa gallium iOS driver
 on:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Build version shown in the run title, for example v695
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
