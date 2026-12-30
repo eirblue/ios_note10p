@@ -1415,6 +1415,93 @@ c_yuv(void)
 	}
 }
 
+/*
+ * v700 C51 (gpu-port 143.1 / 144.1): one surface looked up twice through a mach port; the creator's and one looked-up reference are
+ * released; the other is read by the CPU and imported for a GPU copy. Trap 4 counting as a release left it at no reference.
+ */
+static void
+c_ports(void)
+{
+	const uint64_t start = n10t_now_ms();
+	IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @256, (id)kIOSurfaceHeight : @256,
+	    (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfaceBytesPerRow : @1024, (id)kIOSurfaceAllocSize : @(256 * 1024),
+	    (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
+	IOSurfaceRef a = NULL, b = NULL;
+	mach_port_t port = 0;
+	uint32_t look = 0, rd = 0, tex = 0, gpu = 0;
+	static uint32_t got[256 * 256];
+
+	if (s != NULL && IOSurfaceLock(s, 0, NULL) == 0) {
+		uint32_t *px = IOSurfaceGetBaseAddress(s);
+
+		for (uint32_t i = 0; i < 256u * 256u; i++) {
+			px[i] = 0xff000000u | i;
+		}
+		(void)IOSurfaceUnlock(s, 0, NULL);
+		port = IOSurfaceCreateMachPort(s);
+	}
+	if (port != 0) {
+		a = IOSurfaceLookupFromMachPort(port);
+		b = IOSurfaceLookupFromMachPort(port);
+	}
+	look = a != NULL && b != NULL ? 1u : 0u;
+	if (s != NULL) {
+		CFRelease(s);
+	}
+	if (a != NULL) {
+		CFRelease(a);
+	}
+	if (b != NULL && IOSurfaceLock(b, kIOSurfaceLockReadOnly, NULL) == 0) {
+		const uint32_t *px = IOSurfaceGetBaseAddress(b);
+
+		rd = 1u;
+		for (uint32_t i = 0; i < 256u * 256u; i++) {
+			rd &= px[i] == (0xff000000u | i) ? 1u : 0u;
+		}
+		(void)IOSurfaceUnlock(b, kIOSurfaceLockReadOnly, NULL);
+	}
+	if (b != NULL) {
+		@autoreleasepool {
+			MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+
+			[td setTextureType:MTLTextureType2D];
+			[td setPixelFormat:MTLPixelFormatBGRA8Unorm];
+			[td setWidth:256];
+			[td setHeight:256];
+			[td setUsage:MTLTextureUsageShaderRead];
+			id<MTLTexture> t = [c_dev newTextureWithDescriptor:td iosurface:b plane:0];
+			id<MTLTexture> out = c_texture(MTLPixelFormatBGRA8Unorm, 256, 256, NULL, 0);
+
+			[td release];
+			tex = t != nil ? 1u : 0u;
+			if (t != nil && out != nil) {
+				id<MTLCommandBuffer> cb = [c_q commandBuffer];
+				id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+
+				[enc copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(256, 256, 1)
+				    toTexture:out destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+				[enc endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				memset(got, 0, sizeof(got));
+				[out getBytes:got bytesPerRow:1024 fromRegion:MTLRegionMake2D(0, 0, 256, 256) mipmapLevel:0];
+				gpu = [cb status] == MTLCommandBufferStatusCompleted ? 1u : 0u;
+				for (uint32_t i = 0; i < 256u * 256u; i++) {
+					gpu &= got[i] == (0xff000000u | i) ? 1u : 0u;
+				}
+			}
+			[out release];
+			[t release];
+		}
+		CFRelease(b);
+	}
+	if (port != 0) {
+		(void)mach_port_deallocate(mach_task_self(), port);
+	}
+	c_bad = (look & rd & tex & gpu) == 0u;
+	n10g_say(c_conn, "N700C51 ok=%u look=%u read=%u tex=%u gpu=%u ms=%u", look & rd & tex & gpu, look, rd, tex, gpu, (uint32_t)(n10t_now_ms() - start));
+}
+
 /* S4: 200 rounds; the surface is released before the texture */
 static void
 s_rounds(void)
@@ -2875,6 +2962,7 @@ n10gpu_c(uint32_t part)
 			case 48: c_queue(); break;
 			case 49: c_scan(); break;
 			case 50: c_yuv(); break;
+			case 51: c_ports(); break;
 			default: break;
 			}
 		}
@@ -2890,5 +2978,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

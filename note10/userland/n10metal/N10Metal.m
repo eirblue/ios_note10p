@@ -635,6 +635,9 @@ void n10_sw_run_end(int failed)
 	uint64_t m[N10_M];
 
 	n10_measure(us, pass, sync, m);
+	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs
+		(void)n10_sw_op(14u, m[23] + (m[17] > m[16] ? m[17] - m[16] : 0u));
+	}
 	if (ms > 100u) {
 		n10_sw_slow_line(ms, us, sync);
 		if (n10_slow_n <= 12u) {
