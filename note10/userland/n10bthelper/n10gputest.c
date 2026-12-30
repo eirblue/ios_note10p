@@ -575,7 +575,8 @@ static const struct t_part t_plan[] = {
 	 * v697 (gpu-port 129.4): the job queue (C48 a-f) and the kept buffers (C42, which live needs). C43 and C47 passed in v696 and their code is
 	 * unchanged: not run. C38, C40 and X9 passed in v690..v694: carried, not run.
 	 */
-	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 },
+	/* v698 (134.3): C50 (format 500, 134.1) is new; it does not gate live */
+	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 50 },
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */

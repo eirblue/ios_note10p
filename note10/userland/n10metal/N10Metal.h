@@ -172,12 +172,18 @@ uint32_t n10_blit_op(id blit, uint64_t run);	// N10_ST_DONE, else the command bu
 	NSUInteger _n10plane;
 	uint64_t _n10copied;			// the command buffer run it was filled for
 	BOOL _n10listed;			// v692: counted in the "N692B mem" list
+	BOOL _n10yuv, _n10rgb;			// v698 (gpu-port 134.1): a format 500 copy; no fragment buffer 3: converted to RGB
+	uint64_t _n10seed;			// v698: IOSurfaceGetSeed + 1 of the converted picture, 0 = none
 }
 - (void *)n10Object;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor;
 - (instancetype)initWithDevice:(id)device descriptor:(id)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (uint64_t)n10Address;
 - (BOOL)n10IsCopy;
+- (NSUInteger)pixelFormat;
+- (NSUInteger)textureType;
+- (BOOL)n10IsYuv;
+- (void)n10Rgb:(BOOL)rgb;				// v698: how the next n10CopyIn converts a format 500 picture
 - (void)n10CopyIn:(uint64_t)run;		// v688: no-op unless n10IsCopy; once per run
 - (IOSurfaceRef)iosurface;		// v692: the seed is read in N10MTLGallium.m
 - (NSUInteger)n10Stride;

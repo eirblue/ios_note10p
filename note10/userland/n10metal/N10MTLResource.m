@@ -1,5 +1,7 @@
 // v669 (GPU design 28.2): buffers and 2D RGBA8 linear textures, each one buffer object. A resource retains its device (the connection).
 #import "N10Metal.h"
+#include <arm_neon.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -266,7 +268,15 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 		row = planes != 0u ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
 	}
 	uint32_t stage = 1u;                    // v695 (gpu-port 119.1): 1 descriptor, 2 library, 3 kernel
-	if (d != nil && bpp != 0u && w != 0u && h != 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u &&
+	// v698 (gpu-port 134.1): 500 = 8 bit 4:2:0 in two planes, read only: an RGBA8 texture of our own, filled by the CPU
+	if (d != nil && f == 500u && planes == 2u && plane == 0u && ([d usage] & 6u) == 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u &&
+	    [d sampleCount] == 1u && [d depth] == 1u && [d arrayLength] == 1u && [d width] == w && [d height] == h && w >= 1u && w <= 4096u &&
+	    h >= 1u && h <= 4096u && row >= w && IOSurfaceGetBytesPerRowOfPlane(surface, 1u) >= ((w + 1u) & ~(size_t)1u) &&
+	    IOSurfaceGetHeightOfPlane(surface, 1u) >= (h + 1u) / 2u) {
+		_n10g = n10_lib.texture(70u, (uint32_t)w, (uint32_t)h, 1u);
+		_n10copy = _n10yuv = _n10g != NULL;
+		stage = 2u;
+	} else if (d != nil && bpp != 0u && w != 0u && h != 0u && [d textureType] == 2u && [d mipmapLevelCount] == 1u && [d sampleCount] == 1u &&
 	    [d depth] == 1u && [d arrayLength] == 1u && [d width] == w && [d height] == h) {
 		if (planes == 0u && bpp >= 4u && row % 64u == 0u) {
 			_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)w, (uint32_t)h);
@@ -314,6 +324,88 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 }
 
 - (BOOL)n10IsCopy { return _n10copy; }
+- (BOOL)n10IsYuv { return _n10yuv; }
+- (void)n10Rgb:(BOOL)rgb
+{
+	if (_n10rgb != rgb) {
+		_n10rgb = rgb;
+		_n10seed = 0u;
+	}
+}
+
+/*
+ * v698 (gpu-port 134.1): format 500, strips of 64 rows. Components as QuartzCore's image type 30 reads them: R = Cr, G = Y, B = Cb, A = 255, chroma
+ * of a 2x2 block repeated. rgb (no fragment buffer 3 at the draw): converted here, matrix of the surface's attachment (default BT.601), 420v = video
+ * range, everything else full range.
+ */
+- (BOOL)n10CopyYuv
+{
+	const uint8_t *yb = IOSurfaceGetBaseAddressOfPlane(_n10surf, 0u), *cb = IOSurfaceGetBaseAddressOfPlane(_n10surf, 1u);
+	const size_t yr = IOSurfaceGetBytesPerRowOfPlane(_n10surf, 0u), cr = IOSurfaceGetBytesPerRowOfPlane(_n10surf, 1u);
+	const uint32_t w = (uint32_t)_n10w, h = (uint32_t)_n10h;
+	uint8_t *out = malloc((size_t)w * 4u * 64u);
+
+	if (yb == NULL || cb == NULL || out == NULL) {
+		free(out);
+		return NO;
+	}
+	const int video = IOSurfaceGetPixelFormat(_n10surf) == (uint32_t)'420v';
+	CFTypeRef matrix = IOSurfaceCopyValue(_n10surf, CFSTR("IOSurfaceYCbCrMatrix"));
+	const int bt709 = matrix != NULL && CFGetTypeID(matrix) == CFStringGetTypeID() && CFEqual(matrix, CFSTR("ITU_R_709_2"));
+	if (matrix != NULL) {
+		CFRelease(matrix);
+	}
+	// 16.16: luma gain, Cr to R, Cb to G, Cr to G, Cb to B
+	const int32_t ky = video ? 76309 : 65536;
+	const int32_t rv = video ? (bt709 ? 117489 : 104597) : (bt709 ? 103206 : 91881);
+	const int32_t gu = video ? (bt709 ? 13975 : 25675) : (bt709 ? 12276 : 22554);
+	const int32_t gv = video ? (bt709 ? 34925 : 53279) : (bt709 ? 30679 : 46802);
+	const int32_t bu = video ? (bt709 ? 138438 : 132201) : (bt709 ? 121609 : 116130);
+	BOOL ok = YES;
+
+	for (uint32_t top = 0; ok && top < h; top += 64u) {
+		const uint32_t rows = h - top < 64u ? h - top : 64u;
+
+		for (uint32_t y = 0; y < rows; y++) {
+			const uint8_t *py = yb + (size_t)(top + y) * yr, *pc = cb + (size_t)((top + y) / 2u) * cr;
+			uint8_t *o = out + (size_t)y * w * 4u;
+			uint32_t x = 0;
+
+			if (!_n10rgb) {
+				for (; x + 16u <= w; x += 16u) {
+					const uint8x8x2_t c = vld2_u8(pc + x);
+					const uint8x8x2_t u = vzip_u8(c.val[0], c.val[0]), v = vzip_u8(c.val[1], c.val[1]);
+					const uint8x16x4_t px = { { vcombine_u8(v.val[0], v.val[1]), vld1q_u8(py + x), vcombine_u8(u.val[0], u.val[1]),
+					    vdupq_n_u8(255u) } };
+
+					vst4q_u8(o + x * 4u, px);
+				}
+			}
+			for (; x < w; x++) {
+				const int32_t l = py[x], u = pc[x & ~1u], v = pc[(x & ~1u) + 1u];
+				uint8_t *q = o + x * 4u;
+
+				if (!_n10rgb) {
+					q[0] = (uint8_t)v;
+					q[1] = (uint8_t)l;
+					q[2] = (uint8_t)u;
+				} else {
+					const int32_t g = (l - (video ? 16 : 0)) * ky + 32768;
+					const int32_t c3[3] = { (g + rv * (v - 128)) >> 16, (g - gu * (u - 128) - gv * (v - 128)) >> 16,
+					    (g + bu * (u - 128)) >> 16 };
+
+					for (uint32_t i = 0; i < 3u; i++) {
+						q[i] = (uint8_t)(c3[i] < 0 ? 0 : c3[i] > 255 ? 255 : c3[i]);
+					}
+				}
+				q[3] = 255u;
+			}
+		}
+		ok = n10_lib.write(_n10g, 0u, 0u, top, w, rows, out, (size_t)w * 4u) == 0;
+	}
+	free(out);
+	return ok;
+}
 
 /*
  * v688 (93.2): the surface's pixels now, before the passes of a command buffer use the copy. No "unchanged" shortcut: a wrong one shows an old picture.
@@ -321,6 +413,10 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 - (void)n10CopyIn:(uint64_t)run
 {
 	if (!_n10copy || _n10surf == NULL || __atomic_exchange_n(&_n10copied, run, __ATOMIC_ACQ_REL) == run) {
+		return;
+	}
+	// v698 (134.1 item 4): a still picture of up to 2.7 million pixels: converted again only when the surface has changed
+	if (_n10yuv && _n10seed == (uint64_t)IOSurfaceGetSeed(_n10surf) + 1u) {
 		return;
 	}
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -331,7 +427,12 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	}
 	const uint8_t *base = [self n10Base];
 
-	if (base != NULL) {
+	if (_n10yuv) {
+		if ([self n10CopyYuv]) {
+			_n10seed = (uint64_t)IOSurfaceGetSeed(_n10surf) + 1u;
+			(void)__atomic_add_fetch(&n10_cop_bytes, _n10w * _n10h * 4u, __ATOMIC_RELAXED);
+		}
+	} else if (base != NULL) {
 		(void)n10_lib.write(_n10g, 0u, 0u, 0u, (uint32_t)_n10w, (uint32_t)_n10h, base, _n10stride);
 		(void)__atomic_add_fetch(&n10_cop_bytes, _n10w * _n10h * n10_surf_bpp(_n10format), __ATOMIC_RELAXED);
 	}

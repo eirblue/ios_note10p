@@ -439,7 +439,7 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[26] = c[N10G_NS_QF] / 1000u;
 }
 
-/* v692 (109.4): two lines with a running number; 60 pairs at most, of the 200 lines the kernel takes */
+/* v692 (109.4), v698: three lines with a running number; 60 pairs at most, of the 200 lines the kernel takes */
 static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 {
 	uint64_t a[N10_M];
@@ -455,8 +455,10 @@ static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 	(void)snprintf(b, sizeof(b), "N692B a k=%u n=%u pass=%llu draw=%llu blit=%llu job=%llu bo=%llu ub=%llu udyn=%llu ukb=%llu ca=%llu cc=%llu cn=%llu", k, n, a[0], a[1], a[2],
 	    a[3], a[4], a[6], a[7], a[8], a[21], m[24] != 0u ? m[23] / m[24] : 0u, m[24]);
 	n10_sw_note(b);
-	(void)snprintf(b, sizeof(b), "N692B b k=%u us=%llu pass=%llu gpu=%llu hw=%llu sync=%llu cpu=%llu map=%llu free=%llu ubo=%llu emit=%llu blit=%llu qf=%llu/%llu", k, a[17],
-	    a[18], a[16], a[22], a[19], a[20], a[10], a[11], a[13], a[14], a[15], m[25], m[26] / 1000u);
+	(void)snprintf(b, sizeof(b), "N692B b k=%u us=%llu pass=%llu gpu=%llu hw=%llu sync=%llu cpu=%llu map=%llu free=%llu", k, a[17], a[18], a[16],
+	    a[22], a[19], a[20], a[10], a[11]);
+	n10_sw_note(b);
+	(void)snprintf(b, sizeof(b), "N692B c k=%u ubo=%llu emit=%llu blit=%llu qf=%llu/%llu", k, a[13], a[14], a[15], m[25], m[26] / 1000u);
 	n10_sw_note(b);
 }
 
@@ -733,7 +735,8 @@ void n10_sw_refused(uint32_t stage, uint32_t format, uint32_t width, uint32_t he
 		    format, width, height, row, planes, usage, type, levels, why);
 		n10_sw_note(b);
 	}
-	const uint32_t disp = width == 1125u && height == 2436u ? 1u : 0u;
+	// v698 (gpu-port 134.1 item 5): the display's own surface only: one plane, BGRA; a refused app picture of that size is just counted
+	const uint32_t disp = width == 1125u && height == 2436u && planes == 0u && (format == 80u || format == 81u) ? 1u : 0u;
 
 	(void)n10_sw_op(7u, disp);
 	if (disp != 0u && n10_sw_state() == 3u) {

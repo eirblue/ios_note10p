@@ -1221,6 +1221,116 @@ c_queue(void)
 	[(id)ps release];
 }
 
+/*
+ * v698 C50 (gpu-port 134.1 item 7): a 420f surface (format 500, 1125 x 2436, 1136 bytes per row) with a known pattern, drawn with a shader that
+ * returns the texture's components. (a) with fragment buffer 3: R G B A = Cr Y Cb 255, the chroma of a 2x2 block repeated; (b) after the surface
+ * changed; (c) without buffer 3: RGB, BT.601 full range.
+ */
+#define C50_W 1125u
+#define C50_H 2436u
+#define C50_ROW 1136u
+static void
+c_yuv(void)
+{
+	NSDictionary *y = @{ (id)kIOSurfacePlaneWidth : @C50_W, (id)kIOSurfacePlaneHeight : @C50_H, (id)kIOSurfacePlaneBytesPerElement : @1,
+	    (id)kIOSurfacePlaneBytesPerRow : @C50_ROW, (id)kIOSurfacePlaneOffset : @0 };
+	NSDictionary *cbcr = @{ (id)kIOSurfacePlaneWidth : @((C50_W + 1u) / 2u), (id)kIOSurfacePlaneHeight : @(C50_H / 2u),
+	    (id)kIOSurfacePlaneBytesPerElement : @2, (id)kIOSurfacePlaneBytesPerRow : @C50_ROW, (id)kIOSurfacePlaneOffset : @(C50_ROW * C50_H) };
+	IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @C50_W, (id)kIOSurfaceHeight : @C50_H,
+	    (id)kIOSurfacePixelFormat : @((uint32_t)'420f'), (id)kIOSurfaceAllocSize : @(C50_ROW * C50_H * 3u / 2u), (id)kIOSurfacePlaneInfo : @[ y, cbcr ] });
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c5_vs", @"n10c5_fs", 0, MTLPixelFormatRGBA8Unorm);
+	id<MTLBuffer> full = c_buffer(cs_full, sizeof(cs_full));
+	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
+	MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+	uint32_t *got = malloc(C50_W * C50_H * 4u);
+	uint32_t ok[3] = { 0 }, bad = 0;
+	const uint64_t start = n10t_now_ms();
+	static const float matrix[16] = { 0 };
+
+	[td setTextureType:MTLTextureType2D];
+	[td setPixelFormat:(MTLPixelFormat)500];
+	[td setWidth:C50_W];
+	[td setHeight:C50_H];
+	[td setUsage:MTLTextureUsageShaderRead];
+	id<MTLTexture> t = s != NULL ? [c_dev newTextureWithDescriptor:td iosurface:s plane:0] : nil;
+	id<MTLTexture> out = c_texture(MTLPixelFormatRGBA8Unorm, C50_W, C50_H, NULL, 0);
+
+	[td release];
+	for (uint32_t turn = 0; turn < 3u && ps != nil && t != nil && out != nil && got != NULL; turn++) {
+		const uint32_t seed = turn == 0u ? 1u : 91u;
+
+		@autoreleasepool {
+			if (turn < 2u) {
+				if (IOSurfaceLock(s, 0, NULL) != 0) {
+					break;
+				}
+				uint8_t *yb = IOSurfaceGetBaseAddressOfPlane(s, 0), *cb = IOSurfaceGetBaseAddressOfPlane(s, 1);
+
+				for (uint32_t py = 0; py < C50_H; py++) {
+					for (uint32_t px = 0; px < C50_W; px++) {
+						yb[py * C50_ROW + px] = (uint8_t)(px * 3u + py * 7u + seed);
+					}
+				}
+				for (uint32_t cy = 0; cy < C50_H / 2u; cy++) {
+					for (uint32_t cx = 0; cx < (C50_W + 1u) / 2u; cx++) {
+						cb[cy * C50_ROW + cx * 2u] = (uint8_t)(cx * 5u + cy + seed);
+						cb[cy * C50_ROW + cx * 2u + 1u] = (uint8_t)(cx + cy * 11u + seed);
+					}
+				}
+				(void)IOSurfaceUnlock(s, 0, NULL);
+			}
+			id<MTLCommandBuffer> cb = [c_q commandBuffer];
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(out, MTLLoadActionClear, 0, 0, 1)];
+
+			[enc setFragmentTexture:t atIndex:0];
+			[enc setFragmentSamplerState:near atIndex:0];
+			if (turn < 2u) {
+				[enc setFragmentBytes:matrix length:sizeof(matrix) atIndex:3];
+			}
+			c_strip(enc, ps, full, nil);
+			c_finish(cb, enc);
+			memset(got, 0, C50_W * C50_H * 4u);
+			[out getBytes:got bytesPerRow:C50_W * 4u fromRegion:MTLRegionMake2D(0, 0, C50_W, C50_H) mipmapLevel:0];
+			uint32_t w = 0;
+
+			for (uint32_t py = 0; py < C50_H; py++) {
+				for (uint32_t px = 0; px < C50_W; px++) {
+					const uint32_t cx = px / 2u, cy = py / 2u;
+					const uint32_t l = (px * 3u + py * 7u + seed) & 255u, u = (cx * 5u + cy + seed) & 255u, v = (cx + cy * 11u + seed) & 255u;
+					uint32_t want;
+
+					if (turn < 2u) {
+						want = v | l << 8 | u << 16 | 0xff000000u;
+					} else {
+						const float du = (float)u - 128.0f, dv = (float)v - 128.0f;
+						const float c[3] = { (float)l + 1.402f * dv, (float)l - 0.344136f * du - 0.714136f * dv, (float)l + 1.772f * du };
+
+						want = 0xff000000u;
+						for (uint32_t i = 0; i < 3u; i++) {
+							want |= (uint32_t)(c[i] < 0.0f ? 0.0f : c[i] > 255.0f ? 255.0f : c[i] + 0.5f) << (8u * i);
+						}
+					}
+					w += c_near(got[py * C50_W + px], want) ? 0u : 1u;
+				}
+			}
+			ok[turn] = [cb status] == MTLCommandBufferStatusCompleted && w == 0u ? 1u : 0u;
+			bad += w;
+		}
+	}
+	n10g_say(c_conn, "N698C50 ok=%u tex=%u a=%u b=%u c=%u bad=%u ms=%u", ok[0] & ok[1] & ok[2], t != nil ? 1u : 0u, ok[0], ok[1], ok[2], bad,
+	    (uint32_t)(n10t_now_ms() - start));
+	c_bad = (ok[0] & ok[1] & ok[2]) == 0u;
+	free(got);
+	[out release];
+	[t release];
+	[near release];
+	[full release];
+	[(id)ps release];
+	if (s != NULL) {
+		CFRelease(s);
+	}
+}
+
 /* S4: 200 rounds; the surface is released before the texture */
 static void
 s_rounds(void)
@@ -2679,6 +2789,7 @@ n10gpu_c(uint32_t part)
 			case 43: c_loops(); break;
 			case 47: c_surfaces(); break;
 			case 48: c_queue(); break;
+			case 50: c_yuv(); break;
 			default: break;
 			}
 		}
@@ -2694,5 +2805,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u || c_part == 48u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 50u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

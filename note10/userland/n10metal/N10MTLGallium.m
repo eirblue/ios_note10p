@@ -190,6 +190,24 @@ void n10_missed_draw(void) { n10_count(&n10_skipped, 1u); }
 }
 @end
 
+// v698 (gpu-port 134.1): a format 500 picture at a draw: without fragment buffer 3 the shader wants RGB; the first such draw is reported
+static void n10_yuv_draw(N10MTLTexture *t, BOOL buf3)
+{
+	static uint32_t told;
+
+	[t n10Rgb:!buf3];
+	if (__atomic_exchange_n(&told, 1u, __ATOMIC_RELAXED) == 0u) {
+		IOSurfaceRef s = [t iosurface];
+		const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(s);
+		char line[120];
+
+		(void)snprintf(line, sizeof(line), "N698B yuv pf=%c%c%c%c f=%u range=%s buf3=%u type=%u", (int)(pf >> 24), (int)(pf >> 16 & 0xffu),
+		    (int)(pf >> 8 & 0xffu), (int)(pf & 0xffu), (uint32_t)[t pixelFormat], pf == (uint32_t)'420v' ? "video" : "full", buf3 ? 1u : 0u,
+		    (uint32_t)[t textureType]);
+		(n10_bb ? n10_sw_note : n10_note)(line);
+	}
+}
+
 static void n10_keep_in(id *slot, id value)
 {
 	[value retain];
@@ -706,6 +724,9 @@ static void n10_bind(struct n10g_bind *out, id value, NSUInteger offset, NSMutab
 		if (s->ftex[i] != nil) {
 			[keep addObject:s->ftex[i]];
 			d->ftex[i] = [(N10MTLTexture *)s->ftex[i] n10Object];
+			if ([(N10MTLTexture *)s->ftex[i] n10IsYuv]) {       // v698 (gpu-port 134.1 item 3)
+				n10_yuv_draw((N10MTLTexture *)s->ftex[i], s->fbuf[3] != nil);
+			}
 		}
 		if (s->vsmp[i] != nil) {
 			[keep addObject:s->vsmp[i]];
