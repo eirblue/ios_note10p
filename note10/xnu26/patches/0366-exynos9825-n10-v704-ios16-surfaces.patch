@@ -13603,7 +13603,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..d46cea3 100644
+index 499bbd6..eed8bd2 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -21174,7 +21174,7 @@ index 499bbd6..d46cea3 100644
  	"\x11" "front-cam-offset-from-center" "\0" "\xd0\x01\x01\x00\x9e\x1d\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
  	"\x05" "ui-reachability" "\0" "\x01\x00\x00\x00"
  	"\x15" "volume-down-button-location" "\0" "\x78\xb0\x09\x00\xff\x96\x14\x00\x48\xd0\x05\x00\xca\x9d\x01\x00\x10\x27\x00\x00"
-@@ -4677,2695 +8120,17380 @@ static const char n10_dt_blob[] =
+@@ -4677,2695 +8120,17572 @@ static const char n10_dt_blob[] =
  	"\x0e" "vol.fs_mntopts" "\0" "\x6e\x6f\x73\x75\x69\x64\x2c\x6e\x6f\x64\x65\x76\x00"
  	"\x05" "vol.fs_passno" "\0" "\x02\x00\x00\x00";
  
@@ -23983,6 +23983,95 @@ index 499bbd6..d46cea3 100644
 +
 +#define N699_ALL        ((1ull << N482_NB) - 1ull)
 +
++/*
++ * v704 (gpu-port 164): a black iOS picture is held on the GPU way too (since = start of the black run; after 300 ms it is shown on both
++ * ways); "gpu flipcpu on|off" (default off): every CPU frame goes to the free half and is flipped, mask[h] = the bands half h lacks.
++ */
++#define N704_BLACK_MS   300u
++static struct {
++	uint64_t since, mask[2];
++	uint32_t id, shown, ops, black, held, first, last, run, draws, flipcpu;
++	uint32_t tear, writes, moved, lmin, lmax;
++	uint32_t black0, held0, tear0, writes0, moved0, blackw0;
++} n704;
++static uint16_t n704_wc[128u];                  /* per "fps on" window, 0.1 ms: op 11's wait for a CPU half */
++static uint32_t n704_nc;
++
++static uint32_t
++n704_ms(uint64_t from)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++/* a black picture: 1 = keep the last one */
++__attribute__((noinline)) static bool
++n704_black(uint32_t id)
++{
++	uint64_t ns = 0;
++
++	if (n704.since == 0) {
++		n704.since = mach_absolute_time();
++		n704.shown = 0;
++	}
++	const uint32_t ms = n704_ms(n704.since);
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
++	n704.last = (uint32_t)(ns / NSEC_PER_SEC);
++	if (n704.black++ == n704.blackw0) {
++		n704.first = n704.last;
++	}
++	n704.run = ms > n704.run ? ms : n704.run;
++	n704.draws = n704.ops;
++	n704.id = id;
++	if (ms <= N704_BLACK_MS) {
++		n704.held++;
++		return true;
++	}
++	n704.shown = 1;
++	return false;
++}
++
++/* a held black picture older than the limit still has to be shown: its id, else 0 */
++static uint32_t
++n704_due(void)
++{
++	return n704.since != 0 && n704.shown == 0 && n704_ms(n704.since) > N704_BLACK_MS ? n704.id : 0u;
++}
++
++/* 16 x 32 points of a surface the GPU may have written, each line cleaned first; 1 = every point is black */
++__attribute__((noinline)) static bool
++n704_dark(IOBufferMemoryDescriptor *d, uint64_t front, uint32_t bpr)
++{
++	const uint8_t *src = (const uint8_t *)d->getBytesNoCopy();
++
++	for (uint32_t pass = 0; pass < 2u; pass++) {
++		__builtin_arm_dsb(0xf);
++		for (uint32_t r = 0; r < 32u; r++) {
++			for (uint32_t c = 0; c < 16u; c++) {
++				const uint64_t o = front + (uint64_t)(r * N10_FB_HEIGHT / 32u + 17u) * bpr + (uint64_t)(c * N10_FB_WIDTH / 16u + 33u) * 4u;
++
++				if (o + 4u > d->getLength()) {
++					return false;
++				}
++				if (pass == 0u) {
++					IOByteCount n = 0;
++					const addr64_t p = d->getPhysicalSegment((IOByteCount)o, &n, kIOMemoryMapperNone);
++
++					if (p != 0) {
++						flush_dcache64(p & ~63ull, 64u, TRUE);
++					}
++				} else if ((*(const uint32_t *)(src + o) & 0x00ffffffu) != 0u) {
++					return false;
++				}
++			}
++		}
++	}
++	return true;
++}
++
 +static uint32_t
 +n699_base(uint32_t i)
 +{
@@ -24239,6 +24328,8 @@ index 499bbd6..d46cea3 100644
 + * SwapEnd (busy held): 1 = this surface's copy is finished in the free half; the update that follows only moves the base and is not
 + * waited for (the next flip, grant or tick does).
 + */
++static bool n10_con_black(const uint32_t *src, uint32_t bpr);
++
 +__attribute__((noinline)) static bool
 +n699_show(uint32_t id, IOBufferMemoryDescriptor *d, uint32_t front, uint32_t bpr)
 +{
@@ -24263,9 +24354,28 @@ index 499bbd6..d46cea3 100644
 +	if (n700_why == 4u && !n702_d) {
 +		(void)__atomic_add_fetch(&n702_no[n703_ops == 0u ? 7u : 8u], 1u, __ATOMIC_RELAXED);   /* v703: no op 11 / not this surface */
 +	}
++	n704.ops = n703_ops;
 +	n703_ops = 0;
-+	if (__atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) != N699_READY || n699.id != id || !n699_active() || n525_cur == 0 ||
-+	    !__atomic_compare_exchange_n(&n699.st, &s, N699_CPU, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++	if (__atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) != N699_READY || n699.id != id || !n699_active() || n525_cur == 0) {
++		return false;
++	}
++	if (n10_disp_ui != 0 && n704_dark(d, front, bpr)) {             /* v704: B */
++		n699_sync(d, front, (uint64_t)bpr * N10_FB_HEIGHT);
++		if (n10_con_black((const uint32_t *)((const uint8_t *)d->getBytesNoCopy() + front), bpr)) {
++			if (n704.since == 0 || n704_ms(n704.since) <= N704_BLACK_MS) {
++				/* no flip: the half is free; the CPU way counts the picture and keeps the last one */
++				(void)__atomic_compare_exchange_n(&n699.st, &s, N699_FREE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++				return false;
++			}
++			(void)n704_black(id);                           /* black for too long: shown */
++		} else {
++			n704.since = 0;
++		}
++	} else {
++		n704.since = 0;
++	}
++	s = N699_READY;
++	if (!__atomic_compare_exchange_n(&n699.st, &s, N699_CPU, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 +		return false;
 +	}
 +	const uint32_t f = n699_claim();
@@ -24300,7 +24410,10 @@ index 499bbd6..d46cea3 100644
 +		n699.pend = kick;
 +		n699.stale |= kick;                     /* a GPU frame: the snapshot is older than the panel */
 +		n699.flips += kick;
-+		n482_valid = 0;                         /* B4 */
++		if (kick != 0 || n704.flipcpu == 0u) {
++			n482_valid = 0;                 /* B4 */
++			n704.mask[0] = n704.mask[1] = N699_ALL;         /* v704 */
++		}
 +	}
 +	__atomic_store_n(&n699.st, N699_FREE, __ATOMIC_RELEASE);
 +}
@@ -24696,7 +24809,7 @@ index 499bbd6..d46cea3 100644
 +		log_at = now;
 +		n525_log("t");
 +	}
-+	return n525_want() != n525_hw || n525_dirty != 0 || (n699.stale != 0 && !n699_active()) ? 1u : 0u;
++	return n525_want() != n525_hw || n525_dirty != 0 || (n699.stale != 0 && !n699_active()) || n704_due() != 0 ? 1u : 0u;
 +}
 +#endif /* N524F_DPPSCALE */
 +
@@ -25342,14 +25455,32 @@ index 499bbd6..d46cea3 100644
 +	uint64_t t0 = mach_absolute_time(), ns = 0, m2 = 0;
 +	uint32_t g = 0, f = 1u;
 +
-+	if (n699.h0 != 0 || n699_active()) {            /* B4: the free half, in full, then the base */
++	uint32_t n704_l0 = 0;
++	bool n704_in = false;                           /* v704: a write into the half that is shown */
++
++	if (n699.h0 != 0 || n699_active() || (n704.flipcpu != 0u && n525_hw != 0 && n699.dead == 0)) {  /* B4: the free half, then the base */
 +		f = n699_claim();
 +		n699.wr = f + 1u;
-+		m = N699_ALL;
++		if (n704.flipcpu != 0u) {               /* v704: what changed now and what this half lacks */
++			const uint64_t c = m;
++
++			m |= n704.mask[f];
++			n704.mask[f] = 0;
++			n704.mask[f ^ 1u] |= c;
++		} else {
++			m = N699_ALL;
++			n704.mask[0] = n704.mask[1] = N699_ALL;
++		}
 +	} else {
 +		uint32_t s = N699_READY;
 +
 +		(void)__atomic_compare_exchange_n(&n699.st, &s, N699_FREE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++		n704.mask[0] |= m;                      /* v704: this goes into half 1, so half 0 lacks it */
++		n704.mask[1] &= ~m;
++		if (n525_hw != 0 && m != 0 && (n10_disp_rd(n10_disp_va[N10_DISP_MAP_PMU], 4) & 1u) != 0) {
++			n704_in = true;
++			n704_l0 = n10_disp_rd(n525_dpp, 0xd04) & 0x1fffu;       /* read only: the line the scaler is at */
++		}
 +	}
 +	n699_target(f);
 +	if (__builtin_popcountll(m) >= 8 && n688_ready()) {
@@ -25369,6 +25500,20 @@ index 499bbd6..d46cea3 100644
 +	n688_copy(m & ~m2, src, bpr, false);
 +	if (m2 != 0 && !n688_wait(g)) {
 +		n688_copy(m2, src, bpr, false);
++	}
++	if (n704_in) {
++		const uint32_t l1 = n10_disp_rd(n525_dpp, 0xd04) & 0x1fffu;
++		const uint32_t lo = (uint32_t)__builtin_ctzll(m) * N482_BAND, hi = (64u - (uint32_t)__builtin_clzll(m)) * N482_BAND - 1u;
++
++		n704.writes++;
++		n704.moved += l1 != n704_l0 ? 1u : 0u;
++		if (n704_l0 != 0u || l1 != 0u) {
++			const uint32_t a = n704_l0 < l1 ? n704_l0 : l1, b = n704_l0 < l1 ? l1 : n704_l0;
++
++			n704.tear += l1 < n704_l0 || (b >= lo && a <= hi) ? 1u : 0u;    /* a wrap crosses every row */
++			n704.lmin = n704.lmin == 0u || a < n704.lmin ? a : n704.lmin;
++			n704.lmax = b > n704.lmax ? b : n704.lmax;
++		}
 +	}
 +	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +	n525_cvus += ns / 1000u;
@@ -27502,6 +27647,9 @@ index 499bbd6..d46cea3 100644
 +		return 0;
 +	}
 +
++	if (want == 0) {
++		want = n704_due();                      /* v704 */
++	}
 +	IOLockLock(n10_surf_lock);
 +	if (want != 0) {
 +		k = n10_surf_find(want);
@@ -27568,7 +27716,12 @@ index 499bbd6..d46cea3 100644
 +#endif
 +	n482_rd_t = n482_wr_t = 0;                      /* v482 (0149): this frame's read / write ticks and changed bands (0 for a held frame) */
 +	n482_bands = 0;
-+	if (n10_disp_ui != 0 && md != NULL && src != NULL && n10_con_black(src, bpr)) {
++	const bool n704_b = n10_disp_ui != 0 && md != NULL && src != NULL && n10_con_black(src, bpr);
++
++	if (!n704_b && n10_disp_ui != 0 && md != NULL) {
++		n704.since = 0;                         /* v704 */
++	}
++	if (n704_b && n704_black(want)) {
 +		/*
 +		 * v439 F31: after the first UI frame a black iOS frame is not copied: the panel keeps the last one.
 +		 * v440 F31b: no copy, but the DECON update below still runs.
@@ -29316,6 +29469,11 @@ index 499bbd6..d46cea3 100644
 +		n681_req |= N681_ASK_DONE;
 +	} else if (strcmp(c, "gpu l2 on") == 0 || strcmp(c, "gpu l2 off") == 0) {
 +		n681_req = (n681_req & ~(N681_ASK_L2ON | N681_ASK_L2OFF)) | (c[8] == 'n' ? N681_ASK_L2ON : N681_ASK_L2OFF);
++	} else if (strcmp(c, "gpu flipcpu on") == 0 || strcmp(c, "gpu flipcpu off") == 0) {      /* v704 (164 item 2): the kernel's own switch */
++		n704.mask[0] = n704.mask[1] = N699_ALL;
++		n704.flipcpu = c[13] == 'n' ? 1u : 0u;
++		__atomic_store_n(&n681_full, 1u, __ATOMIC_RELEASE);
++		return snprintf(out, N526_INMAX, "flipcpu %u\nOK\n", n704.flipcpu);
 +	} else if (strcmp(c, "gpu l3 on") == 0 || strcmp(c, "gpu l3 off") == 0) {
 +		n681_req = (n681_req & ~(N681_ASK_L3ON | N681_ASK_L3OFF)) | (c[8] == 'n' ? N681_ASK_L3ON : N681_ASK_L3OFF);
 +	} else if (strcmp(c, "gpu clk top") == 0 || strcmp(c, "gpu clk low") == 0) {    /* v690 (101.5): the highest level C41 passed; v692: low = 156 MHz */
@@ -29330,9 +29488,10 @@ index 499bbd6..d46cea3 100644
 +		int n = snprintf(out, N526_INMAX, "GPU req=%u state=%u reason=%x held=%u shown=%u\nOK\n", n681_req, n681_state, n681_reason, n681_held, n681_shown);
 +
 +		if (n > 4 && n < N526_INMAX) {          /* v701: more fields before the "\nOK\n" */
-+			n += snprintf(out + n - 4, (size_t)(N526_INMAX - n + 4), " s26=%u/%u wake=%u/%u/%04x pre=%u/%04x at2s=%u/%04x msg=%u\nOK\n", n699.s26n, n699.s26bad, n701_wakes,
++			n += snprintf(out + n - 4, (size_t)(N526_INMAX - n + 4), " s26=%u/%u wake=%u/%u/%04x pre=%u/%04x at2s=%u/%04x msg=%u l3=%u flipcpu=%u blk=%u/%u tear=%u/%u\nOK\n", n699.s26n, n699.s26bad, n701_wakes,
 +			    n701_wake_lvl, n701_wake_aor, n702_pre_lvl, n702_pre_aor, n702_2s_lvl, n702_2s_aor,
-+			    n701_wakes != 0u ? __atomic_load_n(&n524_bl_sets, __ATOMIC_RELAXED) - n702_sets0 : 0u) - 4;
++			    n701_wakes != 0u ? __atomic_load_n(&n524_bl_sets, __ATOMIC_RELAXED) - n702_sets0 : 0u,
++			    n703.on != 0 && n703.off == 0 ? 1u : 0u, n704.flipcpu, n704.black, n704.held, n704.tear, n704.writes) - 4;
 +		}
 +		return n < N526_INMAX ? n : N526_INMAX - 1;
 +	}
@@ -29408,6 +29567,13 @@ index 499bbd6..d46cea3 100644
 +		}
 +		n703.q = n703.sync = 0;
 +		n703_n11 = n703_nj = 0;
++		n704.black0 = n704.blackw0 = n704.black;        /* v704 */
++		n704.held0 = n704.held;
++		n704.tear0 = n704.tear;
++		n704.writes0 = n704.writes;
++		n704.moved0 = n704.moved;
++		n704.first = n704.last = n704.run = n704.draws = n704.lmin = n704.lmax = 0;
++		n704_nc = 0;
 +		__atomic_store_n(&n700_l3_n, 0u, __ATOMIC_RELAXED);
 +		(void)n10_svc_span();                   /* drop what ran before */
 +		__atomic_store_n(&n685_fps_on, 1u, __ATOMIC_RELEASE);
@@ -29526,7 +29692,25 @@ index 499bbd6..d46cea3 100644
 +		    n685_fr[top[0]].cg, n685_fr[top[0]].cp / 100u, tg[1], n685_fr[top[1]].cc, n685_fr[top[1]].cg, n685_fr[top[1]].cp / 100u, tg[2],
 +		    n685_fr[top[2]].cc, n685_fr[top[2]].cg, n685_fr[top[2]].cp / 100u);
 +		n10_dsslog_trace("%s", l4);
-+		return snprintf(out, N526_INMAX, "%s\n%s\n%s\n%s\n%s\n%s\nOK\n", line, l2, l3, l4, l5, l6);
++		char l7[120], l8[100], l9[100];
++		uint32_t wc[2], told = 0;
++		const uint32_t cv = n525_cvn - n697_cv0;
++
++		for (i = 0; i < 7u; i++) {
++			told += n702_no[i];
++		}
++		m = n704_nc < 128u ? n704_nc : 128u;
++		n700_pct(n704_wc, m, wc);
++		const bool n704_any = n704.black != n704.black0;
++
++		snprintf(l7, sizeof(l7), "N704B %s black=%u held=%u first=%u last=%u run=%u draws=%u", name, n704.black - n704.black0,
++		    n704.held - n704.held0, n704_any ? n704.first : 0u, n704_any ? n704.last : 0u, n704.run, n704.draws);
++		snprintf(l8, sizeof(l8), "N704R %s tear=%u/%u row=%u/%u moved=%u flipcpu=%u", name, n704.tear - n704.tear0,
++		    n704.writes - n704.writes0, n704.lmin, n704.lmax, n704.moved - n704.moved0, n704.flipcpu);
++		snprintf(l9, sizeof(l9), "N704W %s waitcpu=%u/%u n=%u noreason=%u", name, wc[0], wc[1], n704_nc, cv > told ? cv - told : 0u);
++		n10_dsslog_trace("%s", l7);
++		n10_dsslog_trace("%s", l8);
++		return snprintf(out, N526_INMAX, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\nOK\n", line, l2, l3, l4, l5, l6, l7, l8, l9);
 +	}
 +}
 +
@@ -34446,6 +34630,15 @@ index 499bbd6..d46cea3 100644
 -static uint64_t n10_disp_pt, n10_disp_iova, n10_disp_len;   /* SysMMU table, scanned IOVA, scanned bytes */
 -static uint32_t n10_disp_stride;                /* destination bytes per row */
 -static uint64_t n10_disp_last;                  /* mach_absolute_time of the last frame */
+-
+-/* machine_routines.h declares these for PEXPERT/MACH_KERNEL_PRIVATE only */
+-extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+-extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+-extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+-extern "C" uint64_t gDramBase, gDramSize;
+-extern "C" unsigned long gPhysBase;             /* osfmk/mach/arm/vm_param.h (MACH_KERNEL_PRIVATE only) */
+-extern "C" boolean_t pmap_valid_address(uint64_t addr);
 +	uint32_t *out;
 +	const uint8_t *tab, *src, *csrc;        /* v690: csrc = the cached view of src, NULL = read src */
 +	uint32_t xa, xb, ya, yb, dw, stride;
@@ -34463,18 +34656,16 @@ index 499bbd6..d46cea3 100644
 +static uint64_t n678_ln[N678_HELPERS + 1u][2][N648_SMAX / 8u] __attribute__((aligned(16)));
 +static_assert((N648_SMAX / 8u) % 2u == 0u, "n685 line buffers in 16 byte steps");
  
--/* machine_routines.h declares these for PEXPERT/MACH_KERNEL_PRIVATE only */
--extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
--extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
--extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
--extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
--extern "C" uint64_t gDramBase, gDramSize;
--extern "C" unsigned long gPhysBase;             /* osfmk/mach/arm/vm_param.h (MACH_KERNEL_PRIVATE only) */
--extern "C" boolean_t pmap_valid_address(uint64_t addr);
+-static vm_offset_t
+-n10_disp_map(int i, uint32_t pa, uint32_t size)
 +/* v685: one output pixel of the 2 x 2 reduce (the v678 formula); *lum gets its (r + 2 g + b) / 4 */
 +static inline uint32_t
 +n685_px(const uint8_t *u, const uint8_t *v, const uint8_t *tab, uint32_t *lum)
-+{
+ {
+-	if (n10_disp_va[i] == 0) {
+-		n10_disp_va[i] = ml_io_map(pa, size);
+-	}
+-	return n10_disp_va[i];
 +	uint32_t g0 = ((((uint32_t)u[1] & 0xfu) << 8) | u[0]) + (((uint32_t)v[2] << 4) | (v[1] >> 4));
 +	uint32_t red = ((uint32_t)u[2] << 4) | (u[1] >> 4), blue = (((uint32_t)v[1] & 0xfu) << 8) | v[0], gr = g0 / 2u;
 +
@@ -34486,18 +34677,15 @@ index 499bbd6..d46cea3 100644
 +	blue = blue < 959u ? blue : 959u;
 +	*lum = (red + 2u * gr + blue) / 4u;
 +	return 0xff000000u | ((uint32_t)tab[red] << 16) | ((uint32_t)tab[gr] << 8) | (uint32_t)tab[blue];
-+}
+ }
  
--static vm_offset_t
--n10_disp_map(int i, uint32_t pa, uint32_t size)
+-static inline uint32_t
+-n10_disp_rd(vm_offset_t base, uint32_t off)
 +/* v685 D 2: bytes 0, 1 and 2 of eight packed groups of 3 bytes at p (24 bytes, nothing after them is read), widened */
 +static inline void
 +n685_split(const uint8_t *p, n685_u32x8 *b0, n685_u32x8 *b1, n685_u32x8 *b2, bool f)
  {
--	if (n10_disp_va[i] == 0) {
--		n10_disp_va[i] = ml_io_map(pa, size);
--	}
--	return n10_disp_va[i];
+-	return *(volatile uint32_t *)(base + off);
 +	const n685_u8x16 lo = (n685_u8x16)n687_ld(p, f), hi = (n685_u8x16)n687_ld(p + 8, f);
 +	const n685_u8x8 x0 = __builtin_shufflevector(lo, hi, 0, 3, 6, 9, 12, 15, 26, 29);
 +	const n685_u8x8 x1 = __builtin_shufflevector(lo, hi, 1, 4, 7, 10, 13, 24, 27, 30);
@@ -34508,40 +34696,16 @@ index 499bbd6..d46cea3 100644
 +	*b2 = __builtin_convertvector(x2, n685_u32x8);
  }
  
--static inline uint32_t
--n10_disp_rd(vm_offset_t base, uint32_t off)
+-static void
+-n10_disp_probe(const char *tag)
 +/* black level and gain: v > 64 ? (v - 64) * gain / 256 : 0, at most 959 */
 +static inline n685_u32x8
 +n685_level(n685_u32x8 v, uint32_t gain)
  {
--	return *(volatile uint32_t *)(base + off);
-+	const n685_u32x8 m = (n685_u32x8)(v > 64u);
-+
-+	v = (((v - 64u) & m) * gain) >> 8;
-+	const n685_u32x8 over = (n685_u32x8)(v > 959u);
-+
-+	return (v & ~over) | (over & 959u);
- }
- 
-+/*
-+ * v690, DESIGN 265 G: the two camera buffers a second time, write-back cached and read only, for the reduce alone. Nothing is ever written through these
-+ * mappings, so their lines are never dirty; each thread drops the lines it will read (DC CIVAC) after the frame end. End marker, signature and every write
-+ * stay on the uncached mappings. In the first 30 pictures of each view rows of both mappings are compared; one difference ends cached reading for the boot.
-+ */
-+extern "C" vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);    /* osfmk/arm/io_map.c */
-+#define N690_WIMG_COPYBACK      0x2u            /* VM_WIMG_COPYBACK, osfmk/arm/memory_types.h */
-+static vm_offset_t n690_cva[2];
-+static uint32_t n690_cmapped, n690_coff, n690_checked, n690_bad;
-+
- static void
--n10_disp_probe(const char *tag)
-+n690_drop(const volatile uint64_t *p, uint32_t words)
- {
 -	vm_offset_t pmu = n10_disp_map(N10_DISP_MAP_PMU, N10_DISP_PMU_PD, 8);
 -	vm_offset_t pc = n10_disp_map(N10_DISP_MAP_PMUCAL, N10_DISP_PMU, N10_DISP_PMU_SIZE);
 -	uint32_t cfg, reads = 2, cal = 0;
-+#if defined(__aarch64__)
-+	const uintptr_t e = (uintptr_t)(p + words);
++	const n685_u32x8 m = (n685_u32x8)(v > 64u);
  
 -	n10_disp.valid = 0;
 -	if (pc != 0) {
@@ -34555,18 +34719,107 @@ index 499bbd6..d46cea3 100644
 -		/* hex without 0x: <= 157 chars even with every value 8 digits (n10_dsslog_trace keeps 158) */
 -		n10_dsslog_trace("N399C %s cal=%u c0=%x/%x n0=%x dpu=%x/%x iso=%x/%x c1=%x k1=%x k2=%x n2=%x", tag, cal,
 -		    c0c, c0s, n0s, dc, ds, iso0, iso1, c1s, k1s, k2s, n2s);
-+	for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)63u; a < e; a += 64u) {
-+		__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
- 	}
+-	}
 -	if (pmu == 0) {
 -		n10_dsslog_trace("N398P %s pd=unknown map=0 skip", tag);
 -		return;
+-	}
+-	cfg = n10_disp_rd(pmu, 0);
+-	n10_disp.pd_st = n10_disp_rd(pmu, 4);
+-	n10_dsslog_trace("N398P %s pd_cfg=0x%x pd_st=0x%x on=%u", tag, cfg, n10_disp.pd_st, n10_disp.pd_st & 1u);
+-	if (cal == 0) {
+-		n10_dsslog_trace("N398E %s skip pmu_uncal reads=%u", tag, reads);
+-		return;
+-	}
+-	if ((n10_disp.pd_st & 1u) == 0) {
+-		n10_dsslog_trace("N398E %s skip pd_off reads=%u", tag, reads);
+-		return;
+-	}
++	v = (((v - 64u) & m) * gain) >> 8;
++	const n685_u32x8 over = (n685_u32x8)(v > 959u);
+ 
+-	vm_offset_t d = n10_disp_map(N10_DISP_MAP_DECON, N10_DISP_DECON, N10_DISP_DECON_SIZE);
+-	if (d == 0) {
+-		n10_dsslog_trace("N398E %s skip decon_map reads=%u", tag, reads);
+-		return;
+-	}
+-	n10_disp.gc = n10_disp_rd(d, 0x0000);
+-	uint32_t ip = n10_disp_rd(d, 0x004c);
+-	n10_disp.sur = n10_disp_rd(d, N10_DECON_SHADOW_REQ);
+-	n10_disp.trig = n10_disp_rd(d, N10_DECON_TRIG);
+-	uint32_t te = n10_disp_rd(d, 0x0078), clk = n10_disp_rd(d, 0x00f0);
+-	n10_disp.dp0 = n10_disp_rd(d, 0x0214);
+-	n10_disp.dp1 = n10_disp_rd(d, 0x0218);
+-	uint32_t dp2 = n10_disp_rd(d, 0x0230), sdp0 = n10_disp_rd(d, 0x7214);
+-	uint32_t wc[6];
+-	for (uint32_t w = 0; w < 6; w++) {
+-		wc[w] = n10_disp_rd(d, 0x1000 + w * 0x30);
+-	}
+-	n10_disp.ws0 = n10_disp_rd(d, 0x1008);
+-	n10_disp.we0 = n10_disp_rd(d, 0x100c);
+-	reads += 18;
+-	/* masked: HW_TRIG_MASK_DECON (bit 4) set and HW_TRIG_EN (bit 0) clear = Linux "trigger disabled" */
+-	n10_dsslog_trace("N398D %s gc=0x%x ip=0x%x sur=0x%x trig=0x%x masked=%u te=0x%x clk=0x%x dp0=0x%x dp1=0x%x "
+-	    "dp2=0x%x sdp0=0x%x", tag, n10_disp.gc, ip, n10_disp.sur, n10_disp.trig,
+-	    (n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) == N10_TRIG_MASK_DECON ? 1u : 0u, te, clk,
+-	    n10_disp.dp0, n10_disp.dp1, dp2, sdp0);
+-	n10_dsslog_trace("N398W %s w0=0x%x w1=0x%x w2=0x%x w3=0x%x w4=0x%x w5=0x%x ws0=0x%x we0=0x%x", tag,
+-	    wc[0], wc[1], wc[2], wc[3], wc[4], wc[5], n10_disp.ws0, n10_disp.we0);
++	return (v & ~over) | (over & 959u);
++}
+ 
+-	vm_offset_t m = n10_disp_map(N10_DISP_MAP_IDMA, N10_DISP_IDMA, N10_DISP_IDMA_SIZE);
+-	if (m == 0) {
+-		n10_dsslog_trace("N398E %s skip idma_map reads=%u", tag, reads);
+-		return;
+-	}
+-	for (uint32_t ch = 0; ch < 6; ch++) {
+-		uint32_t o = 0x1000u * (ch + 1), en = n10_disp_rd(m, o + 0x00);
+-		n10_disp.con[ch] = n10_disp_rd(m, o + 0x08);
+-		n10_disp.src[ch] = n10_disp_rd(m, o + 0x10);
+-		n10_disp.off[ch] = n10_disp_rd(m, o + 0x14);
+-		n10_disp.img[ch] = n10_disp_rd(m, o + 0x18);
+-		n10_disp.base[ch] = n10_disp_rd(m, o + 0x40);
+-		n10_dsslog_trace("N398I %s ch=%u en=0x%x con=0x%x src=0x%x off=0x%x img=0x%x base=0x%x", tag, ch, en,
+-		    n10_disp.con[ch], n10_disp.src[ch], n10_disp.off[ch], n10_disp.img[ch], n10_disp.base[ch]);
+-		reads += 6;
++/*
++ * v690, DESIGN 265 G: the two camera buffers a second time, write-back cached and read only, for the reduce alone. Nothing is ever written through these
++ * mappings, so their lines are never dirty; each thread drops the lines it will read (DC CIVAC) after the frame end. End marker, signature and every write
++ * stay on the uncached mappings. In the first 30 pictures of each view rows of both mappings are compared; one difference ends cached reading for the boot.
++ */
++extern "C" vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);    /* osfmk/arm/io_map.c */
++#define N690_WIMG_COPYBACK      0x2u            /* VM_WIMG_COPYBACK, osfmk/arm/memory_types.h */
++static vm_offset_t n690_cva[2];
++static uint32_t n690_cmapped, n690_coff, n690_checked, n690_bad;
++
++static void
++n690_drop(const volatile uint64_t *p, uint32_t words)
++{
++#if defined(__aarch64__)
++	const uintptr_t e = (uintptr_t)(p + words);
++
++	for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)63u; a < e; a += 64u) {
++		__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+ 	}
 +#else
 +	(void)p;
 +	(void)words;
 +#endif
 +}
-+
+ 
+-	for (uint32_t k = 0; k < 3; k++) {
+-		vm_offset_t s = n10_disp_map(N10_DISP_MAP_MMU + (int)k, N10_DISP_MMU0 + 0x10000u * k, 0x100);
+-		if (s == 0) {
+-			n10_dsslog_trace("N398E %s skip mmu%u_map reads=%u", tag, k, reads);
+-			return;
+-		}
+-		n10_disp.mctrl[k] = n10_disp_rd(s, 0x00);
+-		n10_disp.mpt[k] = n10_disp_rd(s, 0x0c);
+-		n10_dsslog_trace("N398S %s mmu=%u ctrl=0x%x cfg=0x%x st=0x%x pt=0x%x ver=0x%x int=0x%x", tag, k,
+-		    n10_disp.mctrl[k], n10_disp_rd(s, 0x04), n10_disp_rd(s, 0x08), n10_disp.mpt[k],
+-		    n10_disp_rd(s, 0x34), n10_disp_rd(s, 0x60));
+-		reads += 6;
 +/* false = a word differs */
 +static bool
 +n690_same(const volatile uint64_t *unc, const volatile uint64_t *c, uint32_t words)
@@ -34576,21 +34829,23 @@ index 499bbd6..d46cea3 100644
 +			return false;
 +		}
  	}
--	cfg = n10_disp_rd(pmu, 0);
--	n10_disp.pd_st = n10_disp_rd(pmu, 4);
--	n10_dsslog_trace("N398P %s pd_cfg=0x%x pd_st=0x%x on=%u", tag, cfg, n10_disp.pd_st, n10_disp.pd_st & 1u);
--	if (cal == 0) {
--		n10_dsslog_trace("N398E %s skip pmu_uncal reads=%u", tag, reads);
--		return;
+-	n10_disp.valid = 1;
+-	n10_dsslog_trace("N398E %s done reads=%u", tag, reads);
 +	return true;
-+}
-+
+ }
+ 
+-/* Exynos SysMMU v7 IOVA -> PA through the Linux page table at pt (4-byte entries, PA >> 4); 0 = fault. */
+-static uint64_t
+-n10_disp_xlate(uint64_t pt, uint32_t iova)
 +/* two lines of the camera buffer to line buffers, 16 byte aligned words i0 .. i1 (64 bytes a step; v690: plain pair loads) */
 +static inline void
 +n689_read(uint64_t *to, const volatile uint64_t *from, uint32_t i0, uint32_t i1)
-+{
+ {
+-	uint32_t e1 = ml_phys_read_word_64(pt + 4ull * (iova >> 20));
 +	uint32_t i = i0;
-+
+ 
+-	if ((e1 & 7u) == 2u) {                          /* 1 MiB section */
+-		return ((uint64_t)(e1 & ~0xffffu) << 4) | (iova & 0xfffffu);
 +#if defined(__aarch64__)
 +	for (; i + 8u <= i1; i += 8u) {
 +		n685_u8x16 a, b, c, d;
@@ -34601,19 +34856,17 @@ index 499bbd6..d46cea3 100644
 +		*(n685_u8x16 *)(to + i + 4u) = c;
 +		*(n685_u8x16 *)(to + i + 6u) = d;
  	}
--	if ((n10_disp.pd_st & 1u) == 0) {
--		n10_dsslog_trace("N398E %s skip pd_off reads=%u", tag, reads);
--		return;
+-	if ((e1 & 7u) != 1u) {
+-		return 0;
 +#endif
 +	for (; i < i1; i += 2u) {
 +		*(n685_u8x16 *)(to + i) = *(const volatile n685_u8x16 *)(from + i);
  	}
+-	uint64_t l2 = (uint64_t)(e1 & ~0x3fu) << 4;
+-	if (l2 < gDramBase || l2 - gDramBase >= gDramSize) {
+-		return 0;
 +}
- 
--	vm_offset_t d = n10_disp_map(N10_DISP_MAP_DECON, N10_DISP_DECON, N10_DISP_DECON_SIZE);
--	if (d == 0) {
--		n10_dsslog_trace("N398E %s skip decon_map reads=%u", tag, reads);
--		return;
++
 +/* rows ya .. yb of job g (the camera thread passes the current generation); false = cancelled by a newer job */
 +static bool
 +n678_rows(uint32_t ya, uint32_t yb, uint32_t w, uint32_t g, uint64_t *sum_out)
@@ -34634,17 +34887,9 @@ index 499bbd6..d46cea3 100644
 +		}
 +		__builtin_arm_dsb(0xf);
  	}
--	n10_disp.gc = n10_disp_rd(d, 0x0000);
--	uint32_t ip = n10_disp_rd(d, 0x004c);
--	n10_disp.sur = n10_disp_rd(d, N10_DECON_SHADOW_REQ);
--	n10_disp.trig = n10_disp_rd(d, N10_DECON_TRIG);
--	uint32_t te = n10_disp_rd(d, 0x0078), clk = n10_disp_rd(d, 0x00f0);
--	n10_disp.dp0 = n10_disp_rd(d, 0x0214);
--	n10_disp.dp1 = n10_disp_rd(d, 0x0218);
--	uint32_t dp2 = n10_disp_rd(d, 0x0230), sdp0 = n10_disp_rd(d, 0x7214);
--	uint32_t wc[6];
--	for (uint32_t w = 0; w < 6; w++) {
--		wc[w] = n10_disp_rd(d, 0x1000 + w * 0x30);
+-	uint32_t e2 = ml_phys_read_word_64(l2 + 4ull * ((iova >> 12) & 0xffu));
+-	if ((e2 & 3u) == 2u) {                          /* 4 KiB page */
+-		return ((uint64_t)(e2 & ~0xffu) << 4) | (iova & 0xfffu);
 +	for (uint32_t y = ya; y < yb; y++) {
 +		if (__atomic_load_n(&n678_gen, __ATOMIC_ACQUIRE) != g) {
 +			return false;
@@ -34694,16 +34939,8 @@ index 499bbd6..d46cea3 100644
 +			tc += mach_absolute_time() - t1;
 +		}
  	}
--	n10_disp.ws0 = n10_disp_rd(d, 0x1008);
--	n10_disp.we0 = n10_disp_rd(d, 0x100c);
--	reads += 18;
--	/* masked: HW_TRIG_MASK_DECON (bit 4) set and HW_TRIG_EN (bit 0) clear = Linux "trigger disabled" */
--	n10_dsslog_trace("N398D %s gc=0x%x ip=0x%x sur=0x%x trig=0x%x masked=%u te=0x%x clk=0x%x dp0=0x%x dp1=0x%x "
--	    "dp2=0x%x sdp0=0x%x", tag, n10_disp.gc, ip, n10_disp.sur, n10_disp.trig,
--	    (n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) == N10_TRIG_MASK_DECON ? 1u : 0u, te, clk,
--	    n10_disp.dp0, n10_disp.dp1, dp2, sdp0);
--	n10_dsslog_trace("N398W %s w0=0x%x w1=0x%x w2=0x%x w3=0x%x w4=0x%x w5=0x%x ws0=0x%x we0=0x%x", tag,
--	    wc[0], wc[1], wc[2], wc[3], wc[4], wc[5], n10_disp.ws0, n10_disp.we0);
+-	if ((e2 & 3u) == 1u) {                          /* 64 KiB page */
+-		return ((uint64_t)(e2 & ~0xfffu) << 4) | (iova & 0xffffu);
 +	if (tm) {
 +		__atomic_fetch_add(&n688_rd, tr, __ATOMIC_RELAXED);
 +		__atomic_fetch_add(&n688_cal, tc, __ATOMIC_RELAXED);
@@ -34732,31 +34969,20 @@ index 499bbd6..d46cea3 100644
 +		__builtin_arm_dsb(0xf);
 +		__atomic_store_n(&n689_gs[i], (uint64_t)g << 32 | (uint32_t)s, __ATOMIC_RELEASE);
 +		c = __atomic_load_n(&n689_next, __ATOMIC_ACQUIRE);
-+	}
-+}
+ 	}
+-	return 0;
+ }
  
--	vm_offset_t m = n10_disp_map(N10_DISP_MAP_IDMA, N10_DISP_IDMA, N10_DISP_IDMA_SIZE);
--	if (m == 0) {
--		n10_dsslog_trace("N398E %s skip idma_map reads=%u", tag, reads);
--		return;
-+static bool
+ static bool
+-n10_disp_outside(uint64_t pa, uint64_t len, uint64_t base, uint64_t size)
 +n689_all(uint32_t g)
-+{
+ {
+-	return pa + len <= base || base + size <= pa;
 +	for (uint32_t i = 0; i < n689_ng; i++) {
 +		if ((uint32_t)(__atomic_load_n(&n689_gs[i], __ATOMIC_ACQUIRE) >> 32) != g) {
 +			return false;
 +		}
- 	}
--	for (uint32_t ch = 0; ch < 6; ch++) {
--		uint32_t o = 0x1000u * (ch + 1), en = n10_disp_rd(m, o + 0x00);
--		n10_disp.con[ch] = n10_disp_rd(m, o + 0x08);
--		n10_disp.src[ch] = n10_disp_rd(m, o + 0x10);
--		n10_disp.off[ch] = n10_disp_rd(m, o + 0x14);
--		n10_disp.img[ch] = n10_disp_rd(m, o + 0x18);
--		n10_disp.base[ch] = n10_disp_rd(m, o + 0x40);
--		n10_dsslog_trace("N398I %s ch=%u en=0x%x con=0x%x src=0x%x off=0x%x img=0x%x base=0x%x", tag, ch, en,
--		    n10_disp.con[ch], n10_disp.src[ch], n10_disp.off[ch], n10_disp.img[ch], n10_disp.base[ch]);
--		reads += 6;
++	}
 +	return true;
 +}
 +
@@ -34780,18 +35006,15 @@ index 499bbd6..d46cea3 100644
 +		n689_take(k + 1u, seen);
 +		IOLockLock(n678_lk);
 +		IOLockWakeup(n678_lk, &n689_gs, false);
- 	}
-+}
++	}
+ }
  
--	for (uint32_t k = 0; k < 3; k++) {
--		vm_offset_t s = n10_disp_map(N10_DISP_MAP_MMU + (int)k, N10_DISP_MMU0 + 0x10000u * k, 0x100);
--		if (s == 0) {
--			n10_dsslog_trace("N398E %s skip mmu%u_map reads=%u", tag, k, reads);
--			return;
 +/* at the first app view; false = no helper threads, the old step is used */
-+static bool
+ static bool
+-n10_disp_in_dram(uint64_t pa, uint64_t len)
 +n678_start(void)
-+{
+ {
+-	return pa >= gDramBase && len <= gDramSize && pa - gDramBase <= gDramSize - len;
 +	static uint32_t started;
 +
 +	if (started == 0u) {
@@ -34806,27 +35029,19 @@ index 499bbd6..d46cea3 100644
 +		}
 +		for (uint32_t i = 0; n678_lk != NULL && i < 20u && __atomic_load_n(&n678_up, __ATOMIC_ACQUIRE) != 3u; i++) {
 +			IOSleep(5);
- 		}
--		n10_disp.mctrl[k] = n10_disp_rd(s, 0x00);
--		n10_disp.mpt[k] = n10_disp_rd(s, 0x0c);
--		n10_dsslog_trace("N398S %s mmu=%u ctrl=0x%x cfg=0x%x st=0x%x pt=0x%x ver=0x%x int=0x%x", tag, k,
--		    n10_disp.mctrl[k], n10_disp_rd(s, 0x04), n10_disp_rd(s, 0x08), n10_disp.mpt[k],
--		    n10_disp_rd(s, 0x34), n10_disp_rd(s, 0x60));
--		reads += 6;
- 	}
--	n10_disp.valid = 1;
--	n10_dsslog_trace("N398E %s done reads=%u", tag, reads);
++		}
++	}
 +	return __atomic_load_n(&n678_up, __ATOMIC_ACQUIRE) == 3u;
  }
  
--/* Exynos SysMMU v7 IOVA -> PA through the Linux page table at pt (4-byte entries, PA >> 4); 0 = fault. */
--static uint64_t
--n10_disp_xlate(uint64_t pt, uint32_t iova)
+-/* v400: 0 when the XNU page holding PA p may be written, else 1 fault, 2 dram, 3 xnu_ram, 4 reserved. */
 +/* the whole picture; a group that is not done after 100 ms is done here again and counts in n678_to. Returns the mean of the shown part. */
-+static uint32_t
+ static uint32_t
+-n10_disp_page_bad(uint64_t p)
 +n678_reduce2(uint32_t *out, const uint8_t *tab)
  {
--	uint32_t e1 = ml_phys_read_word_64(pt + 4ull * (iova >> 20));
+-	if (p == 0) {
+-		return 1;
 +	const int32_t w = (int32_t)n648_pw * 2, h = n685_rh != 0u ? (int32_t)n685_rh : n648_pw == N648_PW ? (int32_t)N648_PH * 2 : (int32_t)N678_RH;
 +	const int32_t tw = (n648_q & 1u) != 0u ? h : w, th = (n648_q & 1u) != 0u ? w : h;
 +	const int32_t cx = (tw - (int32_t)n648_dw) / 2, cy = (th - (int32_t)n648_dh) / 2;
@@ -34921,17 +35136,16 @@ index 499bbd6..d46cea3 100644
 +		} else {
 +			const uint32_t y = (uint32_t)ya + i * n689_step, end = y + n689_step < (uint32_t)yb ? y + n689_step : (uint32_t)yb;
 +			uint64_t s = 0;
- 
--	if ((e1 & 7u) == 2u) {                          /* 1 MiB section */
--		return ((uint64_t)(e1 & ~0xffffu) << 4) | (iova & 0xfffffu);
++
 +			n678_to += late == 0u ? 1u : 0u;
 +			late = 1u;
 +			(void)n678_rows(y, end, 0u, g, &s);
 +			sum += s;
 +		}
  	}
--	if ((e1 & 7u) != 1u) {
--		return 0;
+-	p &= ~(uint64_t)(PAGE_SIZE - 1);
+-	if (!n10_disp_in_dram(p, PAGE_SIZE)) {
+-		return 2;
 +	if (n688_rn < 100u && __atomic_add_fetch(&n688_rn, 1u, __ATOMIC_RELAXED) == 100u) {
 +		uint64_t rd = 0, cal = 0;               /* us per picture, the mean of the three threads */
 +
@@ -34939,9 +35153,8 @@ index 499bbd6..d46cea3 100644
 +		absolutetime_to_nanoseconds(__atomic_load_n(&n688_cal, __ATOMIC_RELAXED) / 300u, &cal);
 +		N548_LOG("N688R rd=%u cal=%u rear=%u\n", (uint32_t)(rd / 1000u), (uint32_t)(cal / 1000u), n685_rear);
  	}
--	uint64_t l2 = (uint64_t)(e1 & ~0x3fu) << 4;
--	if (l2 < gDramBase || l2 - gDramBase >= gDramSize) {
--		return 0;
+-	if (pmap_valid_address(p) || pmap_valid_address(p + PAGE_SIZE - 1)) {
+-		return 3;
 +	return (uint32_t)(sum / ((uint64_t)(xb - xa) * (uint32_t)(yb - ya)));
 +}
 +
@@ -34958,9 +35171,11 @@ index 499bbd6..d46cea3 100644
 +		}
 +		IOSleep(1);
  	}
--	uint32_t e2 = ml_phys_read_word_64(l2 + 4ull * ((iova >> 12) & 0xffu));
--	if ((e2 & 3u) == 2u) {                          /* 4 KiB page */
--		return ((uint64_t)(e2 & ~0xffu) << 4) | (iova & 0xfffu);
+-	if (!n10_disp_outside(p, PAGE_SIZE, gPhysBase, N10_DISP_XNU_WINDOW) ||
+-	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_UFS_DMA, N10_DISP_UFS_DMA_SIZE) ||
+-	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_PSTORE, N10_DISP_PSTORE_SIZE) ||
+-	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_DSS, N10_DISP_DSS_SIZE)) {
+-		return 4;
 +	return true;
 +}
 +
@@ -35002,30 +35217,42 @@ index 499bbd6..d46cea3 100644
 +	if (n654_run != 0u) {
 +		n677_cols(n648_dw);
  	}
--	if ((e2 & 3u) == 1u) {                          /* 64 KiB page */
--		return ((uint64_t)(e2 & ~0xfffu) << 4) | (iova & 0xffffu);
-+}
-+
+-	return 0;
+ }
+ 
+-/* v400: PA of scanned-row byte offset o (walker or bypass). */
 +/* v685: 64 bytes of a buffer as one number; a new frame changes them (sensor noise) */
-+static uint64_t
+ static uint64_t
+-n10_disp_pa(uint64_t o)
 +n685_sig(const uint8_t *b, uint64_t off)
-+{
+ {
+-	return n10_disp_pt != 0 ? n10_disp_xlate(n10_disp_pt, (uint32_t)(n10_disp_iova + o)) : n10_disp_iova + o;
 +	const volatile uint64_t *w = (const volatile uint64_t *)(b + off);
 +	uint64_t s = 0xcbf29ce484222325ull;
 +
 +	for (uint32_t i = 0; i < 8u; i++) {
 +		s = (s ^ w[i]) * 0x100000001b3ull;
- 	}
--	return 0;
++	}
 +	return s;
-+}
-+
+ }
+ 
+-/* Decide once (first SwapEnd, after the "se1" probe) whether frames may be written. */
+-static void
+-n10_disp_arm(void)
 +/* v685 D 6 R0: the longest of three times from a frame start to its end, us; 0 = not seen */
 +static uint32_t
 +n685_act(vm_offset_t vc)
-+{
+ {
+-	const char *why = "ok";
+-	uint32_t win = 6, ch = 6, nwin = 0, fmt = 0, sw = 0, sh = 0, mmus = 0, yoff = 0, r = 0, bad = 0;
+-	uint64_t pt = 0, pa = 0, len = 0, last = 0;
 +	uint32_t best = 0;
-+
+ 
+-	n10_disp_retry = 0;                             /* v402 r2: set only for the state-not-ready refusals below */
+-	if (!n10_disp.valid) {
+-		why = "probe";
+-		n10_disp_retry = 1;
+-		goto out;
 +	for (uint32_t k = 0; k < 3u; k++) {
 +		uint64_t t0 = mach_absolute_time(), t1 = 0, ns = 0;
 +		uint32_t bit = 0x10u;
@@ -35049,10 +35276,14 @@ index 499bbd6..d46cea3 100644
 +		}
 +		absolutetime_to_nanoseconds(mach_absolute_time() - t1, &ns);
 +		best = (uint32_t)(ns / 1000u) > best ? (uint32_t)(ns / 1000u) : best;
-+	}
+ 	}
+-	if ((n10_disp.gc & 0x100u) == 0 || (n10_disp.gc & 0x3u) == 0) {
+-		why = "gc";                             /* command mode + DECON enabled expected */
+-		n10_disp_retry = 1;
+-		goto out;
 +	return best;
- }
- 
++}
++
 +static uint32_t n687_r2at, n687_r30at;                 /* blob offsets of sections 13 and 14 */
 +static bool n604_run(vm_offset_t h, uint32_t at, uint32_t id);
 +static bool n604_wr(vm_offset_t h, uint32_t reg, uint32_t val, uint32_t len);
@@ -35062,11 +35293,9 @@ index 499bbd6..d46cea3 100644
 +static void n689_mid(uint32_t blk[4][8]);
 +
 +/* v687: colour bars white yellow cyan green magenta red blue black: red is bright in 0 1 4 5, green in 0 .. 3, blue in 0 2 4 6 (or all mirrored) */
- static bool
--n10_disp_outside(uint64_t pa, uint64_t len, uint64_t base, uint64_t size)
++static bool
 +n687_bars(uint32_t blk[4][8])
- {
--	return pa + len <= base || base + size <= pa;
++{
 +	uint32_t n[6] = { 0 };
 +	static const uint8_t want[6] = { 0x33, 0x0f, 0x55, 0xcc, 0xf0, 0xaa };
 +
@@ -35082,26 +35311,25 @@ index 499bbd6..d46cea3 100644
 +		for (uint32_t k = 0; k < 6u; k++) {
 +			n[k] += m == want[k] ? 1u : 0u;
 +		}
-+	}
+ 	}
+-	if ((n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) != N10_TRIG_MASK_DECON || n10_disp.sur != 0) {
+-		why = "trig";                           /* masked trigger, no pending update expected */
+-		n10_disp_retry = 1;
+-		goto out;
 +	return (n[0] == 1u && n[1] == 2u && n[2] == 1u) || (n[3] == 1u && n[4] == 2u && n[5] == 1u);
- }
- 
++}
++
 +/* stream off, a table of the blob, exposure and gain, stream on */
- static bool
--n10_disp_in_dram(uint64_t pa, uint64_t len)
++static bool
 +n687_mode(vm_offset_t h, uint32_t at, uint32_t id, uint32_t exp, uint32_t gain)
- {
--	return pa >= gDramBase && len <= gDramSize && pa - gDramBase <= gDramSize - len;
++{
 +	bool ok = n604_wr(h, 0x0100u, 0u, 1u);
 +
 +	IOSleep(240);
 +	ok = ok && n604_run(h, at, id) && n604_wr(h, 0x0202u, exp, 2u) && n604_wr(h, 0x0204u, gain, 2u);
 +	return n604_wr(h, 0x0100u, 0x0100u, 2u) && ok;
- }
- 
--/* v400: 0 when the XNU page holding PA p may be written, else 1 fault, 2 dram, 3 xnu_ram, 4 reserved. */
--static uint32_t
--n10_disp_page_bad(uint64_t p)
++}
++
 +/*
 + * v687, DESIGN 262 D 5 (261 D 6 R2), handoff/V687-CAMERA-REAR60-R2-SCOPE-20261228: the rear view goes to 60 with section 13 (stock 240 frame table, then 0x0310,
 + * 0x0342, 0x0340). Colour bars 5 frames, then 5 real frames: all lines, no error, bar order right. Else section 14 (the 30 table) again. The frames of the check
@@ -35109,9 +35337,7 @@ index 499bbd6..d46cea3 100644
 + */
 +static bool
 +n687_r2(vm_offset_t h, vm_offset_t vc, uint32_t exp, uint32_t gain)
- {
--	if (p == 0) {
--		return 1;
++{
 +	static uint32_t blk[4][8];
 +	uint32_t full = 0, err = 0, over = 0, isrc = 0, bars = 0, f, k;
 +	bool ok;
@@ -35122,69 +35348,72 @@ index 499bbd6..d46cea3 100644
 +	for (k = 1; k < 32u; k += 2u) {
 +		N550_W(vc, 0x10u + 4u * k, (uint32_t)N610_PA);
  	}
--	p &= ~(uint64_t)(PAGE_SIZE - 1);
--	if (!n10_disp_in_dram(p, PAGE_SIZE)) {
--		return 2;
+-	for (uint32_t w = 0; w < 6; w++) {
+-		if (n10_disp.dp0 & (1u << (4 * w))) {
+-			nwin++;
+-			win = w;
 +	ok = n687_mode(h, n687_r2at, 13u, exp, gain) && n604_wr(h, 0x0600u, 2u, 2u);
 +	if (ok) {
 +		n652_skip();
 +		for (f = 0; f < 5u && n652_grab(vc, &full, &err, &over, &isrc); f++) {
 +			n689_mid(blk);
 +			bars += n687_bars(blk) ? 1u : 0u;
-+		}
+ 		}
 +		ok = n604_wr(h, 0x0600u, 0u, 2u);
 +		n652_skip();
 +		for (f = 0; ok && f < 5u && n652_grab(vc, &full, &err, &over, &isrc); f++) {
 +		}
 +		ok = ok && full == 10u && bars == 5u && err == 0u && over == 0u;
  	}
--	if (pmap_valid_address(p) || pmap_valid_address(p + PAGE_SIZE - 1)) {
--		return 3;
+-	if (nwin != 1) {
+-		why = "win";
+-		n10_disp_retry = 1;
+-		goto out;
 +	if (!ok) {
 +		(void)n604_wr(h, 0x0600u, 0u, 2u);
 +		(void)n687_mode(h, n687_r30at, 14u, exp, gain);
 +		n652_skip();
  	}
--	if (!n10_disp_outside(p, PAGE_SIZE, gPhysBase, N10_DISP_XNU_WINDOW) ||
--	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_UFS_DMA, N10_DISP_UFS_DMA_SIZE) ||
--	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_PSTORE, N10_DISP_PSTORE_SIZE) ||
--	    !n10_disp_outside(p, PAGE_SIZE, N10_DISP_DSS, N10_DISP_DSS_SIZE)) {
--		return 4;
+-	ch = (n10_disp.dp1 >> (4 * win)) & 7u;
+-	if (ch >= 6) {
+-		why = "chmap";
+-		goto out;
 +	for (k = 1; k < 32u; k += 2u) {
 +		N550_W(vc, 0x10u + 4u * k, (uint32_t)N685_PB);
  	}
--	return 0;
+-	fmt = (n10_disp.con[ch] >> 11) & 0x3fu;
+-	sw = n10_disp.src[ch] & 0xffffu;
+-	sh = (n10_disp.src[ch] >> 16) & 0x3fffu;
+-	if ((n10_disp.con[ch] & 0x7c8u) != 0 || !(fmt == 1 || fmt == 2 || fmt == 3 || fmt == 6 || fmt == 7)) {
+-		why = "format";                         /* rotation/flip, AFBC, block mode; 8888 orders only (v399: + ABGR) */
+-		goto out;
 +	N550_W(vc, 0x408u, N550_R(vc, 0x408u));
 +	n608_rmw(vc, 0x00u, 0u, 2u, 3u);
 +	return ok;
- }
- 
--/* v400: PA of scanned-row byte offset o (walker or bypass). */
--static uint64_t
--n10_disp_pa(uint64_t o)
++}
++
 +/* v685: the odd slots back on buffer A; the running view and the later ones use the old one-buffer path */
 +static void
 +n685_one_buffer(vm_offset_t vc)
- {
--	return n10_disp_pt != 0 ? n10_disp_xlate(n10_disp_pt, (uint32_t)(n10_disp_iova + o)) : n10_disp_iova + o;
++{
 +	for (uint32_t k = 1; k < 32u; k += 2u) {
 +		N550_W(vc, 0x10u + 4u * k, (uint32_t)N610_PA);
-+	}
+ 	}
+-	yoff = (n10_disp.off[ch] >> 16) & 0x1fffu;      /* v400: IDMA_SRC_OFFSET y = pan yoffset (scanned half) */
+-	if (n10_disp.img[ch] != (N10_FB_WIDTH | (N10_FB_HEIGHT << 16)) || (n10_disp.off[ch] & 0x1fffu) != 0 ||
+-	    sw < N10_FB_WIDTH || sh < N10_FB_HEIGHT + yoff || sw > 4096u || (n10_disp.base[ch] & 0xfffu) != 0 ||
+-	    ((yoff * sw * 4u) & 0xfffu) != 0) {
+-		why = "geometry";
+-		goto out;
 +	n685_two = 0;
 +	n685_one = 1u;
 +	n685_vchk = 0;
 +	N548_LOG("N685E one buffer\n");
- }
- 
--/* Decide once (first SwapEnd, after the "se1" probe) whether frames may be written. */
--static void
--n10_disp_arm(void)
++}
++
 +static uint32_t
 +n648_view(vm_offset_t h)
- {
--	const char *why = "ok";
--	uint32_t win = 6, ch = 6, nwin = 0, fmt = 0, sw = 0, sh = 0, mmus = 0, yoff = 0, r = 0, bad = 0;
--	uint64_t pt = 0, pa = 0, len = 0, last = 0;
++{
 +	uint32_t xe = n648_e0, xg = 0x0020u, mean, first = 0, last = 0, steps = 0, at = 0, nm = 0, afail = 0, f, tot, e, gn;
 +	static uint8_t tab[960];
 +	vm_offset_t vc = n609_vc;
@@ -35198,7 +35427,13 @@ index 499bbd6..d46cea3 100644
 +			n648_pic = (uint32_t *)IOMallocData((vm_size_t)2u * N648_PW * N648_PH * 4u);
 +			n678_pn = N648_PW * N648_PH;
 +		}
-+	}
+ 	}
+-	for (uint32_t k = 0; k < 3; k++) {
+-		if (n10_disp.mctrl[k] & 1u) {
+-			uint64_t p = (uint64_t)n10_disp.mpt[k] << 12;
+-			if (p == 0 || (mmus != 0 && p != pt)) {
+-				why = "iommu";
+-				goto out;
 +	n648_red = n654_run != 0u && n648_pic != NULL && n678_pn == N678_PIC && n678_start() ? 2u : 1u;
 +	n678_to = 0;
 +	n678_ui5 = 0;
@@ -35258,15 +35493,33 @@ index 499bbd6..d46cea3 100644
 +			    n10_wdt_left_s() <= N656_END_S ? 2u : frames % 15u == 0u && n10_dvfs_temp() >= N656_TEMP_C ? 4u : 0u;  /* about once a second */
 +			if (n654_why != 0u) {
 +				break;                                  /* v654: at the next picture */
-+			}
-+		}
-+		uint32_t bi = 2u, ptr = 0;
- 
--	n10_disp_retry = 0;                             /* v402 r2: set only for the state-not-ready refusals below */
--	if (!n10_disp.valid) {
--		why = "probe";
--		n10_disp_retry = 1;
+ 			}
+-			pt = p;
+-			mmus++;
+ 		}
+-	}
+-	if (mmus != 0 && mmus != 3) {
+-		why = "iommu_mix";                      /* all three bypassed or all three on one table */
 -		goto out;
+-	}
+-	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
+-		why = "pt";
+-		goto out;
+-	}
+-	len = (uint64_t)sw * 4u * N10_FB_HEIGHT;         /* v400: the scanned rows only */
+-	n10_disp_pt = pt;
+-	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
+-	n10_disp_len = len;
+-	if (n10_disp_iova + len > 0x100000000ull) {
+-		why = "geometry";
+-		goto out;
+-	}
+-	for (uint64_t o = 0; o < len; o += 0x1000) {   /* v400: every 4 KiB page; contiguous pages form runs */
+-		uint64_t p = n10_disp_pa(o);
+-		if (o == 0) {
+-			pa = p;
++		uint32_t bi = 2u, ptr = 0;
++
 +		if (r2 == 0 && n685_two != 0u && n685_rear != 0u && n654_run != 0u && ms >= 3000u) {     /* v687: once per view; v691 (266 J): after 3 s at 30 */
 +			const uint32_t lim = N687_R2_FLL - 0x100u;
 +
@@ -35360,19 +35613,30 @@ index 499bbd6..d46cea3 100644
 +			}
 +		} else {
 +			n608_rmw(vc, 0x00u, 0u, 2u, 3u);
-+		}
+ 		}
+-		bad = n10_disp_page_bad(p);
+-		if (bad != 0) {
+-			why = "page";                   /* fault, DRAM, XNU RAM, XNU window, UFS DMA, pstore..arraydump, dss */
+-			goto out;
 +		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +		ms = ns / NSEC_PER_MSEC;
 +		if (n685_f60 != 0u && frames < 30u && err + over + late != 0u) {
 +			n685_quit = 1u;
 +			break;
-+		}
+ 		}
+-		if (o == 0 || p != last + 0x1000) {
+-			if (r < N10_DISP_RUNS) {
+-				n10_disp_run[r].off = (uint32_t)o;
+-				n10_disp_run[r].va = (vm_offset_t)p;
 +		if (!pub) {
 +			if (n685_two != 0u && ms - shown_ms >= 1000u) { /* every picture thrown away */
 +				n685_one_buffer(vc);
-+			}
+ 			}
+-			r++;
 +			continue;
-+		}
+ 		}
+-		if (r <= N10_DISP_RUNS) {
+-			n10_disp_run[r - 1].len += 0x1000u;
 +		frames++;
 +		shown_ms = ms;
 +		n685_low += mean < 100u ? 1u : 0u;
@@ -35384,7 +35648,16 @@ index 499bbd6..d46cea3 100644
 +			if (n656_more != 0u) {                          /* v656: this camera is on the screen, the button works */
 +				__atomic_store_n(&n655_arm, 1u, __ATOMIC_RELEASE);
 +			}
-+		}
+ 		}
+-		last = p;
+-		n10_disp_pages++;
+-	}
+-	n10_disp_otf = r > N10_DISP_RUNS ? 1u : 0u;    /* v400: too fragmented -> map on the fly per copy */
+-	for (uint32_t i = 0; n10_disp_otf == 0 && i < r; i++) {
+-		vm_offset_t v = ml_io_map_wcomb(n10_disp_run[i].va, (vm_size_t)n10_disp_run[i].len);
+-		if (v == 0) {
+-			why = "map";
+-			goto out;
 +		if (frames % 5u == 0u) {                                /* v649 */
 +			if (nm++ == 0u) {
 +				first = mean;
@@ -35408,11 +35681,30 @@ index 499bbd6..d46cea3 100644
 +					at = (uint32_t)ms;
 +				}
 +			}
-+		}
+ 		}
+-		n10_disp_run[i].va = v;
+-	}
+-	n10_disp_nrun = r;
+-	n10_disp_stride = sw * 4u;
+-	n10_disp_swap_rb = (fmt == 2 || fmt == 6) ? 1u : 0u;
+-	if (fmt == 1) {
+-		/* v399: byte order of ABGR8888 from the alpha byte of the opaque Linux frame (reads only) */
+-		uint32_t a0 = 0, a3 = 0;
+-		for (uint32_t k = 0; k < 64; k++) {     /* v400: checked PAs, read through the phys window */
+-			uint32_t px = ml_phys_read_word_64(n10_disp_pa(
+-			    (uint64_t)(23u + 47u * k) * n10_disp_stride + (uint64_t)(11u + 22u * k) * 4u));
+-			a0 += (px & 0xffu) == 0xffu ? 1u : 0u;
+-			a3 += (px >> 24) == 0xffu ? 1u : 0u;
 +		if (ncs < 3u && ms >= (ncs + 1u) * 5000u) {             /* 5, 10 and 15 s */
 +			cs[ncs++] = n648_sum();
 +			n678_ui5 = ncs == 1u ? n677_ui : n678_ui5;
-+		}
+ 		}
+-		/* v401: dominance rule; IDMA format 1 = memory bytes R,G,B,A (dpu20 word-order names), so only mode 2 arms */
+-		n10_disp_swap_rb = (a3 >= 32u && a0 == 0) ? 2u : (a0 >= 32u && a3 == 0) ? 3u : 0u;
+-		n10_dsslog_trace("N399O fmt=%u a0=%u a3=%u mode=%u", fmt, a0, a3, n10_disp_swap_rb);
+-		if (n10_disp_swap_rb != 2u) {
+-			why = "order";
+-			goto out;
 +		if (half == 0u && ms >= n648_half_ms) {                       /* the grey preview for "screen 9" */
 +			const uint32_t *p = n648_pic + pi * n678_pn;
 +			const uint32_t step = n648_red, pw = n648_dw / step, ph = n648_dh / step;        /* v678: "screen 9" stays 342 x 456 or less */
@@ -35430,12 +35722,16 @@ index 499bbd6..d46cea3 100644
 +			__atomic_add_fetch(&n609_seq, 1u, __ATOMIC_RELEASE);
 +			__atomic_store_n(&n609_prev_ok, 1u, __ATOMIC_RELEASE);
 +			half = 1;
-+		}
+ 		}
  	}
--	if ((n10_disp.gc & 0x100u) == 0 || (n10_disp.gc & 0x3u) == 0) {
--		why = "gc";                             /* command mode + DECON enabled expected */
--		n10_disp_retry = 1;
--		goto out;
+-	n10_disp_trig0 = n10_disp.trig;
+-	__atomic_store_n(&n10_disp_armed, 1u, __ATOMIC_RELEASE);
+-out:
+-	n10_dsslog_trace("N400P pages=%u/%u runs=%u bad=%u yoff=%u map=%s", n10_disp_pages,
+-	    (uint32_t)((len + 0xfffu) >> 12), r, bad, yoff, n10_disp_otf ? "otf" : "wc_runs");
+-	n10_dsslog_trace("N398A arm=%u why=%s win=%u ch=%u fmt=%u src=%ux%u mmus=%u pa_mb=0x%llx len=%llu",
+-	    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), why, win, ch, fmt, sw, sh, mmus,
+-	    (unsigned long long)(pa >> 20), (unsigned long long)len);
 +	n608_rmw(vc, 0x00u, 0u, 2u, 0u);
 +	drop = N550_R(vc, 0x424u) - d0;
 +	if (n685_f60 != 0u && frames < 30u && late != 0u) {
@@ -35472,11 +35768,7 @@ index 499bbd6..d46cea3 100644
 +			    n687_np > n648_shown ? n687_np - n648_shown : 0u, (uint32_t)(cm / 1000u));
 +			N548_LOG("N690C on=%u checked=%u bad=%u\n", n690_coff == 0u && n690_cva[0] != 0 ? 1u : 0u, n690_checked, n690_bad);
 +		}
- 	}
--	if ((n10_disp.trig & (N10_TRIG_MASK_DECON | N10_TRIG_EN)) != N10_TRIG_MASK_DECON || n10_disp.sur != 0) {
--		why = "trig";                           /* masked trigger, no pending update expected */
--		n10_disp_retry = 1;
--		goto out;
++	}
 +	n685_vchk = 0;
 +	__atomic_store_n(&n648_on, 0u, __ATOMIC_RELEASE);               /* the box off: its bands count as changed once more */
 +	__atomic_store_n(&n648_once, 1u, __ATOMIC_RELEASE);
@@ -35503,11 +35795,20 @@ index 499bbd6..d46cea3 100644
 +		N548_LOG("N649A write failed\n");
 +	}
 +	return drop + late + err + over;
-+}
-+
+ }
+ 
+-/* FNV-1a over 64 diagonal pixels of the source frame (sample hash). */
+-static uint32_t
+-n10_disp_sample(const uint8_t *src, uint32_t bpr)
 +static void
 +n644_pass(vm_offset_t h, const uint32_t sec[8], uint32_t k, uint32_t m)  /* k: lane count index, m: v645 pass number (pixel align when m != 0) */
-+{
+ {
+-	uint32_t h = 2166136261u;
+-
+-	for (uint32_t i = 0; i < 64; i++) {
+-		const uint8_t *p = src + (uint64_t)(i * (N10_FB_HEIGHT / 64)) * bpr + (uint64_t)(i * (N10_FB_WIDTH / 64)) * 4u;
+-		for (uint32_t b = 0; b < 4; b++) {
+-			h = (h ^ p[b]) * 16777619u;
 +	static const uint32_t lanes[3] = { 4u, 2u, 1u }, reg[3] = { 0x0301u, 0x0101u, 0x0001u }, sel[3] = { 3u, 1u, 0u }, mask[3] = { 0xfu, 0x3u, 0x1u };
 +	uint32_t s114 = n643_stock(sec, 0x0114u), p114 = 0, r114 = 0, fc0, got = 0;
 +	uint64_t t0, ns = 0;
@@ -35521,11 +35822,7 @@ index 499bbd6..d46cea3 100644
 +		ok = n604_wr(h, 0x0114u, reg[k], 2u) && n643_rd(h, 0x0114u, &r114) && r114 == reg[k];
 +	} else {
 +		r114 = p114;
- 	}
--	for (uint32_t w = 0; w < 6; w++) {
--		if (n10_disp.dp0 & (1u << (4 * w))) {
--			nwin++;
--			win = w;
++	}
 +	n646_pm = 1u;                                           /* v646: 0x10ac in the passes, DESIGN 224 C / E */
 +	N548_LOG("N644R lanes=%u 114=%x rb=%x ok=%u\n", lanes[k], reg[k], r114, ok ? 1u : 0u);
 +	if (ok) {       /* v649: the view starts at exposure 0x100, gain 0x20 (the values read before, written back after the stream off) */
@@ -35534,9 +35831,10 @@ index 499bbd6..d46cea3 100644
 +			ewrote = true;
 +			ok = n604_wr(h, 0x0202u, 0x0100u, 2u) && n604_wr(h, 0x0204u, 0x0020u, 2u);
 +			ok = n643_rd(h, 0x0202u, &e_rb) && n643_rd(h, 0x0204u, &g_rb) && ok && e_rb == 0x0100u && g_rb == 0x0020u;
-+		}
+ 		}
 +		N548_LOG("N647E exp=%x gain=%x rb=%x/%x ok=%u\n", 0x0100u, 0x0020u, e_rb, g_rb, ok ? 1u : 0u);
-+	}
+ 	}
+-	return h;
 +	if (ok) {
 +		n642_div = 1u;                                  /* 200 MHz */
 +		n628_done = 0;
@@ -35644,18 +35942,30 @@ index 499bbd6..d46cea3 100644
 +	n646_pm = 2u;
 +	n644_quiet = 0;
 +	n617_z("camL");
-+}
-+
+ }
+ 
+-/* v400: n source pixels (BGRA) into the window buffer in the armed byte order (the 0064 / 0065 conversions). */
+-#if N481F_ASYNC
+-/* v481 D2: two pixels per 64 bit word, no per pixel branch (the mode is chosen once); lanes never mix */
+-static inline uint64_t
+-n481_cv1(uint64_t w)
 +/*
 + * v685 D 5: the front camera with stock mode entry 9 (1988 x 1120) on 2 lanes at 60. true = the view ran; false = the 1824 x 1368 tables are loaded again and the
 + * caller runs the old pass (this boot keeps the old mode).
 + */
 +static bool
 +n685_f60_try(vm_offset_t h, const uint32_t sec[14])
-+{
+ {
+-	return (w & 0xff00ff00ff00ff00ull) | ((w & 0x000000ff000000ffull) << 16) | ((w >> 16) & 0x000000ff000000ffull);
+-}
 +	uint32_t s60[14], rb = 0, i;
 +	bool ok;
-+
+ 
+-static inline uint64_t
+-n481_cv2(uint64_t w)
+-{
+-	return 0xff000000ff000000ull | (w & 0x0000ff000000ff00ull) | ((w & 0x000000ff000000ffull) << 16) |
+-	       ((w >> 16) & 0x000000ff000000ffull);
 +	for (i = 0; i < 14u; i++) {
 +		s60[i] = sec[i];
 +	}
@@ -35682,22 +35992,44 @@ index 499bbd6..d46cea3 100644
 +		n685_f60 = 0;
 +		if (n685_quit == 0u) {
 +			return true;
- 		}
- 	}
--	if (nwin != 1) {
--		why = "win";
--		n10_disp_retry = 1;
--		goto out;
++		}
++	}
 +	n685_f60_bad = 1u;
 +	N548_LOG("N685F back rb=%u quit=%u\n", rb, n685_quit);
 +	(void)n604_run(h, sec[1], 2u);
 +	(void)n604_run(h, sec[2], 3u);
 +	return false;
-+}
-+
+ }
+ 
+-static inline uint64_t
+-n481_cv3(uint64_t w)
 +static void
 +n604_stream(vm_offset_t h)
-+{
+ {
+-	return ((w & 0x00ffffff00ffffffull) << 8) | 0x000000ff000000ffull;
+-}
+-
+-#define N481_CVT_LOOP(FN) \
+-	for (; x + 8u <= n; x += 8u) { \
+-		uint64_t a, b, c, e; \
+-		memcpy(&a, s + x, 8); \
+-		memcpy(&b, s + x + 2u, 8); \
+-		memcpy(&c, s + x + 4u, 8); \
+-		memcpy(&e, s + x + 6u, 8); \
+-		a = FN(a); \
+-		b = FN(b); \
+-		c = FN(c); \
+-		e = FN(e); \
+-		memcpy(d + x, &a, 8); \
+-		memcpy(d + x + 2u, &b, 8); \
+-		memcpy(d + x + 4u, &c, 8); \
+-		memcpy(d + x + 6u, &e, 8); \
+-	} \
+-	for (; x + 2u <= n; x += 2u) { \
+-		uint64_t a; \
+-		memcpy(&a, s + x, 8); \
+-		a = FN(a); \
+-		memcpy(d + x, &a, 8); \
 +	uint32_t sec[14], i, k, val, is, fc, id;
 +	bool ok = true, csi = false, dma = false;
 +	uint32_t llp_pre = 0, llp_rb = 0;
@@ -35711,16 +36043,25 @@ index 499bbd6..d46cea3 100644
 +	for (i = 0; i < 3u && ok; i++) {                        /* global, mode, mipi */
 +		ok = n604_run(h, sec[i], i + 1u);
  	}
--	ch = (n10_disp.dp1 >> (4 * win)) & 7u;
--	if (ch >= 6) {
--		why = "chmap";
--		goto out;
 +	static volatile uint32_t n643_old = 0;                  /* v643: the 100 / 200 MHz passes at the stock lane rate are dropped (DESIGN 221 D) */
 +	if (n643_old == 0u) {
 +		static volatile uint32_t n644_rate = 0;         /* v644: the 904 / 452 passes are dropped (DESIGN 222 D) */
-+
+ 
+-static void
+-n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
+-{
+-	const uint32_t m = n10_disp_swap_rb;
+-	uint32_t x = 0;
 +		bool n685_done = false;
-+
+ 
+-	if (m == 1u) {
+-		N481_CVT_LOOP(n481_cv1)
+-	} else if (m == 2u) {
+-		N481_CVT_LOOP(n481_cv2)
+-	} else if (m == 3u) {
+-		N481_CVT_LOOP(n481_cv3)
+-	} else {
+-		memcpy(d, s, (size_t)n * 4u);
 +		if (ok && n608_csi_run != 0 && n654_run != 0u && n685_f60_bad == 0u && n685_f60_try(h, sec)) {
 +			n685_done = true;
 +		}
@@ -35737,36 +36078,23 @@ index 499bbd6..d46cea3 100644
 +			n644_pass(h, sec, 2u, 1u);              /* gain x4, 100 frames; last: its picture stays in the buffer */
 +		}
 +		n617_z("stream");
-+		return;
+ 		return;
  	}
--	fmt = (n10_disp.con[ch] >> 11) & 0x3fu;
--	sw = n10_disp.src[ch] & 0xffffu;
--	sh = (n10_disp.src[ch] >> 16) & 0x3fffu;
--	if ((n10_disp.con[ch] & 0x7c8u) != 0 || !(fmt == 1 || fmt == 2 || fmt == 3 || fmt == 6 || fmt == 7)) {
--		why = "format";                         /* rotation/flip, AFBC, block mode; 8888 orders only (v399: + ABGR) */
--		goto out;
+-	if (x < n) {                                    /* the odd last pixel */
+-		uint32_t v = s[x];
+-
+-		d[x] = m == 1u ? (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu) :
+-		    m == 2u ? 0xff000000u | (v & 0x0000ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu) : (v << 8) | 0xffu;
 +	static volatile uint32_t n642_pass26_run = 0;           /* v642: the 26 MHz pass is dropped */
 +	if (ok && n608_csi_run != 0 && n642_pass26_run != 0) {
 +		n641_pass26(h, sec);                            /* v641 */
- 	}
--	yoff = (n10_disp.off[ch] >> 16) & 0x1fffu;      /* v400: IDMA_SRC_OFFSET y = pan yoffset (scanned half) */
--	if (n10_disp.img[ch] != (N10_FB_WIDTH | (N10_FB_HEIGHT << 16)) || (n10_disp.off[ch] & 0x1fffu) != 0 ||
--	    sw < N10_FB_WIDTH || sh < N10_FB_HEIGHT + yoff || sw > 4096u || (n10_disp.base[ch] & 0xfffu) != 0 ||
--	    ((yoff * sw * 4u) & 0xfffu) != 0) {
--		why = "geometry";
--		goto out;
++	}
 +	if (ok && n608_csi_run != 0) {                          /* v608: CSIS2 and the D-PHY before the stream on, as the stock csi_s_stream */
 +		csi = n608_csi_on(sec[5]);
 +		if (csi) {
 +			dma = n609_dma_on();                    /* v609: VC0 DMA into the XNU buffer, only with the ISPPRE SysMMU in bypass */
 +		}
- 	}
--	for (uint32_t k = 0; k < 3; k++) {
--		if (n10_disp.mctrl[k] & 1u) {
--			uint64_t p = (uint64_t)n10_disp.mpt[k] << 12;
--			if (p == 0 || (mmus != 0 && p != pt)) {
--				why = "iommu";
--				goto out;
++	}
 +	static volatile uint32_t n640_llp = 0;                  /* v640: 0 = stock line length (DESIGN 218 D pass A), no 0x0342 write */
 +	if (ok && n640_llp != 0) {                              /* v638: tables loaded, the stream still off */
 +		if (n638_rd(h, &llp_pre) && llp_pre == n638_stock(sec)) {
@@ -35774,44 +36102,19 @@ index 499bbd6..d46cea3 100644
 +			llp_ok = n604_wr(h, N638_REG, N638_LLP, 2u) && n638_rd(h, &llp_rb) && llp_rb == N638_LLP;
 +			if (!llp_ok) {
 +				(void)n604_wr(h, N638_REG, llp_pre, 2u);
- 			}
--			pt = p;
--			mmus++;
++			}
 +		} else {
 +			llp_rb = llp_pre;
- 		}
++		}
 +		N548_LOG("N638L llp pre=%u ok=%u rb=%u\n", llp_pre, llp_ok ? 1u : 0u, llp_rb);
- 	}
--	if (mmus != 0 && mmus != 3) {
--		why = "iommu_mix";                      /* all three bypassed or all three on one table */
--		goto out;
--	}
--	if (pt != 0 && !n10_disp_in_dram(pt, 0x4000)) {
--		why = "pt";
--		goto out;
++	}
 +	if (ok) {
 +		ok = n604_run(h, sec[3], 4u);                   /* stream on */
- 	}
--	len = (uint64_t)sw * 4u * N10_FB_HEIGHT;         /* v400: the scanned rows only */
--	n10_disp_pt = pt;
--	n10_disp_iova = (uint64_t)n10_disp.base[ch] + (uint64_t)yoff * sw * 4u;
--	n10_disp_len = len;
--	if (n10_disp_iova + len > 0x100000000ull) {
--		why = "geometry";
--		goto out;
++	}
 +	if (ok && dma && n609_on != 0) {
 +		n620_land();                                    /* v625: the landing times from the stream on */
 +		n626_cmu("f1");                                 /* v626: after the first frames */
- 	}
--	for (uint64_t o = 0; o < len; o += 0x1000) {   /* v400: every 4 KiB page; contiguous pages form runs */
--		uint64_t p = n10_disp_pa(o);
--		if (o == 0) {
--			pa = p;
--		}
--		bad = n10_disp_page_bad(p);
--		if (bad != 0) {
--			why = "page";                   /* fault, DRAM, XNU RAM, XNU window, UFS DMA, pstore..arraydump, dss */
--			goto out;
++	}
 +	if (ok) {
 +		IOSleep(50);
 +		if (dma && n609_on != 0) {                      /* v613 D / E: five frames, natural and colour bar statistics, then the DMA off */
@@ -35838,11 +36141,7 @@ index 499bbd6..d46cea3 100644
 +			}
 +			n616_ph = 0;
 +			n617_z("camB");
- 		}
--		if (o == 0 || p != last + 0x1000) {
--			if (r < N10_DISP_RUNS) {
--				n10_disp_run[r].off = (uint32_t)o;
--				n10_disp_run[r].va = (vm_offset_t)p;
++		}
 +		for (i = 0; i < 4u; i++) {                      /* reads only: frame count 0x0005 (first byte) and 0x0002 */
 +			fc = id = 0xffffffffu;
 +			for (k = 0; k < 2u; k++) {
@@ -35857,8 +36156,7 @@ index 499bbd6..d46cea3 100644
 +						}
 +					}
 +				}
- 			}
--			r++;
++			}
 +			N548_LOG("N604S fc=%x id=%x i=%u\n", fc, id, i);
 +			if (csi) {
 +				n608_csi_obs(i);
@@ -35867,9 +36165,7 @@ index 499bbd6..d46cea3 100644
 +				n609_dma_off();                 /* v609: one frame is in (frame count + 2): output off before the stream off */
 +			}
 +			IOSleep(100);
- 		}
--		if (r <= N10_DISP_RUNS) {
--			n10_disp_run[r - 1].len += 0x1000u;
++		}
 +	}
 +	if (n609_on != 0) {                                     /* v609: also after a stopped table */
 +		n609_dma_off();
@@ -35883,7 +36179,7 @@ index 499bbd6..d46cea3 100644
 +		llp_rb = 0;
 +		llp_ok = n604_wr(h, N638_REG, llp_pre, 2u) && n638_rd(h, &llp_rb) && llp_rb == llp_pre;
 +		N548_LOG("N638L restore rb=%u ok=%u\n", llp_rb, llp_ok ? 1u : 0u);
-+	}
+ 	}
 +	if (csi) {
 +		n608_csi_off();
 +	}
@@ -35891,11 +36187,23 @@ index 499bbd6..d46cea3 100644
 +		n642_pass200(h, sec);                           /* v642 */
 +	}
 +	n617_z("stream");
-+}
+ }
+-#else
 +
-+static void
+ static void
+-n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
 +n597_chipid(void)
-+{
+ {
+-	const uint32_t m = n10_disp_swap_rb;
+-
+-	for (uint32_t x = 0; x < n; x++) {
+-		uint32_t v = s[x];
+-		if (m == 1u) {
+-			v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+-		} else if (m == 2u) {                   /* v399 ABGR8888 as bytes R,G,B,A; alpha 0xff */
+-			v = 0xff000000u | (v & 0x0000ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+-		} else if (m == 3u) {                   /* v399 ABGR8888 as bytes A,B,G,R; alpha 0xff */
+-			v = (v << 8) | 0xffu;
 +	static const uint16_t gate_off[2] = { 0x2044, 0x2048 };
 +	vm_offset_t cmu = n658_map(0x10800000u, 0x3000), top = n658_map(0x1a240000u, 0x3000);
 +	vm_offset_t pinc = n658_map(0x10830000u, 0x1000), ping = n658_map(0x10430000u, 0x1000), h = n658_map(0x10880000u, 0x1000);
@@ -35916,15 +36224,8 @@ index 499bbd6..d46cea3 100644
 +			N550_W(cmu, gate_off[i], v | (1u << 21));
 +			gate_set |= 1u << i;
  		}
--		last = p;
--		n10_disp_pages++;
+-		d[x] = v;
  	}
--	n10_disp_otf = r > N10_DISP_RUNS ? 1u : 0u;    /* v400: too fragmented -> map on the fly per copy */
--	for (uint32_t i = 0; n10_disp_otf == 0 && i < r; i++) {
--		vm_offset_t v = ml_io_map_wcomb(n10_disp_run[i].va, (vm_size_t)n10_disp_run[i].len);
--		if (v == 0) {
--			why = "map";
--			goto out;
 +	con = N550_R(pinc, 0x60);                               /* row 2: gpc0-4/5 */
 +	pud = N550_R(pinc, 0x68);
 +	drv = N550_R(pinc, 0x6c);
@@ -35995,20 +36296,8 @@ index 499bbd6..d46cea3 100644
 +			N548_LOG("N603M qch set=%x\n", n603_qch_v | 2u);
 +		} else {
 +			N548_LOG("N603M skip qch=%x\n", n603_qch_v);
- 		}
--		n10_disp_run[i].va = v;
- 	}
--	n10_disp_nrun = r;
--	n10_disp_stride = sw * 4u;
--	n10_disp_swap_rb = (fmt == 2 || fmt == 6) ? 1u : 0u;
--	if (fmt == 1) {
--		/* v399: byte order of ABGR8888 from the alpha byte of the opaque Linux frame (reads only) */
--		uint32_t a0 = 0, a3 = 0;
--		for (uint32_t k = 0; k < 64; k++) {     /* v400: checked PAs, read through the phys window */
--			uint32_t px = ml_phys_read_word_64(n10_disp_pa(
--			    (uint64_t)(23u + 47u * k) * n10_disp_stride + (uint64_t)(11u + 22u * k) * 4u));
--			a0 += (px & 0xffu) == 0xffu ? 1u : 0u;
--			a3 += (px >> 24) == 0xffu ? 1u : 0u;
++		}
++	}
 +	IODelay(9000);
 +	for (i = 0; i < 256u; i++) {                            /* v601: MCLK at the pad gpc1-5; a running clock gives a mixed count */
 +		ones += (N550_R(pinc, 0x84) >> 5) & 1u;
@@ -36054,13 +36343,7 @@ index 499bbd6..d46cea3 100644
 +		val = 0;
 +		if (ptr) {
 +			ack = n597_xfer(h, 1, &val, &isr, false);
- 		}
--		/* v401: dominance rule; IDMA format 1 = memory bytes R,G,B,A (dpu20 word-order names), so only mode 2 arms */
--		n10_disp_swap_rb = (a3 >= 32u && a0 == 0) ? 2u : (a0 >= 32u && a3 == 0) ? 3u : 0u;
--		n10_dsslog_trace("N399O fmt=%u a0=%u a3=%u mode=%u", fmt, a0, a3, n10_disp_swap_rb);
--		if (n10_disp_swap_rb != 2u) {
--			why = "order";
--			goto out;
++		}
 +		N548_LOG("N601R retry ptr=%u ack=%u gpc0 dat=%x\n", ptr ? 1u : 0u, ack ? 1u : 0u, N550_R(pinc, 0x64));
 +	}
 +	N548_LOG("N597S ack=%u reg=%04x val=%04x\n", ack ? 1u : 0u, N597_REG, val);
@@ -36073,28 +36356,8 @@ index 499bbd6..d46cea3 100644
 +		static volatile uint32_t n606_stream_run = 1;  /* v606: run flag of the camera stream */
 +		if (n606_stream_run != 0) {
 +			n604_stream(h);                         /* v605: stops the stream itself, then the unwind below */
- 		}
- 	}
--	n10_disp_trig0 = n10_disp.trig;
--	__atomic_store_n(&n10_disp_armed, 1u, __ATOMIC_RELEASE);
--out:
--	n10_dsslog_trace("N400P pages=%u/%u runs=%u bad=%u yoff=%u map=%s", n10_disp_pages,
--	    (uint32_t)((len + 0xfffu) >> 12), r, bad, yoff, n10_disp_otf ? "otf" : "wc_runs");
--	n10_dsslog_trace("N398A arm=%u why=%s win=%u ch=%u fmt=%u src=%ux%u mmus=%u pa_mb=0x%llx len=%llu",
--	    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), why, win, ch, fmt, sw, sh, mmus,
--	    (unsigned long long)(pa >> 20), (unsigned long long)len);
--}
--
--/* FNV-1a over 64 diagonal pixels of the source frame (sample hash). */
--static uint32_t
--n10_disp_sample(const uint8_t *src, uint32_t bpr)
--{
--	uint32_t h = 2166136261u;
--
--	for (uint32_t i = 0; i < 64; i++) {
--		const uint8_t *p = src + (uint64_t)(i * (N10_FB_HEIGHT / 64)) * bpr + (uint64_t)(i * (N10_FB_WIDTH / 64)) * 4u;
--		for (uint32_t b = 0; b < 4; b++) {
--			h = (h ^ p[b]) * 16777619u;
++		}
++	}
 +	N550_W(h, 0x20, 0);
 +unwind:
 +	N548_LOG("N597S off mclk=%u/%u rst=%u ctl=%u/%u pin=%x gate=%x\n", top_set, mclk_set, rst_set, ctl_set, usi_set, pin_set, gate_set);
@@ -36132,20 +36395,13 @@ index 499bbd6..d46cea3 100644
 +	for (i = 0; i < 2u; i++) {
 +		if ((gate_set >> i & 1u) != 0) {
 +			N550_W(cmu, gate_off[i], N550_R(cmu, gate_off[i]) & ~(1u << 21));
- 		}
- 	}
--	return h;
++		}
++	}
 +	N548_LOG("N597S done\n");
  }
+-#endif /* N481F_ASYNC */
  
--/* v400: n source pixels (BGRA) into the window buffer in the armed byte order (the 0064 / 0065 conversions). */
--#if N481F_ASYNC
--/* v481 D2: two pixels per 64 bit word, no per pixel branch (the mode is chosen once); lanes never mix */
--static inline uint64_t
--n481_cv1(uint64_t w)
--{
--	return (w & 0xff00ff00ff00ff00ull) | ((w & 0x000000ff000000ffull) << 16) | ((w >> 16) & 0x000000ff000000ffull);
--}
+-/* v400: the visible pixels of scanned-row bytes [o, end) (end <= n10_disp_len) into va (= mapping of offset o). */
 +/*
 + * v613 (0277), DESIGN section 190, user approved (USER-V613-CAMERA-TESTPATTERN-PCBT-REAR-APPROVAL-20261221, "78" and "승인"): the rear camera
 + * S5K2L4 up to its chip ID, nothing streamed (the setfile / CSIS0 stream part is not in this build). Stock order of sensor_2l4_power_setpin, power_seq_id 0:
@@ -36168,14 +36424,19 @@ index 499bbd6..d46cea3 100644
 +	{ 0x05, 0x2c, 0x2c },                                   /* LDO3 VDDIO_1.8V_CAM */
 +	{ 0x04, 0x20, 0x20 },                                   /* LDO2 VDDQ_1.1V_CAM */
 +};
- 
--static inline uint64_t
--n481_cv2(uint64_t w)
-+static void
++
+ static void
+-n10_disp_put(uint64_t o, uint64_t end, vm_offset_t va, const uint32_t *src, uint32_t bpr)
 +n613_ldo_off(vm_offset_t ch, uint32_t div, uint32_t n, const uint32_t *orig, uint32_t done)
  {
--	return 0xff000000ff000000ull | (w & 0x0000ff000000ff00ull) | ((w & 0x000000ff000000ffull) << 16) |
--	       ((w >> 16) & 0x000000ff000000ffull);
+-	const uint64_t o0 = o;
+-
+-	while (o < end) {
+-		uint32_t y = (uint32_t)(o / n10_disp_stride), x = (uint32_t)(o % n10_disp_stride) / 4u;
+-		uint64_t stop = (uint64_t)y * n10_disp_stride + N10_FB_WIDTH * 4u;
+-		if (x >= N10_FB_WIDTH) {                /* stride padding: next row */
+-			o = (uint64_t)(y + 1) * n10_disp_stride;
+-			continue;
 +	while (done != 0) {
 +		done--;
 +		if (!n596_wr(ch, n613_ldo[done].reg, orig[done])) {
@@ -36183,19 +36444,41 @@ index 499bbd6..d46cea3 100644
 +			if (!n596_wr(ch, n613_ldo[done].reg, orig[done])) {
 +				N548_LOG("N613U ldo write failed reg=%02x\n", n613_ldo[done].reg);
 +			}
-+		}
+ 		}
+-		stop = stop < end ? stop : end;
+-		n10_disp_cvt((uint32_t *)(va + (o - o0)), src + (uint64_t)y * (bpr / 4u) + x,
+-		    (uint32_t)((stop - o) / 4u));
+-		o = stop;
 +		IODelay(1000);
-+	}
+ 	}
  }
  
--static inline uint64_t
--n481_cv3(uint64_t w)
-+/*
+-/* v482 (0149) D4: per frame read (compare + snapshot) / write (convert + store) ticks and changed bands, set by the frame body (single in flight) */
+-static uint64_t n482_rd_t, n482_wr_t, n482d_rdsum, n482d_wrsum, n482d_bdsum;
+-static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
+-#if N481F_ASYNC
+ /*
+- * v482 (0149, ios16_wifi5m_0149) D4: copy only the changed 64 row bands. The present thread keeps a snapshot of the source
+- * frame it last converted (n482_sh, packed rows of N10_FB_WIDTH pixels, allocated by the display timer thread call in thread
+- * context; NULL = full copy as v481). A band is compared row by row with the live source; a changed band is first copied
+- * into the snapshot and then converted FROM the snapshot, so the scanned rows always equal the conversion of the snapshot
+- * (a source changing during the copy cannot leave them stale: the next frame sees the difference). Full copy (every band)
+- * for the first frame, after any geometry / run / mode change (n482_key) and after any frame that did not go through here
+- * (console, black row, map=otf: n482_valid cleared). Frame body only (single in flight); not reachable from the timer
+- * interrupt: no lock, no allocation, no log call.
 + * v651 (0314), DESIGN 229 C, handoff/V651-REAR-CAMERA-FIRST-FRAME-STANDING-APPROVAL-RECORD-20261224: the first picture of the rear main sensor S5K2L4
 + * (2016 x 1134 RAW10, VC0), called by n613_rear only for "camrear", with the rails, clock and reset on until the stream is off. Sensor tables: section 9 of the private
 + * blob; 0x0114 = 0x0100 (2 lanes), stream 0x0100. CSIS0 0x17030000 (0x17030500 = 1), D-PHY 0x19160B00, isolation PMU 0x1586070C, reset 0x17020500 bit0, DMA 0x170A0000
 + * into the same 4 MiB buffer. v652: 2 lanes only (the 4 lane attempt is gone). No focus motor, stabiliser, flash or voltage write.
-+ */
+  */
+-#define N482_BAND               64u
+-#define N482_NB                 ((N10_FB_HEIGHT + N482_BAND - 1u) / N482_BAND)
+-static uint32_t *n482_sh;
+-static uint64_t n482_key;
+-static uint32_t n482_valid;
+-
+-static void
+-n482_put_range(uint64_t lo, uint64_t hi, const uint32_t *src, uint32_t bpr)
 +#define N651_H          1134u
 +#define N651_W          2016u
 +#define N651_STRIDE     3024u
@@ -36207,59 +36490,25 @@ index 499bbd6..d46cea3 100644
 +static uint32_t
 +n651_stats(uint32_t *lines_out)
  {
--	return ((w & 0x00ffffff00ffffffull) << 8) | 0x000000ff000000ffull;
--}
+-	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
+-		uint64_t a = n10_disp_run[i].off, b = a + n10_disp_run[i].len;
 +	const volatile uint64_t *q = (const volatile uint64_t *)n609_va;
 +	const uint8_t *p8 = (const uint8_t *)n651_row;
 +	uint32_t i, x, y, v, end, lines, mn = 4095u, mx = 0;
 +	uint64_t sum = 0;
  
--#define N481_CVT_LOOP(FN) \
--	for (; x + 8u <= n; x += 8u) { \
--		uint64_t a, b, c, e; \
--		memcpy(&a, s + x, 8); \
--		memcpy(&b, s + x + 2u, 8); \
--		memcpy(&c, s + x + 4u, 8); \
--		memcpy(&e, s + x + 6u, 8); \
--		a = FN(a); \
--		b = FN(b); \
--		c = FN(c); \
--		e = FN(e); \
--		memcpy(d + x, &a, 8); \
--		memcpy(d + x + 2u, &b, 8); \
--		memcpy(d + x + 4u, &c, 8); \
--		memcpy(d + x + 6u, &e, 8); \
--	} \
--	for (; x + 2u <= n; x += 2u) { \
--		uint64_t a; \
--		memcpy(&a, s + x, 8); \
--		a = FN(a); \
--		memcpy(d + x, &a, 8); \
+-		b = b < n10_disp_len ? b : n10_disp_len;
+-		a = a > lo ? a : lo;
+-		b = b < hi ? b : hi;
+-		if (a < b) {
+-			n10_disp_put(a, b, n10_disp_run[i].va + (vm_offset_t)(a - n10_disp_run[i].off), src, bpr);
 +	*lines_out = 0;
 +	if (n609_va == NULL) {
 +		return 0;
- 	}
--
--static void
--n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
--{
--	const uint32_t m = n10_disp_swap_rb;
--	uint32_t x = 0;
--
--	if (m == 1u) {
--		N481_CVT_LOOP(n481_cv1)
--	} else if (m == 2u) {
--		N481_CVT_LOOP(n481_cv2)
--	} else if (m == 3u) {
--		N481_CVT_LOOP(n481_cv3)
--	} else {
--		memcpy(d, s, (size_t)n * 4u);
--		return;
++	}
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	for (i = N609_BUF / 8u; i != 0u && q[i - 1u] == 0x5a5a5a5a5a5a5a5aull; i--) {
- 	}
--	if (x < n) {                                    /* the odd last pixel */
--		uint32_t v = s[x];
++	}
 +	end = i * 8u;
 +	lines = end + 16u >= N651_STRIDE ? (end + 16u - N651_STRIDE) / N651_STRIDE + 1u : 0u;
 +	lines = lines < N651_H ? lines : N651_H;
@@ -36269,78 +36518,60 @@ index 499bbd6..d46cea3 100644
 +		}
 +		for (x = 0; x < N651_W; x++) {
 +			const uint8_t *p = p8 + (x >> 1) * 3u;
- 
--		d[x] = m == 1u ? (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu) :
--		    m == 2u ? 0xff000000u | (v & 0x0000ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu) : (v << 8) | 0xffu;
++
 +			v = (x & 1u) == 0u ? ((((uint32_t)p[1] & 0xfu) << 8) | p[0]) : (((uint32_t)p[2] << 4) | (p[1] >> 4));
 +			mn = v < mn ? v : mn;
 +			mx = v > mx ? v : mx;
 +			sum += v;
-+		}
+ 		}
  	}
 +	*lines_out = lines;
 +	N548_LOG("N651S sum=%llu min=%u max=%u mean=%u\n", (unsigned long long)sum, lines != 0u ? mn : 0u, mx, lines != 0u ? (uint32_t)(sum / ((uint64_t)lines * N651_W)) : 0u);
 +	return end;
  }
--#else
-+
-+/*
+ 
+ /*
+- * v485 (0152) D6: hash of the live source rows y .. ye - 1 (4 independent lanes of (lane ^ word) * odd constant over 64 bit words, loads
+- * through memcpy, prefetch 512 bytes ahead, final mix). A change of one word always changes its lane (multiplication by an odd constant
+- * is a bijection); a hash is kept per band (n482_bh) instead of comparing with the snapshot, so an unchanged band is read once, not
+- * twice. Frame body only: no lock, no allocation, no log call.
 + * v652 (0315), DESIGN 230 D, handoff/V652-REAR-CAMERA-EXPOSURE-LIVEVIEW-STANDING-APPROVAL-RECORD-20261224: one session on 2 lanes: colour bars
 + * (0x0600), two real passes (exposure 0x61C0, gain x1 and x16), then the 10 s live view. The 4 lane attempt is gone. Every written sensor register is read before
 + * and written back after the stream off.
-+ */
+  */
+-static uint64_t n482_bh[N482_NB];
+-static uint64_t n485d_rusum, n485d_rcsum, n485d_hssum;
+-static uint32_t n485d_run, n485d_rcn, n485d_cpu, n485d_cpum;
 +static_assert(N678_RH == N651_H / 2u && N651_STRIDE == 3u * (N651_W / 2u) && N609_STRIDE == 3u * (2u * N648_PW) && 4u * N648_PH == N609_ROWS, "n678 sizes");
 +static_assert(N651_STRIDE == N648_SMAX && 2u * (N651_W / 4u) <= N10_FB_WIDTH && N648_Y0 + 2u * (N651_H / 4u) <= N10_FB_HEIGHT && (N651_W / 4u) * (N651_H / 4u) <= N648_PW * N648_PH,
 +    "n652 rear picture inside the canvas and the n648 buffers");
-+
+ 
+-static inline uint64_t
+-n485_bandhash(const uint32_t *src, uint32_t bpr, uint32_t y, uint32_t ye)
 +/* skip three frames after a register write (at most 300 ms) */
- static void
--n10_disp_cvt(uint32_t *d, const uint32_t *s, uint32_t n)
++static void
 +n652_skip(void)
  {
--	const uint32_t m = n10_disp_swap_rb;
+-	const uint64_t m = 0x9fb21c651e98df25ull;
+-	uint64_t l0 = 0x9e3779b97f4a7c15ull, l1 = 0xc2b2ae3d27d4eb4full, l2 = 0x165667b19e3779f9ull, l3 = 0x27d4eb2f165667c5ull;
 +	uint32_t i, n = 0, now, last = N550_R(n608_csis, 0x100u);
  
--	for (uint32_t x = 0; x < n; x++) {
--		uint32_t v = s[x];
--		if (m == 1u) {
--			v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
--		} else if (m == 2u) {                   /* v399 ABGR8888 as bytes R,G,B,A; alpha 0xff */
--			v = 0xff000000u | (v & 0x0000ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
--		} else if (m == 3u) {                   /* v399 ABGR8888 as bytes A,B,G,R; alpha 0xff */
--			v = (v << 8) | 0xffu;
+-	for (uint32_t r = y; r < ye; r++) {
+-		const uint8_t *p = (const uint8_t *)(src + (uint64_t)r * (bpr / 4u));
 +	for (i = 0; i < 150u && n < 3u; i++) {
 +		IOSleep(2);
 +		now = N550_R(n608_csis, 0x100u);
 +		if (now != last) {
 +			last = now;
 +			n++;
- 		}
--		d[x] = v;
- 	}
- }
--#endif /* N481F_ASYNC */
- 
--/* v400: the visible pixels of scanned-row bytes [o, end) (end <= n10_disp_len) into va (= mapping of offset o). */
--static void
--n10_disp_put(uint64_t o, uint64_t end, vm_offset_t va, const uint32_t *src, uint32_t bpr)
++		}
++	}
++}
++
 +/* one frame into the buffer: output on, wait for its start, output off, wait for its end (as n648_view); the buffer then holds still */
 +static bool
 +n652_grab(vm_offset_t vc, uint32_t *full, uint32_t *err, uint32_t *over, uint32_t *isrc)
- {
--	const uint64_t o0 = o;
--
--	while (o < end) {
--		uint32_t y = (uint32_t)(o / n10_disp_stride), x = (uint32_t)(o % n10_disp_stride) / 4u;
--		uint64_t stop = (uint64_t)y * n10_disp_stride + N10_FB_WIDTH * 4u;
--		if (x >= N10_FB_WIDTH) {                /* stride padding: next row */
--			o = (uint64_t)(y + 1) * n10_disp_stride;
--			continue;
--		}
--		stop = stop < end ? stop : end;
--		n10_disp_cvt((uint32_t *)(va + (o - o0)), src + (uint64_t)y * (bpr / 4u) + x,
--		    (uint32_t)((stop - o) / 4u));
--		o = stop;
++{
 +	volatile uint64_t *tail = (volatile uint64_t *)(n609_va + N651_STRIDE * N651_H - 8u);
 +	uint32_t v;
 +
@@ -36355,7 +36586,7 @@ index 499bbd6..d46cea3 100644
 +	n608_rmw(vc, 0x00u, 0u, 2u, 0u);
 +	if (!n648_wait(vc, 0x100u)) {                           /* FRM_END */
 +		return false;
- 	}
++	}
 +	v = N550_R(vc, 0x408u);
 +	*err += (v & 0x1000u) != 0 || N550_R(vc, 0x418u) != 0 ? 1u : 0u;
 +	v = N550_R(n608_csis, N623_INT0);
@@ -36365,42 +36596,25 @@ index 499bbd6..d46cea3 100644
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	*full += *tail != 0x5a5a5a5a5a5a5a5aull ? 1u : 0u;
 +	return true;
- }
++}
  
--/* v482 (0149) D4: per frame read (compare + snapshot) / write (convert + store) ticks and changed bands, set by the frame body (single in flight) */
--static uint64_t n482_rd_t, n482_wr_t, n482d_rdsum, n482d_wrsum, n482d_bdsum;
--static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
--#if N481F_ASYNC
--/*
-- * v482 (0149, ios16_wifi5m_0149) D4: copy only the changed 64 row bands. The present thread keeps a snapshot of the source
-- * frame it last converted (n482_sh, packed rows of N10_FB_WIDTH pixels, allocated by the display timer thread call in thread
-- * context; NULL = full copy as v481). A band is compared row by row with the live source; a changed band is first copied
-- * into the snapshot and then converted FROM the snapshot, so the scanned rows always equal the conversion of the snapshot
-- * (a source changing during the copy cannot leave them stale: the next frame sees the difference). Full copy (every band)
-- * for the first frame, after any geometry / run / mode change (n482_key) and after any frame that did not go through here
-- * (console, black row, map=otf: n482_valid cleared). Frame body only (single in flight); not reachable from the timer
-- * interrupt: no lock, no allocation, no log call.
-- */
--#define N482_BAND               64u
--#define N482_NB                 ((N10_FB_HEIGHT + N482_BAND - 1u) / N482_BAND)
--static uint32_t *n482_sh;
--static uint64_t n482_key;
--static uint32_t n482_valid;
+-		for (uint32_t o = 0; o < N10_FB_WIDTH * 4u; o += 32u) {
+-			uint64_t w0, w1, w2, w3;
 +static uint64_t n652_prev[2][N651_STRIDE / 8u];
  
+-			__builtin_prefetch(p + o + 512u, 0, 0);
+-			memcpy(&w0, p + o, 8);
+-			memcpy(&w1, p + o + 8u, 8);
+-			memcpy(&w2, p + o + 16u, 8);
+-			memcpy(&w3, p + o + 24u, 8);
+-			l0 = (l0 ^ w0) * m;
+-			l1 = (l1 ^ w1) * m;
+-			l2 = (l2 ^ w2) * m;
+-			l3 = (l3 ^ w3) * m;
 +/* v689, DESIGN 264 F 2: the means of the middle half of each of the 8 column blocks, per colour position, from two of every 16 lines */
- static void
--n482_put_range(uint64_t lo, uint64_t hi, const uint32_t *src, uint32_t bpr)
++static void
 +n689_mid(uint32_t blk[4][8])
- {
--	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
--		uint64_t a = n10_disp_run[i].off, b = a + n10_disp_run[i].len;
--
--		b = b < n10_disp_len ? b : n10_disp_len;
--		a = a > lo ? a : lo;
--		b = b < hi ? b : hi;
--		if (a < b) {
--			n10_disp_put(a, b, n10_disp_run[i].va + (vm_offset_t)(a - n10_disp_run[i].off), src, bpr);
++{
 +	const volatile uint64_t *q = (const volatile uint64_t *)n609_va;
 +	const uint8_t *cur = (const uint8_t *)n651_row;
 +	const uint32_t bw = N651_W / 8u;
@@ -36431,43 +36645,41 @@ index 499bbd6..d46cea3 100644
 +			blk[c][b] = num[c][b] != 0u ? sum[c][b] / num[c][b] : 0u;
  		}
  	}
+-	l0 ^= l0 >> 31;
+-	l1 ^= l1 >> 29;
+-	l2 ^= l2 >> 27;
+-	l3 ^= l3 >> 25;
+-	l0 = ((l0 * m + l1) * m + l2) * m + l3;
+-	return l0 ^ (l0 >> 32);
  }
  
  /*
-- * v485 (0152) D6: hash of the live source rows y .. ye - 1 (4 independent lanes of (lane ^ word) * odd constant over 64 bit words, loads
-- * through memcpy, prefetch 512 bytes ahead, final mix). A change of one word always changes its lane (multiplication by an odd constant
-- * is a bijection); a hash is kept per band (n482_bh) instead of comparing with the snapshot, so an unchanged band is read once, not
-- * twice. Frame body only: no lock, no allocation, no log call.
+- * v486 D9: the lower half of the 64 row bands is hashed by a second thread (osfmk/arm64/note10/n10_wifi.c n486h, bound to cpu 7). The
+- * frame body publishes the job (source, stride, generation n486_hgen, release), kicks the thread and hashes the upper half itself;
+- * n486h_work (helper) writes n486_hh and sets n486_hdone = generation (release). The frame body waits at most 30 ms; a timeout
+- * cancels the job (generation + 1), turns the helper off for the boot (n486_hoff) and hashes the lower half itself. No lock, no allocation.
 + * whole frame statistics of 10 bit pixels: mean and standard deviation x 100, min, max, nd = mean |p(x) - p(x - 2)| x 100 (noise between same colours),
 + * d = largest difference to the line two above, blk = the means of 8 column blocks for each of the 4 colour positions
   */
--static uint64_t n482_bh[N482_NB];
--static uint64_t n485d_rusum, n485d_rcsum, n485d_hssum;
--static uint32_t n485d_run, n485d_rcn, n485d_cpu, n485d_cpum;
+-static uint64_t n486_hh[N482_NB];
+-static const uint32_t *n486_hsrc;
+-static uint32_t n486_hbpr, n486_hgen, n486_hdone, n486_hoff, n486_h2, n486_hto;
+-static uint64_t n486_busy, n486_t0;
+-extern "C" uint32_t n486h_up;                           /* n10_wifi.c: the helper runs, bound to cpu 7 */
+-extern "C" void n486h_kick(void);                       /* n10_wifi.c: thread_wakeup */
 -
--static inline uint64_t
--n485_bandhash(const uint32_t *src, uint32_t bpr, uint32_t y, uint32_t ye)
+-extern "C" void n486h_work(void);
+-extern "C" void
+-n486h_work(void)
 +static void
 +n652_stats(uint32_t *mean, uint32_t *sd, uint32_t *mn, uint32_t *mx, uint32_t *nd, uint32_t *d, uint32_t blk[4][8])
  {
--	const uint64_t m = 0x9fb21c651e98df25ull;
--	uint64_t l0 = 0x9e3779b97f4a7c15ull, l1 = 0xc2b2ae3d27d4eb4full, l2 = 0x165667b19e3779f9ull, l3 = 0x27d4eb2f165667c5ull;
+-	uint32_t g = __atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE);
+-	const uint32_t *src = n486_hsrc;
+-	uint32_t bpr = n486_hbpr;
 -
--	for (uint32_t r = y; r < ye; r++) {
--		const uint8_t *p = (const uint8_t *)(src + (uint64_t)r * (bpr / 4u));
--
--		for (uint32_t o = 0; o < N10_FB_WIDTH * 4u; o += 32u) {
--			uint64_t w0, w1, w2, w3;
--
--			__builtin_prefetch(p + o + 512u, 0, 0);
--			memcpy(&w0, p + o, 8);
--			memcpy(&w1, p + o + 8u, 8);
--			memcpy(&w2, p + o + 16u, 8);
--			memcpy(&w3, p + o + 24u, 8);
--			l0 = (l0 ^ w0) * m;
--			l1 = (l1 ^ w1) * m;
--			l2 = (l2 ^ w2) * m;
--			l3 = (l3 ^ w3) * m;
+-	if (g == __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE)) {
+-		return;
 +	const volatile uint64_t *q = (const volatile uint64_t *)n609_va;
 +	const uint8_t *cur = (const uint8_t *)n651_row;
 +	uint64_t sum = 0, sq = 0, ds = 0, var;
@@ -36506,7 +36718,13 @@ index 499bbd6..d46cea3 100644
 +		for (i = 0; i < N651_STRIDE / 8u; i++) {
 +			n652_prev[y & 1u][i] = n651_row[i];
 +		}
-+	}
+ 	}
+-	for (uint32_t b = N482_NB / 2u; b < N482_NB; b++) {
+-		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
+-		uint64_t h = n485_bandhash(src, bpr, y, ye);
+-
+-		if (__atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != g) {
+-			return;                                 /* cancelled or a newer job: the next call takes it */
 +	*mean = (uint32_t)(sum * 100u / ((uint64_t)N651_W * N651_H));
 +	var = sq * 10000u / ((uint64_t)N651_W * N651_H);
 +	var = var > (uint64_t)*mean * *mean ? var - (uint64_t)*mean * *mean : 0u;
@@ -36519,39 +36737,21 @@ index 499bbd6..d46cea3 100644
 +		for (i = 0; i < 8u; i++) {
 +			blk[c][i] = acc[c][i] / ((N651_W / 16u) * (N651_H / 2u));
  		}
+-		n486_hh[b] = h;
  	}
--	l0 ^= l0 >> 31;
--	l1 ^= l1 >> 29;
--	l2 ^= l2 >> 27;
--	l3 ^= l3 >> 25;
--	l0 = ((l0 * m + l1) * m + l2) * m + l3;
--	return l0 ^ (l0 >> 32);
+-	__atomic_store_n(&n486_hdone, g, __ATOMIC_RELEASE);
  }
  
--/*
-- * v486 D9: the lower half of the 64 row bands is hashed by a second thread (osfmk/arm64/note10/n10_wifi.c n486h, bound to cpu 7). The
-- * frame body publishes the job (source, stride, generation n486_hgen, release), kicks the thread and hashes the upper half itself;
-- * n486h_work (helper) writes n486_hh and sets n486_hdone = generation (release). The frame body waits at most 30 ms; a timeout
-- * cancels the job (generation + 1), turns the helper off for the boot (n486_hoff) and hashes the lower half itself. No lock, no allocation.
-- */
--static uint64_t n486_hh[N482_NB];
--static const uint32_t *n486_hsrc;
--static uint32_t n486_hbpr, n486_hgen, n486_hdone, n486_hoff, n486_h2, n486_hto;
--static uint64_t n486_busy, n486_t0;
--extern "C" uint32_t n486h_up;                           /* n10_wifi.c: the helper runs, bound to cpu 7 */
--extern "C" void n486h_kick(void);                       /* n10_wifi.c: thread_wakeup */
+-extern "C" uint32_t n486h_pend(void);
+-extern "C" uint32_t
+-n486h_pend(void)
 +#define N652_FRAMES     5u
- 
--extern "C" void n486h_work(void);
--extern "C" void
--n486h_work(void)
++
 +/* one session: CSIS0 + D-PHY, DMA, stream on, pass P, passes R1 / R2, live view, everything off */
 +static void
 +n651_pass(vm_offset_t h, uint32_t at, const uint32_t pre[5])
  {
--	uint32_t g = __atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE);
--	const uint32_t *src = n486_hsrc;
--	uint32_t bpr = n486_hbpr;
+-	return __atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) ? 1u : 0u;
 +	static const uint32_t rreg[4] = { 0x021eu, 0x0202u, 0x0702u, 0x0204u };
 +	uint32_t frames = 0, full = 0, err = 0, over = 0, drop = 0, isrc = 0, lines = 0, size = 0, i, k, f, d0, code, vdrop = 0, view = 0;
 +	uint32_t mean, sd, mn, mx, nd, dl, top, pf, pe, po, rf = 0, re = 0, ro = 0, rn = 0, val[4];
@@ -36672,12 +36872,23 @@ index 499bbd6..d46cea3 100644
 +	n646_pm = 2u;
 +	n642_div = 3u;
 +	n616_ph = 0;
-+}
+ }
  
--	if (g == __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE)) {
-+static void
+ static void
+-n482_copy(const uint32_t *src, uint32_t bpr)
 +n651_stream(vm_offset_t h, uint32_t id)
-+{
+ {
+-	uint32_t *sh = n482_sh;
+-	const uint32_t rw = N10_FB_WIDTH * 4u;
+-	uint64_t key = 0xcbf29ce484222325ull;
+-	bool full, sp = false;
+-	uint64_t hs = 0, ns = 0, c0 = mach_absolute_time(), t0, hb[N482_NB];
+-	uint32_t g = 0, nh = N482_NB;
+-
+-	n486_t0 = n486_t0 != 0 ? n486_t0 : c0;
+-	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
+-		key = (key ^ n10_disp_run[i].off ^ ((uint64_t)n10_disp_run[i].len << 32)) * 0x100000001b3ull;
+-		key = (key ^ (uint64_t)n10_disp_run[i].va) * 0x100000001b3ull;
 +	static const uint32_t reg[5] = { 0x021eu, 0x0202u, 0x0702u, 0x0204u, 0x0600u };       /* the stock write order; test pattern last */
 +	uint32_t sec[14], rows, pre[5] = { 0, 0, 0, 0, 0 }, rb[5] = { 0, 0, 0, 0, 0 }, p114 = 0, r114 = 0, r100 = 0xffffu, i;
 +	vm_offset_t csis = n608_csis, dphy = n608_dphy, rcsis, rdphy, rdma;
@@ -36686,14 +36897,20 @@ index 499bbd6..d46cea3 100644
 +	N548_LOG("N651R id=%04x\n", id);
 +	if (!n604_check(sec)) {
 +		N548_LOG("N651T blob bad\n");
- 		return;
++		return;
  	}
--	for (uint32_t b = N482_NB / 2u; b < N482_NB; b++) {
--		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
--		uint64_t h = n485_bandhash(src, bpr, y, ye);
--
--		if (__atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != g) {
--			return;                                 /* cancelled or a newer job: the next call takes it */
+-	key = (key ^ n10_disp_stride ^ ((uint64_t)n10_disp_swap_rb << 32) ^ n10_disp_len) * 0x100000001b3ull;
+-	full = n482_valid == 0 || key != n482_key;
+-	n482_valid = 0;                                 /* valid again only after a complete pass */
+-	t0 = mach_absolute_time();
+-	if (__atomic_load_n(&n486h_up, __ATOMIC_ACQUIRE) != 0 && n486_hoff == 0) {  /* v486 D9: lower half of the bands on cpu 7 */
+-		n486_hsrc = src;
+-		n486_hbpr = bpr;
+-		g = n486_hgen + 1u;
+-		__atomic_store_n(&n486_hgen, g, __ATOMIC_RELEASE);
+-		n486h_kick();
+-		sp = true;
+-		nh = N482_NB / 2u;
 +	n687_r2at = sec[12];
 +	n687_r30at = sec[13];
 +	n644_quiet = 1u;
@@ -36724,8 +36941,7 @@ index 499bbd6..d46cea3 100644
 +		} else {
 +			ewrote = true;
 +			n651_pass(h, sec[9], pre);
- 		}
--		n486_hh[b] = h;
++		}
 +		n608_csis = csis;
 +		n608_dphy = dphy;
 +		n608_iso_ofs = 0x730u;
@@ -36746,40 +36962,30 @@ index 499bbd6..d46cea3 100644
 +		}
 +		N548_LOG("N652B exp=%x gain=%x r21e=%x r702=%x tp=%x ok=%u\n", rb[1], rb[3], rb[0], rb[2], rb[4], a ? 1u : 0u);
  	}
--	__atomic_store_n(&n486_hdone, g, __ATOMIC_RELEASE);
--}
+-	for (uint32_t b = 0; b < nh; b++) {             /* v485 D6: the hash of the live band, not a compare with the snapshot */
+-		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
 -
--extern "C" uint32_t n486h_pend(void);
--extern "C" uint32_t
--n486h_pend(void)
--{
--	return __atomic_load_n(&n486_hgen, __ATOMIC_ACQUIRE) != __atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) ? 1u : 0u;
+-		hb[b] = n485_bandhash(src, bpr, y, ye);
 +	if (wrote) {                                            /* also after a failed write or read back */
 +		(void)n604_wr(h, 0x0114u, p114, 2u);
 +		r114 = 0;
 +		(void)n643_rd(h, 0x0114u, &r114);
-+	}
+ 	}
+-	if (sp) {
+-		uint64_t lim = 0;
 +	(void)n643_rd(h, 0x0100u, &r100);
 +	N548_LOG("N651B sensor 100=%x 114=%x/%x iso=%x rst=%x dma=%x ok=%u\n", r100 >> 8, r114, p114, n608_pmu != 0 ? N550_R(n608_pmu, 0x70cu) : 0u,
 +	    n608_sys != 0 ? N550_R(n608_sys, 0x500u) : 0u, rdma != 0 ? N550_R(rdma, 0x00u) : 0u, (r100 >> 8) == 0u && r114 == p114 ? 1u : 0u);
 +	n644_quiet = 0;
- }
++}
  
- static void
--n482_copy(const uint32_t *src, uint32_t bpr)
+-		nanoseconds_to_absolutetime(30ull * NSEC_PER_MSEC, &lim);
+-		lim += mach_absolute_time();
+-		while (__atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) != g && mach_absolute_time() < lim) {
+-			__builtin_arm_yield();
++static void
 +n613_rear(void)
- {
--	uint32_t *sh = n482_sh;
--	const uint32_t rw = N10_FB_WIDTH * 4u;
--	uint64_t key = 0xcbf29ce484222325ull;
--	bool full, sp = false;
--	uint64_t hs = 0, ns = 0, c0 = mach_absolute_time(), t0, hb[N482_NB];
--	uint32_t g = 0, nh = N482_NB;
--
--	n486_t0 = n486_t0 != 0 ? n486_t0 : c0;
--	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
--		key = (key ^ n10_disp_run[i].off ^ ((uint64_t)n10_disp_run[i].len << 32)) * 0x100000001b3ull;
--		key = (key ^ (uint64_t)n10_disp_run[i].va) * 0x100000001b3ull;
++{
 +	static const uint16_t cgate[2] = { 0x201c, 0x2020 };
 +	static const uint16_t pgate[2] = { 0x2034, 0x2038 };
 +	static volatile uint32_t n613_rear_run = 1;
@@ -36793,43 +36999,35 @@ index 499bbd6..d46cea3 100644
 +
 +	if (n613_rear_run == 0) {
 +		return;
- 	}
--	key = (key ^ n10_disp_stride ^ ((uint64_t)n10_disp_swap_rb << 32) ^ n10_disp_len) * 0x100000001b3ull;
--	full = n482_valid == 0 || key != n482_key;
--	n482_valid = 0;                                 /* valid again only after a complete pass */
--	t0 = mach_absolute_time();
--	if (__atomic_load_n(&n486h_up, __ATOMIC_ACQUIRE) != 0 && n486_hoff == 0) {  /* v486 D9: lower half of the bands on cpu 7 */
--		n486_hsrc = src;
--		n486_hbpr = bpr;
--		g = n486_hgen + 1u;
--		__atomic_store_n(&n486_hgen, g, __ATOMIC_RELEASE);
--		n486h_kick();
--		sp = true;
--		nh = N482_NB / 2u;
++	}
 +	N548_LOG("N613S rear start\n");
 +	if (cg == 0 || cs == 0 || cp == 0 || ch == 0 || cmu == 0 || top == 0 || pinc == 0 || ping == 0 || sys == 0 || h == 0 || qv == 0) {
 +		N548_LOG("N613S stop map\n");
 +		return;
- 	}
--	for (uint32_t b = 0; b < nh; b++) {             /* v485 D6: the hash of the live band, not a compare with the snapshot */
--		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
--
--		hb[b] = n485_bandhash(src, bpr, y, ye);
++	}
 +	for (i = 0; i < 2u; i++) {                              /* CMGP I2C gates */
 +		v = N550_R(cg, cgate[i]);
 +		N548_LOG("N613S cg gate %x=%x\n", cgate[i], v);
 +		if ((v & ((1u << 28) | (1u << 21))) == 0) {
 +			N550_W(cg, cgate[i], v | (1u << 21));
 +			cg_set |= 1u << i;
-+		}
- 	}
--	if (sp) {
--		uint64_t lim = 0;
+ 		}
+-		if (__atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) == g) {
+-			for (uint32_t b = nh; b < N482_NB; b++) {
+-				hb[b] = n486_hh[b];
+-			}
+-			n486_h2++;
+-		} else {                                /* timeout: cancel, helper off for the boot, hash the lower half here */
+-			__atomic_store_n(&n486_hgen, g + 1u, __ATOMIC_RELEASE);
+-			__atomic_store_n(&n486_hdone, g + 1u, __ATOMIC_RELEASE);
+-			n486_hoff = 1;
+-			n486_hto++;
+-			for (uint32_t b = nh; b < N482_NB; b++) {
+-				uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
 -
--		nanoseconds_to_absolutetime(30ull * NSEC_PER_MSEC, &lim);
--		lim += mach_absolute_time();
--		while (__atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) != g && mach_absolute_time() < lim) {
--			__builtin_arm_yield();
+-				hb[b] = n485_bandhash(src, bpr, y, ye);
+-			}
++	}
 +	v = N550_R(cg, 0x180c);                                 /* DIV_CLK_I2C_CMGP1; the parent is taken as 200 MHz (DT default-clk), only the bus speed depends on it */
 +	hz = 200000000u / ((v & 0xfu) + 1u);
 +	div_c = hz / (15u * 100000u);
@@ -36882,30 +37080,6 @@ index 499bbd6..d46cea3 100644
 +			n596_reinit(ch, div_c, n_c);
 +			goto unwind;
  		}
--		if (__atomic_load_n(&n486_hdone, __ATOMIC_ACQUIRE) == g) {
--			for (uint32_t b = nh; b < N482_NB; b++) {
--				hb[b] = n486_hh[b];
--			}
--			n486_h2++;
--		} else {                                /* timeout: cancel, helper off for the boot, hash the lower half here */
--			__atomic_store_n(&n486_hgen, g + 1u, __ATOMIC_RELEASE);
--			__atomic_store_n(&n486_hdone, g + 1u, __ATOMIC_RELEASE);
--			n486_hoff = 1;
--			n486_hto++;
--			for (uint32_t b = nh; b < N482_NB; b++) {
--				uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
--
--				hb[b] = n485_bandhash(src, bpr, y, ye);
--			}
-+	}
-+	N548_LOG("N613P regs %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", reg[0], reg[1], reg[2], reg[3], reg[4], reg[5], reg[6], reg[7], reg[8]);
-+	for (i = 0; i < 6u; i++) {                              /* all six: disabled and the DT voltage, before the first write */
-+		v = reg[n613_ldo[i].reg];
-+		orig[i] = v;
-+		if ((v & 0x80u) != 0 || (v & 0x3fu) < n613_ldo[i].lo || (v & 0x3fu) > n613_ldo[i].hi) {
-+			N548_LOG("N613P stop ldo reg=%02x val=%02x\n", n613_ldo[i].reg, v);
-+			goto unwind;
- 		}
  	}
 -	hs = mach_absolute_time() - t0;
 -	n482_rd_t += hs;
@@ -36925,13 +37099,14 @@ index 499bbd6..d46cea3 100644
 -			n482_put_range((uint64_t)y * n10_disp_stride, (uint64_t)ye * n10_disp_stride, sh, rw);
 -			n482_wr_t += mach_absolute_time() - t1;
 -			n482_bands++;
-+	for (i = 0; i < 6u; i++) {                              /* enable bit only, stock order */
-+		ldo_done = i + 1u;                              /* written back even if this write reports a failure */
-+		if (!n596_wr(ch, n613_ldo[i].reg, orig[i] | 0x80u)) {
-+			n596_reinit(ch, div_c, n_c);
++	N548_LOG("N613P regs %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", reg[0], reg[1], reg[2], reg[3], reg[4], reg[5], reg[6], reg[7], reg[8]);
++	for (i = 0; i < 6u; i++) {                              /* all six: disabled and the DT voltage, before the first write */
++		v = reg[n613_ldo[i].reg];
++		orig[i] = v;
++		if ((v & 0x80u) != 0 || (v & 0x3fu) < n613_ldo[i].lo || (v & 0x3fu) > n613_ldo[i].hi) {
++			N548_LOG("N613P stop ldo reg=%02x val=%02x\n", n613_ldo[i].reg, v);
 +			goto unwind;
  		}
-+		IODelay(1000);
  	}
 -	n486_busy += mach_absolute_time() - c0;
 -	n482_key = key;
@@ -36945,6 +37120,14 @@ index 499bbd6..d46cea3 100644
 -		if (n482_bands == 0) {
 -			n485d_rusum += ns / 1000u;
 -			n485d_run++;
++	for (i = 0; i < 6u; i++) {                              /* enable bit only, stock order */
++		ldo_done = i + 1u;                              /* written back even if this write reports a failure */
++		if (!n596_wr(ch, n613_ldo[i].reg, orig[i] | 0x80u)) {
++			n596_reinit(ch, div_c, n_c);
++			goto unwind;
++		}
++		IODelay(1000);
++	}
 +	IODelay(1000);
 +	for (i = 0; i < 6u; i++) {
 +		val = 0;
@@ -36955,8 +37138,10 @@ index 499bbd6..d46cea3 100644
 -			n485d_rcn++;
 +			N548_LOG("N613P on reg=%02x read failed\n", n613_ldo[i].reg);
 +			n596_reinit(ch, div_c, n_c);
-+		}
-+	}
+ 		}
+-		absolutetime_to_nanoseconds(hs, &ns);
+-		n485d_hssum += ns / 1000u;
+ 	}
 +	n613_slave = N595_SLAVE;
 +	for (i = 0; i < 2u; i++) {                              /* I2C_CAM0 */
 +		v = N550_R(cmu, pgate[i]);
@@ -37131,10 +37316,8 @@ index 499bbd6..d46cea3 100644
 +	for (i = 0; i < 2u; i++) {
 +		if ((cg_set >> i & 1u) != 0) {
 +			N550_W(cg, cgate[i], N550_R(cg, cgate[i]) & ~(1u << 21));
- 		}
--		absolutetime_to_nanoseconds(hs, &ns);
--		n485d_hssum += ns / 1000u;
- 	}
++		}
++	}
 +	N548_LOG("N613S rear done gpc0=%x gpc1=%x gpg2=%x gpm6=%x\n", N550_R(pinc, 0x60), N550_R(pinc, 0x80), N550_R(ping, 0xc4), N550_R(cp, 0xc0));
 +	n617_z("rear");
  }
@@ -37853,15 +38036,9 @@ index 499bbd6..d46cea3 100644
 +			n++;
  		}
 +		at = e + 1u;
- 	}
--#elif N479F_KBD
--	{                                                       /* v479 slot K: rows 85..151, the same 20 / 40 px cap rule */
--		uint32_t f = 1, bytes = 0;
++	}
 +}
- 
--		for (uint32_t r = N10_C_K_ROW0; n10_c_khave != 0 && r < N10_C_ROWS; r++) {
--			uint32_t len = n10_c_row(&n10_c_kslot, r, 1u, row);
--			bytes += len != 0 ? len + 18u : 0u;
++
 +/* pool, GIC and the callbacks; n666_run adds the block bases and the pass */
 +static void
 +n668_env_fill(void)
@@ -37890,7 +38067,10 @@ index 499bbd6..d46cea3 100644
 +{
 +	if (n666_pool_md == NULL) {
 +		return 0;
-+	}
+ 	}
+-#elif N479F_KBD
+-	{                                                       /* v479 slot K: rows 85..151, the same 20 / 40 px cap rule */
+-		uint32_t f = 1, bytes = 0;
 +	n668_env_fill();
 +	n666_env.gpu = (uintptr_t)gpu;
 +	n666_env.cmu = (uintptr_t)cmu;
@@ -37899,7 +38079,10 @@ index 499bbd6..d46cea3 100644
 +	n10_gpu_chain(&n666_env, mask, &n666_res);
 +	return 1;
 +}
-+
+ 
+-		for (uint32_t r = N10_C_K_ROW0; n10_c_khave != 0 && r < N10_C_ROWS; r++) {
+-			uint32_t len = n10_c_row(&n10_c_kslot, r, 1u, row);
+-			bytes += len != 0 ? len + 18u : 0u;
 +/* the SMC save and the stock off (7 steps) of the v608 sequence, statements and order unchanged; false = the domain stayed on */
 +static bool
 +n666_g3d_off(vm_offset_t pmu, vm_offset_t top, vm_offset_t cmu)
@@ -38368,8 +38551,6 @@ index 499bbd6..d46cea3 100644
 -		n479d_f60 += n479d_cnt >= 55u ? 1u : 0u;
 -		n479d_sec = sec;
 -		n479d_cnt = 0;
--	}
--	n479d_cnt++;
 +	clock_interval_to_deadline(us, kMicrosecondScale, &deadline);
 +	(void)IOLockSleepDeadline(n668_lock, (void *)(uintptr_t)event, deadline, THREAD_UNINT);
 +}
@@ -38378,14 +38559,8 @@ index 499bbd6..d46cea3 100644
 +n668_ops_wake(const void *event)
 +{
 +	IOLockWakeup(n668_lock, (void *)(uintptr_t)event, false);
- }
--#endif /* N479F_PACE */
- 
--#if N481F_ASYNC
--extern "C" uint32_t n481d_up;                           /* n10_wifi.c: the present thread runs */
--extern "C" void n481d_kick(void);                       /* n10_wifi.c: thread_wakeup */
--extern "C" void n481d_start(void);                      /* n10_wifi.c: kernel_thread_start, once */
--#endif
++}
++
 +/* the handler's wake: assert the wait first, then look at the counter, so an interrupt between the two cannot be lost */
 +static void
 +n668_ops_irq_sleep(const volatile uint32_t *word, uint32_t seen, uint32_t us)
@@ -38393,9 +38568,17 @@ index 499bbd6..d46cea3 100644
 +	(void)assert_wait_timeout((event_t)&n668_irq_event, THREAD_UNINT, us, NSEC_PER_USEC);
 +	if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != seen) {
 +		n668_irq_wake();
-+	}
+ 	}
+-	n479d_cnt++;
 +	(void)thread_block(THREAD_CONTINUE_NULL);
-+}
+ }
+-#endif /* N479F_PACE */
+-
+-#if N481F_ASYNC
+-extern "C" uint32_t n481d_up;                           /* n10_wifi.c: the present thread runs */
+-extern "C" void n481d_kick(void);                       /* n10_wifi.c: thread_wakeup */
+-extern "C" void n481d_start(void);                      /* n10_wifi.c: kernel_thread_start, once */
+-#endif
  
 -#if N481F_SCRIPT
 -/*
@@ -38991,6 +39174,14 @@ index 499bbd6..d46cea3 100644
 +
 +				(void)__atomic_compare_exchange_n(&n699.st, &q, N699_FREE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 +			}
++		}
++		if (ok && __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) == N699_CPU) {
++			const uint64_t from = mach_absolute_time();     /* v704 (164 item 3): free after its flip is taken over */
++
++			for (uint32_t k = 0; k < 20u && __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) == N699_CPU; k++) {
++				IOSleep(1);
++			}
++			n703_sample(n704_wc, &n704_nc, from);
 +		}
 +		if (ok) {
 +			if (!__atomic_compare_exchange_n(&n699.st, &s, N699_GPU, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -40248,7 +40439,7 @@ index 499bbd6..d46cea3 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N703V 0365\n");                              /* v703 (0365, ios16_wifi7a_0365): queued copy (L3), longer queue */
++	N548_LOG("N704V 0366\n");                              /* v704 (0366, ios16_wifi7a_0366): black check on the GPU path, flipcpu */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 1;             /* v638 (0301): on again, DESIGN 216 A; v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -40685,7 +40876,7 @@ index 499bbd6..d46cea3 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +25583,17 @@ n10_disp_final(void)
+@@ -7455,6 +25775,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -40703,7 +40894,7 @@ index 499bbd6..d46cea3 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +25737,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +25929,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -40721,7 +40912,7 @@ index 499bbd6..d46cea3 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +25782,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +25974,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -40735,7 +40926,7 @@ index 499bbd6..d46cea3 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,8 +25801,8 @@ n10_iomfb_publish(void)
+@@ -7649,8 +25993,8 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -40746,7 +40937,7 @@ index 499bbd6..d46cea3 100644
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
  	n10_surfs = (struct n10_surf *)IOMallocZero(sizeof(struct n10_surf) * N10_SURF_MAX);
-@@ -7692,6 +25844,33 @@ n10_iomfb_publish(void)
+@@ -7692,6 +26036,33 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -40780,7 +40971,7 @@ index 499bbd6..d46cea3 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +25879,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +26071,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -40788,7 +40979,7 @@ index 499bbd6..d46cea3 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +25897,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +26089,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -40813,7 +41004,7 @@ index 499bbd6..d46cea3 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +25951,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +26143,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}

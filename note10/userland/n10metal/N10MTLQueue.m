@@ -76,6 +76,7 @@
  * turns L3 off for this queue. Off by default: only the C52 test turns it on; backboardd never does.
  */
 static char n10_l3_key;		// v703: marks the completion queue
+static __thread unsigned n10_in_handler;	// v704: this thread runs completion handlers, whatever queue it is on
 
 - (void)n10L3Queue
 {
@@ -125,7 +126,8 @@ static char n10_l3_key;		// v703: marks the completion queue
 				[self n10L3Queue];
 			}
 			// a commit from a completion handler on the completion queue must not wait for that queue (v702 F3)
-			const BOOL inside = _n10l3q != NULL && dispatch_get_specific(&n10_l3_key) == (void *)self;
+			// v704: the system's class may pass the commit on to another queue; the thread tells, the queue need not
+			const BOOL inside = _n10l3q != NULL && (n10_in_handler != 0u || dispatch_get_specific(&n10_l3_key) == (void *)self);
 			const BOOL l3 = !inside && _n10l3q != NULL && __atomic_load_n(&_n10l3off, __ATOMIC_ACQUIRE) == 0u &&
 			    (__atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE) != 0u || (n10_gallium && n10_lib.l3() != 0u));
 			BOOL bad = NO;
@@ -162,7 +164,9 @@ static char n10_l3_key;		// v703: marks the completion queue
 								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
 								e = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
 							}
+							n10_in_handler++;
 							[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:e];
+							n10_in_handler--;
 						}
 						(void)__atomic_sub_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
 						dispatch_semaphore_signal(_n10l3s);
@@ -185,11 +189,15 @@ static char n10_l3_key;		// v703: marks the completion queue
 			if (inside && __atomic_load_n(&_n10l3pend, __ATOMIC_ACQUIRE) > 1u) {   // v703: after the buffers left before
 				dispatch_async(_n10l3q, ^{
 					@autoreleasepool {
+						n10_in_handler++;
 						[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+						n10_in_handler--;
 					}
 				});
 			} else {
+				n10_in_handler++;
 				[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+				n10_in_handler--;
 			}
 			if (l3) {
 				dispatch_semaphore_signal(_n10l3s);

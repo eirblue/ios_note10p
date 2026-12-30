@@ -838,6 +838,8 @@ c_l3_two(void)
 {
 	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c40_vs", @"n10c40_fs", 0, MTLPixelFormatRGBA8Unorm);
 	__block uint32_t done = 0, err = 0, order = 0, wrong = 0, nested = 0;
+	__block uint32_t step = 0, nst = 0;                     // v704 (164 item 4): how far the nested buffer came, its status and error
+	__block long ncode = 0;
 	uint32_t err1 = 0, done1 = 0, off = 0, err2 = 0, done2 = 0;
 	const uint32_t has = ps != nil && c_fault != NULL && [(id)c_q respondsToSelector:@selector(n10L3On)] ? 1u : 0u;
 
@@ -885,12 +887,17 @@ c_l3_two(void)
 
 			[first addCompletedHandler:^(id<MTLCommandBuffer> b) {
 				(void)b;
+				__atomic_store_n(&step, 1u, __ATOMIC_SEQ_CST);  // in the handler
 				id<MTLCommandBuffer> more = l3_cb(ps);
 
 				[more addCompletedHandler:^(id<MTLCommandBuffer> m) {
+					nst = (uint32_t)[m status];
+					ncode = [m error] != nil ? (long)[[m error] code] : 0;
 					(void)__atomic_add_fetch(&nested, [m status] == MTLCommandBufferStatusCompleted ? 1u : 0u, __ATOMIC_SEQ_CST);
 				}];
+				__atomic_store_n(&step, 2u, __ATOMIC_SEQ_CST);  // made
 				[more commit];
+				(void)__atomic_or_fetch(&step, 4u, __ATOMIC_SEQ_CST);   // the commit came back
 			}];
 			[first commit];
 			for (uint32_t i = 0; i < 300u && __atomic_load_n(&nested, __ATOMIC_SEQ_CST) == 0u; i++) {
@@ -899,6 +906,8 @@ c_l3_two(void)
 		}
 		[(id)c_q n10SetL3:NO];
 	}
+	// step 1 in the handler, 2 committing, 6 the commit came back; st = MTLCommandBufferStatus (0 = its handler did not run)
+	n10g_say(c_conn, "N704C54 step=%u st=%u err=%ld", step, nst, ncode);
 	c_bad = has == 0u || done1 != 2u || (err1 & 1u) == 0u || off == 0u || done2 != 2u || err2 != 3u || nested != 1u || wrong != 0u;
 	n10g_say(c_conn, "N703C54 ok=%u two=%u/%x off=%u both=%u/%x nested=%u order=%u", c_bad == 0 ? 1u : 0u, done1, err1, off, done2, err2, nested,
 	    wrong != 0u ? 0u : 1u);
