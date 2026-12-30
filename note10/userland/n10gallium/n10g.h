@@ -100,6 +100,9 @@ void n10g_drain(void);
 /* v693 (114.3): our code took a CPU lock on this surface texture, so it is cleaned again; and C47 (e): the LIVE rule forced on, any size */
 void n10g_locked(void *texture);
 void n10g_test_live(uint32_t on);
+/* v699 (gpu-port 134, L2; C49): the whole of source into target (both of the display's size) in the panel's byte order: 0 = as it is,
+ * 1 = red and blue swapped, 2 = swapped and alpha 255 (the kernel's modes); no filter. 0 = done */
+int n10g_scan(void *source, void *target, uint32_t mode);
 /* 0 = done; returns at once when the GPU failed earlier in this process */
 int n10g_pass(struct n10g_pass *p);
 

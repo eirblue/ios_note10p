@@ -25,6 +25,7 @@ uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
 uint32_t n10_drm_creates;
 uint64_t n10_drm_map_ns, n10_drm_free_ns;
 static unsigned failed_row;          /* v691: failed creates in a row */
+static uint64_t last_job;            /* v699: the kernel's number of the last job submitted */
 /* v695 (119.3): the unfinished jobs, the buffers they use and the handles freed meanwhile (the kernel refuses BO_FREE until then) */
 #define DEAD_MAX 64u
 static uint64_t queued[N10_QUEUE];
@@ -259,6 +260,7 @@ static int submit(const struct drm_panfrost_submit *s)
     if (n10k_call(N10_SEL_SUBMIT, in, 2, &id, 1))
         return err(EIO);
     n10_drm_jobs++;
+    last_job = id;
     queued[nqueued++] = id;
     const uint32_t *handles = (const uint32_t *)(uintptr_t)s->bo_handles;
     if (!handles || !s->bo_handle_count)
@@ -488,6 +490,35 @@ int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *
     *bytes = out[3];
     *fd = (int)(SURF_FD | surface);
     return 0;
+}
+
+/* v699: no selector: the kernel made the buffer. It counts as a surface, so it is never mapped here */
+int n10_drm_adopt(uint32_t h, uint64_t va, uint64_t bytes, uint32_t *handle, int *fd)
+{
+    if (h >= N10_BOS || bos[h].live)
+        return err(EINVAL);
+    bos[h].va = va;
+    bos[h].bytes = bytes;
+    bos[h].map = NULL;
+    bos[h].surface = 0xff00u | h;
+    bos[h].live = 1;
+    pending = h + 1;
+    consumed = 0;
+    *handle = pending;
+    *fd = (int)(SURF_FD | (0xff00u | h));
+    return 0;
+}
+
+uint32_t n10_drm_surface_id(uint32_t handle)
+{
+    const int i = idx(handle);
+
+    return i < 0 ? 0 : bos[i].surface;
+}
+
+uint64_t n10_drm_last_job(void)
+{
+    return last_job;
 }
 
 /* a handle Mesa never took is closed here */

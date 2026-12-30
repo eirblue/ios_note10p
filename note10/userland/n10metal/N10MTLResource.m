@@ -334,6 +334,48 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 }
 
 /*
+ * v699 (gpu-port 139.1 item 1): 64 bit hash over all bytes of a plane. Nothing raises IOSurfaceGetSeed in this kernel, so the content decides
+ * whether a format 500 picture is converted again. The key moves with the position: equal blocks in another order give another value.
+ */
+static uint64_t
+n10_hash(uint64_t h, const uint8_t *p, size_t n)
+{
+	uint64x2_t a = vdupq_n_u64(h), b = vdupq_n_u64(h ^ 0x9e3779b97f4a7c15ull), k = vdupq_n_u64(0xbe4ba423396cfeb8ull);
+	const uint64x2_t step = vdupq_n_u64(0x165667919e3779f9ull);
+	size_t i = 0;
+
+	for (; i + 32u <= n; i += 32u) {
+		const uint64x2_t d = vreinterpretq_u64_u8(vld1q_u8(p + i)), e = vreinterpretq_u64_u8(vld1q_u8(p + i + 16u));
+		const uint64x2_t x = veorq_u64(d, k), y = veorq_u64(e, k);
+
+		a = vaddq_u64(vmlal_u32(a, vmovn_u64(x), vshrn_n_u64(x, 32)), vextq_u64(d, d, 1));
+		b = vaddq_u64(vmlal_u32(b, vmovn_u64(y), vshrn_n_u64(y, 32)), vextq_u64(e, e, 1));
+		k = vaddq_u64(k, step);
+	}
+	const uint64_t lane[4] = { vgetq_lane_u64(a, 0), vgetq_lane_u64(a, 1), vgetq_lane_u64(b, 0), vgetq_lane_u64(b, 1) };
+
+	for (uint32_t j = 0; j < 4u; j++) {
+		h = (h ^ lane[j] ^ (lane[j] >> 29)) * 0x100000001b3ull;
+	}
+	for (; i < n; i++) {
+		h = (h ^ p[i]) * 0x100000001b3ull;
+	}
+	return h ^ (h >> 32);
+}
+
+- (uint64_t)n10YuvHash
+{
+	const uint8_t *yb = IOSurfaceGetBaseAddressOfPlane(_n10surf, 0u), *cb = IOSurfaceGetBaseAddressOfPlane(_n10surf, 1u);
+
+	if (yb == NULL || cb == NULL) {
+		return 0u;
+	}
+	const uint64_t h = n10_hash(0xcbf29ce484222325ull, yb, IOSurfaceGetBytesPerRowOfPlane(_n10surf, 0u) * _n10h);
+
+	return n10_hash(h, cb, IOSurfaceGetBytesPerRowOfPlane(_n10surf, 1u) * ((_n10h + 1u) / 2u)) | 1u;     // never 0: that is "none"
+}
+
+/*
  * v698 (gpu-port 134.1): format 500, strips of 64 rows. Components as QuartzCore's image type 30 reads them: R = Cr, G = Y, B = Cb, A = 255, chroma
  * of a 2x2 block repeated. rgb (no fragment buffer 3 at the draw): converted here, matrix of the surface's attachment (default BT.601), 420v = video
  * range, everything else full range.
@@ -380,6 +422,39 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 
 					vst4q_u8(o + x * 4u, px);
 				}
+			} else {                        // v699 (139.1 item 2): the numbers of the loop below, 16 pixels at a time
+				const int16x8_t off = vdupq_n_s16(video ? 16 : 0), mid = vdupq_n_s16(128);
+				const int32x4_t half = vdupq_n_s32(32768);
+
+				for (; x + 16u <= w; x += 16u) {
+					const uint8x8x2_t c = vld2_u8(pc + x);
+					const uint8x16_t luma = vld1q_u8(py + x);
+					const int16x8_t du = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(c.val[0])), mid);
+					const int16x8_t dv = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(c.val[1])), mid);
+					const int16x8_t l[2] = { vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(luma))), off),
+					    vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(luma))), off) };
+					uint8x8_t res[3][2];
+
+					for (uint32_t j = 0; j < 2u; j++) {          // 8 pixels, 4 chroma pairs
+						const int32x4_t u4 = vmovl_s16(j == 0u ? vget_low_s16(du) : vget_high_s16(du));
+						const int32x4_t v4 = vmovl_s16(j == 0u ? vget_low_s16(dv) : vget_high_s16(dv));
+						const int32x4_t add[3] = { vmulq_n_s32(v4, rv), vnegq_s32(vmlaq_n_s32(vmulq_n_s32(u4, gu), v4, gv)),
+						    vmulq_n_s32(u4, bu) };
+						const int32x4_t lo = vmlaq_n_s32(half, vmovl_s16(vget_low_s16(l[j])), ky);
+						const int32x4_t hi = vmlaq_n_s32(half, vmovl_s16(vget_high_s16(l[j])), ky);
+
+						for (uint32_t i = 0; i < 3u; i++) {
+							const int32x4x2_t t = vzipq_s32(add[i], add[i]);
+
+							res[i][j] = vqmovn_u16(vcombine_u16(vqmovun_s32(vshrq_n_s32(vaddq_s32(lo, t.val[0]), 16)),
+							    vqmovun_s32(vshrq_n_s32(vaddq_s32(hi, t.val[1]), 16))));
+						}
+					}
+					const uint8x16x4_t px = { { vcombine_u8(res[0][0], res[0][1]), vcombine_u8(res[1][0], res[1][1]),
+					    vcombine_u8(res[2][0], res[2][1]), vdupq_n_u8(255u) } };
+
+					vst4q_u8(o + x * 4u, px);
+				}
 			}
 			for (; x < w; x++) {
 				const int32_t l = py[x], u = pc[x & ~1u], v = pc[(x & ~1u) + 1u];
@@ -415,9 +490,14 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	if (!_n10copy || _n10surf == NULL || __atomic_exchange_n(&_n10copied, run, __ATOMIC_ACQ_REL) == run) {
 		return;
 	}
-	// v698 (134.1 item 4): a still picture of up to 2.7 million pixels: converted again only when the surface has changed
-	if (_n10yuv && _n10seed == (uint64_t)IOSurfaceGetSeed(_n10surf) + 1u) {
-		return;
+	// v699 (139.1 item 1): a still picture of up to 2.7 million pixels: converted again only when the bytes of its planes have changed
+	if (_n10yuv && _n10seed != 0u && IOSurfaceLock(_n10surf, kIOSurfaceLockReadOnly, NULL) == 0) {
+		const BOOL same = [self n10YuvHash] == _n10seed;
+
+		(void)IOSurfaceUnlock(_n10surf, kIOSurfaceLockReadOnly, NULL);
+		if (same) {
+			return;
+		}
 	}
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
@@ -426,11 +506,27 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 		return;
 	}
 	const uint8_t *base = [self n10Base];
+	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
 	if (_n10yuv) {
+		const uint64_t hash = [self n10YuvHash];    // of what is converted now, after the drain
+		const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
 		if ([self n10CopyYuv]) {
-			_n10seed = (uint64_t)IOSurfaceGetSeed(_n10surf) + 1u;
+			static uint32_t told;
+			char line[96];
+
+			_n10seed = hash;
 			(void)__atomic_add_fetch(&n10_cop_bytes, _n10w * _n10h * 4u, __ATOMIC_RELAXED);
+			if (__atomic_fetch_add(&told, 1u, __ATOMIC_RELAXED) < 8u) {
+				(void)snprintf(line, sizeof(line), "N699Y cop us=%llu wait=%llu hash=%llu rgb=%u",
+				    (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t2) / 1000u, (t1 - t0) / 1000u, (t2 - t1) / 1000u, _n10rgb ? 1u : 0u);
+				if (n10_bb) {
+					n10_sw_note(line);
+				} else {
+					NSLog(@"%s", line);
+				}
+			}
 		}
 	} else if (base != NULL) {
 		(void)n10_lib.write(_n10g, 0u, 0u, 0u, (uint32_t)_n10w, (uint32_t)_n10h, base, _n10stride);

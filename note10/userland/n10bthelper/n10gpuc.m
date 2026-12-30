@@ -1222,9 +1222,93 @@ c_queue(void)
 }
 
 /*
+ * v699 C49 (gpu-port 134): the panel copy of L2 from a test surface into an ordinary buffer of the panel's row length (5760), in the three byte
+ * orders (as it is, red and blue swapped, swapped with alpha 255). Every pixel against the CPU's conversion; the bytes beyond 1125 pixels of
+ * each row stay as they were.
+ */
+static void
+c_scan(void)
+{
+	void *mesa = dlopen(N10_BUNDLE "/n10mesa.dylib", RTLD_NOW);
+	void *(*surface)(uint32_t, uint32_t, uint32_t, uint32_t) = mesa != NULL ? (void *(*)(uint32_t, uint32_t, uint32_t, uint32_t))dlsym(mesa, "n10g_surface") : NULL;
+	int (*scan)(void *, void *, uint32_t) = mesa != NULL ? (int (*)(void *, void *, uint32_t))dlsym(mesa, "n10g_scan") : NULL;
+	void (*drop)(void *) = mesa != NULL ? (void (*)(void *))dlsym(mesa, "n10g_release") : NULL;
+	IOSurfaceRef s = s_new(1125, 2436);
+	IOSurfaceRef d = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @1125, (id)kIOSurfaceHeight : @2436,
+	    (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfaceBytesPerRow : @5760, (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
+	uint32_t bad[3] = { ~0u, ~0u, ~0u }, out = 0, all = 0;
+	const uint64_t start = n10t_now_ms();
+	void *a = NULL, *b = NULL;
+
+	if (surface != NULL && scan != NULL && drop != NULL && s != NULL && d != NULL && IOSurfaceGetBytesPerRow(d) == 5760u &&
+	    IOSurfaceLock(s, 0, NULL) == 0) {
+		uint8_t *base = IOSurfaceGetBaseAddress(s);
+		const size_t row = IOSurfaceGetBytesPerRow(s);
+
+		for (uint32_t y = 0; y < 2436u; y++) {
+			uint32_t *p = (uint32_t *)(void *)(base + y * row);
+
+			for (uint32_t x = 0; x < 1125u; x++) {
+				p[x] = (x * 3u + y * 7u) % 256u | ((x + y * 5u) % 256u) << 8 | ((x * 11u + y) % 256u) << 16 | ((x ^ y) % 256u) << 24;
+			}
+		}
+		(void)IOSurfaceUnlock(s, 0, NULL);
+		a = surface(IOSurfaceGetID(s), 80u, 1125u, 2436u);
+		b = surface(IOSurfaceGetID(d), 80u, 1125u, 2436u);
+	}
+	for (uint32_t mode = 0; mode < 3u && a != NULL && b != NULL; mode++) {
+		if (IOSurfaceLock(d, 0, NULL) != 0) {
+			break;
+		}
+		memset(IOSurfaceGetBaseAddress(d), 0x5a, 5760u * 2436u);
+		(void)IOSurfaceUnlock(d, 0, NULL);
+		if (scan(a, b, mode) != 0 || IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0) {
+			break;
+		}
+		if (IOSurfaceLock(d, kIOSurfaceLockReadOnly, NULL) == 0) {
+			const uint8_t *from = IOSurfaceGetBaseAddress(s), *to = IOSurfaceGetBaseAddress(d);
+			const size_t row = IOSurfaceGetBytesPerRow(s);
+			uint32_t w = 0;
+
+			for (uint32_t y = 0; y < 2436u; y++) {
+				const uint8_t *p = from + y * row, *q = to + y * 5760u;
+
+				for (uint32_t x = 0; x < 1125u; x++, p += 4, q += 4) {
+					const uint8_t c0 = mode != 0u ? p[2] : p[0], c2 = mode != 0u ? p[0] : p[2], c3 = mode == 2u ? 255u : p[3];
+
+					w += q[0] == c0 && q[1] == p[1] && q[2] == c2 && q[3] == c3 ? 0u : 1u;
+				}
+				for (uint32_t x = 4500u; x < 5760u; x++) {
+					out += to[y * 5760u + x] != 0x5au ? 1u : 0u;
+				}
+			}
+			bad[mode] = w;
+			(void)IOSurfaceUnlock(d, kIOSurfaceLockReadOnly, NULL);
+		}
+		(void)IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+	}
+	all = (bad[0] | bad[1] | bad[2] | out) == 0u ? 1u : 0u;
+	n10g_say(c_conn, "N699C49 ok=%u tex=%u bad=%u/%u/%u out=%u ms=%u", all, a != NULL && b != NULL ? 1u : 0u, bad[0], bad[1], bad[2], out,
+	    (uint32_t)(n10t_now_ms() - start));
+	c_bad = all == 0u;
+	if (drop != NULL && a != NULL) {
+		drop(a);
+	}
+	if (drop != NULL && b != NULL) {
+		drop(b);
+	}
+	if (s != NULL) {
+		CFRelease(s);
+	}
+	if (d != NULL) {
+		CFRelease(d);
+	}
+}
+
+/*
  * v698 C50 (gpu-port 134.1 item 7): a 420f surface (format 500, 1125 x 2436, 1136 bytes per row) with a known pattern, drawn with a shader that
  * returns the texture's components. (a) with fragment buffer 3: R G B A = Cr Y Cb 255, the chroma of a 2x2 block repeated; (b) after the surface
- * changed; (c) without buffer 3: RGB, BT.601 full range.
+ * changed; (c) without buffer 3: RGB, BT.601 full range; (d) v699: RGB again after the surface changed, same texture.
  */
 #define C50_W 1125u
 #define C50_H 2436u
@@ -1243,7 +1327,7 @@ c_yuv(void)
 	id<MTLSamplerState> near = c_sampler(MTLSamplerMinMagFilterNearest);
 	MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
 	uint32_t *got = malloc(C50_W * C50_H * 4u);
-	uint32_t ok[3] = { 0 }, bad = 0;
+	uint32_t ok[4] = { 0 }, bad = 0;
 	const uint64_t start = n10t_now_ms();
 	static const float matrix[16] = { 0 };
 
@@ -1256,11 +1340,11 @@ c_yuv(void)
 	id<MTLTexture> out = c_texture(MTLPixelFormatRGBA8Unorm, C50_W, C50_H, NULL, 0);
 
 	[td release];
-	for (uint32_t turn = 0; turn < 3u && ps != nil && t != nil && out != nil && got != NULL; turn++) {
-		const uint32_t seed = turn == 0u ? 1u : 91u;
+	for (uint32_t turn = 0; turn < 4u && ps != nil && t != nil && out != nil && got != NULL; turn++) {
+		const uint32_t seed = turn == 0u ? 1u : turn == 3u ? 181u : 91u;
 
 		@autoreleasepool {
-			if (turn < 2u) {
+			if (turn != 2u) {
 				if (IOSurfaceLock(s, 0, NULL) != 0) {
 					break;
 				}
@@ -1317,9 +1401,9 @@ c_yuv(void)
 			bad += w;
 		}
 	}
-	n10g_say(c_conn, "N698C50 ok=%u tex=%u a=%u b=%u c=%u bad=%u ms=%u", ok[0] & ok[1] & ok[2], t != nil ? 1u : 0u, ok[0], ok[1], ok[2], bad,
-	    (uint32_t)(n10t_now_ms() - start));
-	c_bad = (ok[0] & ok[1] & ok[2]) == 0u;
+	n10g_say(c_conn, "N698C50 ok=%u tex=%u a=%u b=%u c=%u d=%u bad=%u ms=%u", ok[0] & ok[1] & ok[2] & ok[3], t != nil ? 1u : 0u, ok[0], ok[1], ok[2],
+	    ok[3], bad, (uint32_t)(n10t_now_ms() - start));
+	c_bad = (ok[0] & ok[1] & ok[2] & ok[3]) == 0u;
 	free(got);
 	[out release];
 	[t release];
@@ -2789,6 +2873,7 @@ n10gpu_c(uint32_t part)
 			case 43: c_loops(); break;
 			case 47: c_surfaces(); break;
 			case 48: c_queue(); break;
+			case 49: c_scan(); break;
 			case 50: c_yuv(); break;
 			default: break;
 			}
@@ -2805,5 +2890,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 50u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

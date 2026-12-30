@@ -1639,8 +1639,11 @@ static void *drain_run(void *arg)
 }
 
 #ifndef N10_HOSTSW
+static void scanout(void);              /* v699: with the blit code */
+
 static void *end_run(void *arg)
 {
+    scanout();
     (void)drain_run(NULL);
     if (n10_drm_take()) {
         *(int *)arg = 1;
@@ -2066,6 +2069,7 @@ struct blit_call {
     struct texture *source, *target;
     uint32_t slevel, sx, sy, w, h, dlevel, dx, dy;
     int mipmaps, result;
+    uint32_t scan;                      /* v699: 0 = a copy, else the panel byte order + 1 */
 };
 
 static void *blit_run(void *arg)
@@ -2081,7 +2085,8 @@ static void *blit_run(void *arg)
             return NULL;
         }
         s = d;
-    } else if (!s || s->kind != K_TEXTURE || s->r->format != d->r->format || !inside(s, c->slevel, c->sx, c->sy, c->w, c->h) ||
+    } else if (!s || s->kind != K_TEXTURE || (c->scan ? s->bpp != 4u || d->bpp != 4u : s->r->format != d->r->format) ||
+               !inside(s, c->slevel, c->sx, c->sy, c->w, c->h) ||
                !inside(d, c->dlevel, c->dx, c->dy, c->w, c->h)) {
         note("N685G copy refused: formats or region");
         return NULL;
@@ -2096,8 +2101,10 @@ static void *blit_run(void *arg)
 #endif
     n10_drm_last_status = N10_ST_DONE;
 #ifndef N10_HOSTSW
-    sync_one(s, N10_SURF_BEFORE_GPU);
-    sync_one(d, N10_SURF_BEFORE_GPU);
+    if (!c->scan || d->surface) {       /* v699: the panel copy's source was just drawn by the GPU: no CPU line to clean */
+        sync_one(s, N10_SURF_BEFORE_GPU);
+        sync_one(d, N10_SURF_BEFORE_GPU);
+    }
 #endif
     int made = 1;
 
@@ -2118,6 +2125,10 @@ static void *blit_run(void *arg)
         b.dst.level = c->dlevel;
         b.dst.format = d->r->format;
         u_box_2d((int)c->dx, (int)c->dy, (int)c->w, (int)c->h, &b.dst.box);
+        if (c->scan) {      /* v699: read as BGRA (BGRX reads alpha 1), written in the panel's order */
+            b.src.format = c->scan == 3u ? PIPE_FORMAT_B8G8R8X8_UNORM : PIPE_FORMAT_B8G8R8A8_UNORM;
+            b.dst.format = c->scan == 1u ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
+        }
         b.mask = PIPE_MASK_RGBA;
         b.filter = PIPE_TEX_FILTER_NEAREST;
         gctx->blit(gctx, &b);
@@ -2199,6 +2210,89 @@ __attribute__((visibility("default"))) int n10g_copy(void *source, uint32_t sour
 
     return on_thread(blit_timed, &c) ? -2 : c.result;
 }
+
+__attribute__((visibility("default"))) int n10g_scan(void *source, void *target, uint32_t mode)
+{
+    struct blit_call c = { .source = source, .target = target, .w = 1125, .h = 2436, .result = -1, .scan = mode + 1u };
+
+    return mode > 2u || on_thread(blit_timed, &c) ? -2 : c.result;
+}
+
+#ifndef N10_HOSTSW
+/*
+ * v699 (gpu-port 129.2 / 134, L2), in n10g_end on the worker thread: a drawn surface of the display's size goes into the half of the panel
+ * buffer the kernel gives (selector 13 op 11; it gives one only in LIVE with "gpu l2 on" and for a surface that was swapped), in the same job
+ * queue. After the job has ended the copy is reported (op 12: surface, half, job); if the kernel takes it, the surface's sync for the CPU is
+ * left out (the kernel syncs before it reads).
+ */
+static void scanout(void)
+{
+    static struct texture half[2];              /* the two panel halves: made once, never released */
+
+    if (n10_drm_queue_bad)
+        return;
+    for (uint32_t i = 0; i < later.n; i++) {
+        struct texture *t = later.t[i];
+        uint64_t in[2] = { 11, 0 }, out[10] = { 0 };
+
+        if (t->width != 1125u || t->height != 2436u || t->bpp != 4u)
+            continue;
+        const uint32_t id = n10_drm_surface_id(t->surface);
+
+        in[1] = id;
+        if (n10k_call(N10_SEL_SWITCH, in, 2, out, 10) || !out[0] || out[0] > 2u)
+            continue;
+        const uint32_t f = (uint32_t)out[0] - 1u, mode = (uint32_t)out[3];
+        struct texture *d = &half[f];
+
+        if (!d->r && mode <= 2u) {
+            struct pipe_resource r;
+            struct winsys_handle wh;
+            uint32_t handle = 0;
+            int fd = -1;
+
+            if (!n10_drm_adopt((uint32_t)out[1], out[2], 3426ull * 4096u, &handle, &fd)) {
+                memset(&r, 0, sizeof(r));
+                r.target = PIPE_TEXTURE_2D;
+                r.format = mode ? PIPE_FORMAT_R8G8B8A8_UNORM : PIPE_FORMAT_B8G8R8A8_UNORM;
+                r.width0 = 1125;
+                r.height0 = 2436;
+                r.depth0 = 1;
+                r.array_size = 1;
+                r.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+                memset(&wh, 0, sizeof(wh));
+                wh.type = WINSYS_HANDLE_TYPE_FD;
+                wh.handle = (unsigned)fd;
+                wh.stride = 1440u * 4u;
+                wh.modifier = DRM_FORMAT_MOD_LINEAR;
+                d->r = gpu->resource_from_handle(gpu, &r, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+                n10_drm_import_end(handle);
+                d->kind = K_TEXTURE;
+                d->width = 1125;
+                d->height = 2436;
+                d->bpp = 4;
+                d->levels = 1;
+            }
+        }
+        struct blit_call c = { .source = t, .target = d, .w = 1125, .h = 2436, .result = -1, .scan = mode + 1u };
+
+        if (d->r && mode <= 2u) {
+            (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);   /* the fence only flushes; end_run takes the status */
+            (void)blit_run(&c);
+            (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
+        }
+        (void)n10_drm_drain();
+        in[0] = 12;
+        in[1] = id | f << 16 | (c.result == 0 && !n10_drm_queue_bad ? n10_drm_last_job() : 0) << 32;
+        if (!n10k_call(N10_SEL_SWITCH, in, 2, out, 10) && out[0] && later.n && later.t[i] == t) {
+            later.t[i] = later.t[--later.n];    /* no sync: as after_sync without the call */
+            t->synced = t->seeded;
+            t->mine = t->drawn;
+        }
+        break;
+    }
+}
+#endif
 
 __attribute__((visibility("default"))) int n10g_connect(uint32_t connection)
 {

@@ -575,13 +575,14 @@ static const struct t_part t_plan[] = {
 	 * v697 (gpu-port 129.4): the job queue (C48 a-f) and the kept buffers (C42, which live needs). C43 and C47 passed in v696 and their code is
 	 * unchanged: not run. C38, C40 and X9 passed in v690..v694: carried, not run.
 	 */
-	/* v698 (134.3): C50 (format 500, 134.1) is new; it does not gate live */
-	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 50 },
+	/* v698 (134.3): C50 (format 500, 134.1) is new; it does not gate live. v699: C49 (the L2 copy), it does not gate live either */
+	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 50 }, { 'C', "gpuc", 49 },
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
 static uint32_t t_new;                  /* C38 bit 0, C40 bit 1, C42 bit 2, v696: C48 bit 3: live needs all four */
 static int t_passed;                    /* the last part passed */
+static int t_c49;                       /* v699: the L2 copy was right: "gpu l2 on" is taken only then */
 
 /* job and MMU faults of the service since boot; -1 = it cannot be opened */
 static int64_t
@@ -655,6 +656,9 @@ t_one(const struct t_part *p, uint64_t want)
 		if (sw_need[i].tag == p->tag && sw_need[i].num == p->num) {
 			t_good |= 1u << i;
 		}
+	}
+	if (!again && r == N10T_EXIT && code == 0 && p->tag == 'C' && p->num == 49u) {
+		t_c49 = 1;
 	}
 	for (uint32_t i = 0; !again && r == N10T_EXIT && code == 0 && p->tag == 'C' && i < sizeof(sw_live); i++) {
 		if (sw_live[i] == p->num) {
@@ -791,6 +795,39 @@ sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
 		s->disp = (uint32_t)(out[9] >> 32);
 	}
 	return r;
+}
+
+/* v699 (gpu-port 134): selector 13 op 13: arg 0 off, 1 on, 2 ten compares, 3 read; out: on | dead << 1, flips, CPU copies, compares, bad */
+static void
+sw_l2(uint32_t conn, uint64_t arg, uint64_t o[5])
+{
+	const uint64_t in[2] = { 13u, arg };
+	uint64_t out[10] = { 0 };
+
+	(void)n10t_call(conn, N10_SEL_SWITCH, in, 2, out, 10, NULL, 0);
+	memcpy(o, out, 5u * sizeof(o[0]));
+}
+
+/* the console's "gpu l2 on|off" (request bits 16, 32), passed on; "on" also starts S26's ten compares */
+static void
+sw_l2_asked(uint32_t conn, uint32_t req, int *s26)
+{
+	uint64_t o[5];
+
+	if ((req & 16u) != 0 && !t_c49) {
+		sw_l2(conn, 0u, o);             /* clears the request */
+		say(conn, "N699L refused c49");
+	} else if ((req & 16u) != 0) {
+		sw_l2(conn, 1u, o);
+		if (!*s26) {
+			sw_l2(conn, 2u, o);
+			*s26 = 1;
+		}
+		say(conn, "N699L on=%u dead=%u", (uint32_t)o[0] & 1u, (uint32_t)o[0] >> 1);
+	} else if ((req & 32u) != 0) {
+		sw_l2(conn, 0u, o);
+		say(conn, "N699L on=%u dead=%u", (uint32_t)o[0] & 1u, (uint32_t)o[0] >> 1);
+	}
 }
 
 /* v689 (97.4): KB of backboardd's buffers that are neither live own buffers nor surfaces (freed, not yet given back) */
@@ -1069,13 +1106,26 @@ sw_run(uint32_t conn, const struct tbuf *b)
 				const uint64_t hold = n10t_now_ms();
 
 				uint64_t st[N10_STATS];
+				uint64_t l0[5], l1[5];                  /* v699: flips and CPU copies of the hold, apart */
+				int s26 = 0;
 
+				sw_l2(conn, 3u, l0);
 				/* v693 (114.1): a tripped storm guard ends interrupt mode: LIVE figures then count as LIMITED */
 				sw_mode2 = sw_mode2 || (stats(conn, st) == 0 && st[N10_STAT_STORM] != 0u);
 				say(conn, "N681S23 hold equal=%d%s", eq, sw_mode2 ? " MODE2 LIMITED" : "");
 				while (live && (s.req & SW_REQ_DONE) == 0 && n10t_now_ms() - hold < SW_HOLD_MS && n10t_now_ms() - from < SW_LIVE_END_MS) {
 					n10t_sleep_ms(2000);
 					live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
+					if (live) {
+						sw_l2_asked(conn, s.req, &s26);
+					}
+				}
+				sw_l2(conn, 3u, l1);
+				say(conn, "N699S23 on=%u dead=%u flips=%llu cpu=%llu", (uint32_t)l1[0] & 1u, (uint32_t)l1[0] >> 1,
+				    (unsigned long long)(l1[1] - l0[1]), (unsigned long long)(l1[2] - l0[2]));
+				if (s26) {                              /* v699 (134.3): the GPU's copy against the CPU conversion */
+					say(conn, "N699S26 ok=%d n=%llu bad=%llu", l1[3] == 10u && l1[4] == 0u, (unsigned long long)l1[3], (unsigned long long)l1[4]);
+					sw_l2(conn, 0u, l1);
 				}
 				if (!live) {
 					say(conn, "N681S23 left state=%u why=%u", s.state, s.reason);
