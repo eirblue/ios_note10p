@@ -13603,7 +13603,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..4dceaa4 100644
+index 499bbd6..5d914ef 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -21174,7 +21174,7 @@ index 499bbd6..4dceaa4 100644
  	"\x11" "front-cam-offset-from-center" "\0" "\xd0\x01\x01\x00\x9e\x1d\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
  	"\x05" "ui-reachability" "\0" "\x01\x00\x00\x00"
  	"\x15" "volume-down-button-location" "\0" "\x78\xb0\x09\x00\xff\x96\x14\x00\x48\xd0\x05\x00\xca\x9d\x01\x00\x10\x27\x00\x00"
-@@ -4677,2695 +8120,16964 @@ static const char n10_dt_blob[] =
+@@ -4677,2695 +8120,17025 @@ static const char n10_dt_blob[] =
  	"\x0e" "vol.fs_mntopts" "\0" "\x6e\x6f\x73\x75\x69\x64\x2c\x6e\x6f\x64\x65\x76\x00"
  	"\x05" "vol.fs_passno" "\0" "\x02\x00\x00\x00";
  
@@ -23890,8 +23890,11 @@ index 499bbd6..4dceaa4 100644
 +	uint64_t until;                         /* a screen capture or screenshot wants the CPU way until here */
 +} n699;
 +static const struct n699_run *n699_t;           /* the half n688_copy writes */
-+/* v700: CPU copies with L2 on since "fps on": 0 unseen surface, 1 the free half still with the GPU, 2 a capture, 3 no new GPU copy */
-+static uint32_t n700_why, n700_cr[4];
++/* v701 (149.1): CPU copies with L2 on since "fps on": 0 unseen surface, 1 the free half still with the GPU, 2 a capture, 3 another surface
++ * than the copied one, 4 a swap with no copy, 5 the tick (no swap) */
++static uint32_t n700_why = 5u, n700_cr[6];
++static uint32_t n701_dead;                      /* v701: why L2 ended, four letters; 0 = it did not */
++static uint32_t n701_wake_lvl, n701_wake_aor, n701_wakes;       /* v701: the brightness at the last wake */
 +static uint32_t n699_tn;
 +static void n688_copy(uint64_t m, const uint32_t *src, uint32_t bpr, bool helper);
 +static void n688_cvt(uint32_t *d, const uint32_t *srow, uint32_t col, uint32_t n);
@@ -23916,6 +23919,12 @@ index 499bbd6..4dceaa4 100644
 +n699_die(const char *why)
 +{
 +	if (__atomic_exchange_n(&n699.dead, 1u, __ATOMIC_ACQ_REL) == 0) {
++		uint32_t n701_w = 0;
++
++		for (uint32_t i = 0; i < 4u && why[i] != 0; i++) {
++			n701_w |= (uint32_t)(uint8_t)why[i] << (8u * i);
++		}
++		__atomic_store_n(&n701_dead, n701_w, __ATOMIC_RELEASE);
 +		char ub[64];
 +		int n = snprintf(ub, sizeof(ub) - 2, "N699D off why=%s flips=%u\n", why, n699.flips);
 +
@@ -23942,11 +23951,14 @@ index 499bbd6..4dceaa4 100644
 +__attribute__((noinline)) static uint32_t
 +n699_claim(void)
 +{
-+	uint32_t s = __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE), k = 0;
++	uint32_t s = __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE), k = 0, all = 0;
 +
 +	for (;;) {
 +		if (s == N699_GPU) {
-+			if (k++ >= ((n699.warm >> n699.h0) & 1u ? 1000u : 20000u)) {
++			if (!n10_svc_clk_moving()) {            /* v701 (149.1): a clock change is not the copy being late */
++				k++;
++			}
++			if (k > ((n699.warm >> n699.h0) & 1u ? 1000u : 20000u) || all++ >= 50000u) {
 +				n699_die("gpu");
 +				__atomic_store_n(&n699.st, N699_CPU, __ATOMIC_RELEASE);
 +				break;
@@ -24077,6 +24089,30 @@ index 499bbd6..4dceaa4 100644
 +	__builtin_arm_dsb(0xf);
 +}
 +
++/* v701 (149.1): the panel memory is mapped without cache: 16 byte loads, as the copy code does */
++static bool
++n701_differ(const uint8_t *p, const uint8_t *q, size_t n)
++{
++	typedef __attribute__((vector_size(16))) uint64_t n701_v;
++	uint64_t d = 0;
++
++	for (; n != 0u && ((uintptr_t)p & 15u) != 0u; p++, q++, n--) {
++		d |= (uint64_t)(*(const volatile uint8_t *)p ^ *q);
++	}
++	for (; n >= 16u; p += 16, q += 16, n -= 16u) {
++		n701_v a, b;
++
++		__asm__ volatile("ldr %q0, [%1]" : "=w"(a) : "r"(p) : "memory");
++		__builtin_memcpy(&b, q, sizeof(b));
++		a ^= b;
++		d |= a[0] | a[1];
++	}
++	for (; n != 0u; p++, q++, n--) {
++		d |= (uint64_t)(*(const volatile uint8_t *)p ^ *q);
++	}
++	return d != 0u;
++}
++
 +/* S26: the GPU's copy in the free half against the CPU conversion of the surface it was made from; every pixel */
 +__attribute__((noinline)) static void
 +n699_compare(uint32_t half, const uint32_t *src, uint32_t bpr)
@@ -24094,8 +24130,8 @@ index 499bbd6..4dceaa4 100644
 +
 +			a = a > lo ? a : lo;
 +			e = e < hi ? e : hi;
-+			if (a < e && memcmp((const void *)(n699_t[i].va + (vm_offset_t)(a - n699_t[i].off)), line + (a - lo) / 4u,
-+			    (size_t)(e - a)) != 0) {
++			if (a < e && n701_differ((const uint8_t *)(n699_t[i].va + (vm_offset_t)(a - n699_t[i].off)),
++			    (const uint8_t *)line + (a - lo), (size_t)(e - a))) {
 +				bad = 1;
 +			}
 +		}
@@ -24120,7 +24156,7 @@ index 499bbd6..4dceaa4 100644
 +	}
 +	const uint32_t n700_st = __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE);
 +
-+	n700_why = mach_absolute_time() < n699.until ? 2u : n700_new ? 0u : n700_st == N699_GPU ? 1u : 3u;
++	n700_why = mach_absolute_time() < n699.until ? 2u : n700_new ? 0u : n700_st == N699_GPU ? 1u : n700_st == N699_READY && n699.id != id ? 3u : 4u;
 +	if (__atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) != N699_READY || n699.id != id || !n699_active() || n525_cur == 0 ||
 +	    !__atomic_compare_exchange_n(&n699.st, &s, N699_CPU, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 +		return false;
@@ -24134,7 +24170,7 @@ index 499bbd6..4dceaa4 100644
 +	}
 +	n699.wr = f + 1u;
 +	n699.kick = 1u;
-+	n700_why = 3u;
++	n700_why = 5u;
 +	return true;
 +}
 +
@@ -25215,8 +25251,8 @@ index 499bbd6..4dceaa4 100644
 +	n525_cvus += ns / 1000u;
 +	n525_cvn++;
 +	if (n699.on != 0 && n699.dead == 0) {
-+		(void)__atomic_add_fetch(&n700_cr[n700_why & 3u], 1u, __ATOMIC_RELAXED);
-+		n700_why = 3u;                          /* a tick copy without a swap: no new GPU copy */
++		(void)__atomic_add_fetch(&n700_cr[n700_why < 6u ? n700_why : 5u], 1u, __ATOMIC_RELAXED);
++		n700_why = 5u;                          /* the next one without a swap is the tick */
 +	}
 +}
 +
@@ -27868,6 +27904,18 @@ index 499bbd6..4dceaa4 100644
 +			n524_sl_on++;
 +			repaint = 1;
 +			n700_wake = 1u;
++			{                                       /* v701: the level and the last panel value, also when nothing is written */
++				char ub[64];
++				int n;
++
++				n701_wake_lvl = __atomic_load_n(&n524_bl_level, __ATOMIC_RELAXED);
++				n701_wake_aor = n524_aor_sent;
++				n701_wakes++;
++				n = snprintf(ub, sizeof(ub) - 2, "N701B wake=%u lvl=%u aor=%04x n=%u\n", n701_wakes, n701_wake_lvl, n701_wake_aor, n524_aor_n);
++				if (n701_wakes <= 4u && n > 0 && n < (int)sizeof(ub) - 2) {
++					n10_dsslog_final(ub, n);
++				}
++			}
 +		}
 +		n524_asleep = req;
 +	}
@@ -29040,7 +29088,15 @@ index 499bbd6..4dceaa4 100644
 +		return snprintf(out, N526_INMAX, "GPU clk lvl=%u khz=%u fail=%u temp=%u top=%u\nOK\n", (uint32_t)o[0], (uint32_t)o[1], (uint32_t)o[2],
 +		    (uint32_t)o[3], (uint32_t)o[4]);
 +	}
-+	return snprintf(out, N526_INMAX, "GPU req=%u state=%u reason=%x held=%u shown=%u\nOK\n", n681_req, n681_state, n681_reason, n681_held, n681_shown);
++	{
++		int n = snprintf(out, N526_INMAX, "GPU req=%u state=%u reason=%x held=%u shown=%u\nOK\n", n681_req, n681_state, n681_reason, n681_held, n681_shown);
++
++		if (n > 4 && n < N526_INMAX) {          /* v701: more fields before the "\nOK\n" */
++			n += snprintf(out + n - 4, (size_t)(N526_INMAX - n + 4), " s26=%u/%u wake=%u/%u/%04x\nOK\n", n699.s26n, n699.s26bad, n701_wakes,
++			    n701_wake_lvl, n701_wake_aor) - 4;
++		}
++		return n < N526_INMAX ? n : N526_INMAX - 1;
++	}
 +}
 +
 +/* v690 (gpu-port 101.5): backboardd's pass and cache-sync time (selector 13 op 9, us) while the meter is on */
@@ -29103,7 +29159,7 @@ index 499bbd6..4dceaa4 100644
 +		n697_cv0 = n525_cvn;
 +		n698_gs_us0 = __atomic_load_n(&n698_gs_us, __ATOMIC_RELAXED);
 +		n698_gs_n0 = __atomic_load_n(&n698_gs_n, __ATOMIC_RELAXED);
-+		for (i = 0; i < 4u; i++) {
++		for (i = 0; i < 6u; i++) {
 +			__atomic_store_n(&n700_cr[i], 0u, __ATOMIC_RELAXED);
 +		}
 +		__atomic_store_n(&n700_l3_n, 0u, __ATOMIC_RELAXED);
@@ -29185,8 +29241,11 @@ index 499bbd6..4dceaa4 100644
 +		m = m < N700_L3_N ? m : N700_L3_N;
 +		n700_pct(n700_cpu, m, c);
 +		n700_pct(n700_gpu, m, g);
-+		snprintf(l3, sizeof(l3), "N700F %s cr=%u/%u/%u/%u cb=%u cpu=%u/%u gpu=%u/%u", name, n700_cr[0], n700_cr[1], n700_cr[2], n700_cr[3],
-+		    m, c[0], c[1], g[0], g[1]);
++		const uint32_t n701_d = __atomic_load_n(&n701_dead, __ATOMIC_ACQUIRE);
++		const char dw[5] = { (char)n701_d, (char)(n701_d >> 8), (char)(n701_d >> 16), (char)(n701_d >> 24), 0 };
++
++		snprintf(l3, sizeof(l3), "N701F %s cr=%u/%u/%u/%u/%u/%u cb=%u cpu=%u/%u gpu=%u/%u dead=%s", name, n700_cr[0], n700_cr[1], n700_cr[2],
++		    n700_cr[3], n700_cr[4], n700_cr[5], m, c[0], c[1], g[0], g[1], n701_d != 0u ? dw : "-");
 +		n10_dsslog_trace("%s", l3);
 +		return snprintf(out, N526_INMAX, "%s\n%s\n%s\nOK\n", line, l2, l3);
 +	}
@@ -38558,6 +38617,7 @@ index 499bbd6..4dceaa4 100644
 +	}
 +	if (op == 13u) {
 +		if (arg <= 1u) {
++			n10_svc_clk_watch(&n699.st, N699_GPU);      /* v701 (149.1) */
 +			n699.on = (uint32_t)arg;
 +			n681_req &= ~(N681_ASK_L2ON | N681_ASK_L2OFF);
 +			if (arg == 0u && n699.nosync != 0) {
@@ -38570,13 +38630,14 @@ index 499bbd6..4dceaa4 100644
 +			}
 +		} else if (arg == 2u) {
 +			n699.s26n = n699.s26bad = 0;
-+			n699.s26 = 10u;
++			n699.s26 = 3u;                  /* v701: three, not ten */
 +		}
 +		o[0] = n699.on | n699.dead << 1;
 +		o[1] = n699.flips;
 +		o[2] = n525_cvn;
 +		o[3] = n699.s26n;
 +		o[4] = n699.s26bad;
++		o[5] = __atomic_load_n(&n701_dead, __ATOMIC_ACQUIRE);
 +	} else if (op == 11u) {
 +		const bool seen = id != 0 && (n699.seen[0] == id || n699.seen[1] == id || n699.seen[2] == id || n699.seen[3] == id);
 +		bool ok = seen && n699_active() && n525_want() != 0;
@@ -39817,7 +39878,7 @@ index 499bbd6..4dceaa4 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N700V 0362\n");                              /* v700 (0362, ios16_wifi7a_0362): surface trap 4, L2 reasons, L3 measuring */
++	N548_LOG("N701V 0363\n");                              /* v701 (0363, ios16_wifi7a_0363): address room, L2 over clock changes, 3 compares, reasons */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
 +	IOSleep(150000);
 +	static volatile uint32_t n635_cam_run = 1;             /* v638 (0301): on again, DESIGN 216 A; v635 (0298, ios16_wifi7a_0298), DESIGN section 213 E3: the camera stage is off (no new item;
@@ -40254,7 +40315,7 @@ index 499bbd6..4dceaa4 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +25167,17 @@ n10_disp_final(void)
+@@ -7455,6 +25228,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -40272,7 +40333,7 @@ index 499bbd6..4dceaa4 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +25321,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +25382,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -40290,7 +40351,7 @@ index 499bbd6..4dceaa4 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +25366,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +25427,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -40304,7 +40365,7 @@ index 499bbd6..4dceaa4 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,8 +25385,8 @@ n10_iomfb_publish(void)
+@@ -7649,8 +25446,8 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -40315,7 +40376,7 @@ index 499bbd6..4dceaa4 100644
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
  	n10_surfs = (struct n10_surf *)IOMallocZero(sizeof(struct n10_surf) * N10_SURF_MAX);
-@@ -7692,6 +25428,33 @@ n10_iomfb_publish(void)
+@@ -7692,6 +25489,33 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -40349,7 +40410,7 @@ index 499bbd6..4dceaa4 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +25463,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +25524,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -40357,7 +40418,7 @@ index 499bbd6..4dceaa4 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +25481,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +25542,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -40382,7 +40443,7 @@ index 499bbd6..4dceaa4 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +25535,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +25596,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -41759,10 +41820,10 @@ index 7d74612..414e1e6 100644
  /*
 diff --git a/osfmk/arm64/note10/n10_gpu.c b/osfmk/arm64/note10/n10_gpu.c
 new file mode 100644
-index 0000000..b4b8284
+index 0000000..47951e7
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_gpu.c
-@@ -0,0 +1,3147 @@
+@@ -0,0 +1,3234 @@
 +/*
 + * v666 (0328, ios16_wifi7a_0328), GPU design section 21 (GB1), handoff/V664-GPU-METAL-STANDING-APPROVAL-RECORD-20261225: polled bring-up chain of the Mali GPU.
 + *
@@ -43475,7 +43536,8 @@ index 0000000..b4b8284
 +#define SVC_ARENA       (SVC_TABLES * GPU_PAGE)
 +#define SVC_VA_FIRST    0x01000000ull
 +#define SVC_VA_END      0x100000000ull
-+#define SVC_VA_WRAP     0x1C000000ull           /* v679: addresses without a hint stay below 448 MiB and start over */
++#define SVC_VA_WRAP     0x1F000000ull           /* v701 (149.1): addresses without a hint stay below 496 MiB (248 + 3 table pages) */
++#define SVC_VA_BIG      0x400000ull             /* v701: buffers of this size and more are taken from the top downward */
 +#define SVC_JOB_US      2000000ull
 +#define JOB_FREE        0u
 +#define JOB_QUEUED      1u
@@ -43755,6 +43817,23 @@ index 0000000..b4b8284
 +	}
 +}
 +
++/* v701 (149.1): the display side registers the word that says "a panel half is with the GPU"; no clock change then, except the 85 C one */
++static const volatile uint32_t *sv_hold_word;
++static uint32_t sv_hold_value, sv_clk_moving;
++
++void
++n10_svc_clk_watch(const uint32_t *word, uint32_t busy)
++{
++	sv_hold_value = busy;
++	__atomic_store_n(&sv_hold_word, word, __ATOMIC_RELEASE);
++}
++
++int
++n10_svc_clk_moving(void)
++{
++	return __atomic_load_n(&sv_clk_moving, __ATOMIC_ACQUIRE) != 0u;
++}
++
 +/* v690: the wanted level, the thermal rule (no raise at 75 C or without a G3D reading; 156 at 85 C) */
 +static void
 +svc_clk_check(struct gpu_ctx *c)
@@ -43772,8 +43851,17 @@ index 0000000..b4b8284
 +	if (want == sv.clk_lvl || sv.clk_fail || (want > sv.clk_lvl && (temp < 0 || temp >= 75))) {
 +		return;
 +	}
++	{
++		const volatile uint32_t *w = __atomic_load_n(&sv_hold_word, __ATOMIC_ACQUIRE);
++
++		if (w != NULL && temp < 85 && __atomic_load_n(w, __ATOMIC_ACQUIRE) == sv_hold_value) {
++			return;                 /* at a later job boundary */
++		}
++	}
 +	svc_stage(10u);
++	__atomic_store_n(&sv_clk_moving, 1u, __ATOMIC_RELEASE);
 +	svc_clk_change(c, want, temp);
++	__atomic_store_n(&sv_clk_moving, 0u, __ATOMIC_RELEASE);
 +	svc_stage(0u);
 +}
 +
@@ -44389,6 +44477,56 @@ index 0000000..b4b8284
 +	return 0;
 +}
 +
++/* v701 (149.1): the lowest address of a buffer that overlaps [va, va + len), 0 = none */
++static uint64_t
++svc_overlap_low(const struct svc_client *cl, uint64_t va, uint64_t len)
++{
++	uint64_t low = 0;
++
++	for (uint32_t i = 0; i < N10_BOS; i++) {
++		const struct svc_bo *b = &cl->bo[i];
++
++		if (b->state != BO_FREE && va < b->va + (uint64_t)b->pages * GPU_PAGE && b->va < va + len && (low == 0u || b->va < low)) {
++			low = b->va;
++		}
++	}
++	return low;
++}
++
++/* v701: once per boot, why there was no address range: bytes and the largest free range */
++static void
++svc_hole_line(const struct svc_client *cl, uint64_t len)
++{
++	static uint32_t said;
++	uint64_t at = SVC_VA_FIRST, hole = 0;
++	uint32_t n = 0, parked = 0;
++
++	if (said != 0u) {
++		return;
++	}
++	for (uint32_t i = 0; i < N10_BOS; i++) {
++		n += cl->bo[i].state != BO_FREE ? 1u : 0u;
++		parked += cl->bo[i].state == BO_PARKED ? cl->bo[i].pages : 0u;
++	}
++	while (at < SVC_VA_WRAP) {
++		uint64_t next = SVC_VA_WRAP, end = SVC_VA_WRAP;
++
++		for (uint32_t i = 0; i < N10_BOS; i++) {
++			const struct svc_bo *b = &cl->bo[i];
++			const uint64_t e = b->va + (uint64_t)b->pages * GPU_PAGE;
++
++			if (b->state != BO_FREE && e > at && b->va < next) {
++				next = b->va > at ? b->va : at;
++				end = e;
++			}
++		}
++		hole = next - at > hole ? next - at : hole;
++		at = end;
++	}
++	SVC_LINE(1u, said, "N701V own=%u surf=%u parked=%u n=%u hole=%u want=%u\n", (uint32_t)(cl->bytes >> 10), (uint32_t)(cl->surf >> 10),
++	    parked * (GPU_PAGE / 1024u), n, (uint32_t)(hole >> 10), (uint32_t)(len >> 10));
++}
++
 +int
 +n10_svc_bo_create(int k, uint32_t pages, const uint64_t *pa, uint32_t flags, uint64_t hint, uint64_t *va)
 +{
@@ -44427,6 +44565,15 @@ index 0000000..b4b8284
 +			goto out;
 +		}
 +		at = hint;
++	} else if (len >= SVC_VA_BIG) {                 /* v701 (149.1): large ones from the top, so small ones do not cut the room */
++		for (at = SVC_VA_WRAP - len; (end = svc_overlap_low(cl, at, len)) != 0u && end >= SVC_VA_FIRST + len; at = end - len) {
++		}
++		if (end != 0u) {
++			svc_hole_line(cl, len);
++			cl->why = 7u;
++			r = N10_E_NOMEM;
++			goto out;
++		}
 +	} else {
 +		for (i = 0, at = cl->va_next;; i = 1u, at = SVC_VA_FIRST) {     /* v679: once around */
 +			while (at + len <= SVC_VA_WRAP && (end = svc_overlap(cl, at, len)) != 0u) {
@@ -44436,6 +44583,7 @@ index 0000000..b4b8284
 +				break;
 +			}
 +			if (i != 0u) {
++				svc_hole_line(cl, len);
 +				cl->why = 7u;
 +				r = N10_E_NOMEM;
 +				goto out;
@@ -44912,10 +45060,10 @@ index 0000000..b4b8284
 +#endif
 diff --git a/osfmk/arm64/note10/n10_gpu.h b/osfmk/arm64/note10/n10_gpu.h
 new file mode 100644
-index 0000000..8ce9116
+index 0000000..2190ee4
 --- /dev/null
 +++ b/osfmk/arm64/note10/n10_gpu.h
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,197 @@
 +/*
 + * v666 (0328, ios16_wifi7a_0328), GPU design section 21 (GB1), handoff/V664-GPU-METAL-STANDING-APPROVAL-RECORD-20261225: polled bring-up chain of the Mali GPU.
 + * Plain C: the same file is compiled for the host model (H2, N10_GPU_HOST). The chain touches only the GPU block at 0x18500000, the GPU's own tables in the pool
@@ -45051,6 +45199,8 @@ index 0000000..8ce9116
 +/* v690: op N10_CLK_*; out { confirmed level kHz, measured kHz, failed, temperature (0 = none), top kHz } */
 +void n10_svc_clk(uint32_t op, uint32_t khz, uint64_t out[5]);
 +void n10_svc_clk_low(void);                             /* back to 156 MHz at the service thread's next turn; any context */
++void n10_svc_clk_watch(const uint32_t *word, uint32_t busy);   /* v701: no clock change while *word == busy */
++int n10_svc_clk_moving(void);                           /* v701: a clock change is running */
 +
 +/* client calls: 0 or a negative errno-like code (N10_E_*) */
 +#define N10_E_INVAL             (-1)

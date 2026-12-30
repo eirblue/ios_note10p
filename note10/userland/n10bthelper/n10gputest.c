@@ -576,7 +576,7 @@ static const struct t_part t_plan[] = {
 	 * unchanged: not run. C38, C40 and X9 passed in v690..v694: carried, not run.
 	 */
 	/* v699: C49 (the L2 copy), it does not gate live. v700: C51 (surface references, 143.1) is new, not a gate; C50 passed in v699, not run */
-	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 51 }, { 'C', "gpuc", 49 },
+	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 51 }, { 'C', "gpuc", 49 }, { 'C', "gpuc", 53 },    /* v701: C53 (address room, 149.1), not a gate */
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
@@ -797,22 +797,22 @@ sw_op(uint32_t conn, uint64_t op, uint64_t arg, struct sw_st *s)
 	return r;
 }
 
-/* v699 (gpu-port 134): selector 13 op 13: arg 0 off, 1 on, 2 ten compares, 3 read; out: on | dead << 1, flips, CPU copies, compares, bad */
+/* v699 (gpu-port 134): selector 13 op 13: arg 0 off, 1 on, 2 the compares (v701: three), 3 read; out: on | dead << 1, flips, CPU copies, compares, bad, why ended */
 static void
-sw_l2(uint32_t conn, uint64_t arg, uint64_t o[5])
+sw_l2(uint32_t conn, uint64_t arg, uint64_t o[6])
 {
 	const uint64_t in[2] = { 13u, arg };
 	uint64_t out[10] = { 0 };
 
 	(void)n10t_call(conn, N10_SEL_SWITCH, in, 2, out, 10, NULL, 0);
-	memcpy(o, out, 5u * sizeof(o[0]));
+	memcpy(o, out, 6u * sizeof(o[0]));
 }
 
-/* the console's "gpu l2 on|off" (request bits 16, 32), passed on; "on" also starts S26's ten compares */
+/* the console's "gpu l2 on|off" (request bits 16, 32), passed on; "on" also starts S26's three compares */
 static void
 sw_l2_asked(uint32_t conn, uint32_t req, int *s26)
 {
-	uint64_t o[5];
+	uint64_t o[6];
 
 	if ((req & 16u) != 0 && !t_c49) {
 		sw_l2(conn, 0u, o);             /* clears the request */
@@ -1106,7 +1106,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 				const uint64_t hold = n10t_now_ms();
 
 				uint64_t st[N10_STATS];
-				uint64_t l0[5], l1[5];                  /* v699: flips and CPU copies of the hold, apart */
+				uint64_t l0[6], l1[6];                  /* v699: flips and CPU copies of the hold, apart; v701: [5] = why L2 ended */
 				int s26 = 0;
 
 				sw_l2(conn, 3u, l0);
@@ -1121,10 +1121,12 @@ sw_run(uint32_t conn, const struct tbuf *b)
 					}
 				}
 				sw_l2(conn, 3u, l1);
-				say(conn, "N699S23 on=%u dead=%u flips=%llu cpu=%llu", (uint32_t)l1[0] & 1u, (uint32_t)l1[0] >> 1,
-				    (unsigned long long)(l1[1] - l0[1]), (unsigned long long)(l1[2] - l0[2]));
+				const char why[5] = { (char)l1[5], (char)(l1[5] >> 8), (char)(l1[5] >> 16), (char)(l1[5] >> 24), 0 };
+
+				say(conn, "N699S23 on=%u dead=%u flips=%llu cpu=%llu why=%s", (uint32_t)l1[0] & 1u, (uint32_t)l1[0] >> 1,
+				    (unsigned long long)(l1[1] - l0[1]), (unsigned long long)(l1[2] - l0[2]), l1[5] != 0 ? why : "-");
 				if (s26) {                              /* v699 (134.3): the GPU's copy against the CPU conversion */
-					say(conn, "N699S26 ok=%d n=%llu bad=%llu", l1[3] == 10u && l1[4] == 0u, (unsigned long long)l1[3], (unsigned long long)l1[4]);
+					say(conn, "N699S26 ok=%d n=%llu bad=%llu", l1[3] == 3u && l1[4] == 0u, (unsigned long long)l1[3], (unsigned long long)l1[4]);
 					sw_l2(conn, 0u, l1);
 				}
 				if (!live) {

@@ -1502,6 +1502,58 @@ c_ports(void)
 	n10g_say(c_conn, "N700C51 ok=%u look=%u read=%u tex=%u gpu=%u ms=%u", look & rd & tex & gpu, look, rd, tex, gpu, (uint32_t)(n10t_now_ms() - start));
 }
 
+/*
+ * v701 C53 (gpu-port 148.1 / 149.1): address room. 128 buffers of 1 MiB, every second one freed (holes of 1 MiB), then six display sized
+ * surfaces imported as textures (10.7 MiB each, in one piece); every import must work.
+ */
+static void
+c_room(void)
+{
+	const uint64_t start = n10t_now_ms();
+	id<MTLBuffer> b[128];
+	id<MTLTexture> t[6];
+	uint32_t made = 0, got = 0;
+
+	memset(b, 0, sizeof(b));
+	memset(t, 0, sizeof(t));
+	@autoreleasepool {
+		MTLTextureDescriptor *td = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+
+		for (uint32_t i = 0; i < 128u; i++) {
+			b[i] = [c_dev newBufferWithLength:1u << 20 options:MTLResourceStorageModeShared];
+			made += b[i] != nil ? 1u : 0u;
+		}
+		for (uint32_t i = 0; i < 128u; i += 2u) {
+			[b[i] release];
+			b[i] = nil;
+		}
+		[td setTextureType:MTLTextureType2D];
+		[td setPixelFormat:MTLPixelFormatBGRA8Unorm];
+		[td setWidth:1125];
+		[td setHeight:2436];
+		[td setUsage:MTLTextureUsageShaderRead];
+		for (uint32_t i = 0; i < 6u; i++) {
+			IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth : @1125, (id)kIOSurfaceHeight : @2436,
+			    (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
+
+			if (s != NULL) {
+				t[i] = [c_dev newTextureWithDescriptor:td iosurface:s plane:0];
+				got += t[i] != nil ? 1u : 0u;
+				CFRelease(s);
+			}
+		}
+		[td release];
+	}
+	for (uint32_t i = 0; i < 6u; i++) {
+		[t[i] release];
+	}
+	for (uint32_t i = 0; i < 128u; i++) {
+		[b[i] release];
+	}
+	c_bad = made != 128u || got != 6u;
+	n10g_say(c_conn, "N701C53 ok=%u buf=%u imp=%u ms=%u", c_bad == 0 ? 1u : 0u, made, got, (uint32_t)(n10t_now_ms() - start));
+}
+
 /* S4: 200 rounds; the surface is released before the texture */
 static void
 s_rounds(void)
@@ -2963,6 +3015,7 @@ n10gpu_c(uint32_t part)
 			case 49: c_scan(); break;
 			case 50: c_yuv(); break;
 			case 51: c_ports(); break;
+			case 53: c_room(); break;
 			default: break;
 			}
 		}
@@ -2978,5 +3031,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u || c_part == 53u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }
