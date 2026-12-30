@@ -840,12 +840,16 @@ c_l3_two(void)
 	__block uint32_t done = 0, err = 0, order = 0, wrong = 0, nested = 0;
 	__block uint32_t step = 0, nst = 0;                     // v704 (164 item 4): how far the nested buffer came, its status and error
 	__block long ncode = 0;
-	uint32_t err1 = 0, done1 = 0, off = 0, err2 = 0, done2 = 0;
+	uint32_t err1 = 0, done1 = 0, off = 0, err2 = 0, done2 = 0, flt[2] = { 0, 0 };
 	const uint32_t has = ps != nil && c_fault != NULL && [(id)c_q respondsToSelector:@selector(n10L3On)] ? 1u : 0u;
 
 	for (uint32_t round = 0; has != 0u && round < 2u; round++) {
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb[2];
+			uint64_t s[N10_STATS];
+
+			k_stats(s);
+			const uint64_t f0 = s[N10_STAT_JOBFAULT] + s[N10_STAT_MMUFAULT];
 
 			done = err = order = 0;
 			[(id)c_q n10SetL3:YES];
@@ -864,6 +868,9 @@ c_l3_two(void)
 					c_fault();
 				}
 				[cb[i] commit];
+				if (i == 0u && round == 1u) {
+					[cb[0] waitUntilScheduled];     /* v705 (gpu-port 167): the first wanted fault is taken, else both calls melt into one */
+				}
 			}
 			for (uint32_t i = 0; i < 300u && __atomic_load_n(&done, __ATOMIC_SEQ_CST) < 2u; i++) {
 				n10t_sleep_ms(10);
@@ -876,6 +883,8 @@ c_l3_two(void)
 				done2 = done;
 				err2 = err;
 			}
+			k_stats(s);
+			flt[round] = (uint32_t)(s[N10_STAT_JOBFAULT] + s[N10_STAT_MMUFAULT] - f0);     /* expected 1, then 2 */
 			[cb[0] release];
 			[cb[1] release];
 		}
@@ -907,7 +916,7 @@ c_l3_two(void)
 		[(id)c_q n10SetL3:NO];
 	}
 	// step 1 in the handler, 2 committing, 6 the commit came back; st = MTLCommandBufferStatus (0 = its handler did not run)
-	n10g_say(c_conn, "N704C54 step=%u st=%u err=%ld", step, nst, ncode);
+	n10g_say(c_conn, "N704C54 step=%u st=%u err=%ld flt=%u/%u", step, nst, ncode, flt[0], flt[1]);
 	c_bad = has == 0u || done1 != 2u || (err1 & 1u) == 0u || off == 0u || done2 != 2u || err2 != 3u || nested != 1u || wrong != 0u;
 	n10g_say(c_conn, "N703C54 ok=%u two=%u/%x off=%u both=%u/%x nested=%u order=%u", c_bad == 0 ? 1u : 0u, done1, err1, off, done2, err2, nested,
 	    wrong != 0u ? 0u : 1u);
