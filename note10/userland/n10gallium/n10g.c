@@ -1278,6 +1278,7 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
     counted[N10G_NS_UBO] += T_NS() - t0;
 
     if (p->textures[s]) {
+        const uint64_t tx0 = T_NS();        /* v707 */
         struct pipe_sampler_view *views[N10G_SLOTS];
         void *samplers[N10G_SLOTS];
         const unsigned n = p->textures[s];
@@ -1299,6 +1300,7 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
         }
         gctx->set_sampler_views(gctx, stage, 0, n, 0, false, views);
         gctx->bind_sampler_states(gctx, stage, 0, n, samplers);
+        counted[N10G_NS_TEX] += T_NS() - tx0;
     }
     return 0;
 }
@@ -1415,6 +1417,7 @@ static int one_draw(const struct n10g_draw *d)
     if (bind_stage(p, d, 0) || bind_stage(p, d, 1))
         return 0;
 
+    const uint64_t up0 = T_NS();            /* v707 */
     for (unsigned i = 0; i < p->nvb; i++) {
         const struct n10g_bind *b = &d->vbuf[p->vb_metal[i]];
         const struct buffer *o = b->buffer;
@@ -1429,6 +1432,8 @@ static int one_draw(const struct n10g_draw *d)
             pipe_resource_reference(&vb[i].buffer.resource, temporary[i]);
         }
     }
+    const uint64_t st0 = T_NS();
+    counted[N10G_NS_UP] += st0 - up0;
     gctx->set_vertex_buffers(gctx, p->nvb, p->nvb ? vb : NULL);
     gctx->bind_vertex_elements_state(gctx, p->ve);
     gctx->bind_blend_state(gctx, p->blend);
@@ -1458,7 +1463,10 @@ static int one_draw(const struct n10g_draw *d)
     vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
     gctx->set_viewport_states(gctx, 0, 1, &vp);
     gctx->set_scissor_states(gctx, 0, 1, &sc);
+    const uint64_t dv0 = T_NS();
+    counted[N10G_NS_STATE] += dv0 - st0;
     gctx->draw_vbo(gctx, &info, 0, NULL, &dc, 1);
+    counted[N10G_NS_VBO] += T_NS() - dv0;
     counted[N10G_DRAW]++;
 
     for (unsigned i = 0; i < p->nvb; i++)
@@ -2105,6 +2113,7 @@ static void *pass_run(void *arg)
         gctx->texture_subdata(gctx, ps.blank3->r, 0, PIPE_MAP_WRITE, &box, &black3, 4, 4);
     }
 
+    const uint64_t pc0 = T_NS();            /* v707 */
     struct pipe_surface *colour[N10G_TARGETS] = { NULL };
     struct pipe_framebuffer_state fb;
     memset(&fb, 0, sizeof(fb));
@@ -2155,8 +2164,10 @@ static void *pass_run(void *arg)
             const union pipe_color_union back = { .f = { p->clear[t][0], p->clear[t][1], p->clear[t][2], p->clear[t][3] } };
             gctx->clear(gctx, PIPE_CLEAR_COLOR0 << t, NULL, &back, 1.0, 0);
         }
+    counted[N10G_NS_PCHG] += T_NS() - pc0;
     for (uint32_t i = 0; i < p->ndraws; i++)
         p->refused += !one_draw(&p->draws[i]);
+    const uint64_t pc1 = T_NS();
     finish_queued();
     p->jobs = n10_drm_jobs - before;
     counted[N10G_PASS]++;
@@ -2197,6 +2208,7 @@ static void *pass_run(void *arg)
     gctx->delete_rasterizer_state(gctx, raster_cso);
     memset(&fb, 0, sizeof(fb));
     gctx->set_framebuffer_state(gctx, &fb);
+    counted[N10G_NS_PCHG] += T_NS() - pc1;
     for (unsigned t = 0; t < N10G_TARGETS; t++)
         pipe_surface_reference(&colour[t], NULL);
     c->result = failed_before ? -1 : 0;

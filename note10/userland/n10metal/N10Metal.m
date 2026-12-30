@@ -23,7 +23,7 @@ static uint32_t n10_slow_n, n10_hist[2][N10_HIST];
 #define N10_SW_WINDOW 200u
 /* v691 (gpu-port 105.6): per command buffer pass, draw, blit, job, bo, tmp, ub, udyn, ukb, then us: thread handover, map, free, index, constants, emit, blit */
 /* v692 (gpu-port 109.4): and then gpu wait, us, pass, sync, cpu */
-#define N10_M 27u
+#define N10_M 32u      // v707: and five parts of "emit"
 static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
 static uint64_t n10_ca_us;                  // v693 (114.6): us from the last SwapEnd to this commit, in LIVE
 static uint64_t n10_cc_us, n10_cc_n;        // v697 (gpu-port 129.3): this thread's CPU us between the same two points; 1 = same thread
@@ -437,6 +437,9 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[24] = n10_cc_n;
 	m[25] = c[N10G_QF];
 	m[26] = c[N10G_NS_QF] / 1000u;
+	for (uint32_t i = 0; i < 5u; i++) {         // v707 (gpu-port 178.2): state, draw_vbo, textures, vertex copies, pass change
+		m[27u + i] = c[N10G_NS_STATE + i] / 1000u;
+	}
 }
 
 /* v692 (109.4), v698: three lines with a running number; 60 pairs at most, of the 200 lines the kernel takes */
@@ -458,7 +461,8 @@ static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 	(void)snprintf(b, sizeof(b), "N692B b k=%u us=%llu pass=%llu gpu=%llu hw=%llu sync=%llu cpu=%llu map=%llu free=%llu", k, a[17], a[18], a[16],
 	    a[22], a[19], a[20], a[10], a[11]);
 	n10_sw_note(b);
-	(void)snprintf(b, sizeof(b), "N692B c k=%u ubo=%llu emit=%llu blit=%llu qf=%llu/%llu", k, a[13], a[14], a[15], m[25], m[26] / 1000u);
+	(void)snprintf(b, sizeof(b), "N692B c k=%u ubo=%llu emit=%llu blit=%llu qf=%llu/%llu st=%llu dv=%llu tx=%llu vu=%llu pc=%llu", k, a[13], a[14], a[15], m[25],
+	    m[26] / 1000u, a[27], a[28], a[29], a[30], a[31]);
 	n10_sw_note(b);
 }
 
@@ -636,7 +640,9 @@ void n10_sw_run_end(int failed)
 
 	n10_measure(us, pass, sync, m);
 	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs
-		(void)n10_sw_op(14u, m[23] + (m[17] > m[16] ? m[17] - m[16] : 0u));
+		// v707 (gpu-port 178.1 item 2): and in the high half the us this buffer was open (encode before the commit, then until now)
+		const uint64_t cpu = m[23] + (m[17] > m[16] ? m[17] - m[16] : 0u), open = m[23] + m[17];
+		(void)n10_sw_op(14u, (cpu < 0xffffffffull ? cpu : 0xffffffffull) | (open < 0xffffffffull ? open : 0xffffffffull) << 32);
 	}
 	if (ms > 100u) {
 		n10_sw_slow_line(ms, us, sync);
