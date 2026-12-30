@@ -6,6 +6,7 @@
  * v695 (gpu-port 119.7.3): C47, C43, C48 and C42 run; C38, C40 and X9 are carried.
  * v696 (gpu-port 124.2): a failed C48 (scenario 2) refuses the arm.
  * v697 (gpu-port 129.4): C48 and C42 run; C47 and C43 are not run again.
+ * v706 (gpu-port 173.3): C52 and C54 run; C48, C42, C49 are carried and S25 is not run (scenarios 2 and 17 went with them).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,7 +236,7 @@ int
 main(void)
 {
 	for (scenario = 1; scenario <= 20; scenario++) {
-		if (scenario == 5 || scenario == 7 || (scenario >= 13 && scenario <= 15)) {
+		if (scenario == 2 || scenario == 17 || scenario == 5 || scenario == 7 || (scenario >= 13 && scenario <= 15)) {
 			continue;       /* v695: the X9, C38 and C40 cases went with those parts (carried) */
 		}
 		clk_lvl = 156000u;
@@ -260,16 +261,11 @@ main(void)
 		CHECK(n10gpu_test() == 0);
 		CHECK(strstr(children, " gpux:9") == NULL && strstr(children, " gpuc:38") == NULL && strstr(children, " gpuc:40") == NULL);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:48 gpuc:42 gpuc:42 gpuc:49 gpuc:52 gpuc:54") != NULL && strstr(text, "ran=5 planned=5") != NULL);
+			CHECK(strstr(children, " gpuc:52 gpuc:54") != NULL && strstr(children, " gpuc:48") == NULL && strstr(text, "ran=2 planned=2") != NULL);
 			CHECK(clk_top == 433000u && clk_lvl == 156000u);
-		} else if (scenario == 2) {
-			CHECK(strstr(text, "part=C48 rc=80") != NULL && strstr(children, " gpuc:42") != NULL);
-			CHECK(strstr(text, "N681S refused new=7 missing: C48") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 3) {
-			CHECK(strstr(text, "N668T left (time): C42") != NULL);
+			CHECK(strstr(text, "N668T left (time): C54") != NULL);
 			CHECK(strstr(children, " gpug:9") == NULL);
-		} else if (scenario == 17) {
-			CHECK(strstr(text, "N681S refused new=b missing: C42") != NULL && sw_arms == 0 && sw_lives == 0);
 		} else if (scenario == 16) {                            /* v692: a stop by memory arms again once, the live request is kept */
 			CHECK(strstr(text, "N681S22 ok=0 state=0 why=516") != NULL && strstr(text, "N692S again why=516") != NULL);
 			CHECK(strstr(text, "N681S22 ok=1") != NULL && sw_lives == 1 && sw_stops == 1);
@@ -286,7 +282,7 @@ main(void)
 			CHECK(strstr(text, "N681S25") == NULL && sw_arms == 1);
 		} else if (scenario == 6) {                             /* v687: live in the same boot, ended by "gpu done" */
 			CHECK(strstr(text, "N681S23 hold equal=1") != NULL && strstr(text, "done=1") != NULL && strstr(text, "N681S24 ok=1") != NULL);
-			CHECK(strstr(text, "N681S25 ok=1") != NULL && sw_arms == 2 && sw_state == 0 && sw_lives == 1);
+			CHECK(strstr(text, "N681S25") == NULL && sw_arms == 1 && sw_state == 0 && sw_lives == 1);
 		} else if (scenario == 10) {                            /* v688: refused surfaces in LIVE: it goes on, S23 is LIMITED */
 			CHECK(strstr(text, "N681S22 ok=1") != NULL && strstr(text, "N681S23 ok=0") != NULL && strstr(text, "ref=2 LIMITED") != NULL);
 		} else if (scenario == 12) {                            /* v689: refusals in shadow: S22 LIMITED, live runs, S23 LIMITED */
@@ -300,8 +296,8 @@ main(void)
 		} else {                                                /* 4: shadow only */
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=1") != NULL);
 			CHECK(strstr(text, "own=1000 parked=0 high=0 surf=2000") != NULL);
-			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25 ok=1") != NULL && strstr(text, "N681S end state=0") != NULL);
-			CHECK(sw_arms == 2 && sw_state == 0 && sw_lives == 0);
+			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25") == NULL && strstr(text, "N681S end state=0") != NULL);
+			CHECK(sw_arms == 1 && sw_state == 0 && sw_lives == 0);
 			CHECK(strstr(text, "N681S23") == NULL);
 		}
 		if (scenario == 1 || scenario == 3) {

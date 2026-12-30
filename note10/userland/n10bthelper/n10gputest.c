@@ -577,7 +577,8 @@ static const struct t_part t_plan[] = {
 	 */
 	/* v699: C49 (the L2 copy), it does not gate live. v700: C51 (surface references, 143.1) is new, not a gate; C50 passed in v699, not run */
 	/* v702 (155): C51 and C53 passed in v701, their code is unchanged: not run. C52 (L3 completion handlers) is new, not a gate */
-	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 49 }, { 'C', "gpuc", 52 }, { 'C', "gpuc", 54 },
+	/* v706 (173.3): C48, C42, C49 passed in v705, their code is unchanged: carried, not run. C52 and C54 stay: "gpu l3 on" needs them */
+	{ 'C', "gpuc", 52 }, { 'C', "gpuc", 54 },
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */
@@ -721,7 +722,8 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 	t_retries = 0;
 	t_good = SW_CARRIED;
 	t_live = SW_LIVE_CARRIED;
-	t_new = 3u;                             /* v695: C38 and C40 carried */
+	t_new = 15u;                            /* v695: C38 and C40 carried; v706: C42 and C48 too */
+	t_c49 = 1;                              /* v706: carried */
 	{       /* v691: what "gpu clk top" may ask for */
 		const uint32_t conn = n10t_open();
 		const uint64_t top[2] = { N10_CLK_TOP, T_TOP };
@@ -1172,15 +1174,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	}
 	back = back && sw_stable(conn, b, 0u, sw_c) && sw_same(sw_a, sw_c, &pm, &blocks) && sw_wait_state(conn, 0u, 0u, &s);
 	say(conn, "N681S24 ok=%d state=%u why=%u bad=%u/1000 blocks=%u", back, s.state, s.reason, pm, blocks);
-	/* S25: a wanted fault in shadow: software again without a word from here */
-	if ((load || (brief && ok)) && back && n10t_now_ms() < T_SW_ARM_MS) {
-		bb = n10t_pid("backboardd");
-		shadow = sw_arm(conn, 1u, &s);
-		ok = shadow && sw_wait_state(conn, 0u, 40000u, &s) && sw_new_pid("backboardd", bb) != 0 && sw_stable(conn, b, 0u, sw_c);
-		say(conn, "N681S25 ok=%d client=%d state=%u why=%u", ok, shadow, s.state, s.reason);
-	} else if (load || (brief && ok)) {        /* v693 (114.6): why it did not run */
-		say(conn, "N681S25 left load=%d back=%d late=%d", load, back, n10t_now_ms() >= T_SW_ARM_MS);
-	}
+	/* v706 (gpu-port 172.3): S25 passed in v705 and its code is unchanged: not run. It restarted backboardd and SpringBoard twice more on the
+	 * way home */
 }
 
 static void
