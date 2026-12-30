@@ -753,6 +753,7 @@ c_async(void)
 - (void)n10SetL3:(BOOL)on;
 - (uint32_t)n10L3Count;
 - (uint32_t)n10L3On;
+- (uint32_t)n10Rebuilds;
 @end
 
 /*
@@ -916,8 +917,9 @@ c_l3_two(void)
 		[(id)c_q n10SetL3:NO];
 	}
 	// step 1 in the handler, 2 committing, 6 the commit came back; st = MTLCommandBufferStatus (0 = its handler did not run)
-	n10g_say(c_conn, "N704C54 step=%u st=%u err=%ld flt=%u/%u", step, nst, ncode, flt[0], flt[1]);
-	c_bad = has == 0u || done1 != 2u || (err1 & 1u) == 0u || off == 0u || done2 != 2u || err2 != 3u || nested != 1u || wrong != 0u;
+	n10g_say(c_conn, "N704C54 step=%u st=%u err=%ld flt=%u/%u rb=%u", step, nst, ncode, flt[0], flt[1],
+	    [(id)c_q respondsToSelector:@selector(n10Rebuilds)] ? [(id)c_q n10Rebuilds] : 0u);
+	c_bad = has == 0u || done1 != 2u || err1 != 1u || off == 0u || done2 != 2u || err2 != 3u || nested != 1u || wrong != 0u;
 	n10g_say(c_conn, "N703C54 ok=%u two=%u/%x off=%u both=%u/%x nested=%u order=%u", c_bad == 0 ? 1u : 0u, done1, err1, off, done2, err2, nested,
 	    wrong != 0u ? 0u : 1u);
 }

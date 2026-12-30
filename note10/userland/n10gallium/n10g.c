@@ -1417,7 +1417,6 @@ static int one_draw(const struct n10g_draw *d)
     if (bind_stage(p, d, 0) || bind_stage(p, d, 1))
         return 0;
 
-    const uint64_t up0 = T_NS();            /* v707 */
     for (unsigned i = 0; i < p->nvb; i++) {
         const struct n10g_bind *b = &d->vbuf[p->vb_metal[i]];
         const struct buffer *o = b->buffer;
@@ -1432,8 +1431,7 @@ static int one_draw(const struct n10g_draw *d)
             pipe_resource_reference(&vb[i].buffer.resource, temporary[i]);
         }
     }
-    const uint64_t st0 = T_NS();
-    counted[N10G_NS_UP] += st0 - up0;
+    const uint64_t st0 = T_NS();            /* v707 */
     gctx->set_vertex_buffers(gctx, p->nvb, p->nvb ? vb : NULL);
     gctx->bind_vertex_elements_state(gctx, p->ve);
     gctx->bind_blend_state(gctx, p->blend);
@@ -1518,6 +1516,7 @@ static void context_again(void)
         snprintf(text, sizeof(text), "N680G context lost: rebuild limit");
     } else {
         rebuilds++;
+        counted[N10G_REBUILD] = rebuilds;
         for (struct head *h = objects.next; h != &objects; h = h->next) {
             if (h->kind == K_BUFFER && ((struct buffer *)h)->t) {
                 gctx->buffer_unmap(gctx, ((struct buffer *)h)->t);
@@ -1677,8 +1676,10 @@ static void *end_run(void *arg)
         scanout();
     l3_scanned = 0;
     (void)drain_run(NULL);
+    const uint64_t from = l3_prev;
     l3_prev = n10_drm_mark();
-    if (n10_drm_take()) {
+    (void)n10_drm_take();
+    if (n10_drm_bad_after(from)) {      /* v708: this buffer's jobs only */
         *(int *)arg = 1;
         failed_before = 1;
         context_again();
@@ -1754,7 +1755,7 @@ __attribute__((visibility("default"))) int n10g_end(void)
     (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
 #ifndef N10_HOSTSW
-    if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE) || n10_drm_queued() || n10_drm_queue_bad)
+    if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE) || n10_drm_queued() || n10_drm_queue_bad || n10_drm_bad_after(l3_prev))
         (void)on_thread(end_run, &bad);
     cb_end();
 #endif
@@ -1777,7 +1778,7 @@ static void *leave_run(void *arg)
         l3_scanned = 1;
     }
     /* v703 (160.2 item 6): with L3 live a buffer without a granted queued copy ends here */
-    if (!later.n && n10_drm_queued() && !n10_drm_queue_bad && (!l3 || l3_taken)) {
+    if (!later.n && n10_drm_queued() && !n10_drm_bad_after(l3_prev) && (!l3 || l3_taken)) {
         l3_scanned = 0;
         c->from = l3_prev;
         c->mark = l3_prev = n10_drm_mark();
@@ -2154,6 +2155,9 @@ static void *pass_run(void *arg)
     gctx->set_sample_mask(gctx, ~0u);
 
     const uint32_t before = n10_drm_jobs;
+#ifndef N10_HOSTSW
+    const uint64_t mark0 = n10_drm_mark();  /* v708: jobs before this pass */
+#endif
     n10_drm_last_status = N10_ST_DONE;
 #ifndef N10_HOSTSW
     sync_surfaces(p, N10_SURF_BEFORE_GPU);
@@ -2174,8 +2178,11 @@ static void *pass_run(void *arg)
     counted[N10G_JOB] += p->jobs;
     p->status = n10_drm_last_status;
 #ifndef N10_HOSTSW
-    if (n10_drm_queue_bad)
-        p->status = n10_drm_queue_bad;      /* v695: a job of an earlier pass in this command buffer */
+    {   /* v708 (185.1): a job of this command buffer (or of this pass outside one) failed, not the status another buffer left */
+        const uint32_t bad = n10_drm_bad_after(__atomic_load_n(&later.open, __ATOMIC_ACQUIRE) ? l3_prev : mark0);
+
+        p->status = bad ? bad : N10_ST_DONE;
+    }
 #endif
 #ifdef N10_HOSTSW
     if (wanted)                             /* the host has no job to break */
@@ -2212,8 +2219,17 @@ static void *pass_run(void *arg)
     for (unsigned t = 0; t < N10G_TARGETS; t++)
         pipe_surface_reference(&colour[t], NULL);
     c->result = failed_before ? -1 : 0;
-    if (failed_before)
+    if (failed_before) {
         context_again();
+#ifndef N10_HOSTSW
+        l3_prev = n10_drm_mark();       /* v708: reported by this pass: not again at the end */
+#endif
+    }
+#ifndef N10_HOSTSW
+    else if (!__atomic_load_n(&later.open, __ATOMIC_ACQUIRE)) {
+        l3_prev = n10_drm_mark();
+    }
+#endif
     return NULL;
 }
 
@@ -2238,6 +2254,9 @@ struct blit_call {
 
 static void *blit_run(void *arg)
 {
+#ifndef N10_HOSTSW
+    const uint64_t mark0 = n10_drm_mark();  /* v708: jobs before this blit */
+#endif
     struct blit_call *c = arg;
     struct texture *s = c->source, *d = c->target;
 
@@ -2298,9 +2317,10 @@ static void *blit_run(void *arg)
         gctx->blit(gctx, &b);
     }
     finish_queued();
-    failed_before = n10_drm_last_status != N10_ST_DONE;
 #ifndef N10_HOSTSW
-    failed_before = failed_before || n10_drm_queue_bad != 0;
+    failed_before = n10_drm_bad_after(__atomic_load_n(&later.open, __ATOMIC_ACQUIRE) ? l3_prev : mark0) != 0;    /* v708 */
+#else
+    failed_before = n10_drm_last_status != N10_ST_DONE;
 #endif
 #ifndef N10_HOSTSW
     if (d->surface) {
@@ -2313,11 +2333,16 @@ static void *blit_run(void *arg)
 #endif
     if (failed_before) {
         context_again();
+#ifndef N10_HOSTSW
+        l3_prev = n10_drm_mark();
+#endif
         return NULL;
     }
 #ifndef N10_HOSTSW
-    if (!__atomic_load_n(&later.open, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&later.open, __ATOMIC_ACQUIRE)) {
         (void)n10_drm_take();
+        l3_prev = n10_drm_mark();
+    }
 #endif
     c->result = made ? 0 : -1;
     return NULL;
@@ -2409,11 +2434,21 @@ __attribute__((visibility("default"))) int n10g_scan(void *source, void *target,
  * queue. After the job has ended the copy is reported (op 12: surface, half, job); if the kernel takes it, the surface's sync for the CPU is
  * left out (the kernel syncs before it reads).
  */
-static void scanout(void)
+/* v708 (gpu-port 185.1 item 3): the time in the kernel calls of scanout() */
+static int sc_call(uint64_t in[2], uint64_t out[10])
+{
+    const uint64_t t0 = T_NS();
+    const int r = n10k_call(N10_SEL_SWITCH, in, 2, out, 10);
+
+    counted[N10G_NS_SCOP] += T_NS() - t0;
+    return r;
+}
+
+static void scanout_do(void)
 {
     static struct texture half[2];              /* the two panel halves: made once, never released */
 
-    if (n10_drm_queue_bad)
+    if (n10_drm_bad_after(l3_prev))
         return;
     for (uint32_t i = 0; i < later.n; i++) {
         struct texture *t = later.t[i];
@@ -2424,7 +2459,7 @@ static void scanout(void)
         const uint32_t id = n10_drm_surface_id(t->surface);
 
         in[1] = id;
-        if (n10k_call(N10_SEL_SWITCH, in, 2, out, 10) || !out[0] || out[0] > 2u)
+        if (sc_call(in, out) || !out[0] || out[0] > 2u)
             continue;
         const uint32_t f = (uint32_t)out[0] - 1u, mode = (uint32_t)out[3];
         const uint32_t l3 = out[4] != 0u;       /* v703 */
@@ -2468,11 +2503,11 @@ static void scanout(void)
             (void)blit_run(&c);
             (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
         }
-        if (l3 && d->r && mode <= 2u && c.result == 0 && !n10_drm_queue_bad) {
+        if (l3 && d->r && mode <= 2u && c.result == 0 && !n10_drm_bad_after(l3_prev)) {
             /* v703 (160.2 item 2): the job stays queued; the kernel waits for it before the flip and syncs before it reads */
             in[0] = 15;
             in[1] = id | f << 16 | n10_drm_last_job() << 32;
-            if (!n10k_call(N10_SEL_SWITCH, in, 2, out, 10) && out[0]) {
+            if (!sc_call(in, out) && out[0]) {
                 if (later.n && later.t[i] == t) {
                     later.t[i] = later.t[--later.n];
                     t->synced = t->seeded;
@@ -2484,14 +2519,26 @@ static void scanout(void)
         }
         (void)n10_drm_drain();
         in[0] = 12;
-        in[1] = id | f << 16 | (c.result == 0 && !n10_drm_queue_bad ? n10_drm_last_job() : 0) << 32;
-        if (!n10k_call(N10_SEL_SWITCH, in, 2, out, 10) && out[0] && later.n && later.t[i] == t) {
+        in[1] = id | f << 16 | (c.result == 0 && !n10_drm_bad_after(l3_prev) ? n10_drm_last_job() : 0) << 32;
+        if (!sc_call(in, out) && out[0] && later.n && later.t[i] == t) {
             later.t[i] = later.t[--later.n];    /* no sync: as after_sync without the call */
             t->synced = t->seeded;
             t->mine = t->drawn;
         }
         break;
     }
+}
+
+static void scanout(void)
+{
+    const uint64_t t0 = T_NS(), op0 = counted[N10G_NS_SCOP];
+    uint64_t s0[6], s1[6];
+
+    n10_drm_slow(s0);
+    scanout_do();
+    n10_drm_slow(s1);
+    /* without its GPU waits, buffer creates and shader compiles: "emit" has those taken out already */
+    counted[N10G_NS_SC] += T_NS() - t0 - (counted[N10G_NS_SCOP] - op0) - (s1[0] - s0[0]) - (s1[1] - s0[1]) - (s1[5] - s0[5]);
 }
 #endif
 

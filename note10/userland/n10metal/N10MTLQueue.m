@@ -100,6 +100,16 @@ static __thread unsigned n10_in_handler;	// v704: this thread runs completion ha
 
 - (uint32_t)n10L3Count { return _n10l3n; }
 - (uint32_t)n10L3On { return __atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE); }
+// v708 (gpu-port 185.1 item 2): contexts made again in this process, for C54's line
+- (uint32_t)n10Rebuilds
+{
+	uint64_t c[N10G_COUNTS] = { 0 };
+
+	if (n10_lib.counts != NULL) {
+		n10_lib.counts(c);
+	}
+	return (uint32_t)c[N10G_REBUILD];
+}
 
 - (void)dealloc
 {

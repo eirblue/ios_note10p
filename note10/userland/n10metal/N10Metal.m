@@ -23,7 +23,7 @@ static uint32_t n10_slow_n, n10_hist[2][N10_HIST];
 #define N10_SW_WINDOW 200u
 /* v691 (gpu-port 105.6): per command buffer pass, draw, blit, job, bo, tmp, ub, udyn, ukb, then us: thread handover, map, free, index, constants, emit, blit */
 /* v692 (gpu-port 109.4): and then gpu wait, us, pass, sync, cpu */
-#define N10_M 32u      // v707: and five parts of "emit"
+#define N10_M 33u      // v707 / v708: and parts of "emit", scanout
 static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
 static uint64_t n10_ca_us;                  // v693 (114.6): us from the last SwapEnd to this commit, in LIVE
 static uint64_t n10_cc_us, n10_cc_n;        // v697 (gpu-port 129.3): this thread's CPU us between the same two points; 1 = same thread
@@ -425,6 +425,7 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[13] = c[N10G_NS_UBO] / 1000u;
 	m[15] = c[N10G_NS_BLIT] / 1000u;
 	known = (v[0] + v[1] + v[2] + v[6]) / 1000u + cop + sync + m[9] + m[10] + m[11] + m[12] + m[13] + m[15];
+	known += (c[N10G_NS_SCOP] + c[N10G_NS_SC]) / 1000u;  // v708 (gpu-port 185.1): scanout is not "emit"
 	m[14] = us > known ? us - known : 0u;
 	m[16] = v[1] / 1000u;
 	m[17] = us;
@@ -437,7 +438,7 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[24] = n10_cc_n;
 	m[25] = c[N10G_QF];
 	m[26] = c[N10G_NS_QF] / 1000u;
-	for (uint32_t i = 0; i < 5u; i++) {         // v707 (gpu-port 178.2): state, draw_vbo, textures, vertex copies, pass change
+	for (uint32_t i = 0; i < 6u; i++) {         // v707 / v708: state, draw_vbo, textures, pass change, scanout's kernel calls, its rest
 		m[27u + i] = c[N10G_NS_STATE + i] / 1000u;
 	}
 }
@@ -461,8 +462,8 @@ static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 	(void)snprintf(b, sizeof(b), "N692B b k=%u us=%llu pass=%llu gpu=%llu hw=%llu sync=%llu cpu=%llu map=%llu free=%llu", k, a[17], a[18], a[16],
 	    a[22], a[19], a[20], a[10], a[11]);
 	n10_sw_note(b);
-	(void)snprintf(b, sizeof(b), "N692B c k=%u ubo=%llu emit=%llu blit=%llu qf=%llu/%llu st=%llu dv=%llu tx=%llu vu=%llu pc=%llu", k, a[13], a[14], a[15], m[25],
-	    m[26] / 1000u, a[27], a[28], a[29], a[30], a[31]);
+	(void)snprintf(b, sizeof(b), "N692B c k=%u ubo=%llu emit=%llu blit=%llu qf=%llu/%llu st=%llu dv=%llu tx=%llu pc=%llu o11=%llu sc=%llu up=%llu", k, a[13], a[14], a[15], m[25],
+	    m[26] / 1000u, a[27], a[28], a[29], a[30], a[31], a[32], n10_sw_us() / 1000000u);       // v708: up in s, as in N707G
 	n10_sw_note(b);
 }
 

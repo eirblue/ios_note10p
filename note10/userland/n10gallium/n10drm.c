@@ -39,6 +39,7 @@ uint64_t n10_drm_hw_us;                 /* 119.5: GPU time of the done jobs */
 /* v702 (L3, C52), v703: the numbers (as done counts, from 1) of the last failed jobs, for n10_drm_wait_to */
 #define BAD_MAX 64u
 static uint64_t bad_job[BAD_MAX];
+static uint32_t bad_st[BAD_MAX];                /* v708: their status */
 static uint32_t nbad;
 
 /*
@@ -198,8 +199,10 @@ static int wait_oldest(uint32_t n)
 
         slow_v[0] += slow_ns() - t0;
         lost |= failed;
-        if (st != N10_ST_DONE)
+        if (st != N10_ST_DONE) {
+            bad_st[nbad % BAD_MAX] = st;
             bad_job[nbad++ % BAD_MAX] = done + i + 1;
+        }
         if (st == N10_ST_DONE)
             n10_drm_hw_us += (uint32_t)r[2];
         else if (!n10_drm_queue_bad)
@@ -243,6 +246,21 @@ int n10_drm_wait_to(uint64_t from, uint64_t mark)
     if (bad)
         n10_drm_queue_bad = 0;
     return bad ? -1 : 0;
+}
+
+/* v708 (gpu-port 185.1): the status of the first waited job after "from" that failed, 0 = none; a command buffer's failures stay its own, also
+ * when another buffer's end took the queue's status */
+uint32_t n10_drm_bad_after(uint64_t from)
+{
+    uint64_t first = 0;
+    uint32_t st = 0;
+
+    for (uint32_t i = 0; i < BAD_MAX; i++)
+        if (bad_job[i] > from && (!first || bad_job[i] < first)) {
+            first = bad_job[i];
+            st = bad_st[i];
+        }
+    return st;
 }
 
 /* the first bad status of the jobs drained since the last call, 0 = none */

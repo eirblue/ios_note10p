@@ -21,6 +21,7 @@ extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines
 /* v695 (gpu-port 119.3): the job queue */
 int n10_drm_drain(void);
 uint32_t n10_drm_take(void);
+uint32_t n10_drm_bad_after(uint64_t from);           /* v708: did a job after "from" fail; its status */
 uint32_t n10_drm_queued(void);
 uint64_t n10_drm_mark(void);                            /* v702 (L3) */
 int n10_drm_wait_to(uint64_t from, uint64_t mark);
