@@ -1069,6 +1069,7 @@ static int n10_pipe_new(uint64_t pair)
 		{ "n10g_begin", (void **)&n10_lib.begin }, { "n10g_end", (void **)&n10_lib.end },
 		{ "n10g_end_later", (void **)&n10_lib.end_later }, { "n10g_wait_job", (void **)&n10_lib.wait_job },
 		{ "n10g_finish", (void **)&n10_lib.finish },
+		{ "n10g_l3", (void **)&n10_lib.l3 },
 		{ "n10g_locked", (void **)&n10_lib.locked },
 		{ "n10g_drain", (void **)&n10_lib.drain }, { "n10g_refusal", (void **)&n10_lib.refusal },
 		{ "n10g_stats", (void **)&n10_lib.stats },

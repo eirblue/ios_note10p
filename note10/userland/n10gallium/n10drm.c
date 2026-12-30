@@ -36,8 +36,10 @@ uint64_t n10_drm_qf_n, n10_drm_qf_ns;       /* v697 (129.3): waits because the q
 uint32_t n10_drm_queue_bad;             /* the first bad status since it was last taken */
 uint32_t n10_drm_flush_only;            /* a fence wait does not drain (finish_frame inside an open command buffer) */
 uint64_t n10_drm_hw_us;                 /* 119.5: GPU time of the done jobs */
-/* v702 (L3, C52): the number (as done counts) of the first failed job since the last frame that was waited for, for n10_drm_wait_to */
-static uint64_t err_job, err_floor;
+/* v702 (L3, C52), v703: the numbers (as done counts, from 1) of the last failed jobs, for n10_drm_wait_to */
+#define BAD_MAX 64u
+static uint64_t bad_job[BAD_MAX];
+static uint32_t nbad;
 
 /*
  * v689 (gpu-port 97.1): where the time of the library's calls goes: WAIT ns, BO_CREATE ns, buffers made, their bytes, shader compiles, their ns.
@@ -196,8 +198,8 @@ static int wait_oldest(uint32_t n)
 
         slow_v[0] += slow_ns() - t0;
         lost |= failed;
-        if (st != N10_ST_DONE && (!err_job || err_job <= err_floor))
-            err_job = done + i + 1;
+        if (st != N10_ST_DONE)
+            bad_job[nbad++ % BAD_MAX] = done + i + 1;
         if (st == N10_ST_DONE)
             n10_drm_hw_us += (uint32_t)r[2];
         else if (!n10_drm_queue_bad)
@@ -234,9 +236,10 @@ int n10_drm_wait_to(uint64_t from, uint64_t mark)
 {
     if (mark > done)
         (void)wait_oldest(mark - done < nqueued ? (uint32_t)(mark - done) : nqueued);
-    const int bad = err_job > from && err_job <= mark;
+    int bad = 0;
 
-    err_floor = mark;
+    for (uint32_t i = 0; i < BAD_MAX; i++)
+        bad |= bad_job[i] > from && bad_job[i] <= mark;
     if (bad)
         n10_drm_queue_bad = 0;
     return bad ? -1 : 0;

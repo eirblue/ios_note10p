@@ -75,16 +75,30 @@
  * surface still ends before "scheduled" (the swap copies at once: the present thread is not built). A failed job, or 100 ms without an end,
  * turns L3 off for this queue. Off by default: only the C52 test turns it on; backboardd never does.
  */
-- (void)n10SetL3:(BOOL)on
+static char n10_l3_key;		// v703: marks the completion queue
+
+- (void)n10L3Queue
 {
-	if (on && _n10l3q == NULL) {
+	if (_n10l3q == NULL) {
 		_n10l3q = dispatch_queue_create("n10.l3", NULL);
 		_n10l3s = dispatch_semaphore_create(2);
+		if (_n10l3q != NULL) {
+			dispatch_queue_set_specific(_n10l3q, &n10_l3_key, self, NULL);
+		}
+	}
+}
+
+- (void)n10SetL3:(BOOL)on
+{
+	if (on) {
+		__atomic_store_n(&_n10l3off, 0u, __ATOMIC_RELEASE);
+		[self n10L3Queue];
 	}
 	__atomic_store_n(&_n10l3on, on && n10_gallium && _n10l3q != NULL && _n10l3s != NULL ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
 - (uint32_t)n10L3Count { return _n10l3n; }
+- (uint32_t)n10L3On { return __atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE); }
 
 - (void)dealloc
 {
@@ -106,7 +120,14 @@
 			N10MTLCommandBuffer *b = list[i];
 			uint64_t t0 = mach_absolute_time();
 			NSError *error;
-			const BOOL l3 = __atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE) != 0u;
+			// v703 (160.2): the test's switch, or the kernel takes queued display copies ("gpu l3 on")
+			if (n10_gallium && __atomic_load_n(&_n10l3off, __ATOMIC_ACQUIRE) == 0u && n10_lib.l3() != 0u) {
+				[self n10L3Queue];
+			}
+			// a commit from a completion handler on the completion queue must not wait for that queue (v702 F3)
+			const BOOL inside = _n10l3q != NULL && dispatch_get_specific(&n10_l3_key) == (void *)self;
+			const BOOL l3 = !inside && _n10l3q != NULL && __atomic_load_n(&_n10l3off, __ATOMIC_ACQUIRE) == 0u &&
+			    (__atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE) != 0u || (n10_gallium && n10_lib.l3() != 0u));
 			BOOL bad = NO;
 
 			if (l3) {
@@ -126,20 +147,24 @@
 					n10_sw_run_end(NO);
 					[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
 					_n10l3n++;
+					(void)__atomic_add_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
 					dispatch_async(_n10l3q, ^{
 						@autoreleasepool {
-							if (n10_lib.wait_job(job, 100u) != 0) {
+							if (n10_lib.wait_job(job, 500u) != 0) {
+								__atomic_store_n(&_n10l3off, 1u, __ATOMIC_RELEASE);
 								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
 								(void)n10_lib.wait_job(job, 2000u);
 							}
 							NSError *e = nil;
 
 							if (n10_lib.finish(from, mark) != 0) {
+								__atomic_store_n(&_n10l3off, 1u, __ATOMIC_RELEASE);
 								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
 								e = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
 							}
 							[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:e];
 						}
+						(void)__atomic_sub_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
 						dispatch_semaphore_signal(_n10l3s);
 					});
 					continue;
@@ -151,13 +176,21 @@
 			if (bad && error == nil) {        // v695 (gpu-port 119.3): a queued job failed
 				error = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
 			}
-			if (_n10l3q != NULL) {
+			if (_n10l3q != NULL && !inside) {
 				dispatch_sync(_n10l3q, ^{});        // v702: the handlers of the buffers left before run first
 			}
 			n10_sw_run_end(error != nil);
 			// v681 (design 66.2): "scheduled" only after the GPU is done: the swap copies the surface at once
 			[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
-			[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+			if (inside && __atomic_load_n(&_n10l3pend, __ATOMIC_ACQUIRE) > 1u) {   // v703: after the buffers left before
+				dispatch_async(_n10l3q, ^{
+					@autoreleasepool {
+						[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+					}
+				});
+			} else {
+				[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+			}
 			if (l3) {
 				dispatch_semaphore_signal(_n10l3s);
 			}

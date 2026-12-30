@@ -61,6 +61,7 @@ struct n10_gallium_api {
 	int (*end_later)(uint64_t *from, uint64_t *mark, uint32_t *job);                      // v702 (L3, C52)
 	int (*wait_job)(uint32_t job, uint32_t ms);
 	int (*finish)(uint64_t from, uint64_t mark);
+	uint32_t (*l3)(void);	// v703: the kernel takes queued display copies
 	void (*drain)(void);                                                                  // v695 (gpu-port 119.3)
 	uint32_t (*refusal)(void);                                                            // v695 (gpu-port 119.1)
 	void (*locked)(void *texture);                                                         // v693 (114.3)
@@ -104,7 +105,7 @@ void n10_add_protocol(Class cls, const char *name);
 	NSUInteger _n10prio, _n10back;		// v684: what getGPUPriority and getBackgroundGPUPriority return
 	dispatch_queue_t _n10l3q;		// v702 (L3): completions, in order
 	dispatch_semaphore_t _n10l3s;		// at most one picture in work and one waiting
-	uint32_t _n10l3on, _n10l3n;
+	uint32_t _n10l3on, _n10l3n, _n10l3pend, _n10l3off;	// v703: blocks not yet run; L3 ended here
 }
 - (id)device;
 @end

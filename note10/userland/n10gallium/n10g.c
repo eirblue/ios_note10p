@@ -48,6 +48,8 @@ static void die(int line)
 static struct pipe_screen *gpu;
 static uint64_t pass_ns, sync_ns;       /* v680: time in passes (without the cache work) and in the surfaces' cache work */
 static void flush_later(void);         /* v692 (109.3) */
+struct texture;
+static void drop_later(struct texture *t);   /* v703 (160.1) */
 static int reserve_left(uint64_t need);        /* v692 (109.1) */
 /* v689 (gpu-port 97.1), the calling thread's own: lock wait ns, then what n10_drm_slow counts during its calls */
 static __thread uint64_t mine[7];
@@ -1162,7 +1164,7 @@ static void *release_run(void *arg)
     case K_TEXTURE: {
         struct texture *o = arg;
         if (o->surface)
-            flush_later();              /* v692: the list holds no released texture */
+            drop_later(o);              /* v692: the list holds no released texture; v703: the others stay */
         pipe_sampler_view_reference(&o->view, NULL);
         pipe_resource_reference(&o->r, NULL);
         break;
@@ -1596,6 +1598,22 @@ static void flush_later(void)
 #endif
 }
 
+/* v703 (gpu-port 160.1): a released surface texture is synced and taken off the list alone (a display surface drawn before stays, and
+ * its copy is still asked for) */
+static void drop_later(struct texture *t)
+{
+#ifndef N10_HOSTSW
+    for (uint32_t i = 0; i < later.n; i++)
+        if (later.t[i] == t) {
+            after_sync(t);
+            later.t[i] = later.t[--later.n];
+            return;
+        }
+#else
+    (void)t;
+#endif
+}
+
 #ifndef N10_HOSTSW
 /* the GPU has drawn into this surface; seeded and seed are set by the caller */
 static void after_gpu(struct texture *t)
@@ -1640,11 +1658,18 @@ static void *drain_run(void *arg)
 
 #ifndef N10_HOSTSW
 static void scanout(void);              /* v699: with the blit code */
+/* v703 (160.2): the last grant allowed the queued copy (op 15); this command buffer's copy was taken that way; scanout() already ran */
+static uint32_t l3_live, l3_taken;
+static int l3_scanned;
+static uint64_t l3_prev;                /* the jobs up to here belong to earlier command buffers */
 
 static void *end_run(void *arg)
 {
-    scanout();
+    if (!l3_scanned)
+        scanout();
+    l3_scanned = 0;
     (void)drain_run(NULL);
+    l3_prev = n10_drm_mark();
     if (n10_drm_take()) {
         *(int *)arg = 1;
         failed_before = 1;
@@ -1664,8 +1689,45 @@ static void finish_queued(void)
 #define finish_queued() finish_frame(gctx)
 #endif
 
+/* v703: 1 = the kernel takes queued copies ("gpu l3 on"): the queue ends its command buffers with n10g_end_later */
+__attribute__((visibility("default"))) uint32_t n10g_l3(void)
+{
+#ifndef N10_HOSTSW
+    return __atomic_load_n(&l3_live, __ATOMIC_ACQUIRE);
+#else
+    return 0;
+#endif
+}
+
+#ifndef N10_HOSTSW
+/* v703 (160.4): a command buffer over 50 ms: what was made meanwhile (buffers, shader compiles). 24 lines per process */
+static __thread uint64_t cb_t0, cb_slow[6];
+
+static void cb_end(void)
+{
+    static uint32_t lines;
+    const uint64_t us = (now_ns() - cb_t0) / 1000u;
+    uint64_t s[6];
+    char text[160];
+
+    if (!cb_t0 || us < 50000u || __atomic_load_n(&lines, __ATOMIC_RELAXED) >= 24u)
+        return;
+    (void)__atomic_add_fetch(&lines, 1u, __ATOMIC_RELAXED);
+    n10_drm_slow(s);
+    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu comp=%llu/%llu", (unsigned long long)us,
+             (unsigned long long)((s[0] - cb_slow[0]) / 1000u), (unsigned long long)(s[2] - cb_slow[2]),
+             (unsigned long long)((s[1] - cb_slow[1]) / 1000u), (unsigned long long)(s[4] - cb_slow[4]),
+             (unsigned long long)((s[5] - cb_slow[5]) / 1000u));
+    note(text);
+}
+#endif
+
 __attribute__((visibility("default"))) void n10g_begin(void)
 {
+#ifndef N10_HOSTSW
+    cb_t0 = now_ns();
+    n10_drm_slow(cb_slow);
+#endif
     (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
 }
@@ -1686,6 +1748,7 @@ __attribute__((visibility("default"))) int n10g_end(void)
 #ifndef N10_HOSTSW
     if (__atomic_load_n(&later.n, __ATOMIC_ACQUIRE) || n10_drm_queued() || n10_drm_queue_bad)
         (void)on_thread(end_run, &bad);
+    cb_end();
 #endif
     return bad ? -1 : 0;
 }
@@ -1696,12 +1759,20 @@ struct later_call { uint64_t from, mark; uint32_t job; int result; };
 /* v702 (L3): on the worker thread; a frame with a drawn surface (later.n) ends here as in n10g_end */
 static void *leave_run(void *arg)
 {
-    static uint64_t prev;
     struct later_call *c = arg;
+    const uint32_t l3 = __atomic_load_n(&l3_live, __ATOMIC_ACQUIRE);
 
-    if (!later.n && n10_drm_queued() && !n10_drm_queue_bad) {
-        c->from = prev;
-        c->mark = prev = n10_drm_mark();
+    l3_taken = 0;
+    l3_scanned = 0;
+    if (l3) {
+        scanout();                      /* v703: the copy is queued behind the frame */
+        l3_scanned = 1;
+    }
+    /* v703 (160.2 item 6): with L3 live a buffer without a granted queued copy ends here */
+    if (!later.n && n10_drm_queued() && !n10_drm_queue_bad && (!l3 || l3_taken)) {
+        l3_scanned = 0;
+        c->from = l3_prev;
+        c->mark = l3_prev = n10_drm_mark();
         c->job = (uint32_t)n10_drm_last_job();
         c->result = 1;
     } else {
@@ -1709,7 +1780,6 @@ static void *leave_run(void *arg)
 
         (void)end_run(&bad);
         c->result = bad ? -1 : 0;
-        prev = n10_drm_mark();
     }
     return NULL;
 }
@@ -1736,6 +1806,7 @@ __attribute__((visibility("default"))) int n10g_end_later(uint64_t *from, uint64
 #ifndef N10_HOSTSW
     if (on_thread(leave_run, &c))
         c.result = -1;
+    cb_end();
 #else
     c.result = 0;
 #endif
@@ -2344,6 +2415,9 @@ static void scanout(void)
         if (n10k_call(N10_SEL_SWITCH, in, 2, out, 10) || !out[0] || out[0] > 2u)
             continue;
         const uint32_t f = (uint32_t)out[0] - 1u, mode = (uint32_t)out[3];
+        const uint32_t l3 = out[4] != 0u;       /* v703 */
+
+        __atomic_store_n(&l3_live, l3, __ATOMIC_RELEASE);
         struct texture *d = &half[f];
 
         if (!d->r && mode <= 2u) {
@@ -2381,6 +2455,20 @@ static void scanout(void)
             (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);   /* the fence only flushes; end_run takes the status */
             (void)blit_run(&c);
             (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
+        }
+        if (l3 && d->r && mode <= 2u && c.result == 0 && !n10_drm_queue_bad) {
+            /* v703 (160.2 item 2): the job stays queued; the kernel waits for it before the flip and syncs before it reads */
+            in[0] = 15;
+            in[1] = id | f << 16 | n10_drm_last_job() << 32;
+            if (!n10k_call(N10_SEL_SWITCH, in, 2, out, 10) && out[0]) {
+                if (later.n && later.t[i] == t) {
+                    later.t[i] = later.t[--later.n];
+                    t->synced = t->seeded;
+                    t->mine = t->drawn;
+                }
+                l3_taken = 1;
+                break;
+            }
         }
         (void)n10_drm_drain();
         in[0] = 12;

@@ -72,9 +72,9 @@ int main(void)
     CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_WAIT_BO, &w) && !mock_pending && mock_frees == frees + 1);
     CHECK(n10_drm_take() == N10_ST_JOB_FAULT && n10_drm_hw_us == hw + 14);
     /* the queue holds N10_QUEUE jobs */
-    for (int k = 0; k < 40; k++)
+    for (int k = 0; k < 100; k++)
         CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) && mock_pending <= N10_QUEUE);
-    CHECK(mock_pending == N10_QUEUE && n10_drm_qf_n == 40 - N10_QUEUE);             /* v697 (129.1): one job waited for each time */
+    CHECK(mock_pending == N10_QUEUE && n10_drm_qf_n == 100 - N10_QUEUE);             /* v697 (129.1): one job waited for each time */
     CHECK(!drmSyncobjWait(fd, NULL, 0, 0, 0, NULL) && !n10_drm_take() && !mock_pending);
     /* a buffer waits only up to its last job; handles freed meanwhile come back at the full drain */
     CHECK(!drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &b));

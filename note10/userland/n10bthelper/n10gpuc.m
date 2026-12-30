@@ -752,6 +752,7 @@ c_async(void)
 @interface NSObject (N10L3)
 - (void)n10SetL3:(BOOL)on;
 - (uint32_t)n10L3Count;
+- (uint32_t)n10L3On;
 @end
 
 /*
@@ -803,6 +804,104 @@ c_l3(void)
 	c_bad = has == 0u || done != 6u || wrong != 0u || err != 1u << 3 || early == 0u || async < 4u || c_px[2080] != 0xff0000ffu;
 	n10g_say(c_conn, "N702C52 ok=%u done=%u/6 order=%u err=%x early=%u left=%u px=%08x", c_bad == 0 ? 1u : 0u, done, wrong != 0u ? 0u : 1u, err,
 	    early, async, c_px[2080]);
+}
+
+/* v703 C54: a command buffer of 20 passes, committed without a wait; its handler records into done / err / order at bit i */
+static id<MTLCommandBuffer>
+l3_cb(id<MTLRenderPipelineState> ps)
+{
+	id<MTLCommandBuffer> cb = [c_q commandBuffer];
+
+	for (uint32_t i = 0; i < 20u; i++) {
+		uint32_t w[4] = { 7u, 68u, 129u, 190u };
+		const MTLScissorRect r = { i % 8u * 8u, i / 8u % 8u * 8u, 8u, 8u };
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:c_pass(c_target, i != 0u ? MTLLoadActionLoad : MTLLoadActionClear, 0, 0, 1)];
+
+		[enc setRenderPipelineState:ps];
+		[enc setVertexBytes:cs_full length:sizeof(cs_full) atIndex:1];
+		[enc setVertexBytes:w length:sizeof(w) atIndex:0];
+		[enc setFragmentBytes:w length:sizeof(w) atIndex:0];
+		[enc setScissorRect:r];
+		[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[enc endEncoding];
+	}
+	return cb;
+}
+
+/*
+ * v703 C54 (gpu-port 160.3): L3 on for this queue only. (a) two buffers ahead, together more than the 48 places of the queue, a wanted fault
+ * in the first: both handlers come in order, the first reports it, L3 is off. (b) a fault in each of two buffers: both report it. (c) a
+ * handler that commits on the same queue does not stop it.
+ */
+static void
+c_l3_two(void)
+{
+	id<MTLRenderPipelineState> ps = c_pipeline(@"n10c40_vs", @"n10c40_fs", 0, MTLPixelFormatRGBA8Unorm);
+	__block uint32_t done = 0, err = 0, order = 0, wrong = 0, nested = 0;
+	uint32_t err1 = 0, done1 = 0, off = 0, err2 = 0, done2 = 0;
+	const uint32_t has = ps != nil && c_fault != NULL && [(id)c_q respondsToSelector:@selector(n10L3On)] ? 1u : 0u;
+
+	for (uint32_t round = 0; has != 0u && round < 2u; round++) {
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb[2];
+
+			done = err = order = 0;
+			[(id)c_q n10SetL3:YES];
+			for (uint32_t i = 0; i < 2u; i++) {
+				cb[i] = [l3_cb(ps) retain];
+				[cb[i] addCompletedHandler:^(id<MTLCommandBuffer> b) {
+					wrong |= __atomic_fetch_add(&order, 1u, __ATOMIC_SEQ_CST) != i;
+					if ([b status] == MTLCommandBufferStatusError) {
+						(void)__atomic_or_fetch(&err, 1u << i, __ATOMIC_SEQ_CST);
+					}
+					(void)__atomic_add_fetch(&done, 1u, __ATOMIC_SEQ_CST);
+				}];
+			}
+			for (uint32_t i = 0; i < 2u; i++) {
+				if (i == 0u || round == 1u) {
+					c_fault();
+				}
+				[cb[i] commit];
+			}
+			for (uint32_t i = 0; i < 300u && __atomic_load_n(&done, __ATOMIC_SEQ_CST) < 2u; i++) {
+				n10t_sleep_ms(10);
+			}
+			if (round == 0u) {
+				done1 = done;
+				err1 = err;
+				off = [(id)c_q n10L3On] == 0u ? 1u : 0u;
+			} else {
+				done2 = done;
+				err2 = err;
+			}
+			[cb[0] release];
+			[cb[1] release];
+		}
+	}
+	if (has != 0u && done1 == 2u && done2 == 2u) {
+		@autoreleasepool {
+			[(id)c_q n10SetL3:YES];
+			id<MTLCommandBuffer> first = l3_cb(ps);
+
+			[first addCompletedHandler:^(id<MTLCommandBuffer> b) {
+				(void)b;
+				id<MTLCommandBuffer> more = l3_cb(ps);
+
+				[more addCompletedHandler:^(id<MTLCommandBuffer> m) {
+					(void)__atomic_add_fetch(&nested, [m status] == MTLCommandBufferStatusCompleted ? 1u : 0u, __ATOMIC_SEQ_CST);
+				}];
+				[more commit];
+			}];
+			[first commit];
+			for (uint32_t i = 0; i < 300u && __atomic_load_n(&nested, __ATOMIC_SEQ_CST) == 0u; i++) {
+				n10t_sleep_ms(10);
+			}
+		}
+		[(id)c_q n10SetL3:NO];
+	}
+	c_bad = has == 0u || done1 != 2u || (err1 & 1u) == 0u || off == 0u || done2 != 2u || err2 != 3u || nested != 1u || wrong != 0u;
+	n10g_say(c_conn, "N703C54 ok=%u two=%u/%x off=%u both=%u/%x nested=%u order=%u", c_bad == 0 ? 1u : 0u, done1, err1, off, done2, err2, nested,
+	    wrong != 0u ? 0u : 1u);
 }
 
 /* v680 (design 62.2, C12): objects made before the fault must draw right after it (the library makes a new context) */
@@ -3073,6 +3172,7 @@ n10gpu_c(uint32_t part)
 			case 51: c_ports(); break;
 			case 52: c_l3(); break;
 			case 53: c_room(); break;
+			case 54: c_l3_two(); break;
 			default: break;
 			}
 		}
@@ -3088,5 +3188,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u || c_part == 52u || c_part == 53u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u || c_part == 52u || c_part == 53u || c_part == 54u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

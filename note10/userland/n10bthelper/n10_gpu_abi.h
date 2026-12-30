@@ -65,7 +65,7 @@
 
 #define N10_CLIENTS             4u
 #define N10_BOS                 512u            /* per client */
-#define N10_QUEUE               16u             /* unfinished jobs per client */
+#define N10_QUEUE               48u             /* unfinished jobs per client */
 #define N10_BO_MAX              0x1000000u      /* 16 MiB */
 #define N10_CLIENT_MAX          0xf000000u      /* v692: 240 MiB of own buffers */
 #define N10_TOTAL_MAX           0x11000000u     /* v692: 272 MiB of own buffers, all clients */

@@ -120,6 +120,7 @@ uint32_t n10g_refusal(void);
  * does (a drawn surface needs the synchronous end). n10g_wait_job: 0 = ended, 1 = still running after ms, -1 = the call failed.
  */
 int n10g_end_later(uint64_t *from, uint64_t *mark, uint32_t *job);
+uint32_t n10g_l3(void);   /* v703: 1 = the kernel takes queued display copies */
 int n10g_wait_job(uint32_t job, uint32_t ms);
 int n10g_finish(uint64_t from, uint64_t mark);
 /* v680 (C12, host test): the next pass ends with a fault; v692: called twice, the pass after the next one */
