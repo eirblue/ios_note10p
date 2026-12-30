@@ -576,7 +576,8 @@ static const struct t_part t_plan[] = {
 	 * unchanged: not run. C38, C40 and X9 passed in v690..v694: carried, not run.
 	 */
 	/* v699: C49 (the L2 copy), it does not gate live. v700: C51 (surface references, 143.1) is new, not a gate; C50 passed in v699, not run */
-	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 51 }, { 'C', "gpuc", 49 }, { 'C', "gpuc", 53 },    /* v701: C53 (address room, 149.1), not a gate */
+	/* v702 (155): C51 and C53 passed in v701, their code is unchanged: not run. C52 (L3 completion handlers) is new, not a gate */
+	{ 'C', "gpuc", 48 }, { 'C', "gpuc", 42 }, { 'C', "gpuc", 49 }, { 'C', "gpuc", 52 },
 };
 
 #define T_TOP           433000u         /* the level C41 passed in v690 */

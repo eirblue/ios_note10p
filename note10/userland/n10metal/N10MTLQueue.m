@@ -69,6 +69,34 @@
 	return [[[N10MTLCommandBuffer alloc] initWithQueue:self retainedReferences:NO synchronousDebugMode:NO] autorelease];
 }
 
+/*
+ * v702 (gpu-port 144.3 item 2 / 155.1, userland part): with L3 on the commit returns when the jobs are queued and the completion handlers run
+ * when the last job has ended, in order, from _n10l3q; at most one command buffer in work and one waiting. A command buffer that drew into a
+ * surface still ends before "scheduled" (the swap copies at once: the present thread is not built). A failed job, or 100 ms without an end,
+ * turns L3 off for this queue. Off by default: only the C52 test turns it on; backboardd never does.
+ */
+- (void)n10SetL3:(BOOL)on
+{
+	if (on && _n10l3q == NULL) {
+		_n10l3q = dispatch_queue_create("n10.l3", NULL);
+		_n10l3s = dispatch_semaphore_create(2);
+	}
+	__atomic_store_n(&_n10l3on, on && n10_gallium && _n10l3q != NULL && _n10l3s != NULL ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+- (uint32_t)n10L3Count { return _n10l3n; }
+
+- (void)dealloc
+{
+	if (_n10l3q != NULL) {
+		dispatch_release(_n10l3q);
+	}
+	if (_n10l3s != NULL) {
+		dispatch_release(_n10l3s);
+	}
+	[super dealloc];
+}
+
 // both calls happen once per buffer on every path: without them waitUntilCompleted never returns
 - (void)submitCommandBuffers:(id const *)list count:(NSUInteger)n
 {
@@ -78,19 +106,61 @@
 			N10MTLCommandBuffer *b = list[i];
 			uint64_t t0 = mach_absolute_time();
 			NSError *error;
+			const BOOL l3 = __atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE) != 0u;
+			BOOL bad = NO;
 
+			if (l3) {
+				dispatch_semaphore_wait(_n10l3s, DISPATCH_TIME_FOREVER);
+			}
 			n10_sw_run_begin();
 			if (n10_gallium) {
 				n10_lib.begin();        // v692 (gpu-port 109.3): one cache sync after the whole buffer
 			}
 			error = [b n10Run];
-			if (n10_gallium && n10_lib.end() != 0 && error == nil) {        // v695 (gpu-port 119.3): a queued job failed
+			if (l3) {
+				uint64_t from = 0, mark = 0;
+				uint32_t job = 0;
+				const int left = n10_lib.end_later(&from, &mark, &job);
+
+				if (left == 1 && error == nil) {
+					n10_sw_run_end(NO);
+					[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
+					_n10l3n++;
+					dispatch_async(_n10l3q, ^{
+						@autoreleasepool {
+							if (n10_lib.wait_job(job, 100u) != 0) {
+								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
+								(void)n10_lib.wait_job(job, 2000u);
+							}
+							NSError *e = nil;
+
+							if (n10_lib.finish(from, mark) != 0) {
+								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
+								e = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
+							}
+							[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:e];
+						}
+						dispatch_semaphore_signal(_n10l3s);
+					});
+					continue;
+				}
+				bad = left == 1 ? n10_lib.finish(from, mark) != 0 : left != 0;
+			} else if (n10_gallium) {
+				bad = n10_lib.end() != 0;
+			}
+			if (bad && error == nil) {        // v695 (gpu-port 119.3): a queued job failed
 				error = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
+			}
+			if (_n10l3q != NULL) {
+				dispatch_sync(_n10l3q, ^{});        // v702: the handlers of the buffers left before run first
 			}
 			n10_sw_run_end(error != nil);
 			// v681 (design 66.2): "scheduled" only after the GPU is done: the swap copies the surface at once
 			[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
 			[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+			if (l3) {
+				dispatch_semaphore_signal(_n10l3s);
+			}
 		}
 	}
 }

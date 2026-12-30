@@ -749,6 +749,62 @@ c_async(void)
 	}
 }
 
+@interface NSObject (N10L3)
+- (void)n10SetL3:(BOOL)on;
+- (uint32_t)n10L3Count;
+@end
+
+/*
+ * v702 C52 (gpu-port 144.3 item 2): L3 on for this queue only. Six command buffers on one queue, none waited for, the fourth with a wanted
+ * fault: the handlers run in commit order, only the fourth ends with an error, the later ones still draw, and at least one handler runs after
+ * its buffer was scheduled (the commit did not wait for the GPU).
+ */
+static void
+c_l3(void)
+{
+	id<MTLCommandBuffer> cb[6];
+	__block uint32_t done = 0, order = 0, wrong = 0, err = 0;
+	uint32_t early = 0, async = 0;
+	const uint32_t has = [(id)c_q respondsToSelector:@selector(n10SetL3:)] && c_fault != NULL ? 1u : 0u;
+
+	if (has != 0u) {
+		[(id)c_q n10SetL3:YES];
+		for (uint32_t i = 0; i < 6u; i++) {
+			cb[i] = [[c_q commandBuffer] retain];
+			id<MTLRenderCommandEncoder> enc = [cb[i] renderCommandEncoderWithDescriptor:
+			    c_pass(c_target, MTLLoadActionClear, i == 5u ? 1.0 : 0.0, 0, i == 5u ? 0.0 : 1.0)];
+
+			[enc endEncoding];
+			[cb[i] addCompletedHandler:^(id<MTLCommandBuffer> b) {
+				wrong |= __atomic_fetch_add(&order, 1u, __ATOMIC_SEQ_CST) != i;
+				if ([b status] == MTLCommandBufferStatusError) {
+					(void)__atomic_or_fetch(&err, 1u << i, __ATOMIC_SEQ_CST);
+				}
+				(void)__atomic_add_fetch(&done, 1u, __ATOMIC_SEQ_CST);
+			}];
+			if (i == 3u) {
+				c_fault();
+			}
+			[cb[i] commit];
+			[cb[i] waitUntilScheduled];
+			early += __atomic_load_n(&done, __ATOMIC_SEQ_CST) < i + 1u ? 1u : 0u;
+		}
+		[cb[5] waitUntilCompleted];
+		for (uint32_t i = 0; i < 300u && __atomic_load_n(&done, __ATOMIC_SEQ_CST) < 6u; i++) {
+			n10t_sleep_ms(10);
+		}
+		async = [(id)c_q n10L3Count];
+		[(id)c_q n10SetL3:NO];
+		c_read();
+		for (uint32_t i = 0; i < 6u; i++) {
+			[cb[i] release];
+		}
+	}
+	c_bad = has == 0u || done != 6u || wrong != 0u || err != 1u << 3 || early == 0u || async < 4u || c_px[2080] != 0xff0000ffu;
+	n10g_say(c_conn, "N702C52 ok=%u done=%u/6 order=%u err=%x early=%u left=%u px=%08x", c_bad == 0 ? 1u : 0u, done, wrong != 0u ? 0u : 1u, err,
+	    early, async, c_px[2080]);
+}
+
 /* v680 (design 62.2, C12): objects made before the fault must draw right after it (the library makes a new context) */
 static void
 c_recover(void)
@@ -3015,6 +3071,7 @@ n10gpu_c(uint32_t part)
 			case 49: c_scan(); break;
 			case 50: c_yuv(); break;
 			case 51: c_ports(); break;
+			case 52: c_l3(); break;
 			case 53: c_room(); break;
 			default: break;
 			}
@@ -3031,5 +3088,5 @@ n10gpu_c(uint32_t part)
 	if (conn != 0) {
 		n10t_close(conn);
 	}
-	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u || c_part == 53u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
+	return (c_part == 35u || c_part == 47u || c_part == 48u || c_part == 49u || c_part == 50u || c_part == 51u || c_part == 52u || c_part == 53u) && (c_bad != 0 || c_target == nil) ? 1 : 0;
 }

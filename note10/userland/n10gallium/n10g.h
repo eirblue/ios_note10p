@@ -114,6 +114,14 @@ void n10g_counts(uint64_t out[N10G_COUNTS]);
 /* v695 (gpu-port 119.1): where the last n10g_surface that returned NULL was refused: 2 = library, 3 = kernel */
 uint32_t n10g_refusal(void);
 
+/*
+ * v702 (gpu-port 144.3 item 2, userland part; C52 only): n10g_end without the wait. 1 = the jobs stay queued: n10g_wait_job(job) waits without
+ * the library's lock, then n10g_finish(from, mark) takes the frame's result (0, or -1 = one of its jobs failed). 0 / -1 = it ended as n10g_end
+ * does (a drawn surface needs the synchronous end). n10g_wait_job: 0 = ended, 1 = still running after ms, -1 = the call failed.
+ */
+int n10g_end_later(uint64_t *from, uint64_t *mark, uint32_t *job);
+int n10g_wait_job(uint32_t job, uint32_t ms);
+int n10g_finish(uint64_t from, uint64_t mark);
 /* v680 (C12, host test): the next pass ends with a fault; v692: called twice, the pass after the next one */
 void n10g_test_fault(void);
 /* v680 (design 62.1): where die() and notes go */

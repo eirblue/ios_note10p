@@ -45,7 +45,7 @@ jobs:
           objs=$(find "$RUNNER_TEMP/g/ios/src/n10gallium_lib.p" -name '*.o' | sort)
           test "$(echo "$objs" | wc -l | tr -d ' ')" = 5
           mkdir -p n10metal-out
-          printf '%s\n' _n10g_begin _n10g_buffer _n10g_connect _n10g_copy _n10g_counts _n10g_drain _n10g_end _n10g_kstats _n10g_locked _n10g_mipmaps _n10g_opens _n10g_pass _n10g_pipeline _n10g_probe _n10g_read _n10g_refusal _n10g_release _n10g_sampler _n10g_scan _n10g_set_say _n10g_slow _n10g_stats _n10g_surface _n10g_survey _n10g_test_fault _n10g_test_live _n10g_texture _n10g_texture3 _n10g_times _n10g_view _n10g_write _n10g_write3 _n10mesa_probe_run > exports.txt
+          printf '%s\n' _n10g_begin _n10g_buffer _n10g_connect _n10g_copy _n10g_counts _n10g_drain _n10g_end _n10g_end_later _n10g_finish _n10g_kstats _n10g_locked _n10g_mipmaps _n10g_opens _n10g_pass _n10g_pipeline _n10g_probe _n10g_read _n10g_refusal _n10g_release _n10g_sampler _n10g_scan _n10g_set_say _n10g_slow _n10g_stats _n10g_surface _n10g_survey _n10g_test_fault _n10g_test_live _n10g_texture _n10g_texture3 _n10g_times _n10g_view _n10g_wait_job _n10g_write _n10g_write3 _n10mesa_probe_run > exports.txt
           xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 -miphoneos-version-min=16.0 -Wl,-dead_strip -Wl,-x -Wl,-exported_symbols_list,exports.txt -install_name /System/Library/Extensions/N10Metal.bundle/n10mesa.dylib -o n10metal-out/n10mesa.dylib $objs "$RUNNER_TEMP/libn10mesa.a" -framework IOKit -framework CoreFoundation
           codesign -s - n10metal-out/n10mesa.dylib
           nm -gU n10metal-out/n10mesa.dylib

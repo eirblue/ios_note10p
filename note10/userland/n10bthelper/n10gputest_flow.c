@@ -260,7 +260,7 @@ main(void)
 		CHECK(n10gpu_test() == 0);
 		CHECK(strstr(children, " gpux:9") == NULL && strstr(children, " gpuc:38") == NULL && strstr(children, " gpuc:40") == NULL);
 		if (scenario == 1) {
-			CHECK(strstr(children, " gpuc:48 gpuc:42 gpuc:42 gpuc:51 gpuc:49 gpuc:53") != NULL && strstr(text, "ran=5 planned=5") != NULL);
+			CHECK(strstr(children, " gpuc:48 gpuc:42 gpuc:42 gpuc:49 gpuc:52") != NULL && strstr(text, "ran=4 planned=4") != NULL);
 			CHECK(clk_top == 433000u && clk_lvl == 156000u);
 		} else if (scenario == 2) {
 			CHECK(strstr(text, "part=C48 rc=80") != NULL && strstr(children, " gpuc:42") != NULL);

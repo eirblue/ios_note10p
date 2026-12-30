@@ -1690,6 +1690,87 @@ __attribute__((visibility("default"))) int n10g_end(void)
     return bad ? -1 : 0;
 }
 
+struct later_call { uint64_t from, mark; uint32_t job; int result; };
+
+#ifndef N10_HOSTSW
+/* v702 (L3): on the worker thread; a frame with a drawn surface (later.n) ends here as in n10g_end */
+static void *leave_run(void *arg)
+{
+    static uint64_t prev;
+    struct later_call *c = arg;
+
+    if (!later.n && n10_drm_queued() && !n10_drm_queue_bad) {
+        c->from = prev;
+        c->mark = prev = n10_drm_mark();
+        c->job = (uint32_t)n10_drm_last_job();
+        c->result = 1;
+    } else {
+        int bad = 0;
+
+        (void)end_run(&bad);
+        c->result = bad ? -1 : 0;
+        prev = n10_drm_mark();
+    }
+    return NULL;
+}
+
+static void *finish_run(void *arg)
+{
+    struct later_call *c = arg;
+
+    c->result = n10_drm_wait_to(c->from, c->mark);
+    if (c->result) {
+        failed_before = 1;
+        context_again();
+    }
+    return NULL;
+}
+#endif
+
+__attribute__((visibility("default"))) int n10g_end_later(uint64_t *from, uint64_t *mark, uint32_t *job)
+{
+    struct later_call c = { .result = -1 };
+
+    (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
+    (void)__atomic_sub_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
+#ifndef N10_HOSTSW
+    if (on_thread(leave_run, &c))
+        c.result = -1;
+#else
+    c.result = 0;
+#endif
+    *from = c.from;
+    *mark = c.mark;
+    *job = c.job;
+    return c.result;
+}
+
+__attribute__((visibility("default"))) int n10g_wait_job(uint32_t job, uint32_t ms)
+{
+#ifndef N10_HOSTSW
+    uint64_t in[2] = { job, ms }, out[4] = { N10_ST_PENDING, 0, 0, 0 };
+
+    if (n10k_call(N10_SEL_WAIT, in, 2, out, 4))     /* not under the library's lock: the next frame is built meanwhile */
+        return -1;
+    return out[0] == N10_ST_PENDING ? 1 : 0;
+#else
+    (void)job;
+    (void)ms;
+    return 0;
+#endif
+}
+
+__attribute__((visibility("default"))) int n10g_finish(uint64_t from, uint64_t mark)
+{
+    struct later_call c = { .from = from, .mark = mark, .result = 0 };
+
+#ifndef N10_HOSTSW
+    if (on_thread(finish_run, &c))
+        c.result = -1;
+#endif
+    return c.result;
+}
+
 __attribute__((visibility("default"))) void n10g_locked(void *texture)
 {
     struct texture *t = texture;
@@ -2187,8 +2268,28 @@ static void *blit_timed(void *arg)
 {
     const uint64_t t0 = T_NS();
     const uint32_t before = n10_drm_jobs;
+#ifndef N10_HOSTSW
+    static uint32_t mips, said;
+    const struct blit_call *c = arg;
+    const int alone = c->mipmaps && mips++ % 16u == 0u && said < 12u;     /* v702 (155.5): every 16th, with the queue empty around it */
+
+    if (alone)
+        (void)n10_drm_drain();
+    const uint64_t hw0 = n10_drm_hw_us;
+#endif
 
     (void)blit_run(arg);
+#ifndef N10_HOSTSW
+    if (alone) {
+        char text[96];
+
+        (void)n10_drm_drain();
+        said++;
+        snprintf(text, sizeof(text), "N702M mips n=%u jobs=%u hw=%llu us=%llu", mips, n10_drm_jobs - before,
+                 (unsigned long long)(n10_drm_hw_us - hw0), (unsigned long long)((T_NS() - t0) / 1000u));
+        note(text);
+    }
+#endif
     counted[N10G_BLIT]++;
     counted[N10G_JOB] += n10_drm_jobs - before;
     counted[N10G_NS_BLIT] += T_NS() - t0;

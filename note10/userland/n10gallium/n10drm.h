@@ -22,6 +22,8 @@ extern uint32_t n10_drm_jobs, n10_drm_last_status;      /* for the probe's lines
 int n10_drm_drain(void);
 uint32_t n10_drm_take(void);
 uint32_t n10_drm_queued(void);
+uint64_t n10_drm_mark(void);                            /* v702 (L3) */
+int n10_drm_wait_to(uint64_t from, uint64_t mark);
 extern uint32_t n10_drm_queue_bad, n10_drm_flush_only;
 extern uint64_t n10_drm_hw_us;                           /* 119.5 */
 uint32_t n10_drm_live(void);                             /* buffers this process holds */

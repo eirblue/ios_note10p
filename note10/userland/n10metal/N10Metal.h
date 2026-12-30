@@ -5,6 +5,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <objc/runtime.h>
@@ -57,6 +58,9 @@ struct n10_gallium_api {
 	void (*counts)(uint64_t out[N10G_COUNTS]);                                            // v691 (105.6)
 	void (*begin)(void);                                                                  // v692 (109.3)
 	int (*end)(void);                                                                     // v695: -1 = a job failed
+	int (*end_later)(uint64_t *from, uint64_t *mark, uint32_t *job);                      // v702 (L3, C52)
+	int (*wait_job)(uint32_t job, uint32_t ms);
+	int (*finish)(uint64_t from, uint64_t mark);
 	void (*drain)(void);                                                                  // v695 (gpu-port 119.3)
 	uint32_t (*refusal)(void);                                                            // v695 (gpu-port 119.1)
 	void (*locked)(void *texture);                                                         // v693 (114.3)
@@ -98,6 +102,9 @@ void n10_add_protocol(Class cls, const char *name);
 @interface N10MTLCommandQueue : _MTLCommandQueue {
 	id _n10dev;
 	NSUInteger _n10prio, _n10back;		// v684: what getGPUPriority and getBackgroundGPUPriority return
+	dispatch_queue_t _n10l3q;		// v702 (L3): completions, in order
+	dispatch_semaphore_t _n10l3s;		// at most one picture in work and one waiting
+	uint32_t _n10l3on, _n10l3n;
 }
 - (id)device;
 @end
