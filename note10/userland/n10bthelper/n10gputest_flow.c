@@ -27,6 +27,7 @@ static uint64_t sw_stop_at;                     /* v692: a shadow that stops its
 static uint32_t sw_stops;
 static uint32_t sw_jobfaults;                   /* v692: N10_STAT_JOBFAULT */
 static uint32_t sw_ref, sw_shadow_reads, sw_disp, sw_slow;
+static uint32_t f_l2, f_l3, f_s26, f_s27, f_l2ons, f_l3ons;     /* v709: selector 13 op 13 */
 static void *sw_buf;
 static uint32_t clk_lvl, clk_fail, clk_top;
 /* the service, gpu-port 101.4: no mode change while any buffer lives; a level is applied only while the GPU is on (a job since the last close) */
@@ -117,6 +118,30 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 	}
 	if (sel == N10_SEL_STATS && out != NULL && nout > N10_STAT_JOBFAULT) {
 		out[N10_STAT_JOBFAULT] = sw_jobfaults;
+	}
+	if (sel == N10_SEL_SWITCH && in[0] == 13u) {
+		const uint32_t a = (uint32_t)in[1];
+
+		CHECK(sw_state == 3 && nout == 10u);
+		if (a <= 1u) {
+			f_l2 = a;
+			f_l3 = a != 0u ? f_l3 : 0u;
+			f_l2ons += a;
+		} else if (a == 2u) {
+			f_s26 = 3u;
+		} else if (a == 4u && f_l2 != 0u) {
+			f_l3 = 1u;
+			f_s27 = 3u;
+			f_l3ons++;
+		} else if (a == 5u) {
+			f_l3 = 0u;
+		}
+		memset(out, 0, 10u * sizeof(*out));
+		out[0] = f_l2;
+		out[3] = f_s26;
+		out[6] = f_l3;
+		out[9] = f_s27;
+		return 0;
 	}
 	if (sel == N10_SEL_SWITCH) {
 		if (sw_fault_at != 0u && now_ms >= sw_fault_at) {
@@ -251,6 +276,7 @@ main(void)
 		sw_stop_at = 0;
 		sw_stops = 0;
 		sw_jobfaults = 0;
+		f_l2 = f_l3 = f_s26 = f_s27 = f_l2ons = f_l3ons = 0;
 		sw_bbpid = 100;
 		sw_sbpid = 101;
 		sw_req = scenario == 4 || scenario == 5 || scenario == 7 || scenario == 9 || scenario == 13 || scenario == 14 ? 1u :
@@ -269,6 +295,8 @@ main(void)
 		} else if (scenario == 16) {                            /* v692: a stop by memory arms again once, the live request is kept */
 			CHECK(strstr(text, "N681S22 ok=0 state=0 why=516") != NULL && strstr(text, "N692S again why=516") != NULL);
 			CHECK(strstr(text, "N681S22 ok=1") != NULL && sw_lives == 1 && sw_stops == 1);
+			CHECK(strstr(text, "N709D l2=on") != NULL && strstr(text, "N709D l3=on") != NULL && strstr(text, "N703S27 ok=1") != NULL);
+			CHECK(f_l2ons == 1u && f_l3ons == 1u);
 		} else if (scenario == 18) {                            /* v692: the second stop is final */
 			CHECK(strstr(text, "N692S again why=516") != NULL && sw_stops == 2 && sw_arms == 2 && sw_lives == 0);
 			CHECK(strstr(text, "N681S23 refused") != NULL && strstr(text, "N681S25") == NULL);

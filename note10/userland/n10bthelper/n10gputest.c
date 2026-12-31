@@ -821,18 +821,6 @@ sw_l2_asked(uint32_t conn, uint32_t req, int *s26, int *s27)
 {
 	uint64_t o[10];
 
-	/* v703 (160.2): "gpu l3 on|off" (request bits 64, 128); the kernel takes "on" only with L2 alive */
-	if ((req & 64u) != 0 && t_l3 != 3u) {
-		sw_l2(conn, 5u, o);             /* clears the request */
-		say(conn, "N703L refused c52=%u c54=%u", t_l3 & 1u, t_l3 >> 1);
-	} else if ((req & 64u) != 0) {
-		sw_l2(conn, 4u, o);
-		*s27 |= (int)(o[6] & 1u);
-		say(conn, "N703L on=%u off=%u", (uint32_t)o[6] & 1u, (uint32_t)o[6] >> 1);
-	} else if ((req & 128u) != 0) {
-		sw_l2(conn, 5u, o);
-		say(conn, "N703L on=%u off=%u", (uint32_t)o[6] & 1u, (uint32_t)o[6] >> 1);
-	}
 	if ((req & 16u) != 0 && !t_c49) {
 		sw_l2(conn, 0u, o);             /* clears the request */
 		say(conn, "N699L refused c49");
@@ -846,6 +834,91 @@ sw_l2_asked(uint32_t conn, uint32_t req, int *s26, int *s27)
 	} else if ((req & 32u) != 0) {
 		sw_l2(conn, 0u, o);
 		say(conn, "N699L on=%u dead=%u", (uint32_t)o[0] & 1u, (uint32_t)o[0] >> 1);
+	}
+	/* v703 (160.2): "gpu l3 on|off" (request bits 64, 128); the kernel takes "on" only with L2 alive; v709: after L2's */
+	if ((req & 64u) != 0 && t_l3 != 3u) {
+		sw_l2(conn, 5u, o);             /* clears the request */
+		say(conn, "N703L refused c52=%u c54=%u", t_l3 & 1u, t_l3 >> 1);
+	} else if ((req & 64u) != 0) {
+		sw_l2(conn, 4u, o);
+		*s27 |= (int)(o[6] & 1u);
+		say(conn, "N703L on=%u off=%u", (uint32_t)o[6] & 1u, (uint32_t)o[6] >> 1);
+	} else if ((req & 128u) != 0) {
+		sw_l2(conn, 5u, o);
+		say(conn, "N703L on=%u off=%u", (uint32_t)o[6] & 1u, (uint32_t)o[6] >> 1);
+	}
+}
+
+/* v709 (gpu-port 190.2): L2, then L3, on by themselves while LIVE is held; 0 = as v708. Only the helper knows the test results */
+#define N709_DEFAULTS   1
+static uint32_t sw_off;                         /* "gpu l2 off" (32) / "gpu l3 off" (128) seen: final for this boot */
+struct sw_def { int l2, l3; };                  /* 0 not yet, 1 on, 2 ended */
+
+static void
+sw_note_d(uint32_t conn, uint32_t l, const char *what, const char *why)
+{
+	say(conn, "N709D l%u=%s why=%s", l, what, why);
+}
+
+static void
+sw_defaults(uint32_t conn, uint32_t req, int equal, struct sw_def *d, int *s26, int *s27)
+{
+	uint64_t o[10];
+
+	/* an "off" counts from here; an "on" by the console afterwards is accepted again (sw_l2_asked) */
+	sw_off = (sw_off | (req & (32u | 128u))) & ~((req & 16u) << 1 | (req & 64u) << 1);
+	if (d->l2 == 0) {
+		if (!equal || !t_c49 || (sw_off & 32u) != 0) {
+			sw_note_d(conn, 2u, "refused", !equal ? "eq" : !t_c49 ? "c49" : "console");
+			d->l2 = d->l3 = 2;
+			return;
+		}
+		sw_l2(conn, 1u, o);
+		sw_l2(conn, 2u, o);
+		*s26 = 1;
+		d->l2 = 1;
+		sw_note_d(conn, 2u, "on", "-");
+		return;
+	}
+	if (d->l2 != 1) {
+		return;
+	}
+	sw_l2(conn, 3u, o);
+	if (o[4] != 0u) {                                       /* S26: a compare was wrong */
+		sw_l2(conn, 0u, o);
+		sw_note_d(conn, 2u, "off", "s26");
+		d->l2 = d->l3 = 2;
+		return;
+	}
+	if ((o[0] & 2u) != 0 || ((o[0] & 1u) == 0 && (sw_off & 32u) == 0 && (req & 16u) == 0)) {
+		sw_note_d(conn, 2u, "off", (o[0] & 2u) != 0 ? "dead" : "kernel");
+		d->l2 = d->l3 = 2;
+		return;
+	}
+	if (d->l3 == 0) {
+		if (o[3] < 3u || (o[0] & 1u) == 0) {            /* no three changed pictures yet: wait */
+			return;
+		}
+		if (t_l3 != 3u || (sw_off & 128u) != 0) {
+			sw_note_d(conn, 3u, "refused", t_l3 != 3u ? "c52c54" : "console");
+			d->l3 = 2;
+			return;
+		}
+		sw_l2(conn, 4u, o);
+		d->l3 = (o[6] & 1u) != 0 ? 1 : 2;
+		*s27 |= (int)(o[6] & 1u);
+		sw_note_d(conn, 3u, d->l3 == 1 ? "on" : "refused", d->l3 == 1 ? "-" : "kernel");
+	} else if (d->l3 == 1) {
+		const uint32_t bad = (uint32_t)(o[9] >> 16) & 0xffffu;
+
+		if (bad != 0u || o[7] != 0u || o[8] != 0u) {    /* S27 */
+			sw_l2(conn, 5u, o);
+			sw_note_d(conn, 3u, "off", "s27");
+			d->l3 = 2;
+		} else if ((o[6] >> 1) != 0u) {                 /* the kernel ended it: never turned on again */
+			sw_note_d(conn, 3u, "off", "kernel");
+			d->l3 = 2;
+		}
 	}
 }
 
@@ -1127,6 +1200,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 				uint64_t st[N10_STATS];
 				uint64_t l0[10], l1[10];                /* v699: flips and CPU copies of the hold, apart; v701: [5] = why L2 ended */
 				int s26 = 0, s27 = 0;
+				struct sw_def def = { 0, 0 };
 
 				sw_l2(conn, 3u, l0);
 				/* v693 (114.1): a tripped storm guard ends interrupt mode: LIVE figures then count as LIMITED */
@@ -1136,6 +1210,9 @@ sw_run(uint32_t conn, const struct tbuf *b)
 					n10t_sleep_ms(2000);
 					live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
 					if (live) {
+						if (N709_DEFAULTS) {
+							sw_defaults(conn, s.req, eq, &def, &s26, &s27);
+						}
 						sw_l2_asked(conn, s.req, &s26, &s27);
 					}
 				}

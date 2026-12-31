@@ -443,14 +443,14 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	}
 }
 
-/* v692 (109.4), v698: three lines with a running number; 60 pairs at most, of the 200 lines the kernel takes */
+/* v692 (109.4), v698: three lines with a running number; 90 pairs at most (v709), of the 300 lines the kernel takes */
 static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 {
 	uint64_t a[N10_M];
 	char b[149];
 	const uint32_t k = __atomic_add_fetch(&n10_m_k, 1u, __ATOMIC_RELAXED);
 
-	if (k > 60u) {
+	if (k > 90u) {
 		return;
 	}
 	for (uint32_t i = 0; i < N10_M; i++) {
