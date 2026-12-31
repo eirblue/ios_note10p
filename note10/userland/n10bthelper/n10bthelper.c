@@ -762,7 +762,7 @@ int main(int argc, char **argv)
 		});
 		xpc_connection_resume((xpc_connection_t)peer);
 	});
+	n668_spawn_gpu();                                   /* v719: before the listener can open a socket, so the child inherits none */
 	xpc_connection_resume(l);
-	n668_spawn_gpu();
 	dispatch_main();
 }
