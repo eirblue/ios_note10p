@@ -13603,7 +13603,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..778ce12 100644
+index 499bbd6..44f372d 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -13643,7 +13643,7 @@ index 499bbd6..778ce12 100644
  #define N10_FB_DOT_PITCH        498u            /* pixels per inch, 6.8" 1440x3040 */
  #define N10_FB_DISPLAY_ID       1u
  #define N10_FB_LINES            96u
-@@ -392,6 +404,15 @@ static uint32_t n10_disp_se_once;               /* v398: first SwapEnd probe + a
+@@ -392,6 +404,16 @@ static uint32_t n10_disp_se_once;               /* v398: first SwapEnd probe + a
  static void n10_disp_probe(const char *tag);
  static void n10_disp_arm(void);
  static void n10_disp_swap(IOExternalMethodArguments *args);
@@ -13654,12 +13654,13 @@ index 499bbd6..778ce12 100644
 +extern "C" uint64_t n10_svc_done_us(void);
 +extern "C" uint64_t n10_svc_take(void);
 +extern "C" void n10_dvfs_time(uint64_t out[3][2]);      /* v707: n10_dvfs.c */
++extern "C" int n10_dvfs_cpu(int set, char *out, size_t cap);    /* v710: n10_dvfs.c */
 +static uint64_t n698_gs_us, n698_gs_last, n698_gs_us0;  /* v698 (gpu-port 134.3 item 7): last job end to SwapEnd, summed once per job end */
 +static uint32_t n698_gs_n, n698_gs_n0;
  static void n10_disp_frame(uint32_t want, uint32_t tmr);
  static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
  #define N10_DISP_TMR_FIRST_S    2u              /* v402: first timer tick after publish; v409: 15 -> 2 (black frame) */
-@@ -421,6 +442,175 @@ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
+@@ -421,6 +443,175 @@ static void n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1);
  #ifndef N481F_ASYNC
  #define N481F_ASYNC             1       /* v481 (0148): D1 SwapEnd stores the id, the thread n481d presents; D2 64 bit conversion; 0 = v480 */
  #endif
@@ -13835,7 +13836,7 @@ index 499bbd6..778ce12 100644
  #if N479F_SUBTYPE
  #define N479_SUBTYPE_BYTES      "\xda\x0a\x00\x00"      /* v483 (0150, ios16_wifi5n_0150) G1: 2778 = 0x0ada (v479 .. v482: 2688 = 0x0a80, the 414 pt class) */
  #else
-@@ -451,11 +641,75 @@ extern "C" uint32_t n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols);
+@@ -451,11 +642,75 @@ extern "C" uint32_t n10_dsslog_screen(char *buf, uint32_t rows, uint32_t cols);
  static uint32_t *n10_con_fb;
  static char n10_con_txt[N10_CON_ROWS * N10_CON_COLS];
  static uint32_t n10_con_frames, n10_disp_ui;
@@ -13911,7 +13912,7 @@ index 499bbd6..778ce12 100644
  
  static void
  n10_fb_count(uint32_t selector)
-@@ -472,6 +726,9 @@ n10_fb_count(uint32_t selector)
+@@ -472,6 +727,9 @@ n10_fb_count(uint32_t selector)
  	}
  	__atomic_fetch_add(&n10_fb_calls[k], 1u, __ATOMIC_RELAXED);
  	proc_selfname(n10_fb_last, sizeof(n10_fb_last));
@@ -13921,7 +13922,7 @@ index 499bbd6..778ce12 100644
  }
  
  /*
-@@ -543,6 +800,12 @@ n10_disp_pwr_note(uint64_t in0)
+@@ -543,6 +801,12 @@ n10_disp_pwr_note(uint64_t in0)
  	}
  	__atomic_store_n(&n10_disp_pwr, in0, __ATOMIC_RELAXED);
  	__atomic_store_n(&n10_disp_pwr_seen, 1u, __ATOMIC_RELEASE);
@@ -13934,7 +13935,7 @@ index 499bbd6..778ce12 100644
  	if (in0 == 0 && __atomic_load_n(&n10_disp_on_t, __ATOMIC_ACQUIRE) != 0) {      /* v452 F59: re-arm */
  		absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
  		__atomic_store_n(&n10_bt_rearm_t, (uint32_t)(ns / NSEC_PER_SEC), __ATOMIC_RELAXED);
-@@ -668,6 +931,7 @@ IOMobileFramebuffer::start(IOService *provider)
+@@ -668,6 +932,7 @@ IOMobileFramebuffer::start(IOService *provider)
  	setProperty("external", false);
  	setProperty("DisplayWidth", N10_FB_WIDTH, 32);
  	setProperty("DisplayHeight", N10_FB_HEIGHT, 32);
@@ -13942,7 +13943,7 @@ index 499bbd6..778ce12 100644
  	registerService();
  	return true;
  }
-@@ -689,7 +953,9 @@ public:
+@@ -689,7 +954,9 @@ public:
  	using IOUserClient::clientMemoryForType;
  	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
  	IOReturn n10SurfLock(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
@@ -13952,7 +13953,7 @@ index 499bbd6..778ce12 100644
  };
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
-@@ -717,29 +983,79 @@ static void n10_fb_zero_struct_out(IOExternalMethodArguments *args);
+@@ -717,29 +984,79 @@ static void n10_fb_zero_struct_out(IOExternalMethodArguments *args);
   * width, +0x04 height, +0x0c offset, +0x10 bytes per row, +0x14 size, +0x18
   * bytes per element (16 bit), +0x1a/+0x1b element width/height.
   */
@@ -14034,7 +14035,7 @@ index 499bbd6..778ce12 100644
  static IOService *n10_surf_root;
  static IOLock *n10_surf_lock;
  static struct n10_surf *n10_surfs;
-@@ -778,12 +1094,21 @@ n10_surf_num1(OSDictionary *d, const char *key)
+@@ -778,12 +1095,21 @@ n10_surf_num1(OSDictionary *d, const char *key)
  	return v != 0 ? v : 1;
  }
  
@@ -14058,7 +14059,7 @@ index 499bbd6..778ce12 100644
  	return bpr > row ? bpr : row;
  }
  
-@@ -796,6 +1121,7 @@ n10_put32(uint8_t *o, uint32_t off, uint32_t v)
+@@ -796,6 +1122,7 @@ n10_put32(uint8_t *o, uint32_t off, uint32_t v)
  static void
  n10_surf_fill(uint8_t *o, const struct n10_surf *s, uint64_t base)
  {
@@ -14066,7 +14067,7 @@ index 499bbd6..778ce12 100644
  	uint64_t shared = base + s->alloc;
  	uint16_t bpe = (uint16_t)s->bpe;
  
-@@ -827,6 +1153,292 @@ n10_surf_fill(uint8_t *o, const struct n10_surf *s, uint64_t base)
+@@ -827,6 +1154,292 @@ n10_surf_fill(uint8_t *o, const struct n10_surf *s, uint64_t base)
  	}
  }
  
@@ -14359,7 +14360,7 @@ index 499bbd6..778ce12 100644
  /* Slot of a live surface id, N10_SURF_MAX when none (lock held). */
  static uint32_t
  n10_surf_find(uint32_t id)
-@@ -839,6 +1451,24 @@ n10_surf_find(uint32_t id)
+@@ -839,6 +1452,24 @@ n10_surf_find(uint32_t id)
  	return N10_SURF_MAX;
  }
  
@@ -14384,7 +14385,7 @@ index 499bbd6..778ce12 100644
  /* The client's mapping of slot k in the calling task, one reference more (lock held). */
  static IOMemoryMap *
  n10_surf_map_get(void *client, uint32_t k)
-@@ -848,6 +1478,7 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -848,6 +1479,7 @@ n10_surf_map_get(void *client, uint32_t k)
  	for (uint32_t i = 0; i < N10_SURF_MAPS; i++) {
  		struct n10_surf_map *m = &n10_surf_maps[i];
  		if (m->map != NULL && m->client == client && m->slot == k) {
@@ -14392,7 +14393,7 @@ index 499bbd6..778ce12 100644
  			m->refs++;
  			return m->map;
  		}
-@@ -855,6 +1486,20 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -855,6 +1487,20 @@ n10_surf_map_get(void *client, uint32_t k)
  			f = m;
  		}
  	}
@@ -14413,7 +14414,7 @@ index 499bbd6..778ce12 100644
  	if (f == NULL) {
  		return NULL;
  	}
-@@ -862,6 +1507,7 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -862,6 +1508,7 @@ n10_surf_map_get(void *client, uint32_t k)
  	if (map != NULL) {
  		f->map = map;
  		f->client = client;
@@ -14421,7 +14422,7 @@ index 499bbd6..778ce12 100644
  		f->slot = k;
  		f->refs = 1;
  	}
-@@ -870,37 +1516,147 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -870,37 +1517,147 @@ n10_surf_map_get(void *client, uint32_t k)
  
  /*
   * Drop one reference of the client's mapping of slot k (every reference when
@@ -14581,7 +14582,7 @@ index 499bbd6..778ce12 100644
  {
  	OSArray *pi = OSDynamicCast(OSArray, d->getObject("IOSurfacePlaneInfo"));
  	uint32_t req = n10_surf_num(d, "IOSurfaceAllocSize");
-@@ -912,6 +1668,16 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -912,6 +1669,16 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	s->ew = n10_surf_num1(d, "IOSurfaceElementWidth");
  	s->eh = n10_surf_num1(d, "IOSurfaceElementHeight");
  	s->bpr = n10_surf_num(d, "IOSurfaceBytesPerRow");
@@ -14598,7 +14599,7 @@ index 499bbd6..778ce12 100644
  	s->pf = n10_surf_num(d, "IOSurfacePixelFormat");
  	s->cache = n10_surf_num(d, "IOSurfaceCacheMode");
  	s->planes = pi != NULL ? pi->getCount() : 0;
-@@ -966,6 +1732,25 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -966,6 +1733,25 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	}
  	s->alloc = (uint32_t)end;
  	s->bytes = end + page_size;
@@ -14624,7 +14625,7 @@ index 499bbd6..778ce12 100644
  
  	IOReturn ret = kIOReturnNoResources;
  	uint32_t k = 0;
-@@ -973,6 +1758,10 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -973,6 +1759,10 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	while (k < N10_SURF_MAX && n10_surfs[k].md != NULL) {
  		k++;
  	}
@@ -14635,7 +14636,7 @@ index 499bbd6..778ce12 100644
  	if (k < N10_SURF_MAX && n10_surf_bytes + s->bytes <= N10_SURF_ALL) {
  		s->md = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared,
  		    (vm_size_t)s->bytes, page_size);
-@@ -983,18 +1772,42 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -983,18 +1773,42 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  				n10_surf_next_id = 1;
  			}
  			s->id = n10_surf_next_id;
@@ -14678,7 +14679,7 @@ index 499bbd6..778ce12 100644
  	IOLockUnlock(n10_surf_lock);
  	return ret;
  }
-@@ -1047,6 +1860,151 @@ n10_surf_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+@@ -1047,6 +1861,151 @@ n10_surf_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
  	return true;
  }
  
@@ -14830,7 +14831,7 @@ index 499bbd6..778ce12 100644
  /* The IOSurface user-client selectors (provider = n10_surf_root). */
  static IOReturn
  n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args)
-@@ -1104,8 +2062,20 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
+@@ -1104,8 +2063,20 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
  			n10_dsslog_trace("N396C %s id=%u %ux%u bpe=%u bpr=%u pf=0x%x pl=%u alloc=%u live=%u ret=0x%x", name, s.id,
  			    s.w, s.h, s.bpe, s.bpr, s.pf, s.planes, s.alloc, __atomic_load_n(&n10_surf_live, __ATOMIC_RELAXED), ret);
  		}
@@ -14851,7 +14852,7 @@ index 499bbd6..778ce12 100644
  	} else if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL &&
  	    args->structureOutputSize != 0) {
  		bzero(args->structureOutput, args->structureOutputSize);
-@@ -1118,6 +2088,9 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
+@@ -1118,6 +2089,9 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
  		n10_dsslog_trace("N396S %s sel=%u in=%u/%u out=%u/%u ret=0x%x", name, selector, args->scalarInputCount,
  		    in_len, args->scalarOutputCount, out_struct, ret);
  	}
@@ -14861,7 +14862,7 @@ index 499bbd6..778ce12 100644
  	return ret;
  }
  
-@@ -1131,13 +2104,92 @@ IOMobileFramebufferUserClient::getTargetAndTrapForIndex(IOService **targetP, UIn
+@@ -1131,13 +2105,92 @@ IOMobileFramebufferUserClient::getTargetAndTrapForIndex(IOService **targetP, UIn
  	return &n10_surf_traps[index - 2];
  }
  
@@ -14958,7 +14959,7 @@ index 499bbd6..778ce12 100644
  	IOLockUnlock(n10_surf_lock);
  	if (n10_surf_trace_ok(62, ret != kIOReturnSuccess)) {
  		char name[32];
-@@ -1147,13 +2199,45 @@ IOMobileFramebufferUserClient::n10SurfLock(void *p1, __unused void *p2, __unused
+@@ -1147,13 +2200,45 @@ IOMobileFramebufferUserClient::n10SurfLock(void *p1, __unused void *p2, __unused
  	return ret;
  }
  
@@ -15005,7 +15006,7 @@ index 499bbd6..778ce12 100644
  	IOLockLock(n10_surf_lock);
  	uint32_t k = n10_surf_find((uint32_t)(uintptr_t)p1);
  	if (k < N10_SURF_MAX) {
-@@ -1242,8 +2326,18 @@ struct n10_ts_slot {
+@@ -1242,8 +2327,18 @@ struct n10_ts_slot {
  	uint16_t x, y;
  	uint8_t down, chg;                      /* chg 0 none, 1 press, 2 move, 3 release (this batch) */
  	uint16_t sx, sy;                        /* v479: last position sent in a record of this slot */
@@ -15024,7 +15025,7 @@ index 499bbd6..778ce12 100644
  
  static vm_offset_t n10_ts_va, n10_ts_gpa;
  static uint32_t n10_ts_sv_ctl, n10_ts_sv_conf, n10_ts_sv_addr;
-@@ -1525,6 +2619,68 @@ n10_ts_rec(uint8_t *o, uint32_t options, uint32_t depth, uint32_t x, uint32_t y,
+@@ -1525,6 +2620,68 @@ n10_ts_rec(uint8_t *o, uint32_t options, uint32_t depth, uint32_t x, uint32_t y,
  
  static void n10_ts_emit1(void);
  
@@ -15093,7 +15094,7 @@ index 499bbd6..778ce12 100644
  /*
   * One queue entry when a slot changed (n10_ts_emit1). v479 (N479F_LIFT): a slot released at a position other than the one
   * last sent first goes out as a move record at the new position (real digitizer order: move, then lift), as its own entry.
-@@ -1532,6 +2688,13 @@ static void n10_ts_emit1(void);
+@@ -1532,6 +2689,13 @@ static void n10_ts_emit1(void);
  static void
  n10_ts_emit(void)
  {
@@ -15107,7 +15108,7 @@ index 499bbd6..778ce12 100644
  #if N479F_LIFT
  	uint32_t lifted = 0;
  
-@@ -1582,6 +2745,7 @@ n10_ts_emit1(void)
+@@ -1582,6 +2746,7 @@ n10_ts_emit1(void)
  			continue;
  		}
  		uint32_t m = sl->chg == 1 ? 0x23u : sl->chg == 2 ? 0x4u : sl->chg == 3 ? 0x3u : 0u;
@@ -15115,7 +15116,7 @@ index 499bbd6..778ce12 100644
  		uint32_t x = n10_ts_norm(sl->x, n10_ts_max_x), y = n10_ts_norm(sl->y, n10_ts_max_y);
  		n10_ts_rec(r, 0x80001u | (sl->down ? 0x30000u : 0u), 1, x, y, s + 1u, 2u, m, 0);
  		if (n == 0) {
-@@ -1633,13 +2797,17 @@ n10_ts_emit1(void)
+@@ -1633,13 +2798,17 @@ n10_ts_emit1(void)
   * IOHIDEventGetIntegerValue (emulated): +0 size, +4 type 3, +8 options (bit0 absolute), +0xc depth, +0x10 u16 usage
   * page, +0x12 u16 usage, +0x14 u32 down, +0x1c byte 1 (set by the creator).
   */
@@ -15135,7 +15136,7 @@ index 499bbd6..778ce12 100644
  
  	bzero(e, sizeof(e));
  	memcpy(e, &now, sizeof(now));
-@@ -1652,7 +2820,23 @@ n10_bt_key(uint32_t down)
+@@ -1652,7 +2821,23 @@ n10_bt_key(uint32_t down)
  	memcpy(r + 0x12, &usage, sizeof(usage));
  	n10_ts_put32(r, 0x14, down);
  	r[0x1c] = 1;
@@ -15160,7 +15161,7 @@ index 499bbd6..778ce12 100644
  }
  
  /*
-@@ -1853,7 +3037,12 @@ n10_pb_sample(void)
+@@ -1853,7 +3038,12 @@ n10_pb_sample(void)
   * basenames under /System/Library/ or /usr/share/ (n479kx_rec from bsd/dev/arm/systemcalls.c). Counts, codes and system
   * resource names only. Grid slot K: the newest contrast scan taken with no finger down until the first band press.
   */
@@ -15174,7 +15175,7 @@ index 499bbd6..778ce12 100644
  #define N479_CORNER_Y           2750u
  #define N479_CORNER_XL          360u
  #define N479_CORNER_XR          1080u
-@@ -1877,12 +3066,12 @@ n479_px(uint32_t raw, uint32_t max, uint32_t size)
+@@ -1877,12 +3067,12 @@ n479_px(uint32_t raw, uint32_t max, uint32_t size)
  static bool
  n479_red(uint32_t x, uint32_t y)
  {
@@ -15189,7 +15190,7 @@ index 499bbd6..778ce12 100644
  	return !(py >= N479_CORNER_Y && (px < N479_CORNER_XL || px >= N479_CORNER_XR));
  }
  
-@@ -2021,7 +3210,7 @@ n479_eval(bool fin)
+@@ -2021,7 +3211,7 @@ n479_eval(bool fin)
  static void
  n479_tap(char act, uint32_t slot, uint32_t x, uint32_t y)
  {
@@ -15198,7 +15199,7 @@ index 499bbd6..778ce12 100644
  	bool corner;
  
  	if (act == 'R') {                               /* v480: the lift time of the taps of this slot (time only) */
-@@ -2214,6 +3403,49 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2214,6 +3404,49 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * release), N481S stop= once, N481S end at the window end. Coordinates are raw 0..4095.
   */
  #define N481_STOP_MS            600000u
@@ -15248,7 +15249,7 @@ index 499bbd6..778ce12 100644
  /*
   * v484 (0151, ios16_wifi5o_0151) stop fix: v483 stopped at S1 (N481S stop=8 h=03c93fc0, 1.56 s after the language tap): the one frame
   * 1.5 s after the release was still a transition frame. No step stops on the hash of one frame any more (the S1 stop 8 is gone, as
-@@ -2284,28 +3516,96 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2284,28 +3517,96 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * top half, (c123, kb + 44) and (c123, kb + 164) dock; a point is skipped (N485L c = 9) unless c123 + 30 < lb, kb is 2600 .. 2900 and y <= 3030.
   * N486V at K1b and K2, column = c123 of that scan. Never a letter, space, return or Join.
   */
@@ -15363,7 +15364,7 @@ index 499bbd6..778ce12 100644
  #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
  #define N481_GAP_MS             2000u
  #define N481_S1_AGAIN_MS        3000u
-@@ -2351,20 +3651,33 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2351,20 +3652,33 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
  #define N472AT_DRAG_MS          300u
  #define N472AT_TAP_TICKS        3u              /* press, two ticks without a change, release on the third (~48 ms) */
  #define N472AT_POST_MS          1500u
@@ -15398,7 +15399,7 @@ index 499bbd6..778ce12 100644
  	{ 0, 0, 0, 0, 150 },                            /* S9 E1 points: point from n483_rx / n483_ry (run time, n483_probe, N481KB K1b) */
  };
  static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
-@@ -2373,18 +3686,132 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
+@@ -2373,18 +3687,132 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
  #endif
  static uint32_t n477at_real_ms;                 /* v477: time of the first hardware contact (0 = none) */
  static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
@@ -15535,7 +15536,7 @@ index 499bbd6..778ce12 100644
  #if N474F_TOUCH3
  extern "C" uint32_t n474_relaunch_ms(void);             /* bsd/kern/kern_exit.c: last SpringBoard / Setup exit */
  extern "C" void n474wl_counts(uint32_t *o);             /* bsd/net/n10_wlan_if.c: req, r86, served, end marks */
-@@ -2488,9 +3915,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+@@ -2488,9 +3916,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  	n481_x = n472at_p[step].x0;
  	n481_y = n472at_p[step].y0;
  	n481_hold = n472at_p[step].hold;
@@ -15550,7 +15551,7 @@ index 499bbd6..778ce12 100644
  	} else if (step == 4u && hash == N481_F_ROW1) {
  		n481_x = 2550;
  		n481_y = 1220;
-@@ -2499,6 +3930,41 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+@@ -2499,6 +3931,41 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  		n481_y = n483_ry;
  		n481_hold = 150u;
  	}
@@ -15592,7 +15593,7 @@ index 499bbd6..778ce12 100644
  #if N474F_TOUCH3
  	if (step == 2u) {
  		n474at_s2_ms = n472at_ms(n472at_t0 - n10_wdt_start_abs);
-@@ -2546,7 +4012,28 @@ n472at_move(void)
+@@ -2546,7 +4013,28 @@ n472at_move(void)
  	n10_ts_emit();
  }
  
@@ -15622,7 +15623,7 @@ index 499bbd6..778ce12 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,1991 +4054,3944 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,1991 +4055,3944 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -21163,7 +21164,7 @@ index 499bbd6..778ce12 100644
  	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
  	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
  	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
-@@ -4582,7 +8022,11 @@ static const char n10_dt_blob[] =
+@@ -4582,7 +8023,11 @@ static const char n10_dt_blob[] =
  	"\x27" "graphics-featureset-fallbacks" "\0" "\x41\x50\x50\x4c\x45\x33\x3a\x41\x50\x50\x4c\x45\x33\x76\x31\x3a\x41\x50\x50\x4c\x45\x32\x3a\x41\x50\x50\x4c\x45\x31\x3a\x47\x4c\x45\x53\x32\x2c\x30\x00"
  	"\x05" "dictation" "\0" "\x01\x00\x00\x00"
  	"\x05" "itunes-min-ver" "\0" "\x03\x07\x0c\x00"
@@ -21175,7 +21176,7 @@ index 499bbd6..778ce12 100644
  	"\x11" "front-cam-offset-from-center" "\0" "\xd0\x01\x01\x00\x9e\x1d\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
  	"\x05" "ui-reachability" "\0" "\x01\x00\x00\x00"
  	"\x15" "volume-down-button-location" "\0" "\x78\xb0\x09\x00\xff\x96\x14\x00\x48\xd0\x05\x00\xca\x9d\x01\x00\x10\x27\x00\x00"
-@@ -4677,2695 +8121,17676 @@ static const char n10_dt_blob[] =
+@@ -4677,2695 +8122,17681 @@ static const char n10_dt_blob[] =
  	"\x0e" "vol.fs_mntopts" "\0" "\x6e\x6f\x73\x75\x69\x64\x2c\x6e\x6f\x64\x65\x76\x00"
  	"\x05" "vol.fs_passno" "\0" "\x02\x00\x00\x00";
  
@@ -23922,6 +23923,7 @@ index 499bbd6..778ce12 100644
 +static uint32_t n707_wait, n707_w11, n707_offs;         /* v707: us waited (cumulative), op 11's since the last op 14; waits off */
 +static uint64_t n707_off_end;
 +
++static uint32_t n710_slp[2];                             /* v710: op 11's pend / st at the last sleep */
 +static uint32_t n709_ws[3];                             /* v709, per "fps on" window, us: op 11's waits, the present thread's, op 11's shadow loop */
 +
 +static void
@@ -28274,7 +28276,10 @@ index 499bbd6..778ce12 100644
 +			}
 +		}
 +		n524_asleep = req;
-+		n10_dsslog_trace("N709S sl=%u pend=%u st=%u", req, __atomic_load_n(&n703.pend, __ATOMIC_ACQUIRE), __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE));
++		if (req) {                              /* v710: the last sleep, for "gpu state" */
++			n710_slp[0] = __atomic_load_n(&n703.pend, __ATOMIC_ACQUIRE);
++			n710_slp[1] = __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE);
++		}
 +	}
 +#if N524F_AOR
 +	if (want != 0) {
@@ -29474,10 +29479,11 @@ index 499bbd6..778ce12 100644
 +		int n = snprintf(out, N526_INMAX, "GPU req=%u state=%u reason=%x held=%u shown=%u\nOK\n", n681_req, n681_state, n681_reason, n681_held, n681_shown);
 +
 +		if (n > 4 && n < N526_INMAX) {          /* v701: more fields before the "\nOK\n" */
-+			n += snprintf(out + n - 4, (size_t)(N526_INMAX - n + 4), " s26=%u/%u wake=%u/%u/%04x pre=%u/%04x at2s=%u/%04x msg=%u l3=%u flipcpu=%u blk=%u/%u tear=%u/%u\nOK\n", n699.s26n, n699.s26bad, n701_wakes,
++			n += snprintf(out + n - 4, (size_t)(N526_INMAX - n + 4), " s26=%u/%u wake=%u/%u/%04x pre=%u/%04x at2s=%u/%04x msg=%u l3=%u flipcpu=%u blk=%u/%u tear=%u/%u slp=%u/%u\nOK\n", n699.s26n, n699.s26bad, n701_wakes,
 +			    n701_wake_lvl, n701_wake_aor, n702_pre_lvl, n702_pre_aor, n702_2s_lvl, n702_2s_aor,
 +			    n701_wakes != 0u ? __atomic_load_n(&n524_bl_sets, __ATOMIC_RELAXED) - n702_sets0 : 0u,
-+			    n703.on != 0 && n703.off == 0 ? 1u : 0u, n704.flipcpu, n704.black, n704.held, n704.tear, n704.writes) - 4;
++			    n703.on != 0 && n703.off == 0 ? 1u : 0u, n704.flipcpu, n704.black, n704.held, n704.tear, n704.writes,
++			    n710_slp[0], n710_slp[1]) - 4;
 +		}
 +		return n < N526_INMAX ? n : N526_INMAX - 1;
 +	}
@@ -29539,7 +29545,7 @@ index 499bbd6..778ce12 100644
 +__attribute__((noinline)) static uint32_t
 +n707_line(const char *name, uint32_t first, uint32_t n, uint32_t dur, char *lg, size_t cap)
 +{
-+	uint32_t num[6] = { 0 }, ms[6] = { 0 }, late = 0, dn = 0, dms = 0, dk = 0, dt = 0, mhz[2];
++	uint32_t num[6] = { 0 }, ms[6] = { 0 }, late = 0, dn = 0, dms = 0, dk = 0, dt = 0, mhz[3];
 +	uint32_t m = __atomic_load_n(&n700_l3_n, __ATOMIC_RELAXED);
 +	uint64_t at[3][2];
 +
@@ -29580,7 +29586,7 @@ index 499bbd6..778ce12 100644
 +		}
 +	}
 +	n10_dvfs_time(at);
-+	for (uint32_t cl = 0; cl < 2u; cl++) {          /* cl2: the HIU driver is not on, its clock is not known */
++	for (uint32_t cl = 0; cl < 3u; cl++) {          /* v710: cl2 is 0 until its HIU driver is on */
 +		const uint64_t t = at[cl][1] - n707_at0[cl][1];
 +
 +		mhz[cl] = t != 0u ? (uint32_t)((at[cl][0] - n707_at0[cl][0]) / t / 1000u) : 0u;
@@ -29588,9 +29594,9 @@ index 499bbd6..778ce12 100644
 +	const uint32_t act = n > 1u && dur > ms[0] ? (uint32_t)((uint64_t)(n - 1u) * 100000u / (dur - ms[0])) : 0u;
 +	const uint32_t drag = dt != 0u ? (uint32_t)((uint64_t)dk * 100000u / dt) : 0u;
 +
-+	snprintf(lg, cap, "N707G %s late=%u idle=%u/%u dn=%u/%u cpu=%u/%u gpu=%u/%u serial=%u/%u wait=%u/%u show=%u/%u act=%u.%u drag=%u.%u mhz=%u/%u cl=%u offs=%u up=%u",
++	snprintf(lg, cap, "N707G %s late=%u idle=%u/%u dn=%u/%u cpu=%u/%u gpu=%u/%u serial=%u/%u wait=%u/%u show=%u/%u act=%u.%u drag=%u.%u mhz=%u/%u/%u cl=%u offs=%u up=%u",
 +	    name, late, num[0], ms[0] / 10u, dn, dms / 10u, num[1], ms[1] / 10u, num[2], ms[2] / 10u, num[3], ms[3] / 10u, num[4], ms[4] / 10u,
-+	    num[5], ms[5] / 10u, act / 10u, act % 10u, drag / 10u, drag % 10u, mhz[0], mhz[1],
++	    num[5], ms[5] / 10u, act / 10u, act % 10u, drag / 10u, drag % 10u, mhz[0], mhz[1], mhz[2],
 +	    n707_cl[2] > n707_cl[1] && n707_cl[2] > n707_cl[0] ? 2u : n707_cl[1] > n707_cl[0] ? 1u : 0u, n707_offs, n707_01ms(mach_absolute_time()) / 10000u);
 +	n10_dsslog_trace("%s", lg);
 +	return drag;
@@ -30018,7 +30024,7 @@ index 499bbd6..778ce12 100644
 +		}
 +	}
 +#if N529F_CTL
-+	n = strncmp(c, "camsel ", 7) == 0 ? n654_camsel(c, out) : strncmp(c, "camrot ", 7) == 0 ? n655_camrot(c, out) : strcmp(c, "camview") == 0 ? n649_camview(out) : strcmp(c, "camrear") == 0 ? n651_camrear(out) : strcmp(c, "rawcam") == 0 ? n646_rawcam(out) : strcmp(c, "gpures") == 0 ? n666_gpures(out) : strcmp(c, "buzz") == 0 ? n691_buzz_cmd(out) : strncmp(c, "gpu ", 4) == 0 ? n681_cmd(c, out) : strcmp(c, "fps on") == 0 || strncmp(c, "fps off ", 8) == 0 ? n685_fps_cmd(c, out) : strncmp(c, "gpuimg ", 7) == 0 ? n666_gpuimg(c, out) : strcmp(c, "screen") == 0 || strncmp(c, "screen ", 7) == 0 ? n529_screen(c, out) :
++	n = strncmp(c, "camsel ", 7) == 0 ? n654_camsel(c, out) : strncmp(c, "camrot ", 7) == 0 ? n655_camrot(c, out) : strcmp(c, "camview") == 0 ? n649_camview(out) : strcmp(c, "camrear") == 0 ? n651_camrear(out) : strcmp(c, "rawcam") == 0 ? n646_rawcam(out) : strcmp(c, "gpures") == 0 ? n666_gpures(out) : strcmp(c, "buzz") == 0 ? n691_buzz_cmd(out) : strncmp(c, "gpu ", 4) == 0 ? n681_cmd(c, out) : strncmp(c, "cpu ", 4) == 0 ? n10_dvfs_cpu(strcmp(c, "cpu big off") == 0 ? 0 : strcmp(c, "cpu big on") == 0 ? 1 : -1, out, N526_INMAX) : strcmp(c, "fps on") == 0 || strncmp(c, "fps off ", 8) == 0 ? n685_fps_cmd(c, out) : strncmp(c, "gpuimg ", 7) == 0 ? n666_gpuimg(c, out) : strcmp(c, "screen") == 0 || strncmp(c, "screen ", 7) == 0 ? n529_screen(c, out) :
 +	    strncmp(c, "get ", 4) == 0 ? n529_get(c, out) : n529_input(c, out);
 +	if (n > 0) {
 +		n526_send((uint32_t)n);
@@ -39173,7 +39179,7 @@ index 499bbd6..778ce12 100644
  
 -	for (uint32_t y = 3036u; y >= 1500u && nr < 4u; y -= 4u) {
 -		bool key = n481kb_wrow(src, bpr, y, NULL, NULL) >= 90u;
-+			clock_interval_to_deadline(n707_l3 ? 6u : 10u, NSEC_PER_MSEC, &end);   /* v707: by time; v709: 6 ms with L3 */
++			clock_interval_to_deadline(10u, NSEC_PER_MSEC, &end);   /* v707: by time; v710: 10 ms with and without L3 */
 +			while (mach_absolute_time() < end) {
 +				const uint32_t w = __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE);
  
@@ -40624,7 +40630,7 @@ index 499bbd6..778ce12 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N709V 0371\n");                              /* v709 (0371, ios16_wifi7a_0371): flipcpu on from the first iOS picture, LIVE restart reset, wait parts, drag */
++	N548_LOG("N710V 0372\n");                              /* v710 (0372, ios16_wifi7a_0372): big cores' clock through the HIU, op 11 limit 10 ms, sleep values in "gpu state" */
 +/* v707 (0369, ios16_wifi7a_0369): op 11 wait repaired and smaller, late intervals by reason, CPU clock and floor */
 +/* v706 (0368, ios16_wifi7a_0368): op 11 waits while an older picture goes the CPU way, claim and lost exact, title row summary */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
@@ -40981,7 +40987,7 @@ index 499bbd6..778ce12 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +25880,17 @@ n10_disp_final(void)
+@@ -7455,6 +25886,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -40999,7 +41005,7 @@ index 499bbd6..778ce12 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +26034,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +26040,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -41017,7 +41023,7 @@ index 499bbd6..778ce12 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +26079,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +26085,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -41031,7 +41037,7 @@ index 499bbd6..778ce12 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,8 +26098,8 @@ n10_iomfb_publish(void)
+@@ -7649,8 +26104,8 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -41042,7 +41048,7 @@ index 499bbd6..778ce12 100644
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
  	n10_surfs = (struct n10_surf *)IOMallocZero(sizeof(struct n10_surf) * N10_SURF_MAX);
-@@ -7692,6 +26141,33 @@ n10_iomfb_publish(void)
+@@ -7692,6 +26147,33 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -41076,7 +41082,7 @@ index 499bbd6..778ce12 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +26176,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +26182,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -41084,7 +41090,7 @@ index 499bbd6..778ce12 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +26194,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +26200,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -41109,7 +41115,7 @@ index 499bbd6..778ce12 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +26248,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +26254,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}
@@ -42096,7 +42102,7 @@ index 8677060..e0c81ce 100644
  }
  
 diff --git a/osfmk/arm64/note10/n10_dvfs.c b/osfmk/arm64/note10/n10_dvfs.c
-index 7d74612..6c40402 100644
+index 7d74612..6d05b82 100644
 --- a/osfmk/arm64/note10/n10_dvfs.c
 +++ b/osfmk/arm64/note10/n10_dvfs.c
 @@ -83,6 +83,7 @@
@@ -42107,7 +42113,32 @@ index 7d74612..6c40402 100644
  
  #define N10_GOV_ON              1               /* v458: 1 = the ACPM governor (cl0 / cl1) and the HIU cl2 driver */
  #define N10_ACPM_DUMP           0               /* v457: 1 = the v456 F81 dump (N456H / N456C / N456Q) */
-@@ -403,11 +404,23 @@ static void n10_a_line(uint64_t now, uint32_t stage);
+@@ -167,7 +168,10 @@
+ #define N10_HIU_LEVEL0          10u             /* HIU level of the first cl2 table entry (1976000 = L10 of the Linux table) */
+ #define N10_HIU_MID_LEVEL       15u             /* 1378000 */
+ #define N10_HIU_TIMEOUT_NS      10000000ull
+-#define N10_C2_WAIT_S           60u             /* cl2 stays at the middle level when cpu 6 / 7 are not up by then */
++#define N10_C2_START_S          90u             /* v710: the big cores' driver starts then (home screen is up), not at boot */
++#define N10_CMU2_PA             0x1d120000ull   /* v710: CMU_CPUCL2 (read only) */
++#define N10_PLL2_CON0           0x120u          /* PLL_CON0_PLL_CPUCL2 */
++#define N10_HIU_LOST_MAX        3u              /* v710: configuration written again at most this often */
+ #define N10_PLL0_CON0           0x160u          /* PLL_CON0_PLL_CPUCL0 */
+ #define N10_PLL1_CON0           0x120u          /* PLL_CON0_PLL_CPUCL1 */
+ #define N10_RING_N              192u
+@@ -265,8 +269,10 @@ static uint32_t n10_tier;
+ static uint64_t n10_prev_abs;
+ static uint64_t n10_at_opp[3][N10_OPP_MAX_N];   /* abs time at each level */
+ static uint32_t n10_c2, n10_c2_why;             /* v458: cl2 HIU driver: 0 not yet, 1 on, 2 off; why (0 none, 1 cpu 6/7 not up,
+-                                                 * 2 no map, 3 ACTDVFS != 15, 4 mailbox not enabled, 5 pending / error,
+-                                                 * 6 LIMITDVFS too low, 7 died) */
++                                                 * 2 no map, 4 configuration not taken, 5 pending / error, 6 LIMITDVFS too low,
++                                                 * 7 died, v710: 8 PLL, 9 no confirm, 10 configuration lost again) */
++static vm_offset_t n10_cmu2;                    /* v710 */
++static uint32_t n10_c2_lost, n10_big_hold;      /* v710: "cpu big off" = hold 1378000 */
+ static uint32_t n10_pmb[3];                     /* v458: boosted util (permille) of the last n10_dvfs_want */
+ static struct {
+ 	uint32_t ms;
+@@ -403,11 +409,23 @@ static void n10_a_line(uint64_t now, uint32_t stage);
   * reason. Busy-polls at most N10_TIMEOUT_NS. v459: FREQ_GET is gone (Linux never sends it; no reply was seen to it).
   * v460: the doorbell is repeated every N10_RING_NS (at most N10_RING_MAX extra) while no reply matched.
   */
@@ -42134,7 +42165,7 @@ index 7d74612..6c40402 100644
  		return N10_D_REQUEST;
  	}
  	uint32_t front = n10_rd(n10_sram, n10_snd_front), rear = n10_rd(n10_sram, n10_snd_rear);
-@@ -480,6 +493,187 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t rep[3])
+@@ -480,6 +498,187 @@ n10_acpm(uint32_t idx, uint32_t rate, uint32_t cmd, uint32_t rep[3])
  	}
  }
  
@@ -42322,7 +42353,7 @@ index 7d74612..6c40402 100644
  #endif /* N10_GOV_ON */
  
  static uint32_t
-@@ -828,6 +1022,62 @@ n10_tmu_read_max(void)
+@@ -828,6 +1027,62 @@ n10_tmu_read_max(void)
  	return max;
  }
  
@@ -42385,7 +42416,7 @@ index 7d74612..6c40402 100644
  void
  n10_dvfs_busy(struct n10_busy *b, uint32_t permille[N10_DVFS_CLUSTERS])
  {
-@@ -860,7 +1110,7 @@ n10_dvfs_busy(struct n10_busy *b, uint32_t permille[N10_DVFS_CLUSTERS])
+@@ -860,7 +1115,7 @@ n10_dvfs_busy(struct n10_busy *b, uint32_t permille[N10_DVFS_CLUSTERS])
  uint32_t
  n10_dvfs_mhz(unsigned int cl)
  {
@@ -42394,7 +42425,7 @@ index 7d74612..6c40402 100644
  }
  
  int
-@@ -877,6 +1127,10 @@ n10_dvfs_map(void)
+@@ -877,8 +1132,13 @@ n10_dvfs_map(void)
  	n10_sram = ml_io_map((vm_offset_t)N10_SRAM_PA, N10_SRAM_BYTES);
  	n10_tmu = ml_io_map((vm_offset_t)N10_TMU_PA, N10_TMU_BYTES);
  	n10_hiu = ml_io_map((vm_offset_t)N10_HIU_PA, N10_MAP_BYTES);            /* v458 */
@@ -42404,21 +42435,265 @@ index 7d74612..6c40402 100644
 +	}
  	n10_cmu0 = ml_io_map((vm_offset_t)N10_CMU0_PA, N10_MAP_BYTES);
  	n10_cmu1 = ml_io_map((vm_offset_t)N10_CMU1_PA, N10_MAP_BYTES);
++	n10_cmu2 = ml_io_map((vm_offset_t)N10_CMU2_PA, N10_MAP_BYTES);          /* v710 */
  	nanoseconds_to_absolutetime(N10_STALE_NS, &n10_stale_abs);
-@@ -1288,7 +1542,12 @@ n10_c2_init(uint64_t now)
+ 	nanoseconds_to_absolutetime(N10_START_NS, &n10_start_abs);
+ 	if (n10_tmu != 0) {
+@@ -1270,43 +1530,203 @@ n10_hiu_req(uint32_t level, uint32_t *act)
+ }
+ 
+ /*
+- * v458: cl2 init proof, read only, from the first governor pass on, once cpu 6 and 7 are up (else off after
+- * N10_C2_WAIT_S): the HIU must show the middle level (ACTDVFS 15), the mailbox enabled (HIUTOPCTL1 bits 5 and 0), no
+- * pending SR1 or error, and a limit level not below the first table level. Then n10_cur[2] = middle and the driver is on.
++ * v710 (gpu-port 196): the HIU configuration the stock driver writes (K exynos-hiu.c __exynos_hiu_update_data, DT
++ * exynos-hiu, not exynos-hiu-tb), each read, changed under its mask, written and read back, in its order except 0xE10,
++ * which stock writes after the power-state table (the mailbox is still off here). On purpose
++ * lower than stock: limit level = 1976000 (level 10) and turbo boost stays disabled; the two dummy requests are left out.
++ * Its interrupt stays off: errors are polled. false = a register did not take the value.
++ */
++#define N10_HIU_PS_A            0x05700000u     /* config-table { 0, 0, 0x57, 0 } */
++#define N10_HIU_PS_B            0xA7900000u     /* config-table { 1, 2, 0x79, 0 } */
++static const struct {
++	uint32_t off, mask, val;
++} n10_hiu_tab[] = {
++	{ N10_HIUTOPCTL2, 0x3fu << 14, N10_HIU_LEVEL0 << 14 },
++	{ 0xE10u, 0x003f3f03u, (N10_HIU_LEVEL0 - 1u) << 8 },    /* TBDVFS = 2080000, boost incs 0, PC on, TB off */
++	{ 0xE14u, 0xfff0ffffu, N10_HIU_PS_A }, { 0xE18u, 0xfff0ffffu, N10_HIU_PS_B }, { 0xE1Cu, 0xfff0ffffu, N10_HIU_PS_A },
++	{ 0xE20u, 0xfff0ffffu, N10_HIU_PS_A }, { 0xE24u, 0xfff0ffffu, N10_HIU_PS_B }, { 0xE28u, 0xfff0ffffu, N10_HIU_PS_A },
++	{ 0xE2Cu, 0xfff0ffffu, N10_HIU_PS_A }, { 0xE30u, 0xfff0ffffu, N10_HIU_PS_B },
++	{ 0xE34u, 0x3fffffffu, 0x0003ffffu }, { 0xE38u, 0x3fffffffu, 0x0003ffffu },    /* bl1 / bl2 power thresholds */
++	{ N10_HIUTOPCTL1, 0x1eu, 0x1eu },                       /* error bits on */
++	{ N10_HIUTOPCTL1, 1u << 5, 1u << 5 }, { N10_HIUTOPCTL1, 1u, 1u },     /* mailbox on */
++};
++
++static bool
++n10_hiu_cfg(void)
++{
++	for (uint32_t i = 0; i < sizeof(n10_hiu_tab) / sizeof(n10_hiu_tab[0]); i++) {
++		uint32_t off = n10_hiu_tab[i].off, mask = n10_hiu_tab[i].mask;
++
++		n10_wr(n10_hiu, off, (n10_rd(n10_hiu, off) & ~mask) | n10_hiu_tab[i].val);
++		__builtin_arm_dsb(0xf);
++		if ((n10_rd(n10_hiu, off) & mask) != n10_hiu_tab[i].val) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* v710: a request after init: a lost configuration (ENB_SR1INTR 0) is written again first; N10_D_OFF = lost for good */
++static uint32_t
++n10_c2_req(uint32_t level, uint32_t *act)
++{
++	if ((n10_rd(n10_hiu, N10_HIUTOPCTL1) & (1u << 5)) == 0 && (++n10_c2_lost > N10_HIU_LOST_MAX || !n10_hiu_cfg())) {
++		return N10_D_OFF;
++	}
++	return n10_hiu_req(level, act);
++}
++
++/*
++ * v710: back to the middle level, for the fallback and the death path only: a lost configuration is written once more
++ * without the count limit, then 1378000 is asked for.
++ */
++static uint32_t
++n10_c2_back(uint32_t *act)
++{
++	if ((n10_rd(n10_hiu, N10_HIUTOPCTL1) & (1u << 5)) == 0 && !n10_hiu_cfg()) {
++		return N10_D_OFF;
++	}
++	return n10_hiu_req(N10_HIU_MID_LEVEL, act);
++}
++
++static uint32_t
++n10_pll2_khz(void)
++{
++	return n10_cmu2 != 0 && (n10_smp_up_mask() & 0xc0u) == 0xc0u ? n10_pll_khz(n10_rd(n10_cmu2, N10_PLL2_CON0)) : 0u;
++}
++
++/* the big cores' PLL within 1 % of khz, waited for at most N10_PLL_SETTLE_NS */
++static bool
++n10_pll2_at(uint32_t khz)
++{
++	uint64_t deadline;
++
++	nanoseconds_to_absolutetime(N10_PLL_SETTLE_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > deadline;
++		uint32_t k = n10_pll2_khz();
++
++		if (k + khz / 100u >= khz && k <= khz + khz / 100u) {
++			return true;
++		}
++		if (late) {
++			return false;
++		}
++		__asm__ volatile ("yield");
++	}
++}
++
++static void n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got);
++
++/*
++ * v710: the big cores' driver off, cl0 / cl1 go on (true). When the failed request was above the middle level, or the PLL
++ * does not show a clock at or below it, that level is asked for once; without confirmation (ACTDVFS and PLL) the existing death path runs (false).
++ */
++static bool
++n10_c2_off(uint32_t why, uint32_t dwhy, uint32_t khz, uint32_t act)
++{
++	uint32_t k = n10_pll2_khz(), back = 0;
++
++	if ((k == 0 || k > N10_MID2 + N10_MID2 / 100u || khz > N10_MID2) &&
++	    (n10_c2_back(&back) != N10_D_NONE || !n10_pll2_at(N10_MID2))) {
++		n10_c2 = 1u;
++		n10_dvfs_die(dwhy, N10_IDX_CL2, khz, act);
++		return false;
++	}
++	n10_c2 = 2u;
++	n10_c2_why = why;
++	n10_cur[2] = N10_MID2;
++	return true;
++}
++
++/*
++ * v710 (gpu-port 196.3), once, from N10_C2_START_S on and below 75 C: each step only after the one before. cpu 6 / 7 up and
++ * the maps; PLL at 1378000; configuration when the mailbox is off (reset state); a request for 1378000 (no change) and
++ * then 1456000, each confirmed by ACTDVFS and the PLL. Only then c2 = 1 and the governor drives cl2.
+  */
+ static void
+ n10_c2_init(uint64_t now)
+ {
+-	uint32_t why = 0;
++	uint32_t why = 0, act = 0, khz = N10_MID2;
++	bool sent = false;
+ 
++	if (n10_secs(now) < N10_C2_START_S || n10_tier != 0) {
++		return;
++	}
+ 	if ((n10_smp_up_mask() & 0xc0u) != 0xc0u) {
+-		if (n10_secs(now) < N10_C2_WAIT_S) {
+-			return;
+-		}
+ 		why = 1;
+-	} else if (n10_hiu == 0) {
++	} else if (n10_hiu == 0 || n10_cmu2 == 0) {
  		why = 2;
++	} else if (!n10_pll2_at(N10_MID2)) {
++		why = 8;
  	} else {
  		uint32_t s1 = n10_rd(n10_hiu, N10_HIUTOPCTL1), s2 = n10_rd(n10_hiu, N10_HIUTOPCTL2);
-+		char ub[64];                    /* v543 (0208, ios16_wifi6o_0208) N543A: the two registers as read, nothing written */
++		char ub[64];                    /* v543 (0208, ios16_wifi6o_0208) N543A: the two registers as read, before any write */
 +		int n = snprintf(ub, sizeof(ub) - 2, "N543A h1=%x h2=%x\n", s1, s2);
  
+-		if (((s1 >> 24) & 0x3fu) != N10_HIU_MID_LEVEL) {
+-			why = 3;
+-		} else if ((s1 & 0x21u) != 0x21u) {
 +		if (n > 0 && n < (int)sizeof(ub) - 2) {
 +			n10_dsslog_final(ub, n);
 +		}
- 		if (((s1 >> 24) & 0x3fu) != N10_HIU_MID_LEVEL) {
- 			why = 3;
- 		} else if ((s1 & 0x21u) != 0x21u) {
-@@ -1438,6 +1697,74 @@ n10_dvfs_step(uint32_t cl, uint32_t want, uint32_t ceil)
++		if ((s1 & (1u << 5)) == 0 && !n10_hiu_cfg()) {
+ 			why = 4;
+-		} else if ((s1 & (1u << 15)) != 0 || ((s1 >> 11) & 0xfu) != 0) {
+-			why = 5;
+-		} else if (((s2 >> 14) & 0x3fu) > N10_HIU_LEVEL0) {
+-			why = 6;
++		} else {
++			s1 = n10_rd(n10_hiu, N10_HIUTOPCTL1);
++			s2 = n10_rd(n10_hiu, N10_HIUTOPCTL2);
++			if ((s1 & 0x21u) != 0x21u) {
++				why = 4;
++			} else if ((s1 & (1u << 15)) != 0 || ((s1 >> 11) & 0xfu) != 0) {
++				why = 5;
++			} else if (((s2 >> 14) & 0x3fu) > N10_HIU_LEVEL0) {
++				why = 6;
++			}
++		}
++		if (why == 0) {
++			sent = true;
++			if (n10_hiu_req(N10_HIU_MID_LEVEL, &act) != N10_D_NONE) {
++				why = 9;
++			} else if (!n10_pll2_at(N10_MID2)) {
++				why = 8;
++			} else {
++				khz = 1456000u;
++				if (n10_hiu_req(N10_HIU_MID_LEVEL - 1u, &act) != N10_D_NONE) {
++					why = 9;
++				} else if (!n10_pll2_at(khz)) {
++					why = 8;
++				}
++			}
+ 		}
+ 	}
+-	n10_c2_why = why;
+-	n10_c2 = why == 0 ? 1u : 2u;
+ 	if (why == 0) {
+-		n10_cur[2] = N10_MID2;
++		n10_c2 = 1u;
++		n10_cur[2] = khz;
++	} else if (sent) {
++		(void)n10_c2_off(why, N10_D_HIU_TO, khz, act);
++	} else {
++		n10_c2 = 2u;
++		n10_c2_why = why;
+ 	}
+ 	n10_pk_line(0, n10_secs(now));
+ }
+ 
++/* v710: console "cpu state" / "cpu big off|on" (set -1 state only, 0 off, 1 on); reads only, the switch is a flag */
++int
++n10_dvfs_cpu(int set, char *out, size_t cap)
++{
++	uint32_t h1 = 0, lim = 0;
++
++	if (set >= 0) {
++		n10_big_hold = set == 0;
++	}
++	if (n10_hiu != 0 && (n10_smp_up_mask() & 0xc0u) == 0xc0u) {
++		h1 = n10_rd(n10_hiu, N10_HIUTOPCTL1);
++		lim = (n10_rd(n10_hiu, N10_HIUTOPCTL2) >> 14) & 0x3fu;
++	}
++	int n = snprintf(out, cap, "cpu big=%u c2=%u why=%u khz=%u pll=%u act=%u h1=%x lim=%u lost=%u dead=%u\nOK\n",
++	    n10_big_hold == 0, n10_c2, n10_c2_why, n10_cur[2], n10_pll2_khz(), (h1 >> 24) & 0x3fu, h1, lim, n10_c2_lost, n10_dead);
++	return n < (int)cap ? n : (int)cap - 1;
++}
++
+ /*
+  * A death after init, once: cl2 (HIU level 15), cl1 then cl0 are asked for the middle level (all of them even when one
+  * fails), then the dead flag (so the watchdog check sees the fallback result with it) and one N455D line.
+@@ -1323,7 +1743,7 @@ n10_dvfs_die(uint32_t why, uint32_t idx, uint32_t rate, uint32_t got)
+ 	if (n10_c2 == 1u) {
+ 		uint32_t act = 0;
+ 
+-		if (n10_hiu_req(N10_HIU_MID_LEVEL, &act) == N10_D_NONE) {
++		if (n10_c2_back(&act) == N10_D_NONE) {
+ 			n10_cur[2] = N10_MID2;
+ 		} else {
+ 			ok = 0;
+@@ -1376,7 +1796,7 @@ n10_dvfs_set(uint32_t cl, uint32_t khz)
+ 	return true;
+ }
+ 
+-/* v458: one cl2 request through the HIU and its confirmation (ACTDVFS); false = dead. */
++/* v458: one cl2 request through the HIU and its confirmation (ACTDVFS); false = dead. v710: a failure turns cl2 off. */
+ static bool
+ n10_dvfs_set2(uint32_t khz)
+ {
+@@ -1387,10 +1807,9 @@ n10_dvfs_set2(uint32_t khz)
+ 		n10_dvfs_die(N10_D_REQUEST, N10_IDX_CL2, khz, 0);
+ 		return false;
+ 	}
+-	uint32_t why = n10_hiu_req(N10_HIU_LEVEL0 + (uint32_t)i, &act);
+-	if (why != N10_D_NONE) {
+-		n10_dvfs_die(why, N10_IDX_CL2, khz, act);
+-		return false;
++	uint32_t why = n10_c2_req(N10_HIU_LEVEL0 + (uint32_t)i, &act);
++	if (why != N10_D_NONE) {                        /* v710: cl2 off, the others go on */
++		return n10_c2_off(why == N10_D_OFF ? 10u : 9u, why == N10_D_OFF ? N10_D_HIU_TO : why, khz, act);
+ 	}
+ 	n10_req++;
+ 	n10_ring_add(2, n10_cur[2], khz);
+@@ -1438,6 +1857,74 @@ n10_dvfs_step(uint32_t cl, uint32_t want, uint32_t ceil)
  	return want;
  }
  
@@ -42493,7 +42768,25 @@ index 7d74612..6c40402 100644
  static void
  n10_dvfs_govern(uint64_t now)
  {
-@@ -1500,6 +1827,7 @@ n10_dvfs_govern(uint64_t now)
+@@ -1453,6 +1940,9 @@ n10_dvfs_govern(uint64_t now)
+ 	}
+ 	if (n10_c2 == 0) {
+ 		n10_c2_init(now);                               /* v458 */
++		if (n10_dead != N10_D_NONE) {
++			return;                                 /* v710 */
++		}
+ 	}
+ 	/* Tier: entered at its threshold, left 5 C below it. Above the valid range counts as hot (tier X). */
+ 	int t = n10_tmu_read_max();
+@@ -1494,12 +1984,14 @@ n10_dvfs_govern(uint64_t now)
+ 		}
+ 	}
+ 	if (n10_c2 == 1u) {                                     /* v458: cl2 through the HIU, level 520000..1976000 */
+-		uint32_t to2 = n10_dvfs_step(2, n10_dvfs_want(2, pm[2], ceil2), ceil2);
++		uint32_t to2 = n10_big_hold ? (ceil2 < N10_MID2 ? ceil2 : N10_MID2) :
++		    n10_dvfs_step(2, n10_dvfs_want(2, pm[2], ceil2), ceil2);        /* v710: "cpu big off" */
+ 
+ 		if (to2 != n10_cur[2] && !n10_dvfs_set2(to2)) {
  			return;
  		}
  	}
@@ -42501,11 +42794,18 @@ index 7d74612..6c40402 100644
  }
  
  /*
-@@ -1533,6 +1861,14 @@ n10_dvfs_retry(uint64_t now)
+@@ -1533,6 +2025,21 @@ n10_dvfs_retry(uint64_t now)
  	}
  }
  
 +#else
++int
++n10_dvfs_cpu(int set, char *out, size_t cap)
++{
++	(void)set;
++	return snprintf(out, cap, "cpu off\nOK\n");
++}
++
 +void
 +n10_dvfs_time(uint64_t out[3][2])
 +{
