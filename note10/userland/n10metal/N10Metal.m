@@ -746,7 +746,8 @@ void n10_sw_refused(uint32_t stage, uint32_t format, uint32_t width, uint32_t he
 		n10_sw_note(b);
 	}
 	// v698 (gpu-port 134.1 item 5): the display's own surface only: one plane, BGRA; a refused app picture of that size is just counted
-	const uint32_t disp = width == 1125u && height == 2436u && planes == 0u && (format == 80u || format == 81u) ? 1u : 0u;
+	// v723 (gpu-port 246.1 item 3): the display's own surfaces have a row that is a multiple of 64
+	const uint32_t disp = width == 1125u && height == 2436u && planes == 0u && (format == 80u || format == 81u) && row % 64u == 0u ? 1u : 0u;
 
 	(void)n10_sw_op(7u, disp);
 	if (disp != 0u && n10_sw_state() == 3u) {

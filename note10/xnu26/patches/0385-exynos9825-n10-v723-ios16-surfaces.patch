@@ -13607,7 +13607,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..720cddd 100644
+index 499bbd6..8e077fc 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -40861,7 +40861,7 @@ index 499bbd6..720cddd 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N722V 0384\n");   /* v722 (0384, ios16_wifi7a_0384): "fps raw", N707G gone, LIVE renewed by the helper's status call ("cam state" unchanged) */
++	N548_LOG("N723V 0385\n");   /* v723 (0385, ios16_wifi7a_0385): tag only; the v723 changes are in userland */
 +/* v707 (0369, ios16_wifi7a_0369): op 11 wait repaired and smaller, late intervals by reason, CPU clock and floor */
 +/* v706 (0368, ios16_wifi7a_0368): op 11 waits while an older picture goes the CPU way, claim and lost exact, title row summary */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */

@@ -483,6 +483,9 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 	}
 	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
 		if ([p->textures[i] isKindOfClass:[N10MTLTexture class]]) {
+			if ([(N10MTLTexture *)p->textures[i] n10IsBack]) {      // v723: its old content may be needed
+				[(N10MTLTexture *)p->textures[i] n10CopyIn:run];
+			}
 			g.target[i] = [(N10MTLTexture *)p->textures[i] n10Object];
 		}
 	}
@@ -518,6 +521,11 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 		n10_count(&n10_faults, 1u);
 		n10_count(&n10_skipped, g.ndraws);
 		return g.status != N10_ST_DONE && g.status != ~0u ? g.status : 255u;
+	}
+	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
+		if ([p->textures[i] isKindOfClass:[N10MTLTexture class]] && [(N10MTLTexture *)p->textures[i] n10IsBack]) {
+			[(N10MTLTexture *)p->textures[i] n10CopyBack];          // v723: before the buffer is scheduled or completed
+		}
 	}
 	n10_count(&n10_drew, g.ndraws - g.refused);
 	n10_count(&n10_skipped, g.refused);
@@ -584,7 +592,8 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 	BOOL copied = NO;
 
 	for (uint32_t i = 0; i < N10G_TARGETS; i++) {
-		copied |= [s->pass->textures[i] isKindOfClass:[N10MTLTexture class]] && [(N10MTLTexture *)s->pass->textures[i] n10IsCopy];
+		copied |= [s->pass->textures[i] isKindOfClass:[N10MTLTexture class]] && [(N10MTLTexture *)s->pass->textures[i] n10IsCopy] &&
+		    ![(N10MTLTexture *)s->pass->textures[i] n10IsBack];
 	}
 	if (_n10refuse || copied) {             // v685 (83.2 item 6); v688: a copied surface cannot be drawn into
 		static uint32_t told;

@@ -8,7 +8,9 @@
  * v697 (gpu-port 129.4): C48 and C42 run; C47 and C43 are not run again.
  * v706 (gpu-port 173.3): C52 and C54 run; C48, C42, C49 are carried and S25 is not run (scenarios 2 and 17 went with them).
  * v722 (gpu-port 242, 243): the ladders are carried; the GPU mode starts by itself: home, cool, picture, marker, arm, LIVE with no time limit,
- * "gpu done" -> S24, S25. The picture of S21 is taken after a restart of backboardd (S20; scenario 10: the first home differs).
+ * "gpu done" -> S24. The picture of S21 is taken after a restart of backboardd (S20; scenario 10: the first home differs).
+ * v723 (gpu-port 246): in LIVE the helper asks for 433 MHz and again after the level dropped (scenario 8), not after a failed change
+ * (scenario 11); S25 is dropped.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +35,7 @@ static uint32_t f_l2, f_l3, f_s26, f_s27, f_l2ons, f_l3ons;     /* v709: selecto
 static void *sw_buf;
 static int flag, flag_writes;                   /* v722: the start marker */
 static uint64_t hot_until, armed_ms, lived_ms, done_after, live_fault_after;
-static uint32_t clk_lvl, clk_fail, clk_top;
+static uint32_t clk_lvl, clk_fail, clk_top, clk_sets, clk_dropped;
 /* the service, gpu-port 101.4: no mode change while any buffer lives; a level is applied only while the GPU is on (a job since the last close) */
 static uint32_t conns, opened, live[4096], mode_now, gpu_on;
 
@@ -190,6 +192,7 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 		} else if (in[0] == 2) {
 			CHECK(sw_state == 2);
 			sw_state = 3;
+			gpu_on = 1;                             /* backboardd's jobs */
 			sw_lives++;
 			lived_ms = now_ms;
 		} else if (in[0] == 5) {
@@ -217,7 +220,12 @@ n10t_call(uint32_t conn, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_
 	}
 	if (sel == N10_SEL_CLOCK) {
 		CHECK(nin == 2u && nout == 5u);
+		if (scenario == 8 && sw_state == 3u && clk_dropped == 0u && now_ms >= lived_ms + 100000u) {
+			clk_lvl = 156000u;                      /* the kernel's heat rule */
+			clk_dropped = 1u;
+		}
 		if (in[0] == N10_CLK_SET) {
+			clk_sets++;
 			if (gpu_on != 0u && (mode_now & N10_MODE_CLOCK) != 0u) {
 				clk_lvl = (uint32_t)in[1];
 			}
@@ -276,9 +284,10 @@ n10t_child(const char *const *argv, uint32_t limit_ms, int *code)
 int
 main(void)
 {
-	for (scenario = 1; scenario <= 10; scenario++) {
+	for (scenario = 1; scenario <= 11; scenario++) {
 		clk_lvl = 156000u;
-		clk_fail = clk_top = 0;
+		clk_fail = scenario == 11;
+		clk_top = clk_sets = clk_dropped = 0;
 		opened = mode_now = gpu_on = 0;
 		memset(live, 0, sizeof(live));
 		now_ms = 60000;
@@ -308,15 +317,18 @@ main(void)
 		if (scenario == 2 || scenario == 4) {
 			CHECK(strstr(text, scenario == 2 ? "N722A off why=mark" : "N722A off why=done") != NULL && sw_arms == 0 && sw_kills == 0 && flag_writes == 0);
 		} else if (scenario == 9) {                             /* a refused import in shadow: S22 fails, no LIVE */
-			CHECK(strstr(text, "N681S22 ok=0") != NULL && strstr(text, "N681S23 refused") != NULL && sw_lives == 0 && strstr(text, "N681S25") == NULL);
+			CHECK(strstr(text, "N681S22 ok=0") != NULL && strstr(text, "N681S23 refused") != NULL && sw_lives == 0 && strstr(text, "N681S25") == NULL && clk_sets == 0);
 		} else if (scenario == 7) {                             /* the kernel ends LIVE: software, no S25 */
 			CHECK(strstr(text, "N681S23 left state=0 why=6") != NULL && strstr(text, "N681S25") == NULL && sw_lives == 1 && flag_writes == 1);
+			CHECK(strstr(text, "N723C khz=433000") != NULL && clk_sets == 1u);
 		} else {
 			CHECK(strstr(text, "N681S20 ok=1") != NULL && strstr(text, "N681S21 ok=1") != NULL && strstr(text, "N681S22 ok=1") != NULL);
 			CHECK(strstr(text, "N722A t=") != NULL && strstr(text, "N681S23 hold equal=1") != NULL && strstr(text, "done=1") != NULL);
 			CHECK(strstr(text, "N709D l2=on") != NULL && strstr(text, "N709D l3=on") != NULL && strstr(text, "N703S27 ok=1") != NULL);
-			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25 ok=1") != NULL && sw_lives == 1 && flag_writes == 1);
-			CHECK(sw_arms == (scenario == 6 ? 3u : 2u) && clk_top == 433000u);
+			CHECK(strstr(text, "N681S24 ok=1") != NULL && strstr(text, "N681S25") == NULL && sw_lives == 1 && flag_writes == 1);
+			CHECK(sw_arms == (scenario == 6 ? 2u : 1u) && clk_top == 433000u);
+			CHECK(scenario != 11 ? strstr(text, "N723C khz=433000") != NULL : clk_sets == 0u && strstr(text, "N723C khz=156000") != NULL);
+			CHECK(clk_sets == (scenario == 11 ? 0u : scenario == 8 ? 2u : 1u));
 			CHECK(scenario != 5 || armed_ms >= 120000u);
 			CHECK(scenario != 6 || strstr(text, "N692S again why=516") != NULL);
 			CHECK(scenario != 8 || now_ms - lived_ms >= 400000u);

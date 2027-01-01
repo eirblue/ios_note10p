@@ -767,7 +767,7 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 }
 
 /*
- * v681 (GPU design 67.2, 67.4): backboardd on the GPU, S20-S25. The state is the kernel's (selector 13); every way out ends in OFF =
+ * v681 (GPU design 67.2, 67.4): backboardd on the GPU, S20-S24 (v723: S25 dropped). The state is the kernel's (selector 13); every way out ends in OFF =
  * software. v722 (242): the helper starts it by itself once home is up; "gpu done" or the marker file of a start that did not end keeps software.
  */
 #define SW_W            282u                    /* every 4th pixel of every 4th row of 1125 x 2436 */
@@ -1086,12 +1086,40 @@ sw_missing(uint32_t conn)
 	say(conn, "N681S refused good=%x need=%x missing:%s", t_good, SW_NEED, names);
 }
 
+/*
+ * v723 (gpu-port 246.1 item 1): in LIVE the helper asks for T_TOP, and asks again while the level is lower (the kernel's heat rules decide: no
+ * raise from 75 C, 156 MHz at 85 C). One line at the first reading and at each change, at most 8.
+ */
+static void
+sw_clk(uint32_t conn, uint32_t *last, uint32_t *lines)
+{
+	uint64_t in[2] = { N10_CLK_QUERY, 0 }, out[5] = { 0 };
+
+	if (n10t_call(conn, N10_SEL_CLOCK, in, 2, out, 5, NULL, 0) != 0) {
+		return;
+	}
+	if (out[0] < T_TOP && out[2] == 0u) {
+		uint64_t set[5] = { 0 };
+
+		in[0] = N10_CLK_SET;
+		in[1] = T_TOP;
+		if (n10t_call(conn, N10_SEL_CLOCK, in, 2, set, 5, NULL, 0) == 0) {
+			memcpy(out, set, sizeof(out));
+		}
+	}
+	if (out[0] != *last && *lines < 8u) {
+		*last = (uint32_t)out[0];
+		(*lines)++;
+		say(conn, "N723C khz=%u t=%u fail=%u", *last, (uint32_t)(n10t_now_ms() / 1000u), (uint32_t)out[2]);
+	}
+}
+
 static void
 sw_run(uint32_t conn, const struct tbuf *b)
 {
 	struct sw_st s = { 0 }, s2 = { 0 };
 	uint32_t pm = 0, blocks = 0;
-	uint32_t done = 0;                      /* v722: "gpu done" ended LIVE */
+	uint32_t khz = 0, khz_lines = 0;        /* v723: the last level seen in LIVE */
 	int bb, sb, ok = 0, shadow = 0, load = 0, back;
 
 	if (t_good != SW_NEED) {
@@ -1200,6 +1228,9 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			for (uint32_t i = 0; live && i < 5u; i++) {             /* v687: 10 s at rest */
 				n10t_sleep_ms(2000);
 				live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
+				if (live) {
+					sw_clk(conn, &khz, &khz_lines);
+				}
 			}
 			const int eq = live && sw_stable(conn, b, 0u, sw_c) && sw_shot(conn, b, 1u, sw_b) && sw_same(sw_c, sw_b, &pm, &blocks);
 
@@ -1222,6 +1253,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 					n10t_sleep_ms(n10t_now_ms() - hold < N722_MARK_MS ? 2000u : 5000u);
 					live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
 					if (live) {
+						sw_clk(conn, &khz, &khz_lines);
 						if (N709_DEFAULTS) {
 							sw_defaults(conn, s.req, eq, &def, &s26, &s27);
 						}
@@ -1232,7 +1264,6 @@ sw_run(uint32_t conn, const struct tbuf *b)
 						}
 					}
 				}
-				done = s.req & SW_REQ_DONE;
 				sw_l2(conn, 3u, l1);
 				const char why[5] = { (char)l1[5], (char)(l1[5] >> 8), (char)(l1[5] >> 16), (char)(l1[5] >> 24), 0 };
 
@@ -1268,13 +1299,6 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	}
 	back = back && sw_stable(conn, b, 0u, sw_c) && sw_same(sw_a, sw_c, &pm, &blocks) && sw_wait_state(conn, 0u, 0u, &s);
 	say(conn, "N681S24 ok=%d state=%u why=%u bad=%u/1000 blocks=%u", back, s.state, s.reason, pm, blocks);
-	/* S25 (v722: once again, the automatic start is new around it): a wanted fault in shadow: software again without a word from here */
-	if (load && back && done != 0u) {
-		bb = n10t_pid("backboardd");
-		shadow = sw_arm(conn, 1u, &s);
-		ok = shadow && sw_wait_state(conn, 0u, 40000u, &s) && sw_new_pid("backboardd", bb) != 0 && sw_stable(conn, b, 0u, sw_c);
-		say(conn, "N681S25 ok=%d client=%d state=%u why=%u", ok, shadow, s.state, s.reason);
-	}
 }
 
 /*

@@ -281,6 +281,10 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 		if (planes == 0u && bpp >= 4u && row % 64u == 0u) {
 			_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)w, (uint32_t)h);
 			stage = _n10g == NULL ? n10_lib.refusal() : 0u;
+		} else if (n10_back_wanted((uint32_t)[d usage], planes, bpp, w, row) && w <= 4096u && h <= 4096u) {
+			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)w, (uint32_t)h, 1u);     // v723: drawn into, then read back
+			_n10copy = _n10back = _n10g != NULL;
+			stage = 2u;
 		} else if (([d usage] & 6u) == 0u && w <= 4096u && h <= 4096u && row >= w * bpp) {       // no shader write, no render target
 			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)w, (uint32_t)h, 1u);
 			_n10copy = _n10g != NULL;
@@ -324,6 +328,7 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 }
 
 - (BOOL)n10IsCopy { return _n10copy; }
+- (BOOL)n10IsBack { return _n10back; }
 - (BOOL)n10IsYuv { return _n10yuv; }
 - (void)n10Rgb:(BOOL)rgb
 {
@@ -529,11 +534,40 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 			}
 		}
 	} else if (base != NULL) {
-		(void)n10_lib.write(_n10g, 0u, 0u, 0u, (uint32_t)_n10w, (uint32_t)_n10h, base, _n10stride);
+		(void)n10_back_fill(n10_lib.write, _n10g, base, _n10w, _n10h, _n10stride);
 		(void)__atomic_add_fetch(&n10_cop_bytes, _n10w * _n10h * n10_surf_bpp(_n10format), __ATOMIC_RELAXED);
 	}
 	(void)IOSurfaceUnlock(_n10surf, kIOSurfaceLockReadOnly, NULL);
 	(void)__atomic_add_fetch(&n10_cop_us, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000u, __ATOMIC_RELAXED);
+}
+
+// v723 (gpu-port 246.1 item 2): after a pass that drew into the copy: the picture back into the surface before the buffer is reported done
+- (void)n10CopyBack
+{
+	static uint32_t drawn;
+	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	int ok = 0;
+
+	n10_lib.drain();
+	if (IOSurfaceLock(_n10surf, 0u, NULL) == 0) {
+		uint8_t *base = [self n10Base];
+
+		ok = base != NULL && n10_back_store(n10_lib.read, _n10g, base, _n10w, _n10h, _n10stride) == 0;
+		(void)IOSurfaceUnlock(_n10surf, 0u, NULL);
+	}
+	const uint32_t n = __atomic_add_fetch(&drawn, 1u, __ATOMIC_RELAXED);
+
+	if (n <= 8u || n % 100u == 0u) {
+		char line[96];
+
+		(void)snprintf(line, sizeof(line), "N723W back n=%u ok=%d %lux%lu row=%lu us=%llu", n, ok, (unsigned long)_n10w, (unsigned long)_n10h,
+		    (unsigned long)_n10stride, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000u);
+		if (n10_bb) {
+			n10_sw_note(line);
+		} else {
+			NSLog(@"%s", line);
+		}
+	}
 }
 
 - (void)n10Drop
@@ -568,6 +602,7 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 	_n10format = format;
 	_n10levels = [parent mipmapLevelCount];
 	_n10stride = [parent n10Stride];
+	_n10back = parent->_n10back;
 	_n10copy = parent->_n10copy;		// the view reads the same library memory: it fills it too
 	_n10plane = parent->_n10plane;
 	_n10surf = [parent iosurface] != NULL ? (IOSurfaceRef)CFRetain([parent iosurface]) : NULL;
