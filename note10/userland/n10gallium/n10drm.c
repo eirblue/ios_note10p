@@ -80,6 +80,7 @@ void n10_comp_end(unsigned long long *from)
 #define SURF_FD     0x4e310000u     /* design 58.5: the "fd" of an imported surface, its id in the low half */
 static uint32_t pending;            /* the handle + 1 of the import in progress; calls are serialized by the library's lock */
 static int consumed;
+int n10_drm_import_final;
 
 static int err(int e)
 {
@@ -520,7 +521,10 @@ int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *
 {
     uint64_t in[2] = { surface, 0 }, out[4] = { 0, 0, 0, 0 };
 
-    if (!surface || surface > 0xffffu || n10k_call(N10_SEL_SURF_IMPORT, in, 2, out, 4) || out[0] >= N10_BOS)
+    const int failed = !surface || surface > 0xffffu ? -1 : n10k_call(N10_SEL_SURF_IMPORT, in, 2, out, 4);
+
+    n10_drm_import_final = failed == -2;
+    if (failed || out[0] >= N10_BOS)
         return err(EINVAL);
     bos[out[0]].va = out[1];
     bos[out[0]].bytes = out[3];

@@ -4,6 +4,7 @@
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <dispatch/dispatch.h>
 #endif
 #include <stdint.h>
 #include <stdio.h>
@@ -425,7 +426,7 @@ static void *buffer_run(void *arg)
     struct buffer *o;
     struct pipe_box box;
 
-    if (!c->bytes || c->bytes > 16u << 20 || up() || !reserve_left(c->bytes) || !(o = calloc(1, sizeof(*o))))
+    if (!c->bytes || c->bytes > N10_BO_MAX || up() || !reserve_left(c->bytes) || !(o = calloc(1, sizeof(*o))))
         return NULL;
     o->kind = K_BUFFER;
     o->bytes = c->bytes;
@@ -674,6 +675,19 @@ static int inside(const struct texture *t, uint32_t level, uint32_t x, uint32_t 
     return x < lw && y < lh && w <= lw - x && h <= lh - y;
 }
 
+#ifndef N10_HOSTSW
+/* v724 (250.3 item 1): the rows of a large read-back on 4 threads (the mapping is write-combined: each read is slow alone) */
+struct rows_call { uint8_t *to; const uint8_t *from; size_t to_row, from_row, len; uint32_t h; };
+
+static void rows_run(void *arg, size_t k)
+{
+    const struct rows_call *r = arg;
+
+    for (uint32_t y = (uint32_t)(k * r->h / 4u); y < (uint32_t)((k + 1u) * r->h / 4u); y++)
+        memcpy(r->to + (size_t)y * r->to_row, r->from + (size_t)y * r->from_row, r->len);
+}
+#endif
+
 static void *copy_run(void *arg)
 {
     struct copy_call *c = arg;
@@ -697,6 +711,13 @@ static void *copy_run(void *arg)
         const uint8_t *map = gctx->texture_map(gctx, t->r, c->level, PIPE_MAP_READ, &box, &transfer);
         if (!map)
             return NULL;
+#ifndef N10_HOSTSW
+        struct rows_call r = { c->data, map, c->row, transfer->stride, (size_t)c->w * t->bpp, c->h };
+
+        if ((size_t)c->h * r.len >= 1u << 20) {
+            dispatch_apply_f(4u, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &r, rows_run);
+        } else
+#endif
         for (uint32_t y = 0; y < c->h; y++)
             memcpy((uint8_t *)c->data + (size_t)y * c->row, map + (size_t)y * transfer->stride, (size_t)c->w * t->bpp);
         gctx->texture_unmap(gctx, transfer);
@@ -2033,9 +2054,20 @@ __attribute__((visibility("default"))) void *n10g_surface(uint32_t surface, uint
     return NULL;
 #else
     struct make_call c = { .bytes = surface, .format = format, .width = width, .height = height };
+    static uint32_t large[16], nlarge;      /* v724 (250.1 item 5): ids refused for their size: not asked again, nothing drained */
 
+    for (uint32_t i = 0; i < 16u; i++)
+        if (surface && __atomic_load_n(&large[i], __ATOMIC_RELAXED) == surface) {
+            refused_stage = 3;
+            return NULL;
+        }
+    n10_drm_import_final = 0;
     if (on_thread(surface_run, &c))
         return NULL;
+    if (!c.result && n10_drm_import_final) {
+        __atomic_store_n(&large[__atomic_fetch_add(&nlarge, 1u, __ATOMIC_RELAXED) % 16u], surface, __ATOMIC_RELAXED);
+        return NULL;
+    }
     if (!c.result && on_thread(surface_again, &c))
         return NULL;
     return c.result;

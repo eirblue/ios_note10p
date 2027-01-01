@@ -12,7 +12,7 @@
 int n10_bb;
 static uint32_t n10_swconn;
 static uint64_t n10_sw_start, n10_sw_since;     // ms; since != 0 while a command buffer runs
-static uint32_t n10_sw_slow, n10_sw_imports, n10_sw_fault, n10_sw_runs;
+static uint32_t n10_sw_slow, n10_sw_fault, n10_sw_runs;
 static uint64_t n10_sw_total, n10_sw_first[3];
 uint32_t n10_blits;
 uint64_t n10_cop_us, n10_cop_bytes;
@@ -721,33 +721,48 @@ void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t r
 
 /*
  * a texture over a surface was refused. v688 (93.3): counted by the kernel for the helper. v689 (97.2): LIVE: a surface of the display's size stops
- * at once (bad(5)), a smaller one is only listed. SHADOW: listed, no stop; one of the display's size is counted apart and fails S22.
+ * at once (bad(5)), a smaller one is only listed (v724: the display's own surfaces are known by their id). SHADOW: listed, no stop; one of the display's size is counted apart and fails S22.
  */
 void n10_sw_refused(uint32_t stage, uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes, uint32_t usage,
-    uint32_t type, uint32_t levels)
+    uint32_t type, uint32_t levels, uint32_t sid)
 {
-	char b[149];
+	char b[160];
 
 	if (!n10_bb) {
 		return;
 	}
-	if (__atomic_add_fetch(&n10_sw_imports, 1u, __ATOMIC_RELAXED) <= 16u) {
-		// v695 (gpu-port 119.1): the stage and, for the kernel's refusal, its reason (selector 13, the caller's why)
-		uint32_t why = 0u;
+	{
+		// v724 (gpu-port 250.1 item 6): one line per distinct kind (size, row, why), 32 kinds at most
+		static uint64_t kind[32];
+		static uint32_t kinds;
+		uint32_t why = 0u, i = 0u;
 
-		if (stage == 3u) {
+		if (stage == 3u) {      // the kernel's reason for its last refused import (selector 13, the low byte)
 			const uint64_t in[2] = { 3u, 0u };
 			uint64_t out[10] = { 0 };
 
-			why = n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 10) == 0 ? (uint32_t)(out[7] >> 32) & 0xffu : 0u;
+			why = n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 10) == 0 ? (uint32_t)out[7] & 0xffu : 0u;
 		}
-		(void)snprintf(b, sizeof(b), "N695B import refused stage=%u f=%u %ux%u row=%u planes=%u usage=%u type=%u levels=%u why=%u", stage,
-		    format, width, height, row, planes, usage, type, levels, why);
-		n10_sw_note(b);
+		const uint64_t key = 1ull << 63 | (uint64_t)width << 44 | (uint64_t)height << 28 | (uint64_t)(row & 0xffffu) << 12 | (uint64_t)(stage & 15u) << 8 | why;
+		const uint32_t n = __atomic_load_n(&kinds, __ATOMIC_RELAXED);
+
+		while (i < n && i < 32u && __atomic_load_n(&kind[i], __ATOMIC_RELAXED) != key) {
+			i++;
+		}
+		if (i == n && n < 32u) {
+			__atomic_store_n(&kind[n], key, __ATOMIC_RELAXED);
+			__atomic_store_n(&kinds, n + 1u, __ATOMIC_RELAXED);
+			(void)snprintf(b, sizeof(b), "N695B import refused stage=%u f=%u %ux%u row=%u planes=%u usage=%u type=%u levels=%u why=%u id=%u", stage,
+			    format, width, height, row, planes, usage, type, levels, why, sid);
+			n10_sw_note(b);
+		}
 	}
-	// v698 (gpu-port 134.1 item 5): the display's own surface only: one plane, BGRA; a refused app picture of that size is just counted
-	// v723 (gpu-port 246.1 item 3): the display's own surfaces have a row that is a multiple of 64
-	const uint32_t disp = width == 1125u && height == 2436u && planes == 0u && (format == 80u || format == 81u) && row % 64u == 0u ? 1u : 0u;
+	// v724 (gpu-port 250.1 item 4): the display's own surfaces are the ones SwapEnd shows (selector 13 op 16); none known: a target with row 4608
+	const uint64_t ask[2] = { 16u, sid };
+	uint64_t shown[10] = { 0 };
+	const bool known = n10m_call(n10_swconn, N10_SEL_SWITCH, ask, 2, shown, 10) == 0 && shown[1] != 0u;
+	const uint32_t disp = planes == 0u && (format == 80u || format == 81u) &&
+	    (known ? shown[0] != 0u : width == 1125u && height == 2436u && row == 4608u && (usage & 4u) != 0u) ? 1u : 0u;
 
 	(void)n10_sw_op(7u, disp);
 	if (disp != 0u && n10_sw_state() == 3u) {

@@ -299,7 +299,7 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 		if (surface != NULL) {
 			n10_sw_refused(stage, (uint32_t)f, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
 			    (uint32_t)IOSurfaceGetBytesPerRow(surface), (uint32_t)planes, d != nil ? (uint32_t)[d usage] : 0u,
-			    d != nil ? (uint32_t)[d textureType] : 0u, d != nil ? (uint32_t)[d mipmapLevelCount] : 0u);
+			    d != nil ? (uint32_t)[d textureType] : 0u, d != nil ? (uint32_t)[d mipmapLevelCount] : 0u, IOSurfaceGetID(surface));
 		}
 		[self release];
 		return nil;

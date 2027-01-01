@@ -51,7 +51,9 @@ int n10k_call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uin
 {
     uint32_t n = nout;
 
-    return IOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, nout ? &n : NULL, NULL, NULL) ? -1 : 0;
+    const kern_return_t kr = IOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, nout ? &n : NULL, NULL, NULL);
+
+    return !kr ? 0 : kr == (kern_return_t)0xe00002e8 ? -2 : -1;     /* v724: -2 = kIOReturnOverrun, too large for good */
 }
 
 /* the memory type of a mapping is the buffer's handle */

@@ -1792,7 +1792,7 @@ n10gpu_load(uint32_t start)
 			fp = (uint32_t)msg_u(dev4, "featureProfile");
 			mbl = (uint32_t)msg_u(dev4, "maxBufferLength");
 			devp = conforms(dev4, "MTLDevice") && conforms(dev4, "MTLDeviceSPI");
-			L(3, named(dev4) && r == 44u && fp == 1u && mbl == 0x1000000u && devp);
+			L(3, named(dev4) && r == 44u && fp == 1u && mbl == N10_BO_MAX && devp);
 		} else {
 			L(3, 0);
 		}

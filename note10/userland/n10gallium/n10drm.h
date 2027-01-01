@@ -35,6 +35,7 @@ extern uint64_t n10_drm_nomem_asked, n10_drm_nomem_live, n10_drm_nomem_parked;
 extern uint32_t n10_drm_break_next;                      /* v680 (C12): the next job goes to an unmapped address */
 int n10_drm_import(uint32_t surface, uint32_t *handle, uint32_t *bpr, uint64_t *bytes, int *fd);
 void n10_drm_import_end(uint32_t handle);
+extern int n10_drm_import_final;   /* v724: the last import was refused for its size: no second try */
 /* v699 (gpu-port 134, L2): a half of the panel buffer, made by the kernel in this client, as an import of Mesa's (ends with import_end) */
 int n10_drm_adopt(uint32_t h, uint64_t va, uint64_t bytes, uint32_t *handle, int *fd);
 uint32_t n10_drm_surface_id(uint32_t handle);

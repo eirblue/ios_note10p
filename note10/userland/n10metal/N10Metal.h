@@ -231,7 +231,7 @@ void n10_mem_texture(uint32_t w, uint32_t h, uint32_t format, uint32_t usage, ui
 void n10_mem_list(void);
 void n10_mem_step(void);
 void n10_sw_refused(uint32_t stage, uint32_t format, uint32_t width, uint32_t height, uint32_t row, uint32_t planes, uint32_t usage,
-    uint32_t type, uint32_t levels);
+    uint32_t type, uint32_t levels, uint32_t sid);
 void n10_sw_surface(uint32_t format, uint32_t width, uint32_t height, uint32_t row);
 // v684 (gpu-port 79.2): a stage reached (once each), a refused texture without a surface, a draw that a stand-in took
 enum { N10_STAGE_QUEUE, N10_STAGE_PASS, N10_STAGE_COMMIT };
