@@ -29,7 +29,8 @@ static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
 static uint64_t n10_ca_us;                  // v693 (114.6): us from the last SwapEnd to this commit, in LIVE
 static uint64_t n10_cc_us, n10_cc_n;        // v697 (gpu-port 129.3): this thread's CPU us between the same two points; 1 = same thread
 // v725 (254 item 3): this thread's CPU ns at the buffer's start; sums of [0] in-time and [1] late buffers: count, wall, thread, op 11 / 12 / 15, map (us)
-static uint64_t n10_th0, n10_late[2][5];
+static uint64_t n10_th_us;                  // v726: this buffer's thread time (commit and worker), for op 14
+static uint64_t n10_th0, n10_late[2][10];     // v726: 5..9: emit, pass change, descriptors (draw_vbo), blit, sync
 static uint32_t n10_m_n, n10_m_live, n10_m_k;
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
 // v725 (254 item 5): the redrawn box of this buffer, and the counts by buffer interval ([0] 27-40 ms, [1] under 20 ms) and box area
@@ -475,11 +476,17 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 		const uint64_t th = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - n10_th0 + c[N10G_NS_WCPU]) / 1000u;
 		uint64_t *l = n10_late[n10_cc_us + us > 16667u ? 1 : 0];
 
+		n10_th_us = th;
 		l[0]++;
 		l[1] += us;
 		l[2] += th;
 		l[3] += c[N10G_NS_SCOP] / 1000u;
 		l[4] += c[N10G_NS_MAP] / 1000u;
+		l[5] += m[14];
+		l[6] += c[N10G_NS_PCHG] / 1000u;
+		l[7] += c[N10G_NS_VBO] / 1000u;
+		l[8] += c[N10G_NS_BLIT] / 1000u;
+		l[9] += sync;
 	}
 	m[25] = c[N10G_QF];
 	m[26] = c[N10G_NS_QF] / 1000u;
@@ -689,7 +696,9 @@ void n10_sw_run_end(int failed)
 	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs
 		// v707 (gpu-port 178.1 item 2): and in the high half the us this buffer was open (encode before the commit, then until now)
 		const uint64_t cpu = m[23] + (m[17] > m[16] ? m[17] - m[16] : 0u), open = m[23] + m[17];
-		(void)n10_sw_op(14u, (cpu < 0xffffffffull ? cpu : 0xffffffffull) | (open < 0xffffffffull ? open : 0xffffffffull) << 32);
+		const uint64_t th = n10_th_us / 100u < 0xfffu ? n10_th_us / 100u : 0xfffu;      // v726: 0.1 ms in bits 20..31
+
+		(void)n10_sw_op(14u, (cpu < 0xfffffull ? cpu : 0xfffffull) | th << 20 | (open < 0xffffffffull ? open : 0xffffffffull) << 32);
 	}
 	if (ms > 100u) {
 		n10_sw_slow_line(ms, us, sync);
@@ -721,6 +730,10 @@ void n10_sw_run_end(int failed)
 		    __atomic_load_n(&n10_m_k, __ATOMIC_RELAXED), a[0], a[1] / an, a[2] / an, a[3] / an, a[4] / an, z[0], z[1] / zn, z[2] / zn, z[3] / zn, z[4] / zn,
 		    n10_area[0][0], n10_area[0][1], n10_area[0][2], n10_area[1][0], n10_area[1][1], n10_area[1][2]);
 		if (__atomic_load_n(&n10_m_k, __ATOMIC_RELAXED) <= 70u) {
+			n10_sw_note(d);
+			// v726 (gpu-port 257 item 5): means of the late buffers only, us
+			(void)snprintf(d, sizeof(d), "N692B e k=%u emit=%llu pc=%llu dv=%llu blit=%llu sync=%llu",
+			    __atomic_load_n(&n10_m_k, __ATOMIC_RELAXED), z[5] / zn, z[6] / zn, z[7] / zn, z[8] / zn, z[9] / zn);
 			n10_sw_note(d);
 		}
 		memset(n10_late, 0, sizeof(n10_late));

@@ -67,6 +67,10 @@ static uint64_t counted[N10G_COUNTS];
 #endif
 static struct pipe_context *gctx;
 static int failed_before;
+#ifndef N10_HOSTSW
+static struct pipe_resource *back_tex;     /* v726: the read-back staging texture */
+static int back_off;
+#endif
 
 static void note(const char *text)
 {
@@ -174,6 +178,13 @@ static void *worker(void *unused)
         void *arg = work.arg;
         pthread_mutex_unlock(&work.lock);
         work.start = T_NS();
+#ifndef N10_HOSTSW
+        if (work.start - work.end > 1000000u) {     /* v726 (gpu-port 257 item 2): it slept; the kernel moves it ("gpu pin on") */
+            uint64_t in[2] = { 17u, 0 }, out[10];
+
+            (void)n10k_call(N10_SEL_SWITCH, in, 2, out, 10);
+        }
+#endif
 #ifndef N10_HOSTSW
         const uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 #endif
@@ -701,7 +712,9 @@ static void *copy_run(void *arg)
     struct pipe_box box;
 
 #ifndef N10_HOSTSW
+    const uint64_t t0 = now_ns();
     (void)n10_drm_drain();                  /* v695 (119.3): the CPU reads and writes what queued jobs use */
+    const uint64_t t1 = now_ns();
 #endif
 
     if (t && t->kind == K_TEXTURE && t->height == 1 && c->h == 1 && !c->row)
@@ -714,30 +727,41 @@ static void *copy_run(void *arg)
         gctx->texture_subdata(gctx, t->r, c->level, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
     } else {
         struct pipe_transfer *transfer = NULL;
-        struct pipe_resource *from = t->r, *linear = NULL;
+        struct pipe_resource *from = t->r;
         uint32_t level = c->level;
         const uint8_t *map = NULL;
 #ifndef N10_HOSTSW
-        /* v725 (250.3 item 1): a large read-back: the GPU copies into a linear staging texture, the CPU reads rows (no detiling in the driver) */
-        if (t->bpp == 4u && (size_t)c->w * c->h * 4u >= 1u << 20) {
-            struct pipe_resource s = *t->r;
+        /* v725 (250.3 item 1): a large read-back: the GPU copies into a linear staging texture, the CPU reads rows (no detiling in the driver).
+         * v726 (gpu-port 257 item 4): the staging texture is kept (a new one is cleared by the kernel first); over 40 ms: direct map again */
+        const int large = t->bpp == 4u && (size_t)c->w * c->h * 4u >= 1u << 20;
+        uint64_t t2 = t1;
+        int made = 0;
 
-            s.width0 = c->w;
-            s.height0 = c->h;
-            s.depth0 = s.array_size = 1;
-            s.last_level = 0;
-            s.bind = PIPE_BIND_LINEAR;
-            s.usage = PIPE_USAGE_STAGING;
-            s.flags = 0;
-            linear = gpu->resource_create(gpu, &s);
-            if (linear) {
+        if (large && !back_off) {
+            if (back_tex && (back_tex->width0 != c->w || back_tex->height0 != c->h || back_tex->format != t->r->format))
+                pipe_resource_reference(&back_tex, NULL);
+            if (!back_tex) {
+                struct pipe_resource s = *t->r;
+
+                s.width0 = c->w;
+                s.height0 = c->h;
+                s.depth0 = s.array_size = 1;
+                s.last_level = 0;
+                s.bind = PIPE_BIND_LINEAR;
+                s.usage = PIPE_USAGE_STAGING;
+                s.flags = 0;
+                back_tex = gpu->resource_create(gpu, &s);
+                made = 1;
+            }
+            t2 = now_ns();
+            if (back_tex) {
                 struct pipe_box to;
 
-                gctx->resource_copy_region(gctx, linear, 0, 0, 0, 0, t->r, c->level, &box);
+                gctx->resource_copy_region(gctx, back_tex, 0, 0, 0, 0, t->r, c->level, &box);
                 u_box_2d(0, 0, c->w, c->h, &to);
-                map = gctx->texture_map(gctx, linear, 0, PIPE_MAP_READ, &to, &transfer);     /* waits for the copy job */
+                map = gctx->texture_map(gctx, back_tex, 0, PIPE_MAP_READ, &to, &transfer);     /* waits for the copy job */
                 if (map) {
-                    from = linear;
+                    from = back_tex;
                     level = 0;
                 }
             }
@@ -745,11 +769,10 @@ static void *copy_run(void *arg)
 #endif
         if (!map)
             map = gctx->texture_map(gctx, from, level, PIPE_MAP_READ, &box, &transfer);
-        if (!map) {
-            pipe_resource_reference(&linear, NULL);
+        if (!map)
             return NULL;
-        }
 #ifndef N10_HOSTSW
+        const uint64_t t3 = now_ns();
         struct rows_call r = { c->data, map, c->row, transfer->stride, (size_t)c->w * t->bpp, c->h };
 
         if ((size_t)c->h * r.len >= 1u << 20) {
@@ -759,7 +782,26 @@ static void *copy_run(void *arg)
         for (uint32_t y = 0; y < c->h; y++)
             memcpy((uint8_t *)c->data + (size_t)y * c->row, map + (size_t)y * transfer->stride, (size_t)c->w * t->bpp);
         gctx->texture_unmap(gctx, transfer);
-        pipe_resource_reference(&linear, NULL);
+#ifndef N10_HOSTSW
+        if (large) {
+            static uint32_t n;
+            const uint64_t t4 = now_ns();
+            const int slow = !back_off && !made && t4 - t1 > 40000000u;
+
+            if (slow) {
+                back_off = 1;
+                pipe_resource_reference(&back_tex, NULL);
+            }
+            if (++n <= 8u || n % 100u == 0u || slow) {
+                char line[112];
+
+                (void)snprintf(line, sizeof(line), "N726R back n=%u stage=%d drain=%llu create=%llu gpu=%llu rows=%llu off=%d", n, from != t->r,
+                    (unsigned long long)((t1 - t0) / 1000u), (unsigned long long)((t2 - t1) / 1000u), (unsigned long long)((t3 - t2) / 1000u),
+                    (unsigned long long)((t4 - t3) / 1000u), back_off);
+                note(line);
+            }
+        }
+#endif
     }
     c->result = 0;
     return NULL;
@@ -1599,6 +1641,9 @@ static void context_again(void)
         if (ps.blank3)
             (void)release_run(ps.blank3);
         ps.blank3 = NULL;
+#ifndef N10_HOSTSW
+        pipe_resource_reference(&back_tex, NULL);
+#endif
         gctx->destroy(gctx);
 #ifndef N10_HOSTSW
         n10_bo_evict_all();             /* v691: no busy check in the stand-in: after a lost job the new context takes no kept buffer */
