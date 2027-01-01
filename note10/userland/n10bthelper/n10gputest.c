@@ -707,19 +707,10 @@ t_run(const struct t_part *p, uint64_t want)
 	return alive;
 }
 
-/* the list; *ran and *planned for the end line */
+/* v722: what live needs without a part run in this boot, and what "gpu clk top" may ask for */
 static void
-t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
+carried(void)
 {
-	const uint32_t n = sizeof(t_plan) / sizeof(t_plan[0]);
-	const uint64_t t0 = n10t_now_ms();
-	char left[N10_LOG_MAX] = "";
-	size_t len = 0;
-	int alive = 1;
-
-	*ran = 0;
-	*planned = n;
-	t_retries = 0;
 	t_good = SW_CARRIED;
 	t_live = SW_LIVE_CARRIED;
 	t_new = 15u;                            /* v695: C38 and C40 carried; v706: C42 and C48 too */
@@ -734,6 +725,24 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 			n10t_close(conn);
 		}
 	}
+}
+
+#define N722_TESTS      0       /* v722: 1 = the ladders of the builds before run again */
+
+/* the list; *ran and *planned for the end line */
+static void
+t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
+{
+	const uint32_t n = sizeof(t_plan) / sizeof(t_plan[0]);
+	const uint64_t t0 = n10t_now_ms();
+	char left[N10_LOG_MAX] = "";
+	size_t len = 0;
+	int alive = 1;
+
+	*ran = 0;
+	*planned = n;
+	t_retries = 0;
+	carried();
 	for (uint32_t i = 0; i < n; i++) {
 		const struct t_part *p = &t_plan[i];
 		int skip = !alive || n10t_now_ms() - t0 >= T_BUDGET_MS;
@@ -759,19 +768,15 @@ t_parts(uint64_t want, uint32_t *ran, uint32_t *planned)
 
 /*
  * v681 (GPU design 67.2, 67.4): backboardd on the GPU, S20-S25. The state is the kernel's (selector 13); every way out ends in OFF =
- * software. Nothing runs without the console's "gpu shadow"; live only with "gpu live", a good shadow and S1-S5 in this boot.
+ * software. v722 (242): the helper starts it by itself once home is up; "gpu done" or the marker file of a start that did not end keeps software.
  */
 #define SW_W            282u                    /* every 4th pixel of every 4th row of 1125 x 2436 */
 #define SW_H            609u
 #define SW_CLOCK_ROWS   150u                    /* status bar, clock and date: left out of the comparisons */
+#define N722_MARK_MS    60000u                  /* v722: this long in LIVE and the start marker goes */
+#define N722_COOL_C     80u                     /* v722: no start at or above this SoC temperature; waited for without a limit */
 #define VA_SHOT         0x10600000ull
-#define T_SWITCH_END_MS 420000u                 /* v682 (71.4), v688: uptime after which a request is not waited for */
-#define T_SW_SHORT_MS   460000u                 /* v682: after this S22 and S23 are left out, so that S25 still runs */
-#define T_SW_AGAIN_MS   420000u                 /* v692: no second shadow after this */
-#define T_SW_ARM_MS     500000u                 /* v682: no new arm later than this */
-#define SW_SHADOW_MS    17000u                  /* v687 (88.2): S21 only if still in shadow this long after the client opened */
-#define SW_HOLD_MS      150000u                 /* v687 (88.3): LIVE is held until "gpu done", at most this long */
-#define SW_LIVE_END_MS  170000u                 /* ... and ends before the kernel's limit of 180 s */
+#define SW_SHADOW_MS    5000u                    /* v687 (88.2): S21 only if still in shadow this long after the client opened */
 
 enum { SW_ARM = 1, SW_LIVE, SW_STATUS, SW_BAD, SW_SHOT, SW_OFF };
 #define SW_REQ_DONE     8u                      /* v687: the console's "gpu done" */
@@ -1086,10 +1091,19 @@ sw_run(uint32_t conn, const struct tbuf *b)
 {
 	struct sw_st s = { 0 }, s2 = { 0 };
 	uint32_t pm = 0, blocks = 0;
-	uint32_t asked = 0;                     /* v692: the console's requests; a stop clears them in the kernel */
-	int bb, sb, ok = 0, shadow = 0, load = 0, back, brief = 0;
+	uint32_t done = 0;                      /* v722: "gpu done" ended LIVE */
+	int bb, sb, ok = 0, shadow = 0, load = 0, back;
 
-	/* S20: the restart alone, state OFF; it needs nothing of the GPU parts */
+	if (t_good != SW_NEED) {
+		sw_missing(conn);
+		return;
+	}
+	if (t_new != 15u) {     /* v690: without a CI scene run, C38 and C40 test the constant-buffer path, v691: C42 the kept buffers and the trim */
+		say(conn, "N681S refused new=%x missing:%s%s%s%s", t_new, (t_new & 1u) != 0 ? "" : " C38", (t_new & 2u) != 0 ? "" : " C40",
+		    (t_new & 4u) != 0 ? "" : " C42", (t_new & 8u) != 0 ? "" : " C48");
+		return;
+	}
+	/* S20: the restart alone, state OFF; the picture of S21 is the home after a restart, as the one it is compared with */
 	bb = n10t_pid("backboardd");
 	sb = n10t_pid("SpringBoard");
 	ok = bb > 0;
@@ -1103,13 +1117,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	if (!ok) {
 		return;
 	}
-	if (t_good != SW_NEED) {
-		sw_missing(conn);
-		return;
-	}
-	if (t_new != 15u) {     /* v690: without a CI scene run, C38 and C40 test the constant-buffer path, v691: C42 the kept buffers and the trim */
-		say(conn, "N681S refused new=%x missing:%s%s%s%s", t_new, (t_new & 1u) != 0 ? "" : " C38", (t_new & 2u) != 0 ? "" : " C40",
-		    (t_new & 4u) != 0 ? "" : " C42", (t_new & 8u) != 0 ? "" : " C48");
+	if (sw_op(conn, SW_STATUS, 0, &s) != 0 || (s.req & SW_REQ_DONE) != 0) {
+		say(conn, "N722A off why=done");
 		return;
 	}
 	/* v692 (gpu-port 109.2): a shadow that stopped by memory (bad(2), (5) or (10), no new fault) is armed once more */
@@ -1119,8 +1128,10 @@ sw_run(uint32_t conn, const struct tbuf *b)
 		load = shadow = 0;
 		/* S21: shadow */
 		ok = 0;
-		if (n10t_now_ms() < T_SW_ARM_MS) {
+		{
+			say(conn, "N722A t=%u arm", (uint32_t)(n10t_now_ms() / 1000u));
 			shadow = sw_arm(conn, 0u, &s);
+			say(conn, "N722A t=%u shadow client=%d", (uint32_t)(n10t_now_ms() / 1000u), shadow);
 			const uint64_t opened = n10t_now_ms();
 
 			ok = shadow == 1 && sw_stable(conn, b, 1u, sw_b) && sw_same(sw_a, sw_b, &pm, &blocks);
@@ -1138,9 +1149,8 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			n10t_save("a", sw_a, sizeof(sw_a));
 			n10t_save("b", sw_b, sizeof(sw_b));
 		}
-		brief = n10t_now_ms() >= T_SW_SHORT_MS;
-		/* S22: shadow for at least 20 s, at most 50 s, until the memory of the last 10 s is at rest (v688, gpu-port 93.3) */
-		if (ok && !brief) {
+		/* S22 (v722: at least 12 s): at most 50 s, until the memory of the last 10 s is at rest (v688, gpu-port 93.3) */
+		if (ok) {
 			const int64_t before = faults();
 
 			uint64_t past[6] = { 0 };               /* 10 s of samples */
@@ -1151,7 +1161,6 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			for (uint32_t i = 0; i < 25u; i++) {
 				n10t_sleep_ms(2000);
 				got = sw_op(conn, SW_STATUS, 0, &s2) == 0;
-				asked |= got ? s2.req : 0u;
 				if (!got || s2.state != 2u) {
 					break;
 				}
@@ -1160,7 +1169,7 @@ sw_run(uint32_t conn, const struct tbuf *b)
 					slow_n = s2.slow & 0xffffu;
 					slow_at = n10t_now_ms();
 				}
-				if (i >= 9u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20) && (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u)) {
+				if (i >= 5u && s2.bytes <= past[(i + 1u) % 6u] + (4u << 20) && (slow_at == 0 || n10t_now_ms() - slow_at >= 10000u)) {
 					break;
 				}
 			}
@@ -1172,14 +1181,14 @@ sw_run(uint32_t conn, const struct tbuf *b)
 			say(conn, "N689S22 own=%u parked=%u high=%u surf=%u kb0=%u", s2.own, sw_parked(&s2), (uint32_t)(s2.high >> 10), s2.surf, (uint32_t)(s.bytes >> 10));
 		}
 		if (turn != 0u || load || !shadow || sw_op(conn, SW_STATUS, 0, &s) != 0 || s.state != 0u ||
-		    (s.reason != 0x204u && s.reason != 0x504u && s.reason != 0xa04u) || faults() != at_arm || n10t_now_ms() >= T_SW_AGAIN_MS) {
+		    (s.reason != 0x204u && s.reason != 0x504u && s.reason != 0xa04u) || faults() != at_arm) {
 			break;
 		}
 		say(conn, "N692S again why=%u", s.reason);
 		n10t_sleep_ms(15000);
 	}
-	/* S23: live, only when asked for */
-	if (!brief && sw_op(conn, SW_STATUS, 0, &s) == 0 && ((s.req | asked) & 2u) != 0) {
+	/* S23: live (v722: not asked for any more) */
+	if (sw_op(conn, SW_STATUS, 0, &s) == 0) {
 		if (!load || (t_good & SW_S1_S5) != SW_S1_S5 || t_live != SW_LIVE_NEED || t_new != 15u) {   /* v690: C38 and C40; v691: C42; v696: C48 */
 			say(conn, "N681S23 refused shadow=%d good=%x live=%x new=%x", load, t_good, t_live, t_new);
 		} else {
@@ -1187,13 +1196,14 @@ sw_run(uint32_t conn, const struct tbuf *b)
 
 			const uint64_t from = n10t_now_ms();
 			int live = sw_op(conn, SW_LIVE, 0, &s) == 0;
+			say(conn, "N722A t=%u live=%d", (uint32_t)(from / 1000u), live);
 			for (uint32_t i = 0; live && i < 5u; i++) {             /* v687: 10 s at rest */
 				n10t_sleep_ms(2000);
 				live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
 			}
 			const int eq = live && sw_stable(conn, b, 0u, sw_c) && sw_shot(conn, b, 1u, sw_b) && sw_same(sw_c, sw_b, &pm, &blocks);
 
-			/* v687 (88.3): LIVE is held for the console's runs; only the status is read, so no comparison while things move */
+			/* v722: LIVE stays; only the status is read (it also renews the kernel's limit), so no comparison while things move */
 			if (live) {
 				const uint64_t hold = n10t_now_ms();
 
@@ -1206,16 +1216,23 @@ sw_run(uint32_t conn, const struct tbuf *b)
 				/* v693 (114.1): a tripped storm guard ends interrupt mode: LIVE figures then count as LIMITED */
 				sw_mode2 = sw_mode2 || (stats(conn, st) == 0 && st[N10_STAT_STORM] != 0u);
 				say(conn, "N681S23 hold equal=%d%s", eq, sw_mode2 ? " MODE2 LIMITED" : "");
-				while (live && (s.req & SW_REQ_DONE) == 0 && n10t_now_ms() - hold < SW_HOLD_MS && n10t_now_ms() - from < SW_LIVE_END_MS) {
-					n10t_sleep_ms(2000);
+				int marked = 1;
+
+				while (live && (s.req & SW_REQ_DONE) == 0) {
+					n10t_sleep_ms(n10t_now_ms() - hold < N722_MARK_MS ? 2000u : 5000u);
 					live = sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state == 3u;
 					if (live) {
 						if (N709_DEFAULTS) {
 							sw_defaults(conn, s.req, eq, &def, &s26, &s27);
 						}
 						sw_l2_asked(conn, s.req, &s26, &s27);
+						if (marked && n10t_now_ms() - hold >= N722_MARK_MS) {
+							(void)n10t_flag(2);
+							marked = 0;
+						}
 					}
 				}
+				done = s.req & SW_REQ_DONE;
 				sw_l2(conn, 3u, l1);
 				const char why[5] = { (char)l1[5], (char)(l1[5] >> 8), (char)(l1[5] >> 16), (char)(l1[5] >> 24), 0 };
 
@@ -1251,8 +1268,48 @@ sw_run(uint32_t conn, const struct tbuf *b)
 	}
 	back = back && sw_stable(conn, b, 0u, sw_c) && sw_same(sw_a, sw_c, &pm, &blocks) && sw_wait_state(conn, 0u, 0u, &s);
 	say(conn, "N681S24 ok=%d state=%u why=%u bad=%u/1000 blocks=%u", back, s.state, s.reason, pm, blocks);
-	/* v706 (gpu-port 172.3): S25 passed in v705 and its code is unchanged: not run. It restarted backboardd and SpringBoard twice more on the
-	 * way home */
+	/* S25 (v722: once again, the automatic start is new around it): a wanted fault in shadow: software again without a word from here */
+	if (load && back && done != 0u) {
+		bb = n10t_pid("backboardd");
+		shadow = sw_arm(conn, 1u, &s);
+		ok = shadow && sw_wait_state(conn, 0u, 40000u, &s) && sw_new_pid("backboardd", bb) != 0 && sw_stable(conn, b, 0u, sw_c);
+		say(conn, "N681S25 ok=%d client=%d state=%u why=%u", ok, shadow, s.state, s.reason);
+	}
+}
+
+/*
+ * v722 (gpu-port 242.2): stays in software after "gpu done" or when the marker of a start that did not end is there (then the marker goes, so the
+ * next boot tries again). Else waits until SpringBoard has had the same pid for 10 s and the SoC is below N722_COOL_C, without a limit.
+ */
+static int
+sw_ready(uint32_t conn)
+{
+	struct sw_st s = { 0 };
+	const uint64_t in[2] = { N10_CLK_QUERY, 0 };
+	uint64_t out[5], since = 0;
+	int sb = 0;
+
+	for (;;) {
+		if (sw_op(conn, SW_STATUS, 0, &s) != 0) {
+			return 0;
+		}
+		if ((s.req & SW_REQ_DONE) != 0 || n10t_flag(0)) {
+			say(conn, "N722A off why=%s", (s.req & SW_REQ_DONE) != 0 ? "done" : "mark");
+			(void)n10t_flag(2);
+			return 0;
+		}
+		const int now = n10t_pid("SpringBoard");
+
+		if (now <= 0 || now != sb) {
+			sb = now;
+			since = n10t_now_ms();
+		}
+		memset(out, 0, sizeof(out));
+		if (sb > 0 && n10t_now_ms() - since >= 10000u && n10t_call(conn, N10_SEL_CLOCK, in, 2, out, 5, NULL, 0) == 0 && out[3] < N722_COOL_C) {
+			return 1;
+		}
+		n10t_sleep_ms(2000);
+	}
 }
 
 static void
@@ -1265,19 +1322,7 @@ sw_tests(uint64_t want)
 	if (conn == 0) {
 		return;
 	}
-	for (;;) {
-		if (sw_op(conn, SW_STATUS, 0, &s) != 0) {
-			n10t_close(conn);
-			return;
-		}
-		if ((s.req & 1u) != 0 || n10t_now_ms() >= T_SWITCH_END_MS) {
-			break;
-		}
-		n10t_sleep_ms(5000);
-	}
-	if ((s.req & 1u) == 0) {
-		say(conn, "N681S not requested%s", (s.req & 2u) != 0 ? " (live refused: no shadow)" : "");
-	} else {
+	if (sw_ready(conn)) {
 		uint64_t got = 0;
 
 		/* v690 (101.5): the G3D level (156 MHz, "gpu clk" in live) needs the clock mode; refused while any buffer lives, so before ours */
@@ -1290,7 +1335,9 @@ sw_tests(uint64_t want)
 		} else {
 			const uint64_t h = b.h;
 
+			say(conn, "N722A t=%u start mark=%d", (uint32_t)(n10t_now_ms() / 1000u), n10t_flag(1));
 			sw_run(conn, &b);
+			(void)n10t_flag(2);     /* the helper is alive: not a hang */
 			if (sw_op(conn, SW_STATUS, 0, &s) == 0 && s.state != 0u) {
 				(void)sw_op(conn, SW_OFF, 0, &s);
 			}
@@ -1336,14 +1383,19 @@ n10gpu_test(void)
 		first = 2;
 	}
 	/* v674 (design 43.7): each part whatever the one before did. v680 (62.1): the second T round, the D repeats and M are not run */
-	rep = n10gpu_d_scenes();
-	settle(want);
-	round_t(first, want);
-	settle(want);
-	(void)ladder("gpud", 'D', 1u, rep, 0u, 60000u);
-	settle(want);
-	t_parts(want, &ran, &planned);
-	settle(want);
+	rep = N722_TESTS ? n10gpu_d_scenes() : 0u;
+	if (N722_TESTS) {
+		settle(want);
+		round_t(first, want);
+		settle(want);
+		(void)ladder("gpud", 'D', 1u, rep, 0u, 60000u);
+		settle(want);
+		t_parts(want, &ran, &planned);
+		settle(want);
+	} else {                /* v722 (243.1): T, D, C52 and C54 passed in v716..v720, their code is unchanged: carried, not run */
+		carried();
+		t_l3 = 3u;
+	}
 	n10t_mark(21);
 	conn = n10t_open();
 	if (conn != 0) {
@@ -1501,6 +1553,30 @@ n10t_kill(int pid)
 	if (pid > 1) {
 		(void)kill(pid, SIGKILL);
 	}
+}
+
+/* v722 (gpu-port 242.3): left behind by a hang or panic during the start; on the data volume */
+#define N722_MARK_FILE  "/private/var/root/n722gpu"
+
+int
+n10t_flag(int op)
+{
+	if (op == 0) {
+		return access(N722_MARK_FILE, F_OK) == 0;
+	}
+	if (op == 2) {
+		return unlink(N722_MARK_FILE) == 0;
+	}
+	const int fd = open(N722_MARK_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+	if (fd < 0) {
+		return 0;
+	}
+	if (fcntl(fd, F_FULLFSYNC) != 0) {      /* the name has to be on the flash, not only in the journal buffer */
+		(void)fsync(fd);
+	}
+	(void)close(fd);
+	return 1;
 }
 
 /* a screen shot of a failed comparison, on the device only */

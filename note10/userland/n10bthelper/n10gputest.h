@@ -41,6 +41,7 @@ void n10t_see(const char *line);        /* a result line: its "ok=" counts for t
 int n10t_verdict(int rc);
 int n10t_pid(const char *name);         /* 0 = no such process */
 void n10t_kill(int pid);                /* SIGKILL */
+int n10t_flag(int op);                  /* v722: the start marker: 0 = is it there, 1 = write it, 2 = remove it; 1 = yes / done */
 void n10t_save(const char *name, const void *data, size_t bytes);
 
 void n10g_say(uint32_t conn, const char *fmt, ...);     /* one tool line: the ring (fd 2) and, with a connection, the result buffer */
