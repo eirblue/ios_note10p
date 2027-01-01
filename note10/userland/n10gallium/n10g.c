@@ -174,7 +174,13 @@ static void *worker(void *unused)
         void *arg = work.arg;
         pthread_mutex_unlock(&work.lock);
         work.start = T_NS();
+#ifndef N10_HOSTSW
+        const uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+#endif
         fn(arg);
+#ifndef N10_HOSTSW
+        counted[N10G_NS_WCPU] += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0;    /* v725 (254 item 3) */
+#endif
         work.end = T_NS();
         pthread_mutex_lock(&work.lock);
         work.fn = NULL;
@@ -708,9 +714,41 @@ static void *copy_run(void *arg)
         gctx->texture_subdata(gctx, t->r, c->level, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
     } else {
         struct pipe_transfer *transfer = NULL;
-        const uint8_t *map = gctx->texture_map(gctx, t->r, c->level, PIPE_MAP_READ, &box, &transfer);
+        struct pipe_resource *from = t->r, *linear = NULL;
+        uint32_t level = c->level;
+        const uint8_t *map = NULL;
+#ifndef N10_HOSTSW
+        /* v725 (250.3 item 1): a large read-back: the GPU copies into a linear staging texture, the CPU reads rows (no detiling in the driver) */
+        if (t->bpp == 4u && (size_t)c->w * c->h * 4u >= 1u << 20) {
+            struct pipe_resource s = *t->r;
+
+            s.width0 = c->w;
+            s.height0 = c->h;
+            s.depth0 = s.array_size = 1;
+            s.last_level = 0;
+            s.bind = PIPE_BIND_LINEAR;
+            s.usage = PIPE_USAGE_STAGING;
+            s.flags = 0;
+            linear = gpu->resource_create(gpu, &s);
+            if (linear) {
+                struct pipe_box to;
+
+                gctx->resource_copy_region(gctx, linear, 0, 0, 0, 0, t->r, c->level, &box);
+                u_box_2d(0, 0, c->w, c->h, &to);
+                map = gctx->texture_map(gctx, linear, 0, PIPE_MAP_READ, &to, &transfer);     /* waits for the copy job */
+                if (map) {
+                    from = linear;
+                    level = 0;
+                }
+            }
+        }
+#endif
         if (!map)
+            map = gctx->texture_map(gctx, from, level, PIPE_MAP_READ, &box, &transfer);
+        if (!map) {
+            pipe_resource_reference(&linear, NULL);
             return NULL;
+        }
 #ifndef N10_HOSTSW
         struct rows_call r = { c->data, map, c->row, transfer->stride, (size_t)c->w * t->bpp, c->h };
 
@@ -721,6 +759,7 @@ static void *copy_run(void *arg)
         for (uint32_t y = 0; y < c->h; y++)
             memcpy((uint8_t *)c->data + (size_t)y * c->row, map + (size_t)y * transfer->stride, (size_t)c->w * t->bpp);
         gctx->texture_unmap(gctx, transfer);
+        pipe_resource_reference(&linear, NULL);
     }
     c->result = 0;
     return NULL;

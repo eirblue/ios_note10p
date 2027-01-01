@@ -759,6 +759,13 @@ static void n10_bind(struct n10g_bind *out, id value, NSUInteger offset, NSMutab
 	}
 	d->has_viewport = s->has_viewport;
 	d->has_scissor = s->has_scissor;
+	{	// v725 (254 item 5): what a buffer redraws of a screen-size target: the union of its draws' scissors
+		N10MTLTexture *t = (N10MTLTexture *)s->pass->textures[0];
+
+		if ([t isKindOfClass:[N10MTLTexture class]] && [t width] == 1125u && [t height] == 2436u) {
+			n10_damage(s->has_scissor ? s->scissor : NULL);
+		}
+	}
 	memcpy(d->viewport, s->viewport, sizeof(d->viewport));
 	memcpy(d->scissor, s->scissor, sizeof(d->scissor));
 	[s->pass->draws appendBytes:d length:sizeof(*d)];

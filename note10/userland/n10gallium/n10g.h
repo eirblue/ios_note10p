@@ -114,7 +114,7 @@ enum { N10G_PASS, N10G_DRAW, N10G_BLIT, N10G_JOB, N10G_TMP, N10G_UB, N10G_UB_COM
         * pass set-up and end (framebuffer, flush; may hold cache sync time) */
        N10G_NS_STATE, N10G_NS_VBO, N10G_NS_TEX, N10G_NS_PCHG,
        /* v708 (185.1): scanout: its kernel calls op 11 / 12 / 15, and the rest of it; context rebuilds so far (a count, not a time) */
-       N10G_NS_SCOP, N10G_NS_SC, N10G_REBUILD, N10G_COUNTS };  /* v692: surface cleans left out */
+       N10G_NS_SCOP, N10G_NS_SC, N10G_REBUILD, N10G_NS_WCPU, N10G_COUNTS };  /* v692: surface cleans left out */
 void n10g_counts(uint64_t out[N10G_COUNTS]);
 /* v695 (gpu-port 119.1): where the last n10g_surface that returned NULL was refused: 2 = library, 3 = kernel */
 uint32_t n10g_refusal(void);

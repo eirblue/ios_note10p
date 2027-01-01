@@ -15,6 +15,7 @@
 #include "n10_gpu_job.h"
 #include "n10_gpu_frag.h"
 #include "n10g.h"
+void n10_damage(const uint32_t *scissor);          // v725: x, y, w, h of one draw on a screen-size target, NULL = all of it
 #include "n10_back.h"
 
 struct __IOSurface;

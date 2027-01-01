@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 int n10_bb;
@@ -27,8 +28,41 @@ static uint32_t n10_slow_n, n10_hist[2][N10_HIST];
 static uint64_t n10_c0[N10G_COUNTS], n10_m_sum[N10_M];
 static uint64_t n10_ca_us;                  // v693 (114.6): us from the last SwapEnd to this commit, in LIVE
 static uint64_t n10_cc_us, n10_cc_n;        // v697 (gpu-port 129.3): this thread's CPU us between the same two points; 1 = same thread
+// v725 (254 item 3): this thread's CPU ns at the buffer's start; sums of [0] in-time and [1] late buffers: count, wall, thread, op 11 / 12 / 15, map (us)
+static uint64_t n10_th0, n10_late[2][5];
 static uint32_t n10_m_n, n10_m_live, n10_m_k;
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
+// v725 (254 item 5): the redrawn box of this buffer, and the counts by buffer interval ([0] 27-40 ms, [1] under 20 ms) and box area
+static uint32_t n10_dmg[4] = { ~0u, ~0u, 0u, 0u }, n10_area[2][3];
+static uint64_t n10_dmg_at;
+
+void n10_damage(const uint32_t *r)
+{
+	const uint32_t x0 = r != NULL ? r[0] : 0u, y0 = r != NULL ? r[1] : 0u;
+	const uint32_t x1 = r != NULL ? r[0] + r[2] : 1125u, y1 = r != NULL ? r[1] + r[3] : 2436u;
+
+	n10_dmg[0] = x0 < n10_dmg[0] ? x0 : n10_dmg[0];
+	n10_dmg[1] = y0 < n10_dmg[1] ? y0 : n10_dmg[1];
+	n10_dmg[2] = x1 > n10_dmg[2] ? x1 : n10_dmg[2];
+	n10_dmg[3] = y1 > n10_dmg[3] ? y1 : n10_dmg[3];
+}
+
+static void n10_damage_end(void)
+{
+	if (n10_dmg[2] <= n10_dmg[0] || n10_dmg[3] <= n10_dmg[1]) {
+		return;                 // this buffer did not draw to the screen
+	}
+	const uint64_t w = (n10_dmg[2] < 1125u ? n10_dmg[2] : 1125u) - (uint64_t)n10_dmg[0];
+	const uint64_t h = (n10_dmg[3] < 2436u ? n10_dmg[3] : 2436u) - (uint64_t)n10_dmg[1];
+	const uint64_t pct = w * h * 100u / (1125u * 2436u), dt = n10_t_us - n10_dmg_at;
+
+	if (n10_dmg_at != 0u && ((dt >= 27000u && dt <= 40000u) || dt < 20000u)) {
+		n10_area[dt < 20000u ? 1 : 0][pct < 10u ? 0 : pct < 60u ? 1 : 2]++;        // under 10 % of the screen, under 60 %, more
+	}
+	n10_dmg_at = n10_t_us;
+	n10_dmg[0] = n10_dmg[1] = ~0u;
+	n10_dmg[2] = n10_dmg[3] = 0u;
+}
 static uint32_t n10_t_each[N10_SW_WINDOW], n10_t_n;
 
 // v685 (gpu-port 83.1): one connection per process, never closed: the kernel admits one in backboardd, and Mesa's driver uses it too
@@ -387,6 +421,7 @@ void n10_sw_run_begin(void)
 	}
 	n10_s0_cop = __atomic_load_n(&n10_cop_us, __ATOMIC_RELAXED);
 	n10_t_us = n10_sw_us();
+	n10_th0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 	__atomic_store_n(&n10_sw_since, n10_sw_ms(), __ATOMIC_RELEASE);
 }
 
@@ -436,6 +471,16 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[22] = c[N10G_US_HW];          // v695 (gpu-port 119.5): the GPU's own job times
 	m[23] = n10_cc_us;              // v697 (129.3): the last four are printed as sums, not means
 	m[24] = n10_cc_n;
+	{	// v725: standing time = wall - thread; late = the buffer was open (encode before the commit + this) for more than a frame
+		const uint64_t th = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - n10_th0 + c[N10G_NS_WCPU]) / 1000u;
+		uint64_t *l = n10_late[n10_cc_us + us > 16667u ? 1 : 0];
+
+		l[0]++;
+		l[1] += us;
+		l[2] += th;
+		l[3] += c[N10G_NS_SCOP] / 1000u;
+		l[4] += c[N10G_NS_MAP] / 1000u;
+	}
 	m[25] = c[N10G_QF];
 	m[26] = c[N10G_NS_QF] / 1000u;
 	for (uint32_t i = 0; i < 6u; i++) {         // v707 / v708: state, draw_vbo, textures, pass change, scanout's kernel calls, its rest
@@ -450,7 +495,7 @@ static void n10_measure_line(uint32_t n, const uint64_t m[N10_M], uint32_t div)
 	char b[149];
 	const uint32_t k = __atomic_add_fetch(&n10_m_k, 1u, __ATOMIC_RELAXED);
 
-	if (k > 90u) {
+	if (k > 70u) {
 		return;
 	}
 	for (uint32_t i = 0; i < N10_M; i++) {
@@ -640,6 +685,7 @@ void n10_sw_run_end(int failed)
 	uint64_t m[N10_M];
 
 	n10_measure(us, pass, sync, m);
+	n10_damage_end();
 	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs
 		// v707 (gpu-port 178.1 item 2): and in the high half the us this buffer was open (encode before the commit, then until now)
 		const uint64_t cpu = m[23] + (m[17] > m[16] ? m[17] - m[16] : 0u), open = m[23] + m[17];
@@ -655,6 +701,7 @@ void n10_sw_run_end(int failed)
 		n10_m_live = live;
 		n10_m_n = 0;
 		memset(n10_m_sum, 0, sizeof(n10_m_sum));
+		memset(n10_late, 0, sizeof(n10_late));
 		if (live != 0u) {
 			n10_mem_list();                 // v692 (109.1): shadow, and with it S22, is over
 		}
@@ -663,8 +710,21 @@ void n10_sw_run_end(int failed)
 		n10_m_sum[i] += m[i];
 	}
 	n10_m_n++;
-	if (n10_m_n >= (live != 0u ? 50u : 200u) || run == 3u) {
+	if (n10_m_n >= (live != 0u ? 70u : 200u) || run == 3u) {        // v725: 70, as there is a fourth line
+		const uint64_t *a = n10_late[0], *z = n10_late[1];
+		const uint64_t an = a[0] != 0u ? a[0] : 1u, zn = z[0] != 0u ? z[0] : 1u;
+		char d[149];
+
 		n10_measure_line(run, n10_m_sum, n10_m_n);
+		// in / late = count, wall us, thread us, op 11-15 us, map us; a30 / a60 = buffers 27-40 ms / under 20 ms apart by redrawn area
+		(void)snprintf(d, sizeof(d), "N692B d k=%u in=%llu,%llu,%llu,%llu,%llu late=%llu,%llu,%llu,%llu,%llu a30=%u,%u,%u a60=%u,%u,%u",
+		    __atomic_load_n(&n10_m_k, __ATOMIC_RELAXED), a[0], a[1] / an, a[2] / an, a[3] / an, a[4] / an, z[0], z[1] / zn, z[2] / zn, z[3] / zn, z[4] / zn,
+		    n10_area[0][0], n10_area[0][1], n10_area[0][2], n10_area[1][0], n10_area[1][1], n10_area[1][2]);
+		if (__atomic_load_n(&n10_m_k, __ATOMIC_RELAXED) <= 70u) {
+			n10_sw_note(d);
+		}
+		memset(n10_late, 0, sizeof(n10_late));
+		memset(n10_area, 0, sizeof(n10_area));
 		n10_m_n = 0;
 		memset(n10_m_sum, 0, sizeof(n10_m_sum));
 	}
