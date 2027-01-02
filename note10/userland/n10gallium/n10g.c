@@ -356,6 +356,7 @@ struct sampler { uint32_t kind; struct head *next, *prev; void *cso; struct n10g
 struct pipeline {
     uint32_t kind; struct head *next, *prev;
     void *vs, *fs, *blend, *ve;
+    uint32_t hash[2];                   /* v735: of each stage's serialized shader */
     /* v680: what makes the four states and the constant samplers again in a new context */
     void *ir[2];                        /* the serialized NIR of both stages */
     size_t ir_len[2];
@@ -999,6 +1000,11 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
     nir_serialize(&blob, nir, false);
     CHECK(!blob.out_of_memory);
     p->ir[f] = blob.data;
+#ifndef N10_HOSTSW
+    p->hash[f] = 2166136261u;                   /* v735: FNV-1a of the serialized shader, for N735S */
+    for (size_t i = 0; i < blob.size; i++)
+        p->hash[f] = (p->hash[f] ^ ((const uint8_t *)blob.data)[i]) * 16777619u;
+#endif
     p->ir_len[f] = blob.size;
     p->options[f] = nir->options;
     struct pipe_shader_state state;
@@ -1006,6 +1012,8 @@ static void *compile(struct pipe_call *c, struct pipeline *p, gl_shader_stage st
     state.type = PIPE_SHADER_IR_NIR;
     state.ir.nir = nir;                 /* the driver owns it */
 #ifndef N10_HOSTSW
+    n10_comp_tag = p->hash[f];
+    n10_comp_draw = 0;
     unsigned long long from = n10_comp_begin();
 #endif
     void *cso = f ? gctx->create_fs_state(gctx, &state) : gctx->create_vs_state(gctx, &state);
@@ -1097,6 +1105,10 @@ static void *shader_again(const struct pipeline *p, int f)
     state.type = PIPE_SHADER_IR_NIR;
     state.ir.nir = nir_deserialize(NULL, p->options[f], &r);
     CHECK(state.ir.nir);
+#ifndef N10_HOSTSW
+    n10_comp_tag = p->hash[f];
+    n10_comp_draw = 0;
+#endif
     return f ? gctx->create_fs_state(gctx, &state) : gctx->create_vs_state(gctx, &state);
 }
 
@@ -1477,6 +1489,10 @@ static int one_draw(const struct n10g_draw *d)
     gctx->bind_blend_state(gctx, p->blend);
     gctx->bind_vs_state(gctx, p->vs);
     gctx->bind_fs_state(gctx, p->fs);
+#ifndef N10_HOSTSW
+    n10_comp_tag = p->hash[1];              /* v735: a compile at this draw is listed under it */
+    n10_comp_draw = 1;
+#endif
 
     float w = target->width, h = target->height, x = 0, y = 0, near = 0, far = 1;
     if (d->has_viewport) {
@@ -1783,7 +1799,7 @@ __attribute__((visibility("default"))) uint32_t n10g_l3(void)
 #ifndef N10_HOSTSW
 /* v703 (160.4): a command buffer over 50 ms: what was made meanwhile (buffers, shader compiles). 24 lines per process.
  * v734 (gpu-port 273.1 3): from 20 ms while an "fps on" window runs (op 19 place 255 asks for its number), 16 lines a window; map calls apart */
-static __thread uint64_t cb_t0, cb_slow[6], cb_map;
+static __thread uint64_t cb_t0, cb_slow[6], cb_map, cb_maps, cb_map_kb;
 
 /* v729 (gpu-port 266 item 3): the waits for the GPU by place, as totals (op 19, backboardd only); the kernel prints them per fps window */
 static void waits_line(void)
@@ -1814,6 +1830,14 @@ static void cb_end(void)
     char text[160];
 
     waits_line();
+    /* v735 (gpu-port 275.7 item 5): the shaders compiled so far in this process, each once (hash only; d = at a draw) */
+    static uint32_t comp_said;
+    for (uint32_t i = comp_said; i < n10_comp_listed; i++) {
+        snprintf(text, sizeof(text), "N735S i=%u %c h=%08x us=%u", i, n10_comp_list[i].draw ? 'd' : 'c', n10_comp_list[i].tag,
+                 n10_comp_list[i].us);
+        note(text);
+    }
+    comp_said = n10_comp_listed;
     if (!cb_t0 || us < 20000u)
         return;
     uint64_t in[2] = { 19, 255 }, out[10] = { 0 };
@@ -1829,11 +1853,13 @@ static void cb_end(void)
         (void)__atomic_add_fetch(&lines, 1u, __ATOMIC_RELAXED);
     }
     n10_drm_slow(s);
-    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu comp=%llu/%llu map=%llu", (unsigned long long)us,
+    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu/%lluk comp=%llu/%llu map=%llu/%llu/%lluk",
+             (unsigned long long)us,
              (unsigned long long)((s[0] - cb_slow[0]) / 1000u), (unsigned long long)(s[2] - cb_slow[2]),
-             (unsigned long long)((s[1] - cb_slow[1]) / 1000u), (unsigned long long)(s[4] - cb_slow[4]),
-             (unsigned long long)((s[5] - cb_slow[5]) / 1000u),
-             (unsigned long long)((n10_drm_map_ns - cb_map) / 1000000u));
+             (unsigned long long)((s[1] - cb_slow[1]) / 1000u), (unsigned long long)((s[3] - cb_slow[3]) / 1024u),
+             (unsigned long long)(s[4] - cb_slow[4]), (unsigned long long)((s[5] - cb_slow[5]) / 1000u),
+             (unsigned long long)((n10_drm_map_ns - cb_map) / 1000000u), (unsigned long long)(n10_drm_maps - cb_maps),
+             (unsigned long long)(n10_drm_map_kb - cb_map_kb));
     note(text);
 }
 #endif
@@ -1844,6 +1870,8 @@ __attribute__((visibility("default"))) void n10g_begin(void)
     cb_t0 = now_ns();
     n10_drm_slow(cb_slow);
     cb_map = n10_drm_map_ns;
+    cb_maps = n10_drm_maps;
+    cb_map_kb = n10_drm_map_kb;
 #endif
     (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);

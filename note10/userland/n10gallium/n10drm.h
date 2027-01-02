@@ -57,6 +57,12 @@ int n10_drm_kstats(uint64_t *s);
 void n10_drm_slow(uint64_t out[6]);
 unsigned long long n10_comp_begin(void);
 void n10_comp_end(unsigned long long *from);
+/* v735 (gpu-port 275.7): buffers mapped and their KiB; and which shaders are compiled: the tag the caller set before (a hash
+ * of the shader; at a draw, of the bound pipeline's fragment shader) with the time taken */
+#define N10_COMP_LIST 40u
+extern uint64_t n10_drm_maps, n10_drm_map_kb;
+extern uint32_t n10_comp_tag, n10_comp_draw, n10_comp_listed;
+extern struct n10_comp_rec { uint32_t tag, draw, us; } n10_comp_list[N10_COMP_LIST];
 
 #ifdef __cplusplus
 }

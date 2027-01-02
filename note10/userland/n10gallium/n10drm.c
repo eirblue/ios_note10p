@@ -50,6 +50,9 @@ static uint32_t nbad;
  */
 static uint64_t slow_v[6];
 static unsigned comp_depth;
+uint64_t n10_drm_maps, n10_drm_map_kb;
+uint32_t n10_comp_tag, n10_comp_draw, n10_comp_listed;
+struct n10_comp_rec n10_comp_list[N10_COMP_LIST];
 
 static uint64_t slow_ns(void)
 {
@@ -74,8 +77,14 @@ void n10_comp_end(unsigned long long *from)
 {
     comp_depth--;
     if (*from) {
+        const uint64_t ns = slow_ns() - *from;
+
         slow_v[4]++;
-        slow_v[5] += slow_ns() - *from;
+        slow_v[5] += ns;
+        if (n10_comp_listed < N10_COMP_LIST) {
+            n10_comp_list[n10_comp_listed] = (struct n10_comp_rec){ n10_comp_tag, n10_comp_draw, (uint32_t)(ns / 1000u) };
+            n10_comp_listed++;
+        }
     }
 }
 
@@ -476,6 +485,8 @@ void *n10_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, uint6
     const uint64_t t0 = slow_ns();
     bos[i].map = n10k_map((uint32_t)i, bos[i].bytes);
     n10_drm_map_ns += slow_ns() - t0;
+    n10_drm_maps++;
+    n10_drm_map_kb += bos[i].bytes / 1024u;
     if (!bos[i].map) {
         errno = ENOMEM;
         return MAP_FAILED;
