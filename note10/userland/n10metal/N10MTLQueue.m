@@ -122,6 +122,14 @@ static __thread unsigned n10_in_handler;	// v704: this thread runs completion ha
 	[super dealloc];
 }
 
+/*
+ * v732 (gpu-port 269.3), "gpu async on": a command buffer that draws into the display surface is replayed on one serial queue (for all command
+ * queues) and commit returns at once. The kernel is promised the surface first and does not show, copy or let the CPU lock it until the promise
+ * is kept; no promise = commit as before. The buffer holds one of the command queue's two places, as before.
+ */
+static char n10_a_key;				// marks the queue
+static dispatch_queue_t n10_aq;
+
 // both calls happen once per buffer on every path: without them waitUntilCompleted never returns
 - (void)submitCommandBuffers:(id const *)list count:(NSUInteger)n
 {
@@ -130,7 +138,6 @@ static __thread unsigned n10_in_handler;	// v704: this thread runs completion ha
 		@autoreleasepool {
 			N10MTLCommandBuffer *b = list[i];
 			uint64_t t0 = mach_absolute_time();
-			NSError *error;
 			// v703 (160.2): the test's switch, or the kernel takes queued display copies ("gpu l3 on")
 			if (n10_gallium && __atomic_load_n(&_n10l3off, __ATOMIC_ACQUIRE) == 0u && n10_lib.l3() != 0u) {
 				[self n10L3Queue];
@@ -140,78 +147,135 @@ static __thread unsigned n10_in_handler;	// v704: this thread runs completion ha
 			const BOOL inside = _n10l3q != NULL && (n10_in_handler != 0u || dispatch_get_specific(&n10_l3_key) == (void *)self);
 			const BOOL l3 = !inside && _n10l3q != NULL && __atomic_load_n(&_n10l3off, __ATOMIC_ACQUIRE) == 0u &&
 			    (__atomic_load_n(&_n10l3on, __ATOMIC_ACQUIRE) != 0u || (n10_gallium && n10_lib.l3() != 0u));
-			BOOL bad = NO;
+			const uint32_t show = l3 && n10_bb && n10_gallium && dispatch_get_specific(&n10_a_key) == NULL ? [b n10DisplayTarget] : 0u;
 
+			if (show != 0u) {
+				static dispatch_once_t once;
+
+				dispatch_once(&once, ^{
+					n10_aq = dispatch_queue_create("n10.async",
+					    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+					dispatch_queue_set_specific(n10_aq, &n10_a_key, &n10_a_key, NULL);
+				});
+				dispatch_semaphore_wait(_n10l3s, DISPATCH_TIME_FOREVER);
+				dispatch_semaphore_t said = dispatch_semaphore_create(0);	// "scheduled" was said
+				BOOL taken = NO;
+
+				@synchronized([N10MTLCommandQueue class]) {     // the order of the promises is the order on the queue
+					if (n10_async_promise(show)) {
+						taken = YES;
+						dispatch_async(n10_aq, ^{
+							@autoreleasepool {
+								dispatch_semaphore_wait(said, DISPATCH_TIME_FOREVER);
+								[self n10Commit:b start:t0 l3:YES inside:NO done:_n10l3s async:YES];
+								n10_async_kept();       // the jobs and a queued copy are handed over, or ended
+							}
+						});
+					}
+				}
+				if (taken) {
+					n10_in_handler++;       // a scheduled handler's commit must not wait for the queue
+					[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
+					n10_in_handler--;
+					dispatch_semaphore_signal(said);
+				}
+				dispatch_release(said);         // the block holds its own reference
+				if (taken) {
+					continue;
+				}
+				dispatch_semaphore_signal(_n10l3s);
+			}
+			// what was committed before runs first; a handler's commit keeps its old way
+			if (n10_aq != NULL && !inside && dispatch_get_specific(&n10_a_key) == NULL) {
+				dispatch_sync(n10_aq, ^{});
+			}
 			if (l3) {
 				dispatch_semaphore_wait(_n10l3s, DISPATCH_TIME_FOREVER);
 			}
-			n10_sw_run_begin();
-			if (n10_gallium) {
-				n10_lib.begin();        // v692 (gpu-port 109.3): one cache sync after the whole buffer
-			}
-			error = [b n10Run];
-			if (l3) {
-				uint64_t from = 0, mark = 0;
-				uint32_t job = 0;
-				const int left = n10_lib.end_later(&from, &mark, &job);
+			[self n10Commit:b start:t0 l3:l3 inside:inside done:l3 ? _n10l3s : NULL async:NO];
+		}
+	}
+}
 
-				if (left == 1 && error == nil) {
-					n10_sw_run_end(NO);
-					[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
-					_n10l3n++;
-					(void)__atomic_add_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
-					dispatch_async(_n10l3q, ^{
-						@autoreleasepool {
-							if (n10_lib.wait_job(job, 500u) != 0) {
-								__atomic_store_n(&_n10l3off, 1u, __ATOMIC_RELEASE);
-								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
-								(void)n10_lib.wait_job(job, 2000u);
-							}
-							NSError *e = nil;
+// replay, jobs, "scheduled" (unless said already: async) and the completion; slot is signalled once when the buffer no longer counts
+- (void)n10Commit:(N10MTLCommandBuffer *)b start:(uint64_t)t0 l3:(BOOL)l3 inside:(BOOL)inside done:(dispatch_semaphore_t)slot async:(BOOL)async
+{
+	NSError *error;
+	BOOL bad = NO;
 
-							if (n10_lib.finish(from, mark) != 0) {
-								__atomic_store_n(&_n10l3off, 1u, __ATOMIC_RELEASE);
-								__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
-								e = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
-							}
-							n10_in_handler++;
-							[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:e];
-							n10_in_handler--;
-						}
-						(void)__atomic_sub_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
-						dispatch_semaphore_signal(_n10l3s);
-					});
-					continue;
-				}
-				bad = left == 1 ? n10_lib.finish(from, mark) != 0 : left != 0;
-			} else if (n10_gallium) {
-				bad = n10_lib.end() != 0;
+	n10_sw_run_begin();
+	if (n10_gallium) {
+		n10_lib.begin();        // v692 (gpu-port 109.3): one cache sync after the whole buffer
+	}
+	error = [b n10Run];
+	if (l3) {
+		uint64_t from = 0, mark = 0;
+		uint32_t job = 0;
+		const int left = n10_lib.end_later(&from, &mark, &job);
+
+		if (left == 1 && error == nil) {
+			n10_sw_run_end(NO);
+			if (!async) {
+				[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
 			}
-			if (bad && error == nil) {        // v695 (gpu-port 119.3): a queued job failed
-				error = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
-			}
-			if (_n10l3q != NULL && !inside) {
-				dispatch_sync(_n10l3q, ^{});        // v702: the handlers of the buffers left before run first
-			}
-			n10_sw_run_end(error != nil);
-			// v681 (design 66.2): "scheduled" only after the GPU is done: the swap copies the surface at once
-			[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
-			if (inside && __atomic_load_n(&_n10l3pend, __ATOMIC_ACQUIRE) > 1u) {   // v703: after the buffers left before
-				dispatch_async(_n10l3q, ^{
-					@autoreleasepool {
-						n10_in_handler++;
-						[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
-						n10_in_handler--;
+			_n10l3n++;
+			(void)__atomic_add_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
+			dispatch_async(_n10l3q, ^{
+				@autoreleasepool {
+					if (n10_lib.wait_job(job, 500u) != 0) {
+						__atomic_store_n(&_n10l3off, 1u, __ATOMIC_RELEASE);
+						__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
+						(void)n10_lib.wait_job(job, 2000u);
 					}
-				});
-			} else {
+					NSError *e = nil;
+
+					if (n10_lib.finish(from, mark) != 0) {
+						__atomic_store_n(&_n10l3off, 1u, __ATOMIC_RELEASE);
+						__atomic_store_n(&_n10l3on, 0u, __ATOMIC_RELEASE);
+						e = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
+					}
+					n10_in_handler++;
+					[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:e];
+					n10_in_handler--;
+				}
+				(void)__atomic_sub_fetch(&_n10l3pend, 1u, __ATOMIC_ACQ_REL);
+				dispatch_semaphore_signal(slot);
+			});
+			return;
+		}
+		bad = left == 1 ? n10_lib.finish(from, mark) != 0 : left != 0;
+	} else if (n10_gallium) {
+		bad = n10_lib.end() != 0;
+	}
+	if (bad && error == nil) {        // v695 (gpu-port 119.3): a queued job failed
+		error = [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:nil];
+	}
+	if (!async && _n10l3q != NULL && !inside) {
+		dispatch_sync(_n10l3q, ^{});        // v702: the handlers of the buffers left before run first
+	}
+	n10_sw_run_end(error != nil);
+	// v681 (design 66.2): "scheduled" only after the GPU is done: the swap copies the surface at once
+	if (!async) {
+		[b didScheduleWithStartTime:t0 endTime:t0 error:nil];
+	}
+	// v703: after the buffers left before. v732: never waited for on the async queue (a handler may wait for a later buffer there)
+	if (async || (inside && __atomic_load_n(&_n10l3pend, __ATOMIC_ACQUIRE) > 1u)) {
+		dispatch_async(_n10l3q, ^{
+			@autoreleasepool {
 				n10_in_handler++;
 				[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
 				n10_in_handler--;
 			}
-			if (l3) {
-				dispatch_semaphore_signal(_n10l3s);
+			if (slot != NULL) {
+				dispatch_semaphore_signal(slot);
 			}
+		});
+	} else {
+		n10_in_handler++;
+		[self commandBufferDidComplete:b startTime:t0 completionTime:mach_absolute_time() error:error];
+		n10_in_handler--;
+		if (slot != NULL) {
+			dispatch_semaphore_signal(slot);
 		}
 	}
 }

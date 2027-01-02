@@ -2147,21 +2147,6 @@ __attribute__((visibility("default"))) void *n10g_surface(uint32_t surface, uint
 #endif
 }
 
-#ifndef N10_HOSTSW
-/* v729 (gpu-port 265.4): the kernel returns when a display surface is no longer shown (at most 40 ms); backboardd only */
-static void may_draw(const struct texture *t)
-{
-    static int refused;
-    uint64_t in[2] = { 17, 0 }, out[10] = { 0 };
-
-    if (refused || t->width != 1125u || t->height != 2436u || t->bpp != 4u)
-        return;
-    in[1] = n10_drm_surface_id(t->surface);
-    if (n10k_call(N10_SEL_SWITCH, in, 2, out, 10))
-        refused = 1;
-}
-#endif
-
 static void *pass_run(void *arg)
 {
     struct pass_call *c = arg;
@@ -2280,9 +2265,6 @@ static void *pass_run(void *arg)
 #endif
     n10_drm_last_status = N10_ST_DONE;
 #ifndef N10_HOSTSW
-    for (unsigned t = 0; t < count; t++)
-        if (ps.target[t] && ps.target[t]->surface)
-            may_draw(ps.target[t]);         /* v729: before the first job of this pass is sent */
     sync_surfaces(p, N10_SURF_BEFORE_GPU);
     const uint64_t t0 = now_ns();
 #endif
@@ -2581,19 +2563,6 @@ static void scanout_do(void)
             continue;
         const uint32_t id = n10_drm_surface_id(t->surface);
 
-        /* v729 (gpu-port 265): the kernel shows the surface itself: no copy, no sync here; it waits for this job before the flip */
-        in[0] = 18;
-        in[1] = id | n10_drm_last_job() << 32;
-        if (!sc_call(in, out) && out[0]) {
-            later.t[i] = later.t[--later.n];
-            t->synced = t->seeded;
-            t->mine = t->drawn;
-            __atomic_store_n(&l3_live, out[4] != 0u, __ATOMIC_RELEASE);
-            if (out[4])
-                l3_taken = 1;
-            break;
-        }
-        memset(out, 0, sizeof(out));
         in[0] = 11;
         in[1] = id;
         if (sc_call(in, out) || !out[0] || out[0] > 2u)

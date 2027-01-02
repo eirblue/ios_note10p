@@ -130,6 +130,12 @@ typedef struct { uint32_t clear, slot, color; uint64_t address; id texture; } N1
 - (NSError *)n10Run;
 @end
 
+@interface N10MTLCommandBuffer (N10Display)
+- (uint32_t)n10DisplayTarget;		// v732: N10MTLGallium.m
+@end
+int n10_async_promise(uint32_t surface);	// v732 (N10Metal.m): 1 = the kernel took the promise, the buffer may run on the queue
+void n10_async_kept(void);			// the oldest promise is kept
+
 @interface N10MTLRenderEncoder : NSObject {
 	N10MTLCommandBuffer *_n10cb;
 	id _n10tex;

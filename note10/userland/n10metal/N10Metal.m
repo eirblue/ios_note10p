@@ -118,6 +118,20 @@ static uint64_t n10_sw_op(uint64_t op, uint64_t arg)
 	return out[6];
 }
 
+// v732 (gpu-port 269.3): selector 13 op 20 / 21; only backboardd is taken
+int n10_async_promise(uint32_t surface)
+{
+	const uint64_t in[2] = { 20u, surface };
+	uint64_t out[10] = { 0 };
+
+	return n10_bb && n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 10) == 0 && out[0] == 1u;
+}
+
+void n10_async_kept(void)
+{
+	(void)n10_sw_op(21u, 0u);
+}
+
 void n10_sw_bad(uint32_t reason)
 {
 	char b[64];

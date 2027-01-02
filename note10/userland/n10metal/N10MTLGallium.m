@@ -533,7 +533,49 @@ uint32_t n10_gallium_op(const N10Op *op, uint64_t *r, uint64_t run)
 	return N10_ST_DONE;
 }
 
+// v732 (gpu-port 269.3): a surface of the display's size
+static uint32_t n10_display_of(id texture)
+{
+	N10MTLTexture *t = (N10MTLTexture *)texture;
+	IOSurfaceRef s;
+
+	if (![texture isKindOfClass:[N10MTLTexture class]] || (s = [t iosurface]) == NULL || IOSurfaceGetWidth(s) != 1125u ||
+	    IOSurfaceGetHeight(s) != 2436u) {
+		return 0u;
+	}
+	return IOSurfaceGetID(s);
+}
+
 @implementation N10MTLCommandBuffer (N10Gallium)
+// v732: the one display surface the passes draw into, 0 = none; also 0 (commit as before) with two of them, a copied or read-back one, or a blit into one
+- (uint32_t)n10DisplayTarget
+{
+	uint32_t found = 0;
+
+	for (uint32_t i = 0; i < _n10ops; i++) {
+		const N10Op *op = &_n10op[i];
+
+		if (op->clear == 3u) {
+			if (n10_display_of(((N10BlitOp *)op->texture)->b) != 0u) {
+				return 0u;
+			}
+			continue;
+		}
+		if (op->clear != 2u) {
+			continue;
+		}
+		for (uint32_t t = 0; t < N10G_TARGETS; t++) {
+			N10MTLTexture *x = (N10MTLTexture *)((N10GPass *)op->texture)->textures[t];
+			const uint32_t id = n10_display_of(x);
+
+			if (id != 0u && ((found != 0u && found != id) || [x n10IsCopy] || [x n10IsBack])) {
+				return 0u;
+			}
+			found = id != 0u ? id : found;
+		}
+	}
+	return _n10drop ? 0u : found;
+}
 - (BOOL)n10AddPass:(id)pass
 {
 	N10Op op = { 2u, 0u, 0u, 0u, pass };
