@@ -47,6 +47,13 @@ uint32_t n10_drm_surface_id(uint32_t handle);
 uint64_t n10_drm_last_job(void);                        /* the kernel's number of the last job submitted */
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
 extern uint32_t n10_drm_creates;
+/* v738 (gpu-port 278.5 item 1): a kernel buffer made by a thread that does not hold the library's lock. make: 0 = none; the next
+ * CREATE_BO of exactly this size and flags takes it. drop (with the lock): frees it if it was not taken. */
+uint32_t n10_drm_ready_make(uint64_t size, uint32_t flags);
+void n10_drm_ready_drop(uint32_t id);
+/* the largest CREATE_BO since the caller put 0 here */
+extern uint64_t n10_drm_big_size;
+extern uint32_t n10_drm_big_flags;
 /* v691 (gpu-port 105.6): ns spent mapping, and unmapping and freeing, buffers */
 extern uint64_t n10_drm_map_ns, n10_drm_free_ns, n10_drm_qf_n, n10_drm_qf_ns;
 /* v691 (105.1): gives the buffers Mesa keeps back; defined by n10bocache.py in pan_bo.c (the device build only) */

@@ -31,6 +31,7 @@ static uint64_t n10_cc_us, n10_cc_n;        // v697 (gpu-port 129.3): this threa
 // v725 (254 item 3): this thread's CPU ns at the buffer's start; sums of [0] in-time and [1] late buffers: count, wall, thread, op 11 / 12 / 15, map (us)
 static uint64_t n10_th_us;                  // v726: this buffer's thread time (commit and worker), for op 14
 static uint64_t n10_th0, n10_late[2][10];     // v726: 5..9: emit, pass change, descriptors (draw_vbo), blit, sync
+static uint64_t n10_k0_wcpu;                  // v738 (gpu-port 278.5 item 9): the library thread's CPU for this thread's calls, at run begin
 static uint32_t n10_m_n, n10_m_live, n10_m_k;
 static uint64_t n10_t_us, n10_t_lib[2], n10_t_sum[3];      // v685 (84.2): this command buffer's start and library times; pass, sync, CPU sums
 // v725 (254 item 5): the redrawn box of this buffer, and the counts by buffer interval ([0] 27-40 ms, [1] under 20 ms) and box area
@@ -437,6 +438,12 @@ void n10_sw_run_begin(void)
 	n10_s0_cop = __atomic_load_n(&n10_cop_us, __ATOMIC_RELAXED);
 	n10_t_us = n10_sw_us();
 	n10_th0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+	if (n10_lib.kinds != NULL) {
+		uint64_t k[9];
+
+		n10_lib.kinds(k);
+		n10_k0_wcpu = k[0];
+	}
 	__atomic_store_n(&n10_sw_since, n10_sw_ms(), __ATOMIC_RELEASE);
 }
 
@@ -446,10 +453,13 @@ void n10_sw_run_begin(void)
  * thread handover,state,textures,scanout rest; in 0.1 ms. "emit" is the rest of the draw time, so pass change, draw_vbo, state, textures are inside it.
  * N737G w gap=start to start end=last end to start arr=last end to submit (below 0: submitted while the last one ran) q=submit to start
  * cpu=process CPU since the last end; in 0.1 ms. arr large with cpu small = nothing arrived.
+ * k=this thread's time in the library since its last end: buffer,texture,write,read,release,pipeline,pass,other ("-": ended elsewhere)
  */
 #define N10_LONG_US     15000u
 #define N10_GAP_US      25000u
 static uint64_t n10_gap_start, n10_gap_end, n10_gap_cpu;
+// v738 (item 8): this thread's library time by kind at its last end, and that end
+static __thread uint64_t n10_gap_k[9], n10_gap_k_at;
 
 static uint64_t n10_cpu_us(void)
 {
@@ -494,11 +504,23 @@ void n10_sw_gap(uint64_t t0)
 	uint32_t w;
 
 	n10_gap_start = now;
-	if (last != 0u && n10_gap_end != 0u && now - last > N10_GAP_US && (w = n10_win_line(&win, &said, 8u)) != 0u) {
-		char b[120];
+	if (last != 0u && n10_gap_end != 0u && now - last > N10_GAP_US && (w = n10_win_line(&win, &said, 24u)) != 0u) {
+		char b[200];
 
 		(void)snprintf(b, sizeof(b), "N737G w=%u gap=%llu end=%lld arr=%lld q=%lld cpu=%llu", w, (now - last) / 100u,
 		    (long long)(now - n10_gap_end) / 100, (long long)(at - n10_gap_end) / 100, (long long)(now - at) / 100, (n10_cpu_us() - n10_gap_cpu) / 100u);
+		const size_t len = strlen(b);
+
+		if (n10_lib.kinds != NULL && n10_gap_k_at == n10_gap_end) {
+			uint64_t k[9];
+
+			n10_lib.kinds(k);
+#define K(i) (unsigned)((k[i] - n10_gap_k[i]) / 100000u)
+			(void)snprintf(b + len, sizeof(b) - len, " k=%u,%u,%u,%u,%u,%u,%u,%u", K(1), K(2), K(3), K(4), K(5), K(6), K(7), K(8));
+#undef K
+		} else {
+			(void)snprintf(b + len, sizeof(b) - len, " k=-");
+		}
 		n10_win_note(b);
 	}
 }
@@ -567,8 +589,16 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	m[22] = c[N10G_US_HW];          // v695 (gpu-port 119.5): the GPU's own job times
 	m[23] = n10_cc_us;              // v697 (129.3): the last four are printed as sums, not means
 	m[24] = n10_cc_n;
+	uint64_t own = c[N10G_NS_WCPU];         // v738 (item 9): without the worker's time for other threads' calls
+
+	if (n10_lib.kinds != NULL) {
+		uint64_t k[9];
+
+		n10_lib.kinds(k);
+		own = k[0] - n10_k0_wcpu;
+	}
 	{	// v725: standing time = wall - thread; late = the buffer was open (encode before the commit + this) for more than a frame
-		const uint64_t th = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - n10_th0 + c[N10G_NS_WCPU]) / 1000u;
+		const uint64_t th = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - n10_th0 + own) / 1000u;
 		uint64_t *l = n10_late[n10_cc_us + us > 16667u ? 1 : 0];
 
 		n10_th_us = th;
@@ -790,6 +820,10 @@ void n10_sw_run_end(int failed)
 	n10_measure(us, pass, sync, m);
 	n10_gap_end = n10_sw_us();
 	n10_gap_cpu = n10_cpu_us();
+	if (n10_lib.kinds != NULL) {
+		n10_lib.kinds(n10_gap_k);
+		n10_gap_k_at = n10_gap_end;
+	}
 	n10_damage_end();
 	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs
 		// v707 (gpu-port 178.1 item 2): and in the high half the us this buffer was open (encode before the commit, then until now)

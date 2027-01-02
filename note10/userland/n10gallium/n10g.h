@@ -13,6 +13,10 @@
 
 typedef void (*n10g_say_fn)(const char *line);
 
+/* v738 (gpu-port 278.5 items 8, 9), the calling thread's own, totals in ns: [0] the library thread's CPU time for its calls; [1..8] its
+ * time in the library by kind: buffer, texture, write, read, release, pipeline, pass, other */
+void n10g_kinds(uint64_t out[9]);
+
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);
 /* 2D with 1..floor(log2(max side))+1 levels; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1, 30, 43, 23, 25 or 105; height 0 = 1D (one level) */

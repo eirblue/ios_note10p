@@ -3,6 +3,7 @@
  * and returns; drain waits for all of them in order, at a fence wait and a cache sync of a surface they use. v697 (129.1): a full queue
  * waits for the oldest job only, a wait for a buffer for the jobs up to the last one that uses it. N10_QUEUE_JOBS=0: SUBMIT waits, as before. */
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -53,6 +54,68 @@ static unsigned comp_depth;
 uint64_t n10_drm_maps, n10_drm_map_kb, n10_drm_map_max_ns;
 uint32_t n10_comp_tag, n10_comp_draw, n10_comp_listed;
 struct n10_comp_rec n10_comp_list[N10_COMP_LIST];
+
+/* v738 (gpu-port 278.5 item 1): the ready buffers: not yet Mesa's, so not in bos */
+#define READY_MAX 4u
+static pthread_mutex_t ready_lk = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t id, handle, flags; uint64_t size, va; } ready[READY_MAX];     /* id 0 = free */
+static uint32_t ready_ids;
+uint64_t n10_drm_big_size;
+uint32_t n10_drm_big_flags;
+
+uint32_t n10_drm_ready_make(uint64_t size, uint32_t flags)
+{
+    uint64_t in[3] = { size, flags, 0 }, out[2] = { 0, 0 };
+    uint32_t id = 0;
+
+    if (n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS)
+        return 0;                               /* the ordinary create asks again and reports */
+    pthread_mutex_lock(&ready_lk);
+    for (unsigned i = 0; i < READY_MAX && !id; i++)
+        if (!ready[i].id) {
+            ready_ids += !(ready_ids + 1u);     /* never 0 */
+            ready[i].id = id = ++ready_ids;
+            ready[i].handle = (uint32_t)out[0];
+            ready[i].flags = flags;
+            ready[i].size = size;
+            ready[i].va = out[1];
+        }
+    pthread_mutex_unlock(&ready_lk);
+    if (!id) {                                  /* no place: never used by a job, so the kernel takes it back */
+        uint64_t h = out[0];
+
+        (void)n10k_call(N10_SEL_BO_FREE, &h, 1, NULL, 0);
+    }
+    return id;
+}
+
+/* a ready buffer of exactly this size and flags: 1 = taken */
+static int ready_take(uint64_t size, uint32_t flags, uint64_t out[2])
+{
+    int got = 0;
+
+    pthread_mutex_lock(&ready_lk);
+    for (unsigned i = 0; i < READY_MAX && !got; i++)
+        if (ready[i].id && ready[i].size == size && ready[i].flags == flags) {
+            out[0] = ready[i].handle;
+            out[1] = ready[i].va;
+            ready[i].id = 0;
+            got = 1;
+        }
+    pthread_mutex_unlock(&ready_lk);
+    return got;
+}
+
+static uint64_t ready_bytes(void)
+{
+    uint64_t n = 0;
+
+    pthread_mutex_lock(&ready_lk);
+    for (unsigned i = 0; i < READY_MAX; i++)
+        n += ready[i].id ? ready[i].size : 0;
+    pthread_mutex_unlock(&ready_lk);
+    return n;
+}
 
 static uint64_t slow_ns(void)
 {
@@ -164,7 +227,12 @@ static int create_bo(struct drm_panfrost_create_bo *c)
     uint64_t in[3] = { c->size, c->flags & PANFROST_BO_NOEXEC ? N10_BO_NOEXEC : 0, 0 }, out[2] = { 0, 0 };
 
     const uint64_t t0 = slow_ns();
-    int failed = n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS;
+    int failed = !ready_take(c->size, (uint32_t)in[1], out) && (n10k_call(N10_SEL_BO_CREATE, in, 3, out, 2) || out[0] >= N10_BOS);
+
+    if (!failed && c->size > n10_drm_big_size) {
+        n10_drm_big_size = c->size;
+        n10_drm_big_flags = (uint32_t)in[1];
+    }
 
     if (failed && nqueued) {            /* v695: handles and bytes freed meanwhile come back */
         (void)n10_drm_drain();
@@ -374,7 +442,7 @@ uint32_t n10_drm_live(void)
 
 uint64_t n10_drm_bytes(void)
 {
-    uint64_t n = 0;
+    uint64_t n = ready_bytes();
 
     for (unsigned i = 0; i < N10_BOS; i++)
         n += bos[i].live && !bos[i].surface ? bos[i].bytes : 0;     /* v688 (design 93.1): surfaces have their own kernel limit */
@@ -406,6 +474,28 @@ int drmCloseBufferHandle(int fd, uint32_t handle)
     const int failed = n10k_call(N10_SEL_BO_FREE, &in, 1, NULL, 0) != 0;
     n10_drm_free_ns += slow_ns() - t0;
     return failed ? err(EIO) : 0;
+}
+
+void n10_drm_ready_drop(uint32_t id)
+{
+    uint64_t h = N10_BOS;
+
+    pthread_mutex_lock(&ready_lk);
+    for (unsigned i = 0; id && i < READY_MAX; i++)
+        if (ready[i].id == id) {
+            h = ready[i].handle;
+            ready[i].id = 0;
+        }
+    pthread_mutex_unlock(&ready_lk);
+    if (h >= N10_BOS)
+        return;
+    if (nqueued) {                              /* as drmCloseBufferHandle: the kernel refuses BO_FREE while a job is queued */
+        dead[ndead++] = (uint32_t)h;
+        if (ndead == DEAD_MAX)
+            (void)n10_drm_drain();
+        return;
+    }
+    (void)n10k_call(N10_SEL_BO_FREE, &h, 1, NULL, 0);
 }
 
 int drmIoctl(int fd, unsigned long request, void *arg)

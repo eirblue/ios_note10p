@@ -54,6 +54,17 @@ static void drop_later(struct texture *t);   /* v703 (160.1) */
 static int reserve_left(uint64_t need);        /* v692 (109.1) */
 /* v689 (gpu-port 97.1), the calling thread's own: lock wait ns, then what n10_drm_slow counts during its calls */
 static __thread uint64_t mine[7];
+/* v738 (gpu-port 278.5 items 7-9): the calls by kind. Per thread: the CPU time of the worker for its own calls, its time in calls by kind */
+enum { KD_BUFFER, KD_TEXTURE, KD_WRITE, KD_READ, KD_RELEASE, KD_PIPELINE, KD_PASS, KD_OTHER, KD_N };
+static __thread uint64_t own_wcpu, kind_ns[KD_N];
+static __thread unsigned copy_kind = KD_WRITE;     /* of the copy calls in progress */
+#ifndef N10_HOSTSW
+static unsigned kind_of(void *(*fn)(void *));
+/* per window, who held the library's lock and for how long */
+static struct { pthread_mutex_t lk; uint64_t ns[KD_N], longest; uint32_t n[KD_N], kind; } hold = { .lk = PTHREAD_MUTEX_INITIALIZER };
+static uint32_t window_now(int *lockfree);
+static int lockfree_on(void);
+#endif
 #ifndef N10_HOSTSW
 static uint64_t now_ns(void);
 #endif
@@ -160,8 +171,8 @@ static int up(void)
 
 /* ---- every call on the one 8 MiB thread of the library, one at a time (v691, gpu-port 105.3: made once, not per call) ---- */
 
-static struct { pthread_mutex_t lock; pthread_cond_t go, done; void *(*fn)(void *); void *arg; uint64_t start, end; int up; } work = {
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0, 0 };
+static struct { pthread_mutex_t lock; pthread_cond_t go, done; void *(*fn)(void *); void *arg; uint64_t start, end, cpu; int up; } work = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0, 0, 0 };
 
 static void *worker(void *unused)
 {
@@ -179,7 +190,8 @@ static void *worker(void *unused)
 #endif
         fn(arg);
 #ifndef N10_HOSTSW
-        counted[N10G_NS_WCPU] += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0;    /* v725 (254 item 3) */
+        work.cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0;
+        counted[N10G_NS_WCPU] += work.cpu;                   /* v725 (254 item 3) */
 #endif
         work.end = T_NS();
         pthread_mutex_lock(&work.lock);
@@ -207,6 +219,30 @@ static int worker_up(void)
     return work.up;
 }
 
+#ifndef N10_HOSTSW
+/*
+ * v738 (gpu-port 278.5 item 3): with "gpu lockfree on" a call first takes its turn in a first-in first-out mutex, so a row of short calls
+ * cannot take the library's lock again and again ahead of a thread that waits. The library's lock alone excludes, so the switch can change
+ * at any time.
+ */
+#ifndef PTHREAD_MUTEX_POLICY_FAIRSHARE_NP
+#define PTHREAD_MUTEX_POLICY_FAIRSHARE_NP 1
+int pthread_mutexattr_setpolicy_np(pthread_mutexattr_t *, int);
+#endif
+static pthread_mutex_t turn;
+static int turn_made;
+
+static void turn_make(void)
+{
+    pthread_mutexattr_t a;
+
+    if (pthread_mutexattr_init(&a))
+        return;
+    turn_made = !pthread_mutexattr_setpolicy_np(&a, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP) && !pthread_mutex_init(&turn, &a);
+    pthread_mutexattr_destroy(&a);
+}
+#endif
+
 static int on_thread(void *(*fn)(void *), void *arg)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -214,11 +250,21 @@ static int on_thread(void *(*fn)(void *), void *arg)
 
 #ifndef N10_HOSTSW
     const uint64_t w0 = now_ns();
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    const unsigned kind = kind_of(fn);
+
+    (void)pthread_once(&once, turn_make);
+    const int fair = turn_made && lockfree_on();
+
+    if (fair)
+        pthread_mutex_lock(&turn);
 #endif
 
     pthread_mutex_lock(&lock);
 #ifndef N10_HOSTSW
-    mine[0] += now_ns() - w0;
+    const uint64_t got = now_ns();
+
+    mine[0] += got - w0;
     uint64_t before[6], after[6];
 
     n10_drm_slow(before);
@@ -234,14 +280,29 @@ static int on_thread(void *(*fn)(void *), void *arg)
             pthread_cond_wait(&work.done, &work.lock);
         pthread_mutex_unlock(&work.lock);
         counted[N10G_NS_THREAD] += work.start - t0 + (T_NS() - work.end);
+        own_wcpu += work.cpu;
         r = 0;
     }
 #ifndef N10_HOSTSW
     n10_drm_slow(after);
     for (unsigned i = 0; i < 6u; i++)
         mine[i + 1u] += after[i] - before[i];
+    const uint64_t let = now_ns();
 #endif
     pthread_mutex_unlock(&lock);
+#ifndef N10_HOSTSW
+    if (fair)
+        pthread_mutex_unlock(&turn);
+    kind_ns[kind] += let - w0;
+    pthread_mutex_lock(&hold.lk);
+    hold.n[kind]++;
+    hold.ns[kind] += let - got;
+    if (let - got > hold.longest) {
+        hold.longest = let - got;
+        hold.kind = kind;
+    }
+    pthread_mutex_unlock(&hold.lk);
+#endif
     return r;
 }
 
@@ -349,6 +410,7 @@ struct texture {
     uint32_t depth;                     /* v689 (gpu-port 97.3): a 3D texture's depth, else 0 */
     uint32_t synced, seeded, seed;      /* v692: drawn into by us and synced since, with the surface's seed of that draw */
     uint32_t drawn, mine, cleaned;      /* v693 (114.3): LIVE period of our last draw, the same once synced, command buffer of the last clean */
+    uint32_t used, copying;             /* v738: a pass, blit or view has had it; copies that run outside the lock */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -425,18 +487,89 @@ struct make_call {
     const struct texture *of;           /* v684: the texture a view is of */
     const struct n10g_sampler_desc *sampler;
     void *result;
+    uint32_t ready;                     /* v738: the buffer made before the lock, and its size */
+    uint64_t ready_size;
 };
 
-static void *buffer_run(void *arg)
+#ifndef N10_HOSTSW
+/* v738 (gpu-port 278.5 item 1): what Mesa asked for last time for a kind (format 0 = a buffer of "width" bytes) */
+#define N10_READY_MIN   (256u << 10)
+static struct { pthread_mutex_t lk; unsigned next; struct { uint32_t format, width, height, levels, flags; uint64_t size; } k[32]; }
+    kinds = { .lk = PTHREAD_MUTEX_INITIALIZER };
+
+static int kind_at(uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(kinds.k); i++)
+        if (kinds.k[i].size && kinds.k[i].format == format && kinds.k[i].width == width && kinds.k[i].height == height &&
+            kinds.k[i].levels == levels)
+            return (int)i;
+    return -1;
+}
+
+static void kind_seen(uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
+{
+    if (n10_drm_big_size < N10_READY_MIN)
+        return;
+    pthread_mutex_lock(&kinds.lk);
+    int i = kind_at(format, width, height, levels);
+
+    if (i < 0)
+        i = (int)(kinds.next++ % ARRAY_SIZE(kinds.k));
+    kinds.k[i].format = format;
+    kinds.k[i].width = width;
+    kinds.k[i].height = height;
+    kinds.k[i].levels = levels;
+    kinds.k[i].flags = n10_drm_big_flags;
+    kinds.k[i].size = n10_drm_big_size;
+    pthread_mutex_unlock(&kinds.lk);
+}
+
+/* on the calling thread, without the library's lock */
+static void ready_for(struct make_call *c, unsigned kind, uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
+{
+    uint64_t size = 0;
+    uint32_t flags = 0;
+
+    if (!lockfree_on())
+        return;
+    pthread_mutex_lock(&kinds.lk);
+    const int i = kind_at(format, width, height, levels);
+
+    if (i >= 0) {
+        size = kinds.k[i].size;
+        flags = kinds.k[i].flags;
+    }
+    pthread_mutex_unlock(&kinds.lk);
+    if (!size)
+        return;
+    const uint64_t t0 = now_ns();
+
+    c->ready = n10_drm_ready_make(size, flags);
+    c->ready_size = c->ready ? size : 0;
+    kind_ns[kind] += now_ns() - t0;
+}
+#endif
+
+/* the limit check counts the ready buffer already */
+static uint64_t still_needed(const struct make_call *c, uint64_t need)
+{
+    return need > c->ready_size ? need - c->ready_size : 0;
+}
+
+static void buffer_make(void *arg)
 {
     struct make_call *c = arg;
     struct buffer *o;
     struct pipe_box box;
 
-    if (!c->bytes || c->bytes > N10_BO_MAX || up() || !reserve_left(c->bytes) || !(o = calloc(1, sizeof(*o))))
-        return NULL;
+    if (!c->bytes || c->bytes > N10_BO_MAX || up() || !reserve_left(still_needed(c, c->bytes)) ||
+        !(o = calloc(1, sizeof(*o))))
+        return;
     o->kind = K_BUFFER;
     o->bytes = c->bytes;
+#ifndef N10_HOSTSW
+    n10_drm_big_size = 0;
+#endif
     o->r = buffer_resource(c->bytes, PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT);
     if (o->r) {
         u_box_1d(0, (int)c->bytes, &box);
@@ -447,11 +580,24 @@ static void *buffer_run(void *arg)
     if (!o->map) {
         pipe_resource_reference(&o->r, NULL);
         free(o);
-        return NULL;
+        return;
     }
+#ifdef N10_HOSTSW
     memset(o->map, 0, c->bytes);
+#else
+    /* v738 (item 4): the kernel gives a new buffer zeroed, and these never come from Mesa's cache */
+    kind_seen(0, (uint32_t)c->bytes, 0, 0);
+#endif
     listed(o);
     c->result = o;
+}
+
+static void *buffer_run(void *arg)
+{
+    buffer_make(arg);
+#ifndef N10_HOSTSW
+    n10_drm_ready_drop(((struct make_call *)arg)->ready);
+#endif
     return NULL;
 }
 
@@ -460,6 +606,10 @@ __attribute__((visibility("default"))) void *n10g_buffer(size_t bytes, void **co
     struct make_call c = { .bytes = bytes };
 
     *contents = NULL;
+#ifndef N10_HOSTSW
+    if (bytes >= N10_READY_MIN && bytes <= N10_BO_MAX)
+        ready_for(&c, KD_BUFFER, 0, (uint32_t)bytes, 0, 0);
+#endif
     if (on_thread(buffer_run, &c) || !c.result)
         return NULL;
     *contents = ((struct buffer *)c.result)->map;
@@ -537,8 +687,19 @@ static void *texture_run(void *arg)
 
     (void)format_of(c->format, &bpp);
     /* mip levels add at most a third */
-    if (!up() && reserve_left((uint64_t)c->width * (c->height ? c->height : 1u) * bpp * (c->levels > 1u ? 4u : 3u) / 3u))
+    if (!up() && reserve_left(still_needed(c, (uint64_t)c->width * (c->height ? c->height : 1u) * bpp * (c->levels > 1u ? 4u : 3u) / 3u))) {
+#ifndef N10_HOSTSW
+        n10_drm_big_size = 0;
+#endif
         c->result = texture_new(c->format, c->width, c->height, c->levels);
+#ifndef N10_HOSTSW
+        if (c->result)
+            kind_seen(c->format, c->width, c->height, c->levels);
+#endif
+    }
+#ifndef N10_HOSTSW
+    n10_drm_ready_drop(c->ready);
+#endif
     return NULL;
 }
 
@@ -546,6 +707,9 @@ __attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint3
 {
     struct make_call c = { .format = format, .width = width, .height = height, .levels = levels };
 
+#ifndef N10_HOSTSW
+    ready_for(&c, KD_TEXTURE, format, width, height, levels);
+#endif
     return on_thread(texture_run, &c) ? NULL : c.result;
 }
 
@@ -658,6 +822,7 @@ static void *view_run(void *arg)
     o->surface = t->surface;
     o->format = c->format;
     pipe_resource_reference(&o->r, t->r);
+    ((struct texture *)t)->used = o->used = 1;      /* v738: two objects of one resource: neither is written outside the lock */
     listed(o);
     c->result = o;
     return NULL;
@@ -710,7 +875,7 @@ static void *copy_run(void *arg)
     /* v695 (119.3): the CPU reads and writes what queued jobs use. v728 (gpu-port 262 item 1b): not for a write of the whole texture:
      * the map discards, and Mesa writes into another buffer while a job uses the old one (n10spare.py) */
     n10_drm_place = c->write ? N10_PW_WRITE : N10_PW_READ;
-    if (!(c->write && t->levels == 1u && !c->level && !c->x && !c->y && c->w == t->width && c->h == t->height))
+    if (t->copying || !(c->write && t->levels == 1u && !c->level && !c->x && !c->y && c->w == t->width && c->h == t->height))
         (void)n10_drm_drain();
 #endif
     u_box_2d(c->x, c->y, c->w, c->h, &box);
@@ -746,11 +911,148 @@ static void *copy_placed(void *arg)
     return r;
 }
 
+#ifndef N10_HOSTSW
+/*
+ * v738 (gpu-port 278.5 item 2): a large write into a texture that no pass, blit or view has had, and every read-back: the library's lock
+ * is held only to map and to unmap; the rows are copied on the calling thread. The resource is referenced meanwhile, so the mapping stays.
+ * A context made again meanwhile has taken the transfer: the copy then ends in an error.
+ */
+#define N10_UNLOCKED_MIN    (64u << 10)
+struct map_call {
+    struct texture *t;
+    uint32_t level, x, y, w, h;
+    size_t row;
+    int write, result;                  /* 1 = the locked way */
+    uint64_t job, mark, waited;         /* a read: the jobs submitted so far */
+    struct pipe_transfer *tr;
+    struct pipe_resource *held;
+    uint8_t *map;
+    size_t stride, len;
+    struct map_call *next;
+};
+static struct map_call *maps_open;      /* the worker's */
+
+static void *mark_run(void *arg)
+{
+    struct map_call *c = arg;
+
+    c->mark = n10_drm_mark();
+    c->job = n10_drm_queued() ? n10_drm_last_job() : 0;
+    return NULL;
+}
+
+static void *map_run(void *arg)
+{
+    struct map_call *c = arg;
+    struct texture *t = c->t;
+    struct pipe_box box;
+
+    if (!t || t->kind != K_TEXTURE)
+        return NULL;
+    if (t->height == 1 && c->h == 1 && !c->row)
+        c->row = (size_t)c->w * t->bpp;
+    if (!gctx || t->surface || t->depth || (c->write && t->used) || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
+        c->row < (size_t)c->w * t->bpp)
+        return NULL;                    /* the locked way refuses or does it */
+    n10_drm_place = c->write ? N10_PW_WRITE : N10_PW_READ;
+    if (!c->write) {
+        if (c->job) {
+            n10_drm_pw_ns[N10_PW_READ] += c->waited;
+            n10_drm_pw_n[N10_PW_READ]++;
+        }
+        (void)n10_drm_wait_to(c->mark, c->mark);        /* an empty range: a failed job stays for the pass that reports it */
+    }
+    u_box_2d(c->x, c->y, c->w, c->h, &box);
+    c->map = gctx->texture_map(gctx, t->r, c->level, c->write ? PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE : PIPE_MAP_READ, &box, &c->tr);
+    n10_drm_place = N10_PW_OTHER;
+    if (!c->map) {
+        c->result = -1;
+        return NULL;
+    }
+    c->stride = c->tr->stride;
+    c->len = (size_t)c->w * t->bpp;
+    pipe_resource_reference(&c->held, t->r);
+    t->copying++;
+    c->next = maps_open;
+    maps_open = c;
+    c->result = 0;
+    return NULL;
+}
+
+static void *unmap_run(void *arg)
+{
+    struct map_call *c = arg;
+
+    for (struct map_call **p = &maps_open; *p; p = &(*p)->next)
+        if (*p == c) {
+            *p = c->next;
+            break;
+        }
+    if (c->tr)
+        gctx->texture_unmap(gctx, c->tr);
+    else
+        c->result = -1;                 /* the context was lost meanwhile */
+    pipe_resource_reference(&c->held, NULL);
+    c->t->copying--;
+    return NULL;
+}
+
+/* 0 = done, -1 = failed, 1 = take the locked way */
+static int copy_unlocked(struct map_call *c, void *data)
+{
+    const unsigned kind = c->write ? KD_WRITE : KD_READ;
+
+    copy_kind = kind;
+    if (!c->write) {
+        if (on_thread(mark_run, c))
+            return 1;
+        if (c->job) {
+            uint64_t in[2] = { c->job, 5000 }, out[4] = { 0 };
+            const uint64_t t0 = now_ns();
+
+            (void)n10k_call(N10_SEL_WAIT, in, 2, out, 4);
+            c->waited = now_ns() - t0;
+            kind_ns[kind] += c->waited;
+        }
+    }
+    c->result = 1;
+    if (on_thread(map_run, c))
+        return 1;
+    if (c->result)
+        return c->result;
+    const uint64_t t0 = now_ns();
+    struct rows_call r = { c->write ? c->map : data, c->write ? (const uint8_t *)data : c->map, c->write ? c->stride : c->row,
+                           c->write ? c->row : c->stride, c->len, c->h };
+
+    if (!c->write && (size_t)c->h * c->len >= 1u << 20) {
+        dispatch_apply_f(4u, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &r, rows_run);
+    } else {
+        for (uint32_t y = 0; y < c->h; y++)
+            memcpy(r.to + (size_t)y * r.to_row, r.from + (size_t)y * r.from_row, r.len);
+    }
+    kind_ns[kind] += now_ns() - t0;
+    return on_thread(unmap_run, c) ? -1 : c->result;
+}
+#endif
+
 __attribute__((visibility("default"))) int n10g_write(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                                       const void *data, size_t row)
 {
     struct copy_call c = { texture, level, x, y, w, h, (void *)data, row, 1, -1 };
 
+#ifndef N10_HOSTSW
+    const struct texture *t = texture;
+
+    if (data && t && t->kind == K_TEXTURE && (uint64_t)w * h * t->bpp >= N10_UNLOCKED_MIN && lockfree_on()) {
+        struct map_call m = { .t = texture, .level = level, .x = x, .y = y, .w = w, .h = h, .row = row, .write = 1 };
+        const int r = copy_unlocked(&m, (void *)data);
+
+        if (r <= 0)
+            return r;
+    }
+#endif
+
+    copy_kind = KD_WRITE;
     return on_thread(copy_placed, &c) ? -1 : c.result;
 }
 
@@ -759,6 +1061,17 @@ __attribute__((visibility("default"))) int n10g_read(void *texture, uint32_t lev
 {
     struct copy_call c = { texture, level, x, y, w, h, data, row, 0, -1 };
 
+#ifndef N10_HOSTSW
+    if (data && texture && lockfree_on()) {
+        struct map_call m = { .t = texture, .level = level, .x = x, .y = y, .w = w, .h = h, .row = row };
+        const int r = copy_unlocked(&m, data);
+
+        if (r <= 0)
+            return r;
+    }
+#endif
+
+    copy_kind = KD_READ;
     return on_thread(copy_placed, &c) ? -1 : c.result;
 }
 
@@ -1340,6 +1653,8 @@ static int bind_stage(const struct pipeline *p, const struct n10g_draw *d, int s
             if (!t && p->constant[s][i])            /* v679: softpipe samples the unit's own texture */
                 t = s ? d->ftex[p->constant_texture[s][i]] : d->vtex[p->constant_texture[s][i]];
             const int three = p->three[s] >> i & 1;
+            if (t && t->kind == K_TEXTURE)
+                t->used = 1;                                    /* v738 */
             if (!t)
                 t = three ? ps.blank3 : ps.blank;
             else if (t->kind == K_TEXTURE && (t->depth != 0) != three)     /* v689: the dimension is part of the instruction */
@@ -1586,6 +1901,13 @@ static void context_again(void)
                 pipeline_drop((struct pipeline *)h);
             }
         }
+#ifndef N10_HOSTSW
+        for (struct map_call *m = maps_open; m; m = m->next)        /* v738: before the context that owns the transfers goes */
+            if (m->tr) {
+                gctx->texture_unmap(gctx, m->tr);
+                m->tr = NULL;
+            }
+#endif
         if (ps.plain)
             gctx->delete_sampler_state(gctx, ps.plain);
         ps.plain = NULL;
@@ -1801,6 +2123,70 @@ __attribute__((visibility("default"))) uint32_t n10g_l3(void)
  * v734 (gpu-port 273.1 3): from 20 ms while an "fps on" window runs (op 19 place 255 asks for its number), 16 lines a window; map calls apart */
 static __thread uint64_t cb_t0, cb_slow[6], cb_map, cb_maps, cb_map_kb;
 
+/* v738: op 19 place 255: out[0] = the "fps on" window, out[1] = "gpu lockfree" (2 = off). Asked at most every 50 ms. */
+static uint32_t win_now, lockfree_now = 1u;
+
+static uint32_t window_now(int *lockfree)
+{
+    static uint64_t asked;
+    const uint64_t now = now_ns();
+
+    if (now - __atomic_load_n(&asked, __ATOMIC_RELAXED) >= 50000000u) {
+        uint64_t in[2] = { 19, 255 }, out[10] = { 0 };
+
+        __atomic_store_n(&asked, now, __ATOMIC_RELAXED);
+        if (!n10k_call(N10_SEL_SWITCH, in, 2, out, 10)) {
+            __atomic_store_n(&win_now, (uint32_t)out[0], __ATOMIC_RELAXED);
+            __atomic_store_n(&lockfree_now, out[1] == 2u ? 0u : 1u, __ATOMIC_RELAXED);
+        }
+    }
+    if (lockfree)
+        *lockfree = (int)__atomic_load_n(&lockfree_now, __ATOMIC_RELAXED);
+    return __atomic_load_n(&win_now, __ATOMIC_RELAXED);
+}
+
+static int lockfree_on(void)
+{
+    int on = 1;
+
+    (void)window_now(&on);
+    return on;
+}
+
+/* v738 (gpu-port 278.5 item 7): when a window has ended, who held the library's lock in it: calls and time in 0.1 ms by kind
+ * (buffer, texture, write, read, release, pipeline, pass, other), and the longest hold with its kind */
+static void hold_line(void)
+{
+    static uint32_t window;
+    const uint32_t w = window_now(NULL);
+    uint64_t ns[KD_N], longest;
+    uint32_t n[KD_N], kind, was;
+    char text[160];
+
+    pthread_mutex_lock(&hold.lk);
+    was = window;
+    if (w == was) {
+        pthread_mutex_unlock(&hold.lk);
+        return;
+    }
+    window = w;
+    memcpy(ns, hold.ns, sizeof(ns));
+    memcpy(n, hold.n, sizeof(n));
+    longest = hold.longest;
+    kind = hold.kind;
+    memset(hold.ns, 0, sizeof(hold.ns));
+    memset(hold.n, 0, sizeof(hold.n));
+    hold.longest = 0;
+    pthread_mutex_unlock(&hold.lk);
+    if (!was)
+        return;
+#define M(i) (uint32_t)(ns[i] / 100000u)
+    snprintf(text, sizeof(text), "N738H w=%u n=%u,%u,%u,%u,%u,%u,%u,%u t=%u,%u,%u,%u,%u,%u,%u,%u max=%u/%u", was, n[0], n[1], n[2], n[3], n[4],
+             n[5], n[6], n[7], M(0), M(1), M(2), M(3), M(4), M(5), M(6), M(7), (uint32_t)(longest / 100000u), kind);
+#undef M
+    note(text);
+}
+
 /* v729 (gpu-port 266 item 3): the waits for the GPU by place, as totals (op 19, backboardd only); the kernel prints them per fps window */
 static void waits_line(void)
 {
@@ -1829,6 +2215,7 @@ static void cb_end(void)
     uint64_t s[6];
     char text[160];
 
+    hold_line();
     waits_line();
     /* v735 (gpu-port 275.7 item 5): the shaders compiled so far in this process, each once (hash only; d = at a draw) */
     static uint32_t comp_said;
@@ -2220,6 +2607,7 @@ static void *pass_run(void *arg)
             continue;
         if (ps.target[t]->kind != K_TEXTURE || ps.target[t]->depth)     /* v689: no drawing into a 3D texture */
             return NULL;
+        ps.target[t]->used = 1;                                 /* v738 */
         ps.level[t] = p->level[t];
         if (ps.level[t] >= ps.target[t]->levels) {
             note("N685G pass refused: a level outside the texture");
@@ -2423,6 +2811,7 @@ static void *blit_run(void *arg)
         return NULL;
     }
     c->result = -2;
+    s->used = d->used = 1;                                      /* v738 */
 #ifdef N10_HOSTSW
     if (failed_before || up())
         return NULL;
@@ -2721,6 +3110,12 @@ __attribute__((visibility("default"))) void n10g_set_say(n10g_say_fn say)
     sayer = say;
 }
 
+__attribute__((visibility("default"))) void n10g_kinds(uint64_t out[9])
+{
+    out[0] = own_wcpu;
+    memcpy(out + 1, kind_ns, sizeof(kind_ns));
+}
+
 /* v689 (gpu-port 97.1), the calling thread's totals since it started: lock ns, WAIT ns, BO_CREATE ns, buffers, bytes, compiles, compile ns */
 __attribute__((visibility("default"))) void n10g_slow(uint64_t out[7])
 {
@@ -2788,3 +3183,27 @@ __attribute__((visibility("default"))) void n10g_survey(const void *bc, size_t l
 
     (void)on_thread(survey_run, &c);
 }
+
+#ifndef N10_HOSTSW
+/* v738: the kind of a call, for the holder and the time totals */
+static unsigned kind_of(void *(*fn)(void *))
+{
+    if (fn == buffer_run)
+        return KD_BUFFER;
+    if (fn == texture_run || fn == texture3_run || fn == view_run || fn == surface_run || fn == surface_again)
+        return KD_TEXTURE;
+    if (fn == copy3_run)
+        return KD_WRITE;
+    if (fn == copy_placed)
+        return copy_kind;
+    if (fn == mark_run || fn == map_run || fn == unmap_run)
+        return copy_kind;
+    if (fn == release_run)
+        return KD_RELEASE;
+    if (fn == pipeline_run || fn == sampler_run)
+        return KD_PIPELINE;
+    if (fn == pass_run || fn == blit_timed)
+        return KD_PASS;
+    return KD_OTHER;
+}
+#endif
