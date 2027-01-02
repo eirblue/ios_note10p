@@ -36,6 +36,8 @@ uint64_t n10_drm_qf_n, n10_drm_qf_ns;       /* v697 (129.3): waits because the q
 uint32_t n10_drm_queue_bad;             /* the first bad status since it was last taken */
 uint32_t n10_drm_flush_only;            /* a fence wait does not drain (finish_frame inside an open command buffer) */
 uint64_t n10_drm_hw_us;                 /* 119.5: GPU time of the done jobs */
+uint32_t n10_drm_place, n10_drm_pw_n[N10_PW_N];   /* v728: the waits by place */
+uint64_t n10_drm_pw_ns[N10_PW_N];
 /* v702 (L3, C52), v703: the numbers (as done counts, from 1) of the last failed jobs, for n10_drm_wait_to */
 #define BAD_MAX 64u
 static uint64_t bad_job[BAD_MAX];
@@ -191,6 +193,7 @@ static int create_bo(struct drm_panfrost_create_bo *c)
 static int wait_oldest(uint32_t n)
 {
     int lost = 0;
+    const uint64_t w0 = n ? slow_ns() : 0;
 
     for (uint32_t i = 0; i < n; i++) {
         uint64_t wait[2] = { queued[i], WAIT_MS }, r[4] = { N10_ST_PENDING, 0, 0, 0 };
@@ -209,6 +212,10 @@ static int wait_oldest(uint32_t n)
         else if (!n10_drm_queue_bad)
             n10_drm_queue_bad = st;
         n10_drm_last_status = n10_drm_queue_bad ? n10_drm_queue_bad : st;   /* a later good job does not clear it */
+    }
+    if (n) {
+        n10_drm_pw_ns[n10_drm_place] += slow_ns() - w0;
+        n10_drm_pw_n[n10_drm_place]++;
     }
     done += n;
     nqueued -= n;
@@ -298,7 +305,11 @@ static int submit(const struct drm_panfrost_submit *s)
     if (nqueued == N10_QUEUE) {
         const uint64_t t0 = slow_ns();
 
+        const uint32_t was = n10_drm_place;
+
+        n10_drm_place = N10_PW_FULL;
         (void)wait_oldest(1);
+        n10_drm_place = was;
         n10_drm_qf_n++;
         n10_drm_qf_ns += slow_ns() - t0;
     }
@@ -406,7 +417,14 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             return 0;
         if (!w->timeout_ns)                             /* v695: Mesa's cache asks before it reuses a buffer */
             return err(ETIMEDOUT);
-        return wait_oldest((uint32_t)(last[i] - done)) ? err(EIO) : 0;
+        const uint32_t was = n10_drm_place;
+
+        if (was == N10_PW_OTHER)
+            n10_drm_place = N10_PW_MAP;         /* v728: Mesa maps a busy buffer */
+        const int failed = wait_oldest((uint32_t)(last[i] - done));
+
+        n10_drm_place = was;
+        return failed ? err(EIO) : 0;
     }
     case DRM_IOCTL_PANFROST_MADVISE: {
         struct drm_panfrost_madvise *m = arg;

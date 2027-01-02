@@ -26,6 +26,10 @@ uint32_t n10_drm_queued(void);
 uint64_t n10_drm_mark(void);                            /* v702 (L3) */
 int n10_drm_wait_to(uint64_t from, uint64_t mark);
 extern uint32_t n10_drm_queue_bad, n10_drm_flush_only;
+/* v728 (gpu-port 262 item 2): where the caller waits for the GPU; n10drm.c sums the ns and the count of the waits by place */
+enum { N10_PW_OTHER, N10_PW_DRAIN, N10_PW_WRITE, N10_PW_READ, N10_PW_END, N10_PW_END2, N10_PW_MAP, N10_PW_FULL, N10_PW_N };
+extern uint32_t n10_drm_place, n10_drm_pw_n[N10_PW_N];
+extern uint64_t n10_drm_pw_ns[N10_PW_N];
 extern uint64_t n10_drm_hw_us;                           /* 119.5 */
 uint32_t n10_drm_live(void);                             /* buffers this process holds */
 uint64_t n10_drm_bytes(void);                            /* their sizes */

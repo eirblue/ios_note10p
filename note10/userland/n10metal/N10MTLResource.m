@@ -1,4 +1,5 @@
 // v669 (GPU design 28.2): buffers and 2D RGBA8 linear textures, each one buffer object. A resource retains its device (the connection).
+#include <pthread.h>
 #import "N10Metal.h"
 #include <arm_neon.h>
 #include <stdlib.h>
@@ -312,6 +313,7 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 	_n10format = f;
 	_n10levels = 1u;
 	_n10stride = row;
+	_n10direct = planes == 0u && row % 64u == 0u;
 	n10_sw_surface((uint32_t)f, (uint32_t)_n10w, (uint32_t)_n10h, (uint32_t)_n10stride);
 	_n10bo.bytes = _n10copy ? _n10w * _n10h * bpp : _n10stride * _n10h;
 	[(N10MTLDevice *)device n10Account:(int64_t)_n10bo.bytes];
@@ -390,10 +392,24 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 	const uint8_t *yb = IOSurfaceGetBaseAddressOfPlane(_n10surf, 0u), *cb = IOSurfaceGetBaseAddressOfPlane(_n10surf, 1u);
 	const size_t yr = IOSurfaceGetBytesPerRowOfPlane(_n10surf, 0u), cr = IOSurfaceGetBytesPerRowOfPlane(_n10surf, 1u);
 	const uint32_t w = (uint32_t)_n10w, h = (uint32_t)_n10h;
-	uint8_t *out = malloc((size_t)w * 4u * 64u);
+	// v728 (gpu-port 262 item 1b): the whole picture, written once; one kept buffer for the process
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static uint8_t *kept;
+	static size_t room;
 
-	if (yb == NULL || cb == NULL || out == NULL) {
-		free(out);
+	if (yb == NULL || cb == NULL) {
+		return NO;
+	}
+	(void)pthread_mutex_lock(&lock);
+	if (room < (size_t)w * 4u * h) {
+		free(kept);
+		kept = malloc((size_t)w * 4u * h);
+		room = kept != NULL ? (size_t)w * 4u * h : 0u;
+	}
+	uint8_t *const out = kept;
+
+	if (out == NULL) {
+		(void)pthread_mutex_unlock(&lock);
 		return NO;
 	}
 	const int video = IOSurfaceGetPixelFormat(_n10surf) == (uint32_t)'420v';
@@ -408,14 +424,14 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 	const int32_t gu = video ? (bt709 ? 13975 : 25675) : (bt709 ? 12276 : 22554);
 	const int32_t gv = video ? (bt709 ? 34925 : 53279) : (bt709 ? 30679 : 46802);
 	const int32_t bu = video ? (bt709 ? 138438 : 132201) : (bt709 ? 121609 : 116130);
-	BOOL ok = YES;
+	BOOL ok;
 
-	for (uint32_t top = 0; ok && top < h; top += 64u) {
+	for (uint32_t top = 0; top < h; top += 64u) {
 		const uint32_t rows = h - top < 64u ? h - top : 64u;
 
 		for (uint32_t y = 0; y < rows; y++) {
 			const uint8_t *py = yb + (size_t)(top + y) * yr, *pc = cb + (size_t)((top + y) / 2u) * cr;
-			uint8_t *o = out + (size_t)y * w * 4u;
+			uint8_t *o = out + (size_t)(top + y) * w * 4u;
 			uint32_t x = 0;
 
 			if (!_n10rgb) {
@@ -481,9 +497,9 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 				q[3] = 255u;
 			}
 		}
-		ok = n10_lib.write(_n10g, 0u, 0u, top, w, rows, out, (size_t)w * 4u) == 0;
 	}
-	free(out);
+	ok = n10_lib.write(_n10g, 0u, 0u, 0u, w, h, out, (size_t)w * 4u) == 0;
+	(void)pthread_mutex_unlock(&lock);
 	return ok;
 }
 
@@ -506,7 +522,11 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 	}
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
-	n10_lib.drain();                        // v692 (109.3), v695 (119.3): what the GPU drew is done and synced before the CPU reads
+	// v692 (109.3), v695 (119.3): what the GPU drew is done and synced before the CPU reads. v728 (gpu-port 262 item 1a): only a surface that a
+	// pass can draw into directly (one plane, row a multiple of 64) needs it; a picture drawn into our copy is back before n10CopyBack returns
+	if (_n10direct) {
+		n10_lib.drain();
+	}
 	if (IOSurfaceLock(_n10surf, kIOSurfaceLockReadOnly, NULL) != 0) {
 		return;
 	}
@@ -548,7 +568,7 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	int ok = 0;
 
-	n10_lib.drain();
+	// v728 (gpu-port 262): no drain here: the library read below drains itself, and its wait is counted as "read"
 	if (IOSurfaceLock(_n10surf, 0u, NULL) == 0) {
 		uint8_t *base = [self n10Base];
 
@@ -604,6 +624,7 @@ n10_hash(uint64_t h, const uint8_t *p, size_t n)
 	_n10stride = [parent n10Stride];
 	_n10back = parent->_n10back;
 	_n10copy = parent->_n10copy;		// the view reads the same library memory: it fills it too
+	_n10direct = parent->_n10direct;
 	_n10plane = parent->_n10plane;
 	_n10surf = [parent iosurface] != NULL ? (IOSurfaceRef)CFRetain([parent iosurface]) : NULL;
 	return self;

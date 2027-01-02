@@ -55,6 +55,8 @@ PY
   python3 "$here/n10cbuf0.py" mesa-25.0.7
   # v691 (gpu-port 105.1): Mesa keeps its pool buffers, and only those
   python3 "$here/n10bocache.py" mesa-25.0.7
+  # v728 (gpu-port 262 item 1b): a discarded texture buffer is taken again in turn
+  python3 "$here/n10spare.py" mesa-25.0.7
   cat >> mesa-25.0.7/src/meson.build <<'MESON'
 
 n10_args = {

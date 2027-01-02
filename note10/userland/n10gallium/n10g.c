@@ -175,13 +175,6 @@ static void *worker(void *unused)
         pthread_mutex_unlock(&work.lock);
         work.start = T_NS();
 #ifndef N10_HOSTSW
-        if (work.start - work.end > 1000000u) {     /* v726 (gpu-port 257 item 2): it slept; the kernel moves it ("gpu pin on") */
-            uint64_t in[2] = { 17u, 0 }, out[10];
-
-            (void)n10k_call(N10_SEL_SWITCH, in, 2, out, 10);
-        }
-#endif
-#ifndef N10_HOSTSW
         const uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 #endif
         fn(arg);
@@ -707,15 +700,18 @@ static void *copy_run(void *arg)
     struct texture *t = c->t;
     struct pipe_box box;
 
-#ifndef N10_HOSTSW
-    (void)n10_drm_drain();                  /* v695 (119.3): the CPU reads and writes what queued jobs use */
-#endif
-
     if (t && t->kind == K_TEXTURE && t->height == 1 && c->h == 1 && !c->row)
         c->row = (size_t)c->w * t->bpp;                     /* v687 (88.1): bytesPerRow 0 is legal for one row */
     if (!t || t->kind != K_TEXTURE || t->surface || t->depth || !c->data || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
         c->row < (size_t)c->w * t->bpp)
         return NULL;
+#ifndef N10_HOSTSW
+    /* v695 (119.3): the CPU reads and writes what queued jobs use. v728 (gpu-port 262 item 1b): not for a write of the whole texture:
+     * the map discards, and Mesa writes into another buffer while a job uses the old one (n10spare.py) */
+    n10_drm_place = c->write ? N10_PW_WRITE : N10_PW_READ;
+    if (!(c->write && t->levels == 1u && !c->level && !c->x && !c->y && c->w == t->width && c->h == t->height))
+        (void)n10_drm_drain();
+#endif
     u_box_2d(c->x, c->y, c->w, c->h, &box);
     if (c->write) {
         gctx->texture_subdata(gctx, t->r, c->level, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
@@ -739,12 +735,22 @@ static void *copy_run(void *arg)
     return NULL;
 }
 
+static void *copy_placed(void *arg)
+{
+    void *r = copy_run(arg);
+
+#ifndef N10_HOSTSW
+    n10_drm_place = N10_PW_OTHER;
+#endif
+    return r;
+}
+
 __attribute__((visibility("default"))) int n10g_write(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                                       const void *data, size_t row)
 {
     struct copy_call c = { texture, level, x, y, w, h, (void *)data, row, 1, -1 };
 
-    return on_thread(copy_run, &c) ? -1 : c.result;
+    return on_thread(copy_placed, &c) ? -1 : c.result;
 }
 
 __attribute__((visibility("default"))) int n10g_read(void *texture, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -752,7 +758,7 @@ __attribute__((visibility("default"))) int n10g_read(void *texture, uint32_t lev
 {
     struct copy_call c = { texture, level, x, y, w, h, data, row, 0, -1 };
 
-    return on_thread(copy_run, &c) ? -1 : c.result;
+    return on_thread(copy_placed, &c) ? -1 : c.result;
 }
 
 static unsigned wrap_of(uint32_t mode)
@@ -1691,7 +1697,11 @@ static void *drain_run(void *arg)
 {
     (void)arg;
 #ifndef N10_HOSTSW
+    if (n10_drm_place == N10_PW_OTHER)
+        n10_drm_place = N10_PW_DRAIN;
     (void)n10_drm_drain();
+    if (n10_drm_place == N10_PW_DRAIN)
+        n10_drm_place = N10_PW_OTHER;
 #endif
     flush_later();
     return NULL;
@@ -1709,7 +1719,13 @@ static void *end_run(void *arg)
     if (!l3_scanned)
         scanout();
     l3_scanned = 0;
+#ifndef N10_HOSTSW
+    n10_drm_place = later.n ? N10_PW_END2 : N10_PW_END;     /* v728: a second drawn surface is left behind */
+#endif
     (void)drain_run(NULL);
+#ifndef N10_HOSTSW
+    n10_drm_place = N10_PW_OTHER;
+#endif
     const uint64_t from = l3_prev;
     l3_prev = n10_drm_mark();
     (void)n10_drm_take();
@@ -1746,6 +1762,34 @@ __attribute__((visibility("default"))) uint32_t n10g_l3(void)
 /* v703 (160.4): a command buffer over 50 ms: what was made meanwhile (buffers, shader compiles). 24 lines per process */
 static __thread uint64_t cb_t0, cb_slow[6];
 
+/* v728 (gpu-port 262 item 2): every 200 command buffers, the waits for the GPU by place: ms/count */
+static void waits_line(void)
+{
+#ifndef N10_HOSTSW
+    static uint32_t cbs, pn[N10_PW_N];
+    static uint64_t pns[N10_PW_N];
+    const uint32_t n = __atomic_add_fetch(&cbs, 1u, __ATOMIC_RELAXED);
+    uint32_t ms[N10_PW_N], c[N10_PW_N];
+    char text[192];
+
+    if (n % 200u)
+        return;
+    for (uint32_t i = 0; i < N10_PW_N; i++) {
+        const uint64_t ns = n10_drm_pw_ns[i];
+        const uint32_t k = n10_drm_pw_n[i];
+
+        ms[i] = (uint32_t)((ns - pns[i]) / 1000000u);
+        c[i] = k - pn[i];
+        pns[i] = ns;
+        pn[i] = k;
+    }
+    snprintf(text, sizeof(text), "N728W n=%u drain=%u/%u write=%u/%u read=%u/%u end=%u/%u end2=%u/%u map=%u/%u full=%u/%u other=%u/%u", n,
+             ms[N10_PW_DRAIN], c[N10_PW_DRAIN], ms[N10_PW_WRITE], c[N10_PW_WRITE], ms[N10_PW_READ], c[N10_PW_READ], ms[N10_PW_END], c[N10_PW_END],
+             ms[N10_PW_END2], c[N10_PW_END2], ms[N10_PW_MAP], c[N10_PW_MAP], ms[N10_PW_FULL], c[N10_PW_FULL], ms[N10_PW_OTHER], c[N10_PW_OTHER]);
+    note(text);
+#endif
+}
+
 static void cb_end(void)
 {
     static uint32_t lines;
@@ -1753,6 +1797,7 @@ static void cb_end(void)
     uint64_t s[6];
     char text[160];
 
+    waits_line();
     if (!cb_t0 || us < 50000u || __atomic_load_n(&lines, __ATOMIC_RELAXED) >= 24u)
         return;
     (void)__atomic_add_fetch(&lines, 1u, __ATOMIC_RELAXED);
