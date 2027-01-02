@@ -13605,7 +13605,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..bc6fcbf 100644
+index 499bbd6..af2aca3 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,6 +342,7 @@
@@ -14429,7 +14429,7 @@ index 499bbd6..bc6fcbf 100644
  		f->slot = k;
  		f->refs = 1;
  	}
-@@ -870,37 +1522,200 @@ n10_surf_map_get(void *client, uint32_t k)
+@@ -870,37 +1522,201 @@ n10_surf_map_get(void *client, uint32_t k)
  
  /*
   * Drop one reference of the client's mapping of slot k (every reference when
@@ -14602,7 +14602,7 @@ index 499bbd6..bc6fcbf 100644
 +static uint64_t n729_w[N729_PW], n729_w0[N729_PW];      /* op 19: ms << 32 | count, since the process started */
 +
 +/*
-+ * v732 (gpu-port 269.3), "gpu async on|off", default off: the driver's commit returns at once and replays the command buffer on one queue.
++ * v732 (gpu-port 269.3), "gpu async on|off", v733 (271): default on: the driver's commit returns at once and replays the command buffer on one queue.
 + * Before "scheduled" it promises the display surface the buffer draws into (op 20); op 21 says the oldest promise is kept (the queue is
 + * serial). A promised surface is not shown, not copied and not read by the CPU until then (bounded waits).
 + */
@@ -14611,7 +14611,8 @@ index 499bbd6..bc6fcbf 100644
 +	uint32_t waits, wait_us, timeouts;
 +	uint32_t ring[8], nring;                        /* the surface ids of the last 8 SwapEnds */
 +	uint64_t since;                                 /* present thread: the waiting SwapEnd's promise is open since */
-+} n732;
++	uint32_t cmp, cmpbad;                           /* v733: S27 compares made while on, and those with a difference */
++} n732 = { 1u };
 +static uint32_t n732_at[3];                             /* at "fps on": promises, waits, wait_us */
 +
 +__attribute__((noinline)) static bool
@@ -14642,7 +14643,7 @@ index 499bbd6..bc6fcbf 100644
  {
  	OSArray *pi = OSDynamicCast(OSArray, d->getObject("IOSurfacePlaneInfo"));
  	uint32_t req = n10_surf_num(d, "IOSurfaceAllocSize");
-@@ -912,6 +1727,16 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -912,6 +1728,16 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	s->ew = n10_surf_num1(d, "IOSurfaceElementWidth");
  	s->eh = n10_surf_num1(d, "IOSurfaceElementHeight");
  	s->bpr = n10_surf_num(d, "IOSurfaceBytesPerRow");
@@ -14659,7 +14660,7 @@ index 499bbd6..bc6fcbf 100644
  	s->pf = n10_surf_num(d, "IOSurfacePixelFormat");
  	s->cache = n10_surf_num(d, "IOSurfaceCacheMode");
  	s->planes = pi != NULL ? pi->getCount() : 0;
-@@ -966,6 +1791,25 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -966,6 +1792,25 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	}
  	s->alloc = (uint32_t)end;
  	s->bytes = end + page_size;
@@ -14685,7 +14686,7 @@ index 499bbd6..bc6fcbf 100644
  
  	IOReturn ret = kIOReturnNoResources;
  	uint32_t k = 0;
-@@ -973,6 +1817,10 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -973,6 +1818,10 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  	while (k < N10_SURF_MAX && n10_surfs[k].md != NULL) {
  		k++;
  	}
@@ -14696,7 +14697,7 @@ index 499bbd6..bc6fcbf 100644
  	if (k < N10_SURF_MAX && n10_surf_bytes + s->bytes <= N10_SURF_ALL) {
  		s->md = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared,
  		    (vm_size_t)s->bytes, page_size);
-@@ -983,18 +1831,42 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
+@@ -983,18 +1832,42 @@ n10_surf_create(void *client, OSDictionary *d, uint8_t *out, struct n10_surf *s)
  				n10_surf_next_id = 1;
  			}
  			s->id = n10_surf_next_id;
@@ -14739,7 +14740,7 @@ index 499bbd6..bc6fcbf 100644
  	IOLockUnlock(n10_surf_lock);
  	return ret;
  }
-@@ -1047,6 +1919,151 @@ n10_surf_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+@@ -1047,6 +1920,151 @@ n10_surf_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
  	return true;
  }
  
@@ -14891,7 +14892,7 @@ index 499bbd6..bc6fcbf 100644
  /* The IOSurface user-client selectors (provider = n10_surf_root). */
  static IOReturn
  n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args)
-@@ -1104,8 +2121,20 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
+@@ -1104,8 +2122,20 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
  			n10_dsslog_trace("N396C %s id=%u %ux%u bpe=%u bpr=%u pf=0x%x pl=%u alloc=%u live=%u ret=0x%x", name, s.id,
  			    s.w, s.h, s.bpe, s.bpr, s.pf, s.planes, s.alloc, __atomic_load_n(&n10_surf_live, __ATOMIC_RELAXED), ret);
  		}
@@ -14912,7 +14913,7 @@ index 499bbd6..bc6fcbf 100644
  	} else if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL &&
  	    args->structureOutputSize != 0) {
  		bzero(args->structureOutput, args->structureOutputSize);
-@@ -1118,6 +2147,9 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
+@@ -1118,6 +2148,9 @@ n10_surf_method(void *client, uint32_t selector, IOExternalMethodArguments *args
  		n10_dsslog_trace("N396S %s sel=%u in=%u/%u out=%u/%u ret=0x%x", name, selector, args->scalarInputCount,
  		    in_len, args->scalarOutputCount, out_struct, ret);
  	}
@@ -14922,7 +14923,7 @@ index 499bbd6..bc6fcbf 100644
  	return ret;
  }
  
-@@ -1131,13 +2163,92 @@ IOMobileFramebufferUserClient::getTargetAndTrapForIndex(IOService **targetP, UIn
+@@ -1131,13 +2164,92 @@ IOMobileFramebufferUserClient::getTargetAndTrapForIndex(IOService **targetP, UIn
  	return &n10_surf_traps[index - 2];
  }
  
@@ -15019,7 +15020,7 @@ index 499bbd6..bc6fcbf 100644
  	IOLockUnlock(n10_surf_lock);
  	if (n10_surf_trace_ok(62, ret != kIOReturnSuccess)) {
  		char name[32];
-@@ -1147,13 +2258,45 @@ IOMobileFramebufferUserClient::n10SurfLock(void *p1, __unused void *p2, __unused
+@@ -1147,13 +2259,45 @@ IOMobileFramebufferUserClient::n10SurfLock(void *p1, __unused void *p2, __unused
  	return ret;
  }
  
@@ -15066,7 +15067,7 @@ index 499bbd6..bc6fcbf 100644
  	IOLockLock(n10_surf_lock);
  	uint32_t k = n10_surf_find((uint32_t)(uintptr_t)p1);
  	if (k < N10_SURF_MAX) {
-@@ -1242,12 +2385,23 @@ struct n10_ts_slot {
+@@ -1242,12 +2386,23 @@ struct n10_ts_slot {
  	uint16_t x, y;
  	uint8_t down, chg;                      /* chg 0 none, 1 press, 2 move, 3 release (this batch) */
  	uint16_t sx, sy;                        /* v479: last position sent in a record of this slot */
@@ -15090,7 +15091,7 @@ index 499bbd6..bc6fcbf 100644
  static uint32_t n10_ts_fails, n10_ts_errs, n10_ts_blines;   /* v405: fails = failed ticks in a row */
  static uint32_t n10_ts_sv_trail, n10_ts_skip, n10_ts_resets, n10_ts_retried, n10_ts_badticks, n10_ts_recov, n10_ts_rlines;
  static uint32_t n10_ts_ticks, n10_ts_reads, n10_ts_events, n10_ts_status, n10_ts_gesture, n10_ts_tlines, n10_ts_slines;
-@@ -1525,6 +2679,84 @@ n10_ts_rec(uint8_t *o, uint32_t options, uint32_t depth, uint32_t x, uint32_t y,
+@@ -1525,6 +2680,84 @@ n10_ts_rec(uint8_t *o, uint32_t options, uint32_t depth, uint32_t x, uint32_t y,
  
  static void n10_ts_emit1(void);
  
@@ -15175,7 +15176,7 @@ index 499bbd6..bc6fcbf 100644
  /*
   * One queue entry when a slot changed (n10_ts_emit1). v479 (N479F_LIFT): a slot released at a position other than the one
   * last sent first goes out as a move record at the new position (real digitizer order: move, then lift), as its own entry.
-@@ -1532,6 +2764,16 @@ static void n10_ts_emit1(void);
+@@ -1532,6 +2765,16 @@ static void n10_ts_emit1(void);
  static void
  n10_ts_emit(void)
  {
@@ -15192,7 +15193,7 @@ index 499bbd6..bc6fcbf 100644
  #if N479F_LIFT
  	uint32_t lifted = 0;
  
-@@ -1582,6 +2824,7 @@ n10_ts_emit1(void)
+@@ -1582,6 +2825,7 @@ n10_ts_emit1(void)
  			continue;
  		}
  		uint32_t m = sl->chg == 1 ? 0x23u : sl->chg == 2 ? 0x4u : sl->chg == 3 ? 0x3u : 0u;
@@ -15200,7 +15201,7 @@ index 499bbd6..bc6fcbf 100644
  		uint32_t x = n10_ts_norm(sl->x, n10_ts_max_x), y = n10_ts_norm(sl->y, n10_ts_max_y);
  		n10_ts_rec(r, 0x80001u | (sl->down ? 0x30000u : 0u), 1, x, y, s + 1u, 2u, m, 0);
  		if (n == 0) {
-@@ -1596,6 +2839,7 @@ n10_ts_emit1(void)
+@@ -1596,6 +2840,7 @@ n10_ts_emit1(void)
  		sl->sx = sl->x;                 /* v479 */
  		sl->sy = sl->y;
  	}
@@ -15208,7 +15209,7 @@ index 499bbd6..bc6fcbf 100644
  	n10_ts_rec(f + N10_TS_HDR, 0x80003u | (down ? 0x30000u : 0u), 0, hx, hy, 0, 3u, mask, mask);
  	memcpy(f, &now, sizeof(now));
  	memcpy(f + 8, &sender, sizeof(sender));
-@@ -1633,13 +2877,17 @@ n10_ts_emit1(void)
+@@ -1633,13 +2878,17 @@ n10_ts_emit1(void)
   * IOHIDEventGetIntegerValue (emulated): +0 size, +4 type 3, +8 options (bit0 absolute), +0xc depth, +0x10 u16 usage
   * page, +0x12 u16 usage, +0x14 u32 down, +0x1c byte 1 (set by the creator).
   */
@@ -15228,7 +15229,7 @@ index 499bbd6..bc6fcbf 100644
  
  	bzero(e, sizeof(e));
  	memcpy(e, &now, sizeof(now));
-@@ -1652,7 +2900,23 @@ n10_bt_key(uint32_t down)
+@@ -1652,7 +2901,23 @@ n10_bt_key(uint32_t down)
  	memcpy(r + 0x12, &usage, sizeof(usage));
  	n10_ts_put32(r, 0x14, down);
  	r[0x1c] = 1;
@@ -15253,7 +15254,7 @@ index 499bbd6..bc6fcbf 100644
  }
  
  /*
-@@ -1853,8 +3117,13 @@ n10_pb_sample(void)
+@@ -1853,8 +3118,13 @@ n10_pb_sample(void)
   * basenames under /System/Library/ or /usr/share/ (n479kx_rec from bsd/dev/arm/systemcalls.c). Counts, codes and system
   * resource names only. Grid slot K: the newest contrast scan taken with no finger down until the first band press.
   */
@@ -15269,7 +15270,7 @@ index 499bbd6..bc6fcbf 100644
  #define N479_CORNER_XL          360u
  #define N479_CORNER_XR          1080u
  #define N479_CT_MAX             48u
-@@ -1877,12 +3146,12 @@ n479_px(uint32_t raw, uint32_t max, uint32_t size)
+@@ -1877,12 +3147,12 @@ n479_px(uint32_t raw, uint32_t max, uint32_t size)
  static bool
  n479_red(uint32_t x, uint32_t y)
  {
@@ -15284,7 +15285,7 @@ index 499bbd6..bc6fcbf 100644
  	return !(py >= N479_CORNER_Y && (px < N479_CORNER_XL || px >= N479_CORNER_XR));
  }
  
-@@ -2021,7 +3290,7 @@ n479_eval(bool fin)
+@@ -2021,7 +3291,7 @@ n479_eval(bool fin)
  static void
  n479_tap(char act, uint32_t slot, uint32_t x, uint32_t y)
  {
@@ -15293,7 +15294,7 @@ index 499bbd6..bc6fcbf 100644
  	bool corner;
  
  	if (act == 'R') {                               /* v480: the lift time of the taps of this slot (time only) */
-@@ -2214,6 +3483,49 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2214,6 +3484,49 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * release), N481S stop= once, N481S end at the window end. Coordinates are raw 0..4095.
   */
  #define N481_STOP_MS            600000u
@@ -15343,7 +15344,7 @@ index 499bbd6..bc6fcbf 100644
  /*
   * v484 (0151, ios16_wifi5o_0151) stop fix: v483 stopped at S1 (N481S stop=8 h=03c93fc0, 1.56 s after the language tap): the one frame
   * 1.5 s after the release was still a transition frame. No step stops on the hash of one frame any more (the S1 stop 8 is gone, as
-@@ -2284,10 +3596,82 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2284,10 +3597,82 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * top half, (c123, kb + 44) and (c123, kb + 164) dock; a point is skipped (N485L c = 9) unless c123 + 30 < lb, kb is 2600 .. 2900 and y <= 3030.
   * N486V at K1b and K2, column = c123 of that scan. Never a letter, space, return or Join.
   */
@@ -15430,7 +15431,7 @@ index 499bbd6..bc6fcbf 100644
  /*
   * v483 (0150, ios16_wifi5n_0150) P1: the password page program counter pc is K1, S6 shift, S7 shift, S8 delete, K2, ten
   * probes P0..P9 (pc 5..14) and K3 (pc 15). v482: the keyboard at first show was the 480 pt layout moved right by (480 - 414) / 2 pt
-@@ -2301,11 +3685,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2301,11 +3686,7 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
   * x >= lb - 30 (space row), letters, space, return, Join or the password field. S0 priming: one tap at the screen centre (step 5,
   * the unused S5 slot) N483_PRIME_MS before the Hello drag (the first injected gesture of each boot was swallowed in v481 / v482).
   */
@@ -15443,7 +15444,7 @@ index 499bbd6..bc6fcbf 100644
  #define N483_PRIME_MS           2000u           /* priming tap: the Hello drag follows this long after its release */
  #define N481_GAP_MS             2000u
  #define N481_S1_AGAIN_MS        3000u
-@@ -2351,20 +3731,33 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
+@@ -2351,20 +3732,33 @@ n10_tr_note(char act, uint32_t slot, uint32_t x, uint32_t y)
  #define N472AT_DRAG_MS          300u
  #define N472AT_TAP_TICKS        3u              /* press, two ticks without a change, release on the third (~48 ms) */
  #define N472AT_POST_MS          1500u
@@ -15478,7 +15479,7 @@ index 499bbd6..bc6fcbf 100644
  	{ 0, 0, 0, 0, 150 },                            /* S9 E1 points: point from n483_rx / n483_ry (run time, n483_probe, N481KB K1b) */
  };
  static uint32_t n471at_real;                    /* a hardware contact was seen: no replay for the rest of the boot */
-@@ -2373,18 +3766,130 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
+@@ -2373,18 +3767,130 @@ static uint32_t n471at_real;                    /* a hardware contact was seen:
  #endif
  static uint32_t n477at_real_ms;                 /* v477: time of the first hardware contact (0 = none) */
  static uint32_t n472at_tries[N472AT_STEPS], n472at_step, n472at_active, n472at_ticks, n472at_log, n472at_lines;
@@ -15613,7 +15614,7 @@ index 499bbd6..bc6fcbf 100644
  #if N474F_TOUCH3
  extern "C" uint32_t n474_relaunch_ms(void);             /* bsd/kern/kern_exit.c: last SpringBoard / Setup exit */
  extern "C" void n474wl_counts(uint32_t *o);             /* bsd/net/n10_wlan_if.c: req, r86, served, end marks */
-@@ -2488,9 +3993,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+@@ -2488,9 +3994,13 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  	n481_x = n472at_p[step].x0;
  	n481_y = n472at_p[step].y0;
  	n481_hold = n472at_p[step].hold;
@@ -15628,7 +15629,7 @@ index 499bbd6..bc6fcbf 100644
  	} else if (step == 4u && hash == N481_F_ROW1) {
  		n481_x = 2550;
  		n481_y = 1220;
-@@ -2499,6 +4008,41 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
+@@ -2499,6 +4009,41 @@ n472at_start(uint32_t step, uint32_t hash, uint32_t hchg)
  		n481_y = n483_ry;
  		n481_hold = 150u;
  	}
@@ -15670,7 +15671,7 @@ index 499bbd6..bc6fcbf 100644
  #if N474F_TOUCH3
  	if (step == 2u) {
  		n474at_s2_ms = n472at_ms(n472at_t0 - n10_wdt_start_abs);
-@@ -2546,7 +4090,28 @@ n472at_move(void)
+@@ -2546,7 +4091,28 @@ n472at_move(void)
  	n10_ts_emit();
  }
  
@@ -15700,7 +15701,7 @@ index 499bbd6..bc6fcbf 100644
  static void
  n481_stopit(uint32_t why, uint32_t hash)
  {
-@@ -2567,42 +4132,386 @@ n481_stopit(uint32_t why, uint32_t hash)
+@@ -2567,42 +4133,386 @@ n481_stopit(uint32_t why, uint32_t hash)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -16106,7 +16107,7 @@ index 499bbd6..bc6fcbf 100644
  /* v481: the gesture is 1500 ms past its release: its N481S line, then the checks of the step that follow it */
  static void
  n481_log(uint32_t hash, uint32_t hchg)
-@@ -2632,7 +4541,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2632,7 +4542,7 @@ n481_log(uint32_t hash, uint32_t hchg)
  	}
  	n481_lastc = (uint32_t)c;
  	if (p == 9u) {                                  /* v487: E1 points (i = 11 .. 14); + 10 = its tap back; the points are in the design table */
@@ -16115,7 +16116,7 @@ index 499bbd6..bc6fcbf 100644
  		    c, first == 0xffffffffu ? -1 : (int)(first - t0), hash);
  	} else {
  		n = snprintf(ub, sizeof(ub) - 2, "N481S s=%u t=%u.%03u try=%u h=%08x>%08x c=%c b=%d hd=%u q=%u/%u/%u p=%u\n", p, t0 / 1000u,
-@@ -2644,7 +4553,7 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2644,7 +4554,7 @@ n481_log(uint32_t hash, uint32_t hchg)
  		n10_dsslog_final(ub, n);
  	}
  	if (p == 9u && n485_i1ok != 0 && n472at_lines < N472AT_LINES) {
@@ -16124,7 +16125,7 @@ index 499bbd6..bc6fcbf 100644
  		    n485_i1[0] - n485_i0[0], n485_i1[1] - n485_i0[1], n485_i1[2] - n485_i0[2]);   /* v486: backboardd -> Setup / SpringBoard / other, press .. release + 300 ms, v487: E1 points */
  		if (n > 0 && n < (int)sizeof(ub) - 2) {
  			n472at_lines++;
-@@ -2657,116 +4566,323 @@ n481_log(uint32_t hash, uint32_t hchg)
+@@ -2657,116 +4567,323 @@ n481_log(uint32_t hash, uint32_t hchg)
  	(void)hchg;                                     /* v482 (0149) S3, v484 (0151) S1: no unexpected hash stop on the one frame 1.5 s after the release (it can be an animation frame) */
  }
  
@@ -16511,7 +16512,7 @@ index 499bbd6..bc6fcbf 100644
  		if (lst && stable >= N481_S4_STABLE_MS) {
  			n472at_start(4u, hash, hchg);
  		} else if (man && stable >= N472AT_LIST_STABLE_MS && n472at_tries[3] < N472AT_TAP_TRIES && n472at_step == 3u &&
-@@ -2777,8 +4893,38 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2777,8 +4894,38 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  		} else if (!lst && !man && since >= N482_S3_LOST_MS) {
  			n481_stopit(4u, hash);          /* v482 (0149): lost 20 s after the S3 release (S4 needs lst, so a self switch of the pages is no stop) */
  		}
@@ -16550,7 +16551,7 @@ index 499bbd6..bc6fcbf 100644
  	if (n474at_armed != 0 && man && stable >= N472AT_LIST_STABLE_MS && ms <= n474at_s2_ms + N474AT_WINDOW_MS) {
  		n472at_start(3u, hash, hchg);
  		return;
-@@ -2788,12 +4934,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2788,12 +4935,19 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  		n481_stopit(4u, hash);                  /* v484 (0151): the only unexpected-state stop: settled frame, no known page of the step, window over */
  		return;
  	}
@@ -16572,7 +16573,7 @@ index 499bbd6..bc6fcbf 100644
  		    since >= N472AT_TAP_AGAIN_MS) {
  			n481_stopit(3u, hash);
  		}
-@@ -2802,22 +4955,34 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2802,22 +4956,34 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  	if (n472at_tries[2] != 0) {
  		return;                                 /* no earlier step after the third one */
  	}
@@ -16611,7 +16612,7 @@ index 499bbd6..bc6fcbf 100644
  
  		if (n472at_tries[0] == 0 ? (settled || n472at_ms(now - n472at_on_at) >= N482_S0_ANY_MS) :
  		    ((settled && since >= N482_S0_AGAIN_MS) || since >= N472AT_DRAG_AGAIN_MS)) {
-@@ -2830,6 +4995,9 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
+@@ -2830,6 +4996,9 @@ n481_run(uint64_t now, uint32_t hash, uint32_t hchg, uint32_t stable)
  	}
  }
  
@@ -16621,7 +16622,7 @@ index 499bbd6..bc6fcbf 100644
  static void
  n471at_tick(void)
  {
-@@ -2876,13 +5044,27 @@ n471at_tick(void)
+@@ -2876,13 +5045,27 @@ n471at_tick(void)
  		if (n472at_on_at == 0) {
  			n472at_on_at = now;
  		}
@@ -16649,7 +16650,7 @@ index 499bbd6..bc6fcbf 100644
  	if (n472at_active != 0) {
  		n472at_move();
  		return;
-@@ -2917,8 +5099,29 @@ n471at_tick(void)
+@@ -2917,8 +5100,29 @@ n471at_tick(void)
  		}
  	}
  	stable = n472at_ms(now - n472at_hc_at);
@@ -16679,7 +16680,7 @@ index 499bbd6..bc6fcbf 100644
  
  /* bsd/net/n10_wlan_if.c (N481AG): 1 once a hardware contact has happened this boot */
  extern "C" uint32_t n481_real(void);
-@@ -2950,6 +5153,22 @@ n471at_final(void)
+@@ -2950,6 +5154,22 @@ n471at_final(void)
  	if (n > 0 && n < (int)sizeof(ub) - 2) {
  		n10_dsslog_final(ub, n);
  	}
@@ -16702,7 +16703,7 @@ index 499bbd6..bc6fcbf 100644
  #endif
  #if N474F_TOUCH3
  	{
-@@ -3164,6 +5383,99 @@ n471at_final(void)
+@@ -3164,6 +5384,99 @@ n471at_final(void)
  }
  #endif /* N471F_AUTOTOUCH */
  
@@ -16802,7 +16803,7 @@ index 499bbd6..bc6fcbf 100644
  /* One 16-byte event (Linux sec_ts_read_event semantics; coordinates as the reviewed note10_y771d_decode). */
  static void
  n10_ts_contact(const uint8_t *p, uint32_t left)
-@@ -3200,9 +5512,23 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3200,9 +5513,23 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  	uint32_t x = ((uint32_t)p[1] << 4) | (p[3] >> 4), y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
  	struct n10_ts_slot *sl = &n10_ts_slots[tid - 1u];
  #if N471F_AUTOTOUCH
@@ -16827,7 +16828,7 @@ index 499bbd6..bc6fcbf 100644
  #endif
  	if (a == 1u || (a == 2u && !sl->down)) {        /* press; Linux non-strict: move on an idle slot opens it */
  		if (sl->chg == 3u) {
-@@ -3212,6 +5538,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3212,6 +5539,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  		sl->chg = 1;
  		sl->x = (uint16_t)x;
  		sl->y = (uint16_t)y;
@@ -16838,7 +16839,7 @@ index 499bbd6..bc6fcbf 100644
  		act = 'P';
  		n10_ts_press++;                         /* v432 F7 */
  		n10_ts_wake(0);                         /* v436 F19 */
-@@ -3221,6 +5551,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3221,6 +5552,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  		if (sl->chg == 0) {
  			sl->chg = 2;
  		}
@@ -16849,7 +16850,7 @@ index 499bbd6..bc6fcbf 100644
  		act = 'M';
  	} else {
  		if (!sl->down) {
-@@ -3231,6 +5565,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
+@@ -3231,6 +5566,10 @@ n10_ts_contact(const uint8_t *p, uint32_t left)
  		}
  		sl->down = 0;
  		sl->chg = 3;                            /* release keeps the last accepted position */
@@ -16860,7 +16861,7 @@ index 499bbd6..bc6fcbf 100644
  		act = 'R';
  	}
  	n10_ts_events++;
-@@ -3400,90 +5738,384 @@ n10_ts_poll(void)
+@@ -3400,90 +5739,384 @@ n10_ts_poll(void)
  	n10_ts_emit();
  }
  
@@ -17310,7 +17311,7 @@ index 499bbd6..bc6fcbf 100644
  }
  
  static void
-@@ -3557,6 +6189,200 @@ n10_touch_conforms(OSObject *object, const char *name)
+@@ -3557,6 +6190,200 @@ n10_touch_conforms(OSObject *object, const char *name)
  	       strncmp(name, "IOHIDEventService", sizeof("IOHIDEventService")) == 0;
  }
  
@@ -17511,7 +17512,7 @@ index 499bbd6..bc6fcbf 100644
  /*
   * v437 (F21): the side-button HID service: a plain IOService like the touch service, with its own queue, lock and owner
   * and the same user client class. Usage values of the iOS 16.7.16 iPhone10,3 button sender (kernelcache AppleM68Buttons
-@@ -3692,6 +6518,9 @@ n10_bt_publish(IOService *resources)
+@@ -3692,6 +6519,9 @@ n10_bt_publish(IOService *resources)
  #ifndef N474F_BATTPROBE
  #define N474F_BATTPROBE         1       /* v474: with N474F_BATT 0, the read-only controller probe at 585 s */
  #endif
@@ -17521,7 +17522,7 @@ index 499bbd6..bc6fcbf 100644
  #if N474F_BATT || N474F_BATTPROBE
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  
-@@ -3719,9 +6548,14 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -3719,9 +6549,14 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  #define N474B_FIRST_MS          345000u         /* after grid A (341 s) */
  #define N474B_NO_S3_MS          400000u
  #define N474B_AFTER_S3_MS       5000u
@@ -17538,7 +17539,7 @@ index 499bbd6..bc6fcbf 100644
  #define N474B_LINES             10u     /* v477 (0144): about 8 passes with the earlier start */
  
  static vm_offset_t n474b_cmu, n474b_sr, n474b_i2c;
-@@ -3844,6 +6678,13 @@ class N474Battery : public IOPMPowerSource
+@@ -3844,6 +6679,13 @@ class N474Battery : public IOPMPowerSource
  
  public:
  	void n474Update(const struct n474b_val *v);
@@ -17552,7 +17553,7 @@ index 499bbd6..bc6fcbf 100644
  
  private:
  	void n474Number(const char *key, int64_t value);
-@@ -3851,23 +6692,86 @@ private:
+@@ -3851,23 +6693,86 @@ private:
  
  OSDefineMetaClassAndStructors(N474Battery, IOPMPowerSource)
  
@@ -17650,7 +17651,7 @@ index 499bbd6..bc6fcbf 100644
  	const OSSymbol *raw = OSSymbol::withCString("AppleRawExternalConnected");
  
  	setBatteryInstalled(true);
-@@ -3876,6 +6780,9 @@ N474Battery::n474Update(const struct n474b_val *v)
+@@ -3876,6 +6781,9 @@ N474Battery::n474Update(const struct n474b_val *v)
  	setVoltage(v->mv);
  	setAmperage(v->ma);
  	setExternalConnected(v->ext != 0);
@@ -17660,7 +17661,7 @@ index 499bbd6..bc6fcbf 100644
  	setIsCharging(v->chg != 0);
  	setAtCriticalLevel(false);
  	n474Number("InstantAmperage", v->ma);
-@@ -3958,11 +6865,11 @@ n474b_reset(const struct n474b_saved *s)
+@@ -3958,11 +6866,11 @@ n474b_reset(const struct n474b_saved *s)
  }
  
  /*
@@ -17674,7 +17675,7 @@ index 499bbd6..bc6fcbf 100644
  {
  	uint64_t lim = 0, end;
  	uint32_t got = 0, v;
-@@ -3978,6 +6885,7 @@ n474b_msg(const struct n474b_saved *s, uint8_t addr7, bool rx, uint8_t *buf, uin
+@@ -3978,6 +6886,7 @@ n474b_msg(const struct n474b_saved *s, uint8_t addr7, bool rx, uint8_t *buf, uin
  		ac |= N10_I2C_READ | N10_I2C_STOP;
  	} else {
  		ctl |= N10_I2C_TXCHON;
@@ -17682,7 +17683,7 @@ index 499bbd6..bc6fcbf 100644
  	}
  	n474b_wr(N10_I2C_ADDR, (s->addr & ~((0x3ffu << 10) | 0x3ffu | (0xffu << 24))) | (0x7u << 24) |
  	    ((uint32_t)addr7 << 10));
-@@ -4039,10 +6947,10 @@ n474b_pass(struct n474b_val *out)
+@@ -4039,10 +6948,10 @@ n474b_pass(struct n474b_val *out)
  		uint32_t stage = n474b_idle() ? 0u : 5u;
  
  		if (stage == 0) {
@@ -17695,7 +17696,7 @@ index 499bbd6..bc6fcbf 100644
  		}
  		if (stage == 0 && !n474b_idle()) {
  			stage = 6;
-@@ -4075,8 +6983,352 @@ n474b_pass(struct n474b_val *out)
+@@ -4075,8 +6984,352 @@ n474b_pass(struct n474b_val *out)
  	}
  	return 0;
  }
@@ -18048,7 +18049,7 @@ index 499bbd6..bc6fcbf 100644
  #if N474F_BATT || N474F_BATTPROBE
  static thread_call_t n474b_tmr;
  static IOService *n474b_parent;
-@@ -4103,10 +7355,21 @@ n474b_refresh(void)
+@@ -4103,10 +7356,21 @@ n474b_refresh(void)
  	} else {
  		n = snprintf(ub, sizeof(ub) - 2, "N474B t=%u err=%u.%02x.%02x\n", t, err >> 16, (err >> 8) & 0xffu, err & 0xffu);
  	}
@@ -18070,7 +18071,7 @@ index 499bbd6..bc6fcbf 100644
  	if (err != 0) {
  		if (n474b_svc != NULL) {
  			n474b_svc->terminate();         /* no stale values presented as live */
-@@ -4119,6 +7382,10 @@ n474b_refresh(void)
+@@ -4119,6 +7383,10 @@ n474b_refresh(void)
  		}
  		return false;
  	}
@@ -18081,7 +18082,7 @@ index 499bbd6..bc6fcbf 100644
  	if (n474b_svc != NULL) {
  		n474b_svc->n474Update(&v);
  		return true;
-@@ -4156,6 +7423,9 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -4156,6 +7424,9 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
  	(void)p1;
  #if N474F_BATT
  	if (!n474b_probed) {
@@ -18091,7 +18092,7 @@ index 499bbd6..bc6fcbf 100644
  		bool due = ms >= N474B_NO_S3_MS;
  
  #if N471F_AUTOTOUCH && N472F_AUTOTOUCH && N474F_TOUCH3
-@@ -4176,6 +7446,7 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -4176,6 +7447,7 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
  #else
  		if (ms >= N474B_FIRST_MS && due) {
  #endif
@@ -18099,7 +18100,7 @@ index 499bbd6..bc6fcbf 100644
  			n474b_probed = 1;
  			if (!n474b_probe()) {
  				char ub[48];
-@@ -4198,6 +7469,12 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -4198,6 +7470,12 @@ n474b_tick(thread_call_param_t p0, thread_call_param_t p1)
  	if (ms >= N474B_LAST_MS) {
  		n474b_done = 1;
  	}
@@ -18112,7 +18113,7 @@ index 499bbd6..bc6fcbf 100644
  #else
  	if (ms >= N474B_PROBE_MS) {
  		(void)n474b_probe();
-@@ -4462,6 +7739,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4462,6 +7740,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (out_scalars >= 2) {
  			args->scalarOutput[0] = N10_FB_WIDTH;
  			args->scalarOutput[1] = N10_FB_HEIGHT;
@@ -18121,7 +18122,7 @@ index 499bbd6..bc6fcbf 100644
  		} else {
  			ret = kIOReturnBadArgument;
  		}
-@@ -4480,7 +7759,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -4480,7 +7760,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			n10_disp_probe("se1");
  			n10_disp_arm();
  		}
@@ -18149,7 +18150,7 @@ index 499bbd6..bc6fcbf 100644
  	}	n10_fb_count(selector);
  	n10_fb_sel_note(selector, args);                /* v434 F13 */
  	n10_fb_async_note(selector, args);              /* v437 F24 */
-@@ -4551,7 +7850,6 @@ static const char n10_dt_blob[] =
+@@ -4551,7 +7851,6 @@ static const char n10_dt_blob[] =
  	"\x05" "builtin-mics" "\0" "\x04\x00\x00\x00"
  	"\x05" "has-boot-chime" "\0" "\x00\x00\x00\x00"
  	"\x05" "supports-burnin-mitigation" "\0" "\x01\x00\x00\x00"
@@ -18157,7 +18158,7 @@ index 499bbd6..bc6fcbf 100644
  	"\x05" "device-perf-memory-class" "\0" "\x04\x00\x00\x00"
  	"\x05" "artwork-scale-factor" "\0" "\x03\x00\x00\x00"
  	"\x07" "baseband-chipset" "\0" "\x69\x63\x65\x31\x37\x00"
-@@ -4582,7 +7880,11 @@ static const char n10_dt_blob[] =
+@@ -4582,7 +7881,11 @@ static const char n10_dt_blob[] =
  	"\x27" "graphics-featureset-fallbacks" "\0" "\x41\x50\x50\x4c\x45\x33\x3a\x41\x50\x50\x4c\x45\x33\x76\x31\x3a\x41\x50\x50\x4c\x45\x32\x3a\x41\x50\x50\x4c\x45\x31\x3a\x47\x4c\x45\x53\x32\x2c\x30\x00"
  	"\x05" "dictation" "\0" "\x01\x00\x00\x00"
  	"\x05" "itunes-min-ver" "\0" "\x03\x07\x0c\x00"
@@ -18169,7 +18170,7 @@ index 499bbd6..bc6fcbf 100644
  	"\x11" "front-cam-offset-from-center" "\0" "\xd0\x01\x01\x00\x9e\x1d\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
  	"\x05" "ui-reachability" "\0" "\x01\x00\x00\x00"
  	"\x15" "volume-down-button-location" "\0" "\x78\xb0\x09\x00\xff\x96\x14\x00\x48\xd0\x05\x00\xca\x9d\x01\x00\x10\x27\x00\x00"
-@@ -4961,6 +8263,28 @@ class IO80211Controller : public IOEthernetController {
+@@ -4961,6 +8264,28 @@ class IO80211Controller : public IOEthernetController {
  OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
  #endif
  
@@ -18198,7 +18199,7 @@ index 499bbd6..bc6fcbf 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,744 +8483,1915 @@ n472ns_lookup(void)
+@@ -5159,744 +8484,1915 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -20707,7 +20708,7 @@ index 499bbd6..bc6fcbf 100644
   * context; NULL = full copy as v481). A band is compared row by row with the live source; a changed band is first copied
   * into the snapshot and then converted FROM the snapshot, so the scanned rows always equal the conversion of the snapshot
   * (a source changing during the copy cannot leave them stale: the next frame sees the difference). Full copy (every band)
-@@ -5904,1468 +10399,15350 @@ static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
+@@ -5904,1468 +10400,15427 @@ static uint32_t n482_bands, n482d_rdmax, n482d_wrmax, n482d_bdmax;
   * (console, black row, map=otf: n482_valid cleared). Frame body only (single in flight); not reachable from the timer
   * interrupt: no lock, no allocation, no log call.
   */
@@ -20893,6 +20894,12 @@ index 499bbd6..bc6fcbf 100644
 +#define N525_IDMA_ERR           ((1u << 17) | (1u << 19) | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25))
 +#define N525_DPP_ERR            (1u << 21)
 +#define N525_RUNS               64u
++/* v733 (gpu-port 263, 271.1): the scaler's buffers, three, packed one after the other in the TWRP window buffer */
++#define N733_W                  1136u           /* pixels per row */
++#define N733_ROW                (N733_W * 4u)
++#define N733_PAGES              2703u
++#define N733_LEN                (N733_PAGES * 4096u)
++static_assert((uint64_t)N733_ROW * N10_FB_HEIGHT <= N733_LEN, "n733 buffer");
 +#define N525_ROWS               N10_PANEL_H     /* rows of one buffer half */
 +#define N525_HRATIO             ((uint32_t)(((uint64_t)N10_FB_WIDTH << 20) / N10_PANEL_W))
 +#define N525_VRATIO             ((uint32_t)(((uint64_t)N10_FB_HEIGHT << 20) / N10_PANEL_H))
@@ -20919,8 +20926,10 @@ index 499bbd6..bc6fcbf 100644
 +	{ -23, 279, 279, -23 },
 +};
 +
-+static struct n699_run n525_run[N525_RUNS];
-+static uint32_t n525_nrun, n525_win, n525_ready, n525_offf;
++static struct n699_run n525_run[3][N525_RUNS];
++static uint32_t n525_base0;                     /* v733: iova of buffer 0 */
++static uint32_t n699_hb;                        /* v733: home = the buffer channel 0's half does not cover, 0 or 2 */
++static uint32_t n525_nrun[3], n525_win, n525_ready, n525_offf;
 +static uint32_t n525_dirty;                     /* ch0 was switched to without a new copy */
 +static uint32_t n525_cur, n525_hw, n525_new, n525_fetch, n525_fetched, n525_sw, n525_err, n525_to, n525_fr, n525_cvn, n525_base;
 +static uint64_t n525_cvus, n525_sw_at;
@@ -21020,10 +21029,14 @@ index 499bbd6..bc6fcbf 100644
 + * Only the registers the scaler code already writes (VGRFS base, DECON shadow request / trigger / channel). No SysMMU, clock, voltage.
 + * Free half = the one not read = h0 (h0 = 1 while the scaler reads half 0). st, the free half: FREE, GPU (backboardd copies), READY
 + * (copy reported done), CPU (this side writes). A half is never written while it is read.
++ * v733 (263, reduced): the scaler has its own three packed buffers (home = n699_hb; channel 0's half is not one of them). cur = the
++ * buffer flipped to last, prv = the one read until that flip is taken, h0 = the one to write next; st belongs to h0. "gpu buf 3": h0 is
++ * the third one, free at once; "gpu buf 2" (default): home and the other end in turn, h0 = prv. Before every flip n699_claim sees the
++ * last one taken: never two flips in one panel frame.
 + */
 +enum { N699_FREE, N699_GPU, N699_READY, N699_CPU, N699_QUEUED };
 +static struct {
-+	uint32_t on, dead, h0, pend, st, id, job, wr, kick, stale, nosync, d2, s26, s26n, s26bad, flips, nseen, seen[4], warm;
++	uint32_t on, dead, h0, pend, st, id, job, wr, kick, stale, nosync, d2, s26, s26n, s26bad, flips, nseen, seen[4], warm, cur, prv, nbuf;
 +	uint64_t until;                         /* a screen capture or screenshot wants the CPU way until here */
 +} n699;
 +static const struct n699_run *n699_t;           /* the half n688_copy writes */
@@ -21129,7 +21142,7 @@ index 499bbd6..bc6fcbf 100644
 + */
 +#define N704_BLACK_MS   300u
 +static struct {
-+	uint64_t since, mask[2];
++	uint64_t since, mask[3];
 +	uint32_t id, shown, ops, black, held, first, last, run, draws, flipcpu;
 +	uint32_t tear, writes, moved, lmin, lmax;
 +	uint32_t black0, held0, tear0, writes0, moved0, blackw0;
@@ -21274,14 +21287,31 @@ index 499bbd6..bc6fcbf 100644
 +static uint32_t
 +n699_base(uint32_t i)
 +{
-+	return i != 0 ? n525_base : (uint32_t)n10_disp_iova;
++	return n525_base0 + i * N733_LEN;
 +}
 +
 +static void
 +n699_target(uint32_t i)
 +{
-+	n699_t = i != 0 ? n525_run : n10_disp_run;
-+	n699_tn = i != 0 ? n525_nrun : n10_disp_nrun;
++	n699_t = n525_run[i];
++	n699_tn = n525_nrun[i];
++}
++
++/* the buffer the shadow shows (home if none of them) */
++__attribute__((noinline)) static uint32_t
++n699_shd(void)
++{
++	const uint32_t a = n10_disp_rd(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x840);
++
++	return a == n699_base(0) ? 0u : a == n699_base(1) ? 1u : a == n699_base(2) ? 2u : n699_hb;
++}
++
++/* w is shown with nothing pending: the other end buffer is written next */
++static void
++n699_reset(uint32_t w)
++{
++	n699.cur = w;
++	n699.h0 = n699.prv = w == n699_hb ? 2u - n699_hb : n699_hb;
 +}
 +
 +__attribute__((noinline)) static void
@@ -21356,9 +21386,9 @@ index 499bbd6..bc6fcbf 100644
 +	}
 +	n697_settle();
 +	if (n699.pend != 0) {
-+		if (n10_disp_rd(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x840) != n699_base(n699.h0 ^ 1u)) {
-+			n699_die("shd");                /* the shadow says which half is read */
-+			n699.h0 = n10_disp_rd(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x840) == n699_base(0) ? 1u : 0u;
++		if (n10_disp_rd(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x840) != n699_base(n699.cur)) {
++			n699_die("shd");                /* the shadow says which buffer is read */
++			n699_reset(n699_shd());
 +		}
 +		n699.pend = 0;
 +	}
@@ -21373,12 +21403,13 @@ index 499bbd6..bc6fcbf 100644
 +		return;
 +	}
 +	/* the free half stays CPU (no grant) until the update that follows the ch0 write is taken over (n523_flip, n699_d2) */
-+	if (n699_claim() != 0) {     /* half 1 is free: write it in full, show it, wait */
-+		n699_target(1u);
++	(void)n699_claim();
++	if (n699.cur != n699_hb) {   /* home is free (the last flip is taken): write it in full, show it, wait */
++		n699_target(n699_hb);
 +		n688_copy(N699_ALL, n482_sh, N10_FB_WIDTH * 4u, false);
 +		__builtin_arm_dsb(0xf);
 +		if (n697_upd(n10_disp_va[N10_DISP_MAP_DECON], n525_base) != 0) {
-+			n699.h0 = 0;
++			n699_reset(n699_hb);
 +		} else {
 +			n699_die("home");
 +		}
@@ -21421,7 +21452,7 @@ index 499bbd6..bc6fcbf 100644
 +__attribute__((noinline)) static void
 +n699_d2(void)
 +{
-+	const uint32_t half = n699.h0 ^ 1u;
++	const uint32_t half = n699.cur;
 +	vm_offset_t dec = n10_disp_va[N10_DISP_MAP_DECON];
 +	uint32_t ok;
 +	char ub[64];
@@ -21433,7 +21464,7 @@ index 499bbd6..bc6fcbf 100644
 +	n699.d2 |= 1u << half;
 +	n697_settle();
 +	n699_home();
-+	if (n699.h0 != 0) {
++	if (n699.cur != n699_hb) {
 +		return;
 +	}
 +	n697_ch0();
@@ -21507,7 +21538,7 @@ index 499bbd6..bc6fcbf 100644
 +
 +	n699_target(half);
 +	for (uint32_t r = 0; r < N10_FB_HEIGHT; r++) {
-+		const uint64_t lo = (uint64_t)r * N10_PANEL_W * 4u, hi = lo + N10_FB_WIDTH * 4u;
++		const uint64_t lo = (uint64_t)r * N733_ROW, hi = lo + N10_FB_WIDTH * 4u;
 +
 +		n688_cvt(line, src + (uint64_t)r * (bpr / 4u), 0, N10_FB_WIDTH);
 +		for (uint32_t i = 0; i < n699_tn; i++) {
@@ -21599,6 +21630,10 @@ index 499bbd6..bc6fcbf 100644
 +		n699_compare(f, (const uint32_t *)((const uint8_t *)d->getBytesNoCopy() + front), bpr);
 +		n703.s27n += n699.s26n - sn;
 +		n703.s27bad += n699.s26bad - sb;
++		if (n732.on != 0) {
++			n732.cmp += n699.s26n - sn;
++			n732.cmpbad += n699.s26bad - sb;
++		}
 +		n699.s26n = sn;
 +		n699.s26bad = sb;
 +	}
@@ -21613,13 +21648,20 @@ index 499bbd6..bc6fcbf 100644
 +n699_flipped(uint32_t w, uint32_t kick, uint32_t ok)
 +{
 +	if (ok != 0) {
-+		n699.h0 = (w - 1u) ^ 1u;                /* the half now read is w - 1: the other one is free */
++		/* buffer w - 1 is flipped to: the next one to write */
++		const uint32_t to = w - 1u, was = n699.cur;
++
++		n699_reset(to);
++		if (n699.nbuf == 3u && was != to) {
++			n699.prv = was;
++			n699.h0 = 3u - to - was;
++		}
 +		n699.pend = kick;
 +		n699.stale |= kick;                     /* a GPU frame: the snapshot is older than the panel */
 +		n699.flips += kick;
 +		if (kick != 0 || n704.flipcpu == 0u) {
 +			n482_valid = 0;                 /* B4 */
-+			n704.mask[0] = n704.mask[1] = N699_ALL;         /* v704 */
++			n704.mask[0] = n704.mask[1] = n704.mask[2] = N699_ALL;         /* v704 */
 +		}
 +	}
 +	__atomic_store_n(&n699.st, N699_FREE, __ATOMIC_RELEASE);
@@ -21759,39 +21801,49 @@ index 499bbd6..bc6fcbf 100644
 +		why = "src";
 +		goto out;
 +	}
-+	n525_nrun = 0;
-+	for (uint64_t o = 0; o < n10_disp_len; o += 0x1000) {
-+		uint64_t p = n10_disp_pt != 0 ? n10_disp_xlate(n10_disp_pt, (uint32_t)(other + o)) : other + o;
++	/* v733: three buffers from the start of the two halves */
++	n525_base0 = (uint32_t)(yoff != 0 ? other : n10_disp_iova);
++	n699_hb = yoff != 0 ? 0u : 2u;
++	for (uint32_t b = 0; b < 3u; b++) {
++		struct n699_run *run = n525_run[b];
++		uint32_t nr = 0;
 +
-+		if (n10_disp_page_bad(p) != 0) {
-+			why = "page";
-+			goto out;
-+		}
-+		if (o == 0 || p != last + 0x1000) {
-+			if (n525_nrun >= N525_RUNS) {
-+				why = "frag";
++		for (uint32_t o = 0; o < N733_LEN; o += 0x1000u) {
++			const uint32_t a = n699_base(b) + o;
++			uint64_t p = n10_disp_pt != 0 ? n10_disp_xlate(n10_disp_pt, a) : a;
++
++			if (n10_disp_page_bad(p) != 0) {
++				why = "page";
 +				goto out;
 +			}
-+			n525_run[n525_nrun].off = (uint32_t)o;
-+			n525_run[n525_nrun].va = (vm_offset_t)p;
-+			n525_run[n525_nrun].pa = p;
-+			n525_run[n525_nrun].len = 0;
-+			n525_nrun++;
++			if (o == 0 || p != last + 0x1000) {
++				if (nr >= N525_RUNS) {
++					why = "frag";
++					goto out;
++				}
++				run[nr].off = o;
++				run[nr].va = (vm_offset_t)p;
++				run[nr].pa = p;
++				run[nr].len = 0;
++				nr++;
++			}
++			run[nr - 1u].len += 0x1000u;
++			last = p;
 +		}
-+		n525_run[n525_nrun - 1u].len += 0x1000u;
-+		last = p;
-+	}
-+	for (uint32_t i = 0; i < n525_nrun; i++) {
-+		n525_run[i].va = ml_io_map_wcomb(n525_run[i].va, (vm_size_t)n525_run[i].len);
-+		if (n525_run[i].va == 0) {
-+			why = "map";
-+			goto out;
++		for (uint32_t i = 0; i < nr; i++) {
++			run[i].va = ml_io_map_wcomb(run[i].va, (vm_size_t)run[i].len);
++			if (run[i].va == 0) {
++				why = "map";
++				goto out;
++			}
 +		}
++		n525_nrun[b] = nr;
 +	}
 +	for (uint32_t x = 0; x < N10_FB_WIDTH; x++) {
 +		n525_id[x] = (uint16_t)x;
 +	}
-+	n525_base = (uint32_t)other;
++	n525_base = n699_base(n699_hb);
++	n699_reset(n699_hb);
 +	/* dpp_reg_init, per channel parts only; the interrupt enable bit stays 0, the status bits unmasked as ch0 */
 +	n525_wr(vg, 0x00, n10_disp_rd(vg, 0x00) & ~(1u << 9));
 +	n525_wr(vg, 0x04, (n10_disp_rd(vg, 0x04) & ~((0x3fbu << 1) | 1u)) | (0x3fbu << 16));
@@ -21815,7 +21867,7 @@ index 499bbd6..bc6fcbf 100644
 +		}
 +	}
 +	n525_wr(vg, 0x14, 0);
-+	n525_wr(vg, 0x10, (N525_ROWS << 16) | N10_PANEL_W);
++	n525_wr(vg, 0x10, (N10_FB_HEIGHT << 16) | N733_W);
 +	n525_wr(vg, 0x18, (N10_FB_HEIGHT << 16) | N10_FB_WIDTH);
 +	n525_wr(n525_dpp, 0x18, (N10_FB_HEIGHT << 16) | N10_FB_WIDTH);
 +	n525_wr(n525_dpp, 0x2c, (N10_PANEL_H << 16) | N10_PANEL_W);
@@ -21824,7 +21876,7 @@ index 499bbd6..bc6fcbf 100644
 +	n525_wr(vg, 0x08, v | (fmt << 11));
 +	n525_wr(n525_dpp, 0x08, (n10_disp_rd(n525_dpp, 0x08) & ~0xfu) | (n10_disp_rd(dpp0, 0x08) & 0xfu));
 +	__builtin_arm_dsb(0xf);
-+	if (n10_disp_rd(vg, 0x40) != n525_base || n10_disp_rd(vg, 0x10) != ((N525_ROWS << 16) | N10_PANEL_W) ||
++	if (n10_disp_rd(vg, 0x40) != n525_base || n10_disp_rd(vg, 0x10) != ((N10_FB_HEIGHT << 16) | N733_W) ||
 +	    n10_disp_rd(vg, 0x18) != ((N10_FB_HEIGHT << 16) | N10_FB_WIDTH) || n10_disp_rd(n525_dpp, 0x44) != N525_HRATIO ||
 +	    n10_disp_rd(n525_dpp, 0x48) != N525_VRATIO || n10_disp_rd(n525_dpp, 0x2c) != ((N10_PANEL_H << 16) | N10_PANEL_W) ||
 +	    n10_disp_rd(vg, 0x870) != 0 || n10_disp_rd(n525_dpp, 0xd08) != 0) {
@@ -21840,7 +21892,7 @@ index 499bbd6..bc6fcbf 100644
 +out:
 +	n = snprintf(ub, sizeof(ub) - 2, "N525D arm ch=%u win=%u r=%u ratio=%x/%x ok=%u why=%s base=%x runs=%u dp=%x/%x fmt=%u\n",
 +	    N525_CH, n525_win, vg != 0 ? n10_disp_rd(vg, 0x00) : ~0u, N525_HRATIO, N525_VRATIO, strcmp(why, "ok") == 0 ? 1u : 0u,
-+	    why, n525_base, n525_nrun, dp0, dp1, fmt);
++	    why, n525_base, n525_nrun[0] + n525_nrun[1] + n525_nrun[2], dp0, dp1, fmt);
 +	if (n > 0 && n < (int)sizeof(ub) - 2) {
 +		n10_dsslog_final(ub, n);
 +	}
@@ -21933,7 +21985,7 @@ index 499bbd6..bc6fcbf 100644
 +		(void)n699_claim();
 +		n699.pend = 0;
 +		n525_wr(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x40, n525_base);
-+		n699.h0 = 0;
++		n699_reset(n699_hb);
 +		n697_ch0();                             /* v697 B3 */
 +		return n699_ch0sw(dec);
 +	}
@@ -22576,7 +22628,7 @@ index 499bbd6..bc6fcbf 100644
 +		uint32_t y = b * N482_BAND, ye = y + N482_BAND < N10_FB_HEIGHT ? y + N482_BAND : N10_FB_HEIGHT;
 +
 +		for (uint32_t r = y; r < ye; r++) {
-+			uint64_t lo = (uint64_t)r * N10_PANEL_W * 4u, hi = lo + N10_FB_WIDTH * 4u;
++			uint64_t lo = (uint64_t)r * N733_ROW, hi = lo + N10_FB_WIDTH * 4u;
 +			const uint32_t *srow = src + (uint64_t)r * (bpr / 4u);
 +
 +			if (helper && __atomic_load_n(&n688_off, __ATOMIC_ACQUIRE) != 0u) {
@@ -22683,30 +22735,34 @@ index 499bbd6..bc6fcbf 100644
 +n525_bands(uint64_t m, const uint32_t *src, uint32_t bpr)
 +{
 +	uint64_t t0 = mach_absolute_time(), ns = 0, m2 = 0;
-+	uint32_t g = 0, f = 1u;
++	uint32_t g = 0, f = n699_hb;
 +
 +	uint32_t n704_l0 = 0;
 +	bool n704_in = false;                           /* v704: a write into the half that is shown */
 +
-+	if (n699.h0 != 0 || n699_active() || (n704.flipcpu != 0u && n525_hw != 0 && n699.dead == 0)) {  /* B4: the free half, then the base */
++	if (n699.cur != n699_hb || n699_active() || (n704.flipcpu != 0u && n525_hw != 0 && n699.dead == 0)) {  /* B4: the free half, then the base */
 +		f = n699_claim();
 +		n699.wr = f + 1u;
 +		if (n704.flipcpu != 0u) {               /* v704: what changed now and what this half lacks */
 +			const uint64_t c = m;
 +
 +			m |= n704.mask[f];
++			for (uint32_t i = 0; i < 3u; i++) {
++				n704.mask[i] |= c;
++			}
 +			n704.mask[f] = 0;
-+			n704.mask[f ^ 1u] |= c;
 +		} else {
 +			m = N699_ALL;
-+			n704.mask[0] = n704.mask[1] = N699_ALL;
++			n704.mask[0] = n704.mask[1] = n704.mask[2] = N699_ALL;
 +		}
 +	} else {
 +		uint32_t s = N699_READY;
 +
 +		(void)__atomic_compare_exchange_n(&n699.st, &s, N699_FREE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-+		n704.mask[0] |= m;                      /* v704: this goes into half 1, so half 0 lacks it */
-+		n704.mask[1] &= ~m;
++		for (uint32_t i = 0; i < 3u; i++) {     /* v704: this goes into home, so the others lack it */
++			n704.mask[i] |= m;
++		}
++		n704.mask[f] &= ~m;
 +		if (n525_hw != 0 && m != 0 && (n10_disp_rd(n10_disp_va[N10_DISP_MAP_PMU], 4) & 1u) != 0) {
 +			n704_in = true;
 +			n704_l0 = n10_disp_rd(n525_dpp, 0xd04) & 0x1fffu;       /* read only: the line the scaler is at */
@@ -24449,8 +24505,8 @@ index 499bbd6..bc6fcbf 100644
 +	if (want != 0 && ((__atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) == N699_QUEUED && n699.id == want) || n732_pending(want)) &&
 +	    __atomic_load_n(&n481d_up, __ATOMIC_ACQUIRE) != 0) {
 +		/* v703 (160.2 item 3): the present thread waits for the job and flips */
-+		/* v732: with async the picture that waits is never replaced: the next one waits here */
-+		for (uint32_t k = 0; n732.on != 0 && k < 300u && __atomic_load_n(&n703.pend, __ATOMIC_ACQUIRE) != 0; k++) {
++		/* v732: the picture that waits is never replaced: the next one waits here (v733: also with async off) */
++		for (uint32_t k = 0; k < 300u && __atomic_load_n(&n703.pend, __ATOMIC_ACQUIRE) != 0; k++) {
 +			IOSleep(1);
 +		}
 +		/* v706 (173.1 item 3): the id that waited is dropped only if the present thread is not on it */
@@ -24635,7 +24691,7 @@ index 499bbd6..bc6fcbf 100644
 +
 +			if (ok != 0 && kick == 0 && n10_disp_rd(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x840) != n699_base(w - 1u)) {
 +				n699_die("shd");        /* the shadow says which half is read */
-+				got = n10_disp_rd(n10_disp_va[N10_DISP_MAP_IDMA] + N525_VG, 0x840) == n699_base(0) ? 1u : 2u;
++				got = n699_shd() + 1u;
 +			}
 +			n699_flipped(got, kick, ok);
 +		}
@@ -24807,7 +24863,7 @@ index 499bbd6..bc6fcbf 100644
 +		how = 4;
 +	} else if (md != NULL && n10_disp_ui == 0 && n10_con_fb != NULL) {
 +		n10_disp_ui = 1;                        /* v424: iOS draws: console off for good */
-+		n704.mask[0] = n704.mask[1] = N699_ALL;
++		n704.mask[0] = n704.mask[1] = n704.mask[2] = N699_ALL;
 +		n704.flipcpu = 1u;                      /* v709 (gpu-port 190.2): on by default from here; "gpu flipcpu off" is final */
 +		__atomic_store_n(&n681_full, 1u, __ATOMIC_RELEASE);
 +		n523_ui_abs = mach_absolute_time();
@@ -25426,6 +25482,11 @@ index 499bbd6..bc6fcbf 100644
 +			(void)__atomic_compare_exchange_n(&n699.st, &s, N699_FREE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 +		}
 +		ready = r == 1;                         /* only the job waited for here may be shown */
++	}
++	/* v733, three buffers: the last flip may not be taken yet. Asleep until it is, while st is still QUEUED (n699_claim then finds it done) */
++	for (uint32_t k = 0; n699.nbuf == 3u && k < 34u && n699.pend != 0 && (n10_disp_rd(n10_disp_va[N10_DISP_MAP_PMU], 4) & 1u) != 0 &&
++	     n699_shd() != n699.cur; k++) {
++		IOSleep(1);
 +	}
 +	for (uint32_t k = 0; k < 100u && (held = __atomic_exchange_n(&n10_disp_busy, 1u, __ATOMIC_ACQUIRE)) != 0; k++) {
 +		IOSleep(1);
@@ -26525,7 +26586,7 @@ index 499bbd6..bc6fcbf 100644
 +		n681_req = (n681_req & ~(N681_ASK_L2ON | N681_ASK_L2OFF)) | (c[8] == 'n' ? N681_ASK_L2ON : N681_ASK_L2OFF);
 +		n705.streak = 0, n707_off_end = 0;      /* v707 */
 +	} else if (strcmp(c, "gpu flipcpu on") == 0 || strcmp(c, "gpu flipcpu off") == 0) {      /* v704 (164 item 2): the kernel's own switch */
-+		n704.mask[0] = n704.mask[1] = N699_ALL;
++		n704.mask[0] = n704.mask[1] = n704.mask[2] = N699_ALL;
 +		n704.flipcpu = c[13] == 'n' ? 1u : 0u;
 +		__atomic_store_n(&n681_full, 1u, __ATOMIC_RELEASE);
 +		return snprintf(out, N526_INMAX, "flipcpu %u\nOK\n", n704.flipcpu);
@@ -26534,7 +26595,14 @@ index 499bbd6..bc6fcbf 100644
 +		n705.streak = 0, n707_off_end = 0;      /* v707 */
 +	} else if (strcmp(c, "gpu async on") == 0 || strcmp(c, "gpu async off") == 0) {  /* v732 */
 +		n732.on = c[11] == 'n' ? 1u : 0u;
-+		return snprintf(out, N526_INMAX, "async %u dead=%u l3=%u\nOK\n", n732.on, n732.dead, n703.on);
++		if (n732.on != 0) {
++			n703.s27 = 3u;                  /* v733: three more compares, now with async */
++		}
++		return snprintf(out, N526_INMAX, "async %u dead=%u l3=%u\nOK\n", n732.on, n732.dead, n703.on != 0 && n703.off == 0);
++	} else if (strcmp(c, "gpu buf 2") == 0 || strcmp(c, "gpu buf 3") == 0) {        /* v733: takes effect at the next flip */
++		n699.nbuf = (uint32_t)(c[8] - '0');
++		n703.s27 = 3u;                  /* compares over the buffers now in use */
++		return snprintf(out, N526_INMAX, "buf %u\nOK\n", n699.nbuf);
 +	} else if (strcmp(c, "gpu clk top") == 0 || strcmp(c, "gpu clk low") == 0 || strcmp(c, "gpu clk 572") == 0) {    /* v690 (101.5): the highest level C41 passed; v692: low = 156 MHz; v714: 572 */
 +		uint64_t o[5];
 +
@@ -26814,8 +26882,9 @@ index 499bbd6..bc6fcbf 100644
 +			}
 +			rot += j == i && n732.ring[i] != 0 ? 1u : 0u;
 +		}
-+		snprintf(lc, sizeof(lc), "N732D %s rot=%u async=%u made=%u waits=%u wait_ms=%u timeout=%u dead=%u", name, rot, n732.on,
-+		    n732.made - n732_at[0], n732.waits - n732_at[1], (n732.wait_us - n732_at[2]) / 1000u, n732.timeouts, n732.dead);
++		snprintf(lc, sizeof(lc), "N732D %s rot=%u async=%u made=%u waits=%u wait_ms=%u timeout=%u dead=%u l3=%u cmp=%u/%u buf=%u", name, rot, n732.on,
++		    n732.made - n732_at[0], n732.waits - n732_at[1], (n732.wait_us - n732_at[2]) / 1000u, n732.timeouts, n732.dead,
++		    n703.on != 0 && n703.off == 0, n732.cmp, n732.cmpbad, n699.nbuf == 3u ? 3u : 2u);
 +		n10_dsslog_trace("%s", lc);
 +		n10_dsslog_trace("%s", lw);
 +		return snprintf(out, N526_INMAX, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\nOK\n", line, l2, l3, l5, l7, l8, l9, lc, lw);
@@ -34389,8 +34458,8 @@ index 499bbd6..bc6fcbf 100644
 +	void l2Op(uint64_t op, uint64_t arg, uint64_t *o);
 +	bool l2Make(void);
 +	void n732Op(uint64_t op, uint64_t arg, uint64_t *o);
-+	uint32_t h699[2];                       /* v699: the two halves as this client's buffers, handle + 1 */
-+	uint64_t va699[2];
++	uint32_t h699[3];                       /* v699 / v733: the three buffers as this client's, handle + 1 */
++	uint64_t va699[3];
 +
 +	void reap(void);
 +	int boMake(uint32_t pages, const uint64_t *pa, uint32_t flags, uint64_t hint, uint64_t *va);
@@ -35137,32 +35206,52 @@ index 499bbd6..bc6fcbf 100644
 +		o[6] = 0;
  	}
 -	n479d_cnt++;
-+	uint64_t m[3];
-+
-+	n10_svc_mem(cl, m);                             /* high half: the caller's own last refused create and own KB (C37) */
-+	o[7] = __atomic_load_n(&n688_ref, __ATOMIC_RELAXED) | (m[0] & 0xffu) << 32 | (m[1] >> 10) << 40;
-+	o[8] = n688_own | (uint64_t)n688_surf << 32;
-+	o[9] = __atomic_load_n(&n689_slow, __ATOMIC_RELAXED) | (uint64_t)__atomic_load_n(&n689_disp, __ATOMIC_RELAXED) << 32;
-+	return rc;
- }
+-}
 -#endif /* N479F_PACE */
++	uint64_t m[3];
  
 -#if N481F_ASYNC
 -extern "C" uint32_t n481d_up;                           /* n10_wifi.c: the present thread runs */
 -extern "C" void n481d_kick(void);                       /* n10_wifi.c: thread_wakeup */
 -extern "C" void n481d_start(void);                      /* n10_wifi.c: kernel_thread_start, once */
 -#endif
-+/*
++	n10_svc_mem(cl, m);                             /* high half: the caller's own last refused create and own KB (C37) */
++	o[7] = __atomic_load_n(&n688_ref, __ATOMIC_RELAXED) | (m[0] & 0xffu) << 32 | (m[1] >> 10) << 40;
++	o[8] = n688_own | (uint64_t)n688_surf << 32;
++	o[9] = __atomic_load_n(&n689_slow, __ATOMIC_RELAXED) | (uint64_t)__atomic_load_n(&n689_disp, __ATOMIC_RELAXED) << 32;
++	return rc;
++}
+ 
+-#if N481F_SCRIPT
+ /*
+- * v481 N481KB (display thread, frame body, plain loads, one request at a time): the key rows of the copied frame seen from the
+- * bottom. A panel row (every 4th, y 3036 down to 1500) is a key row when at least 90 of its 360 samples (every 4th pixel) have
+- * luma >= 250 (white key caps); consecutive key rows of at least 24 px height form a run, a gap of more than 80 px ends the chain,
+- * at most four runs. kt = top of the highest run (0 when fewer than three runs), kb = bottom of the lowest run, gap = panel rows
+- * below kb, nr = runs, l1 r1 = first / last white sample x of the top run's middle row, lb rb the same for the lowest run (4 px
+- * resolution). No tap position is involved. Sets n481kb_kt, then clears the request and counts the completion.
 + * 19: arg = place | count << 8 | ms << 40. v732: 20: arg = surface id, before "scheduled"; out 1 = the buffer may run on the queue (the
 + * promise is made), 0 = commit synchronously. 21: the oldest promise is kept (the buffer's work is queued or done).
-+ */
+  */
+-static uint32_t
+-n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t *x1)
 +void
 +N668GPUUserClient::n732Op(uint64_t op, uint64_t arg, uint64_t *o)
-+{
+ {
+-	const uint32_t *row = (const uint32_t *)(src + (uint64_t)y * bpr);
+-	uint32_t n = 0, lo = 0xffffffffu, hi = 0;
+-
+-	for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
+-		uint32_t v = row[x];
+-
+-		if ((((v >> 16) & 0xffu) + 2u * ((v >> 8) & 0xffu) + (v & 0xffu)) / 4u >= 250u) {
+-			n++;
+-			lo = lo == 0xffffffffu ? x : lo;
+-			hi = x;
 +	if (op == 19u) {
 +		if ((arg & 0xffu) < N729_PW) {
 +			n729_w[arg & 0xffu] = (arg >> 40) << 32 | ((arg >> 8) & 0xffffffffull);
-+		}
+ 		}
 +	} else if (op == 21u) {
 +		if (__atomic_load_n(&n732.made, __ATOMIC_ACQUIRE) != n732.kept) {
 +			(void)__atomic_add_fetch(&n732.kept, 1u, __ATOMIC_ACQ_REL);
@@ -35175,57 +35264,88 @@ index 499bbd6..bc6fcbf 100644
 +		__atomic_store_n(&n732.id[n & 3u], (uint32_t)arg, __ATOMIC_RELEASE);
 +		__atomic_store_n(&n732.made, n, __ATOMIC_RELEASE);
 +		o[0] = 1;
-+	}
-+}
+ 	}
+-	if (x0 != NULL) {
+-		*x0 = lo == 0xffffffffu ? 0u : lo;
+-		*x1 = hi;
+-	}
+-	return n;
+ }
  
--#if N481F_SCRIPT
- /*
-- * v481 N481KB (display thread, frame body, plain loads, one request at a time): the key rows of the copied frame seen from the
-- * bottom. A panel row (every 4th, y 3036 down to 1500) is a key row when at least 90 of its 360 samples (every 4th pixel) have
-- * luma >= 250 (white key caps); consecutive key rows of at least 24 px height form a run, a gap of more than 80 px ends the chain,
-- * at most four runs. kt = top of the highest run (0 when fewer than three runs), kb = bottom of the lowest run, gap = panel rows
-- * below kb, nr = runs, l1 r1 = first / last white sample x of the top run's middle row, lb rb the same for the lowest run (4 px
-- * resolution). No tap position is involved. Sets n481kb_kt, then clears the request and counts the completion.
+-static void
+-n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
++/*
 + * v699 (B1), mlock held: the two halves' used rows as this client's buffers, from the page lists the arm code checked: no address or size
 + * from user space, no CPU mapping (md stays NULL). The halves must share no page.
-  */
--static uint32_t
--n481kb_wrow(const uint8_t *src, uint32_t bpr, uint32_t y, uint32_t *x0, uint32_t *x1)
++ */
 +bool
 +N668GPUUserClient::l2Make(void)
  {
--	const uint32_t *row = (const uint32_t *)(src + (uint64_t)y * bpr);
--	uint32_t n = 0, lo = 0xffffffffu, hi = 0;
-+	const uint32_t pages = (uint32_t)(((uint64_t)N10_PANEL_W * 4u * N10_FB_HEIGHT + 4095u) / 4096u);
+-	uint32_t rt[4], rb[4], nr = 0, cur_b = 0, cur_t = 0, l1 = 0, r1 = 0, lb = 0, rbx = 0, kt = 0, k = __atomic_load_n(&n481kb_req, __ATOMIC_ACQUIRE);
+-	bool in = false;
+-	char ub[112];
+-	uint64_t ns = 0;
+-	int n;
++	const uint32_t pages = N733_PAGES;
 +	uint64_t *pa;
 +	bool ok = true;
  
--	for (uint32_t x = 0; x < N10_FB_WIDTH; x += 4u) {
--		uint32_t v = row[x];
-+	if (h699[1] != 0) {
+-	for (uint32_t y = 3036u; y >= 1500u && nr < 4u; y -= 4u) {
+-		bool key = n481kb_wrow(src, bpr, y, NULL, NULL) >= 90u;
++	if (h699[2] != 0) {
 +		return true;
 +	}
-+	for (uint32_t i = 0; i < n10_disp_nrun; i++) {
-+		for (uint32_t j = 0; j < n525_nrun; j++) {
-+			if (n10_disp_run[i].pa < n525_run[j].pa + n525_run[j].len && n525_run[j].pa < n10_disp_run[i].pa + n10_disp_run[i].len) {
-+				n699_die("share");
-+				return false;
-+			}
-+		}
-+	}
++	for (uint32_t a = 0; a < 3u; a++) {             /* no two buffers may share memory */
++		for (uint32_t b = a + 1u; b < 3u; b++) {
++			for (uint32_t i = 0; i < n525_nrun[a]; i++) {
++				const struct n699_run *x = &n525_run[a][i];
+ 
+-		if (key) {
+-			if (!in) {
+-				if (nr != 0 && rt[nr - 1u] - y > 80u) {
+-					break;
++				for (uint32_t j = 0; j < n525_nrun[b]; j++) {
++					const struct n699_run *y = &n525_run[b][j];
++
++					if (x->pa < y->pa + y->len && y->pa < x->pa + x->len) {
++						n699_die("share");
++						return false;
++					}
+ 				}
+-				in = true;
+-				cur_b = y;
+-			}
+-			cur_t = y;
+-		} else if (in) {
+-			in = false;
+-			if (cur_b - cur_t >= 24u) {
+-				rb[nr] = cur_b;
+-				rt[nr] = cur_t;
+-				nr++;
+ 			}
+-		} else if (nr != 0 && rt[nr - 1u] - y > 80u) {
+-			break;
+ 		}
+ 	}
+-	if (in && nr < 4u && cur_b - cur_t >= 24u) {
+-		rb[nr] = cur_b;
+-		rt[nr] = cur_t;
+-		nr++;
 +	pa = IONew(uint64_t, pages);
 +	if (pa == NULL) {
 +		return false;
-+	}
-+	for (uint32_t f = 0; f < 2u && ok; f++) {
-+		const struct n699_run *r = f != 0 ? n525_run : n10_disp_run;
-+		const uint32_t n = f != 0 ? n525_nrun : n10_disp_nrun;
+ 	}
+-	if (nr != 0) {
+-		uint32_t ym = ((rt[nr - 1u] + rb[nr - 1u]) / 2u) & ~3u;
++	for (uint32_t f = 0; f < 3u && ok; f++) {
++		const struct n699_run *r = n525_run[f];
++		const uint32_t n = n525_nrun[f];
 +		uint32_t k = 0;
  
--		if ((((v >> 16) & 0xffu) + 2u * ((v >> 8) & 0xffu) + (v & 0xffu)) / 4u >= 250u) {
--			n++;
--			lo = lo == 0xffffffffu ? x : lo;
--			hi = x;
+-		(void)n481kb_wrow(src, bpr, ym, &l1, &r1);
+-		ym = ((rt[0] + rb[0]) / 2u) & ~3u;
+-		(void)n481kb_wrow(src, bpr, ym, &lb, &rbx);
+-		kt = nr >= 3u ? rt[nr - 1u] : 0u;
 +		for (uint32_t i = 0; i < pages && ok; i++) {
 +			const uint64_t o = (uint64_t)i * 4096u;
 +
@@ -35234,25 +35354,26 @@ index 499bbd6..bc6fcbf 100644
 +			}
 +			ok = k < n && o >= r[k].off;
 +			pa[i] = ok ? r[k].pa + (o - r[k].off) : 0;
- 		}
++		}
 +		const int h = ok ? boMake(pages, pa, N10_BO_NOEXEC | N10_BO_SURFACE, 0, &va699[f]) : -1;
 +
 +		ok = h >= 0;
 +		h699[f] = ok ? (uint32_t)h + 1u : 0u;
  	}
--	if (x0 != NULL) {
--		*x0 = lo == 0xffffffffu ? 0u : lo;
--		*x1 = hi;
+-	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
+-	n = snprintf(ub, sizeof(ub) - 2, "N481KB k=%u t=%u kt=%u kb=%u gap=%u nr=%u l1=%u r1=%u lb=%u rb=%u h=%08x\n", k,
+-	    (uint32_t)(ns / NSEC_PER_SEC), kt, nr != 0 ? rb[0] : 0u, nr != 0 ? N10_FB_HEIGHT - rb[0] : 0u, nr, l1, r1, lb, rbx, hash);       /* v488: k = 4 (K1b) is logged too */
+-	if (n > 0 && n < (int)sizeof(ub) - 2) {
+-		n10_dsslog_final(ub, n);
 +	IODelete(pa, uint64_t, pages);
 +	if (!ok) {
 +		n699_die("bo");
  	}
--	return n;
+-	if (k == 2u || k == 4u) {                       /* v488 N486V (K1b and K2): luma classes of the column c123 = l1 + (lb - l1 - 18) / 4 of this scan, rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
+-		uint32_t cols[1] = { nr != 0 && lb > l1 + 150u && lb < 800u ? l1 + (lb - l1 - 18u) / 4u : 101u };
 +	return ok;
- }
- 
--static void
--n481kb_scan(const uint8_t *src, uint32_t bpr, uint32_t hash)
++}
++
 +/*
 + * v699 (B7). 11: arg = surface id; out: free half + 1 (0 = the CPU way), handle, va, byte order. 12: arg = id | half << 16 | job << 32 of
 + * a finished copy (job 0 = given up); out[0] = 1 taken (the surface's sync may be left out). 13: arg 0 off, 1 on, 2 ten compares,
@@ -35260,20 +35381,7 @@ index 499bbd6..bc6fcbf 100644
 + */
 +void
 +N668GPUUserClient::l2Op(uint64_t op, uint64_t arg, uint64_t *o)
- {
--	uint32_t rt[4], rb[4], nr = 0, cur_b = 0, cur_t = 0, l1 = 0, r1 = 0, lb = 0, rbx = 0, kt = 0, k = __atomic_load_n(&n481kb_req, __ATOMIC_ACQUIRE);
--	bool in = false;
--	char ub[112];
--	uint64_t ns = 0;
--	int n;
--
--	for (uint32_t y = 3036u; y >= 1500u && nr < 4u; y -= 4u) {
--		bool key = n481kb_wrow(src, bpr, y, NULL, NULL) >= 90u;
--
--		if (key) {
--			if (!in) {
--				if (nr != 0 && rt[nr - 1u] - y > 80u) {
--					break;
++{
 +	const uint32_t id = (uint32_t)arg & 0xffffu;
 +	uint32_t s = N699_FREE;
 +
@@ -35289,17 +35397,8 @@ index 499bbd6..bc6fcbf 100644
 +				n703.on = 0;            /* v703: L3 needs L2; a waiting swap first */
 +				for (uint32_t k = 0; k < 200u && __atomic_load_n(&n703.pend, __ATOMIC_ACQUIRE) != 0; k++) {
 +					IOSleep(1);
- 				}
--				in = true;
--				cur_b = y;
- 			}
--			cur_t = y;
--		} else if (in) {
--			in = false;
--			if (cur_b - cur_t >= 24u) {
--				rb[nr] = cur_b;
--				rt[nr] = cur_t;
--				nr++;
++				}
++			}
 +			if (arg == 0u && n699.nosync != 0) {
 +				for (uint32_t i = 0; i < 4u; i++) {
 +					if (n699.seen[i] != 0) {
@@ -35320,18 +35419,8 @@ index 499bbd6..bc6fcbf 100644
 +				n703.on = 1;
 +			} else if (arg == 5u) {
 +				n703.on = 0;
- 			}
--		} else if (nr != 0 && rt[nr - 1u] - y > 80u) {
--			break;
- 		}
--	}
--	if (in && nr < 4u && cur_b - cur_t >= 24u) {
--		rb[nr] = cur_b;
--		rt[nr] = cur_t;
--		nr++;
--	}
--	if (nr != 0) {
--		uint32_t ym = ((rt[nr - 1u] + rb[nr - 1u]) / 2u) & ~3u;
++			}
++		}
 +		o[0] = n699.on | n699.dead << 1;
 +		o[1] = n699.flips;
 +		o[2] = n525_cvn;
@@ -35365,20 +35454,7 @@ index 499bbd6..bc6fcbf 100644
 +		if (ok && __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) == N699_QUEUED) {
 +			/* v703 (160.2 item 1): the free half waits for its flip: at most 34 ms. This is "one in work, one waiting" */
 +			const uint64_t from = mach_absolute_time();
- 
--		(void)n481kb_wrow(src, bpr, ym, &l1, &r1);
--		ym = ((rt[0] + rb[0]) / 2u) & ~3u;
--		(void)n481kb_wrow(src, bpr, ym, &lb, &rbx);
--		kt = nr >= 3u ? rt[nr - 1u] : 0u;
--	}
--	absolutetime_to_nanoseconds(mach_absolute_time() - n10_wdt_start_abs, &ns);
--	n = snprintf(ub, sizeof(ub) - 2, "N481KB k=%u t=%u kt=%u kb=%u gap=%u nr=%u l1=%u r1=%u lb=%u rb=%u h=%08x\n", k,
--	    (uint32_t)(ns / NSEC_PER_SEC), kt, nr != 0 ? rb[0] : 0u, nr != 0 ? N10_FB_HEIGHT - rb[0] : 0u, nr, l1, r1, lb, rbx, hash);       /* v488: k = 4 (K1b) is logged too */
--	if (n > 0 && n < (int)sizeof(ub) - 2) {
--		n10_dsslog_final(ub, n);
--	}
--	if (k == 2u || k == 4u) {                       /* v488 N486V (K1b and K2): luma classes of the column c123 = l1 + (lb - l1 - 18) / 4 of this scan, rows 1500 .. 3039 every 4 px, transitions only (y / 4 : level) */
--		uint32_t cols[1] = { nr != 0 && lb > l1 + 150u && lb < 800u ? l1 + (lb - l1 - 18u) / 4u : 101u };
++
 +			for (uint32_t k = 0; k < 34u && __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) == N699_QUEUED; k++) {
 +				IOSleep(1);
 +			}
@@ -35479,7 +35555,7 @@ index 499bbd6..bc6fcbf 100644
 +			/* free only when the shadow shows the other half (a flip that was not waited for) */
 +			const uint64_t t9 = mach_absolute_time();
 +			for (uint32_t k = 0; (ok = (n10_disp_rd(n10_disp_va[N10_DISP_MAP_PMU], 4) & 1u) != 0 &&
-+			    n10_disp_rd(vg, 0x840) == n699_base(f ^ 1u)) == false && k < 20u; k++) {
++			    (f != n699.prv || n10_disp_rd(vg, 0x840) == n699_base(n699.cur))) == false && k < 20u; k++) {
 +				IOSleep(1);
 +			}
 +			{                                       /* v709 (193.7 a): not CPU time */
@@ -35504,13 +35580,14 @@ index 499bbd6..bc6fcbf 100644
 +				o[2] = va699[f];
 +				o[3] = n10_disp_swap_rb;
 +				o[4] = n703.on != 0 && n703.off == 0 ? 1u : 0u;  /* v703: op 15 may be used */
++				o[5] = N733_ROW;                 /* v733: the buffer's row, bytes */
 +			} else {
 +				n699_die("shd");
 +				__atomic_store_n(&n699.st, N699_FREE, __ATOMIC_RELEASE);
 +			}
 +		}
 +	} else if (op == 15u) {                         /* v703: the queued copy job; not taken: op 12 as before */
-+		const uint32_t half = (uint32_t)(arg >> 16) & 1u, job = (uint32_t)(arg >> 32);
++		const uint32_t half = (uint32_t)(arg >> 16) & 3u, job = (uint32_t)(arg >> 32);
 +		uint32_t w[4] = { 0 };
 +
 +		if (__atomic_load_n(&n699.st, __ATOMIC_ACQUIRE) == N699_GPU && id == n699.id && half == n699.h0 && job > n699.job &&
@@ -35528,7 +35605,7 @@ index 499bbd6..bc6fcbf 100644
 +			}
 +		}
 +	} else {
-+		const uint32_t half = (uint32_t)(arg >> 16) & 1u, job = (uint32_t)(arg >> 32);
++		const uint32_t half = (uint32_t)(arg >> 16) & 3u, job = (uint32_t)(arg >> 32);
 +		uint32_t w[4] = { 0 };
  
 -		if (id != 0 && __atomic_load_n(&n481d_up, __ATOMIC_ACQUIRE) != 0 &&
@@ -36045,7 +36122,7 @@ index 499bbd6..bc6fcbf 100644
 +		break;
 +	case N10_SEL_BO_FREE:
 +		IOLockLock(mlock);
-+		if (bbpid != 0 && (s[0] + 1u == h699[0] || s[0] + 1u == h699[1])) {
++		if (bbpid != 0 && (s[0] + 1u == h699[0] || s[0] + 1u == h699[1] || s[0] + 1u == h699[2])) {
 +			n699_die("free");       /* v699: a panel half given back: no more copies */
  		}
 -		n = ++n10_disp_copies;                          /* single in-flight (n10_disp_busy) */
@@ -36876,7 +36953,7 @@ index 499bbd6..bc6fcbf 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N732V 0394\n");   /* v732 (0394, ios16_wifi7a_0394): direct display removed, "gpu async" (commit returns at once), N732D (gpu-port 269.3) */
++	N548_LOG("N733V 0395\n");   /* v733 (0395, ios16_wifi7a_0395): SwapEnd always waits, "gpu async" default on, N732D l3 / cmp (gpu-port 271) */
 +/* v707 (0369, ios16_wifi7a_0369): op 11 wait repaired and smaller, late intervals by reason, CPU clock and floor */
 +/* v706 (0368, ios16_wifi7a_0368): op 11 waits while an older picture goes the CPU way, claim and lost exact, title row summary */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
@@ -37233,7 +37310,7 @@ index 499bbd6..bc6fcbf 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +25832,17 @@ n10_disp_final(void)
+@@ -7455,6 +25910,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -37251,7 +37328,7 @@ index 499bbd6..bc6fcbf 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +25986,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +26064,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -37269,7 +37346,7 @@ index 499bbd6..bc6fcbf 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +26031,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +26109,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -37283,7 +37360,7 @@ index 499bbd6..bc6fcbf 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,8 +26050,8 @@ n10_iomfb_publish(void)
+@@ -7649,8 +26128,8 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -37294,7 +37371,7 @@ index 499bbd6..bc6fcbf 100644
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
  	n10_surfs = (struct n10_surf *)IOMallocZero(sizeof(struct n10_surf) * N10_SURF_MAX);
-@@ -7692,6 +26093,33 @@ n10_iomfb_publish(void)
+@@ -7692,6 +26171,33 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -37328,7 +37405,7 @@ index 499bbd6..bc6fcbf 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +26128,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +26206,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -37336,7 +37413,7 @@ index 499bbd6..bc6fcbf 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +26146,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +26224,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -37361,7 +37438,7 @@ index 499bbd6..bc6fcbf 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +26200,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +26278,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}

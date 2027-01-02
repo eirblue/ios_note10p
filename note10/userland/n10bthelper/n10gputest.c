@@ -916,9 +916,11 @@ sw_defaults(uint32_t conn, uint32_t req, int equal, struct sw_def *d, int *s26, 
 	} else if (d->l3 == 1) {
 		const uint32_t bad = (uint32_t)(o[9] >> 16) & 0xffffu;
 
-		if (bad != 0u || o[7] != 0u || o[8] != 0u) {    /* S27 */
+		if (bad != 0u || o[8] != 0u) {                  /* S27; v733 (271.1): a lost (replaced) picture no longer ends L3 */
+			const char *why = bad != 0u ? "bad" : "order";
+
 			sw_l2(conn, 5u, o);
-			sw_note_d(conn, 3u, "off", "s27");
+			sw_note_d(conn, 3u, "off", why);
 			d->l3 = 2;
 		} else if ((o[6] >> 1) != 0u) {                 /* the kernel ended it: never turned on again */
 			sw_note_d(conn, 3u, "off", "kernel");
@@ -1269,10 +1271,10 @@ sw_run(uint32_t conn, const struct tbuf *b)
 
 				say(conn, "N699S23 on=%u dead=%u flips=%llu cpu=%llu why=%s", (uint32_t)l1[0] & 1u, (uint32_t)l1[0] >> 1,
 				    (unsigned long long)(l1[1] - l0[1]), (unsigned long long)(l1[2] - l0[2]), l1[5] != 0 ? why : "-");
-				if (s27) {                              /* v703 (160.3): three more compares with L3, and the order of the pictures */
+				if (s27) {                              /* v703 (160.3): three or more compares with L3, and the order of the pictures */
 					const uint32_t n27 = (uint32_t)l1[9] & 0xffffu, bad27 = (uint32_t)(l1[9] >> 16) & 0xffffu;
 
-					say(conn, "N703S27 ok=%d n=%u bad=%u shown=%u lost=%llu order=%llu off=%u", n27 == 3u && bad27 == 0u && l1[7] == 0u && l1[8] == 0u,
+					say(conn, "N703S27 ok=%d n=%u bad=%u shown=%u lost=%llu order=%llu off=%u", n27 >= 3u && bad27 == 0u && l1[8] == 0u,      /* v733: lost is only reported */
 					    n27, bad27, (uint32_t)(l1[9] >> 32), (unsigned long long)l1[7], (unsigned long long)l1[8], (uint32_t)l1[6] >> 1);
 				}
 				if (s26) {                              /* v699 (134.3): the GPU's copy against the CPU conversion */

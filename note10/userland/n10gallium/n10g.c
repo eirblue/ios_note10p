@@ -2551,7 +2551,7 @@ static int sc_call(uint64_t in[2], uint64_t out[10])
 
 static void scanout_do(void)
 {
-    static struct texture half[2];              /* the two panel halves: made once, never released */
+    static struct texture half[3];              /* v733: the three panel buffers: made once, never released */
 
     if (n10_drm_bad_after(l3_prev))
         return;
@@ -2565,7 +2565,7 @@ static void scanout_do(void)
 
         in[0] = 11;
         in[1] = id;
-        if (sc_call(in, out) || !out[0] || out[0] > 2u)
+        if (sc_call(in, out) || !out[0] || out[0] > 3u || out[5] != 4544u)       /* v733: the kernel's row length */
             continue;
         const uint32_t f = (uint32_t)out[0] - 1u, mode = (uint32_t)out[3];
         const uint32_t l3 = out[4] != 0u;       /* v703 */
@@ -2579,7 +2579,7 @@ static void scanout_do(void)
             uint32_t handle = 0;
             int fd = -1;
 
-            if (!n10_drm_adopt((uint32_t)out[1], out[2], 3426ull * 4096u, &handle, &fd)) {
+            if (!n10_drm_adopt((uint32_t)out[1], out[2], 2703ull * 4096u, &handle, &fd)) {
                 memset(&r, 0, sizeof(r));
                 r.target = PIPE_TEXTURE_2D;
                 r.format = mode ? PIPE_FORMAT_R8G8B8A8_UNORM : PIPE_FORMAT_B8G8R8A8_UNORM;
@@ -2591,7 +2591,7 @@ static void scanout_do(void)
                 memset(&wh, 0, sizeof(wh));
                 wh.type = WINSYS_HANDLE_TYPE_FD;
                 wh.handle = (unsigned)fd;
-                wh.stride = 1440u * 4u;
+                wh.stride = 4544u;
                 wh.modifier = DRM_FORMAT_MOD_LINEAR;
                 d->r = gpu->resource_from_handle(gpu, &r, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
                 n10_drm_import_end(handle);
