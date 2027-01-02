@@ -58,6 +58,7 @@ struct n10_gallium_api {
 	    size_t image);
 	void (*slow)(uint64_t out[7]);                                                        // v689 (97.1)
 	void (*kinds)(uint64_t out[9]);                                                       // v738 (gpu-port 278.5 items 8, 9)
+	void (*surface_memory)(void *texture, void *base, size_t alloc);                      // v739 (gpu-port 279.8 item 3)
 	void (*counts)(uint64_t out[N10G_COUNTS]);                                            // v691 (105.6)
 	void (*begin)(void);                                                                  // v692 (109.3)
 	int (*end)(void);                                                                     // v695: -1 = a job failed

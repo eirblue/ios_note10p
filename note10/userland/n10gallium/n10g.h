@@ -13,9 +13,13 @@
 
 typedef void (*n10g_say_fn)(const char *line);
 
-/* v738 (gpu-port 278.5 items 8, 9), the calling thread's own, totals in ns: [0] the library thread's CPU time for its calls; [1..8] its
- * time in the library by kind: buffer, texture, write, read, release, pipeline, pass, other */
+/* v738 (gpu-port 278.5 items 8, 9), totals in ns: [0] the library thread's CPU time for the calling thread's calls; [1..8] the time in the
+ * library of all threads (v739, 279.8 item 6) by kind: buffer, texture, write, read, release, pipeline, pass, other */
 void n10g_kinds(uint64_t out[9]);
+
+/* v739 (gpu-port 279.8 item 3): where this process has the memory of a surface texture (IOSurfaceGetBaseAddress) and its allocation size;
+ * the surface must stay referenced until the texture is released. The library may then clean its CPU cache itself. */
+void n10g_surface_memory(void *texture, void *base, size_t alloc);
 
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);

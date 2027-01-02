@@ -453,13 +453,13 @@ void n10_sw_run_begin(void)
  * thread handover,state,textures,scanout rest; in 0.1 ms. "emit" is the rest of the draw time, so pass change, draw_vbo, state, textures are inside it.
  * N737G w gap=start to start end=last end to start arr=last end to submit (below 0: submitted while the last one ran) q=submit to start
  * cpu=process CPU since the last end; in 0.1 ms. arr large with cpu small = nothing arrived.
- * k=this thread's time in the library since its last end: buffer,texture,write,read,release,pipeline,pass,other ("-": ended elsewhere)
+ * k=all threads' time in the library since the last end: buffer,texture,write,read,release,pipeline,pass,other
  */
 #define N10_LONG_US     15000u
 #define N10_GAP_US      25000u
 static uint64_t n10_gap_start, n10_gap_end, n10_gap_cpu;
-// v738 (item 8): this thread's library time by kind at its last end, and that end
-static __thread uint64_t n10_gap_k[9], n10_gap_k_at;
+// v738 (item 8), v739 (279.8 item 6): all threads' library time by kind at the last end
+static uint64_t n10_gap_k[9];
 
 static uint64_t n10_cpu_us(void)
 {
@@ -511,15 +511,13 @@ void n10_sw_gap(uint64_t t0)
 		    (long long)(now - n10_gap_end) / 100, (long long)(at - n10_gap_end) / 100, (long long)(now - at) / 100, (n10_cpu_us() - n10_gap_cpu) / 100u);
 		const size_t len = strlen(b);
 
-		if (n10_lib.kinds != NULL && n10_gap_k_at == n10_gap_end) {
+		if (n10_lib.kinds != NULL) {
 			uint64_t k[9];
 
 			n10_lib.kinds(k);
 #define K(i) (unsigned)((k[i] - n10_gap_k[i]) / 100000u)
 			(void)snprintf(b + len, sizeof(b) - len, " k=%u,%u,%u,%u,%u,%u,%u,%u", K(1), K(2), K(3), K(4), K(5), K(6), K(7), K(8));
 #undef K
-		} else {
-			(void)snprintf(b + len, sizeof(b) - len, " k=-");
 		}
 		n10_win_note(b);
 	}
@@ -822,7 +820,6 @@ void n10_sw_run_end(int failed)
 	n10_gap_cpu = n10_cpu_us();
 	if (n10_lib.kinds != NULL) {
 		n10_lib.kinds(n10_gap_k);
-		n10_gap_k_at = n10_gap_end;
 	}
 	n10_damage_end();
 	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs

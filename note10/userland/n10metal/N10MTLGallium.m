@@ -1126,6 +1126,7 @@ static int n10_pipe_new(uint64_t pair)
 		{ "n10g_texture3", (void **)&n10_lib.texture3 }, { "n10g_write3", (void **)&n10_lib.write3 },
 		{ "n10g_slow", (void **)&n10_lib.slow }, { "n10g_counts", (void **)&n10_lib.counts },
 		{ "n10g_kinds", (void **)&n10_lib.kinds },
+		{ "n10g_surface_memory", (void **)&n10_lib.surface_memory },
 		{ "n10g_begin", (void **)&n10_lib.begin }, { "n10g_end", (void **)&n10_lib.end },
 		{ "n10g_end_later", (void **)&n10_lib.end_later }, { "n10g_wait_job", (void **)&n10_lib.wait_job },
 		{ "n10g_finish", (void **)&n10_lib.finish },

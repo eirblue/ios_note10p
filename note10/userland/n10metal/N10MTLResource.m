@@ -72,9 +72,11 @@ void n10_bo_free(uint32_t conn, N10BO *bo)
 	- (void)removeAllDebugMarkers {} \
 	- (void)dealloc \
 	{ \
+		if (_n10g != NULL) {	/* v739: before n10Drop gives the surface up */ \
+			n10_lib.release(_n10g); \
+		} \
 		[self n10Drop]; \
 		if (_n10g != NULL) { \
-			n10_lib.release(_n10g); \
 			[(N10MTLDevice *)_n10dev n10Account:-(int64_t)_n10bo.bytes]; \
 		} else if (_n10bo.map != NULL) { \
 			int64_t bytes = (int64_t)_n10bo.bytes; \
@@ -282,6 +284,9 @@ static void n10_copy_note(uint32_t f, uint32_t w, uint32_t h, uint32_t row, uint
 		if (planes == 0u && bpp >= 4u && row % 64u == 0u) {
 			_n10g = n10_lib.surface(IOSurfaceGetID(surface), (uint32_t)f, (uint32_t)w, (uint32_t)h);
 			stage = _n10g == NULL ? n10_lib.refusal() : 0u;
+			if (_n10g != NULL) {    // v739 (gpu-port 279.8 item 3): the surface is retained below until after the release
+				n10_lib.surface_memory(_n10g, IOSurfaceGetBaseAddress(surface), IOSurfaceGetAllocSize(surface));
+			}
 		} else if (n10_back_wanted((uint32_t)[d usage], planes, bpp, w, row) && w <= 4096u && h <= 4096u) {
 			_n10g = n10_lib.texture((uint32_t)f, (uint32_t)w, (uint32_t)h, 1u);     // v723: drawn into, then read back
 			_n10copy = _n10back = _n10g != NULL;

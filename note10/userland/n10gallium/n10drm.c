@@ -718,18 +718,43 @@ void n10_drm_import_end(uint32_t handle)
         (void)drmCloseBufferHandle(-1, handle);
 }
 
-/* dir: N10_SURF_BEFORE_GPU or N10_SURF_AFTER_GPU */
+uint64_t n10_drm_done(void)
+{
+    return done;
+}
+
+uint64_t n10_drm_surf_bytes(uint32_t handle)
+{
+    const int i = idx(handle);
+
+    return i < 0 || !bos[i].surface ? 0 : bos[i].bytes;
+}
+
+/* v695 (119.3): a queued job may still use this surface, under this handle or another one (a closed one's entry stays until its slot is
+ * used again). v739: the jobs are waited for in the order of their submit, up to the last that uses it */
+void n10_drm_surf_wait(uint32_t handle, int all)
+{
+    const int i = idx(handle);
+    uint64_t need = done;
+
+    for (uint32_t j = 0; i >= 0 && bos[i].surface && nqueued && j < N10_BOS; j++)
+        if (last[j] > need && bos[j].surface == bos[i].surface)
+            need = last[j];
+    if (need == done)
+        return;
+    if (all || need - done > nqueued)
+        (void)n10_drm_drain();
+    else
+        (void)wait_oldest((uint32_t)(need - done));
+}
+
+/* dir: N10_SURF_BEFORE_GPU or N10_SURF_AFTER_GPU, with N10_SURF_CLEANED or not */
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir)
 {
     const int i = idx(handle);
     uint64_t in[2] = { (uint64_t)i, dir };
 
-    /* v695 (119.3): a queued job may still use this surface, under this handle or another one */
-    for (uint32_t j = 0; i >= 0 && bos[i].surface && nqueued && j < N10_BOS; j++)
-        if (last[j] > done && bos[j].surface == bos[i].surface) {
-            (void)n10_drm_drain();
-            break;
-        }
+    n10_drm_surf_wait(handle, 0);
     return i < 0 || !bos[i].surface || n10k_call(N10_SEL_SURF_SYNC, in, 2, NULL, 0) ? err(EIO) : 0;
 }
 

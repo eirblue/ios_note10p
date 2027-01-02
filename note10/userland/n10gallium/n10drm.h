@@ -47,6 +47,13 @@ uint32_t n10_drm_surface_id(uint32_t handle);
 uint64_t n10_drm_last_job(void);                        /* the kernel's number of the last job submitted */
 int n10_drm_surf_sync(uint32_t handle, uint32_t dir);
 extern uint32_t n10_drm_creates;
+/* v739 (gpu-port 279.8 items 2, 3): waits for the queued jobs that use the surface of this handle, up to the last of them only (all: the
+ * whole queue, as before v739, and only when one of them uses it). Then the CPU may clean the surface; N10_SURF_CLEANED on surf_sync says it
+ * has, and the kernel leaves its own cache loop out. surf_bytes: the length that loop covers, from the surface's base. */
+#define N10_SURF_CLEANED    4u
+void n10_drm_surf_wait(uint32_t handle, int all);
+uint64_t n10_drm_surf_bytes(uint32_t handle);
+uint64_t n10_drm_done(void);                            /* jobs waited for: a mark of n10_drm_mark() at or below it is finished */
 /* v738 (gpu-port 278.5 item 1): a kernel buffer made by a thread that does not hold the library's lock. make: 0 = none; the next
  * CREATE_BO of exactly this size and flags takes it. drop (with the lock): frees it if it was not taken. */
 uint32_t n10_drm_ready_make(uint64_t size, uint32_t flags);
