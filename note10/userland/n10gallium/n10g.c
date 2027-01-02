@@ -1781,8 +1781,9 @@ __attribute__((visibility("default"))) uint32_t n10g_l3(void)
 }
 
 #ifndef N10_HOSTSW
-/* v703 (160.4): a command buffer over 50 ms: what was made meanwhile (buffers, shader compiles). 24 lines per process */
-static __thread uint64_t cb_t0, cb_slow[6];
+/* v703 (160.4): a command buffer over 50 ms: what was made meanwhile (buffers, shader compiles). 24 lines per process.
+ * v734 (gpu-port 273.1 3): from 20 ms while an "fps on" window runs (op 19 place 255 asks for its number), 16 lines a window; map calls apart */
+static __thread uint64_t cb_t0, cb_slow[6], cb_map;
 
 /* v729 (gpu-port 266 item 3): the waits for the GPU by place, as totals (op 19, backboardd only); the kernel prints them per fps window */
 static void waits_line(void)
@@ -1807,20 +1808,32 @@ static void waits_line(void)
 
 static void cb_end(void)
 {
-    static uint32_t lines;
+    static uint32_t lines, window, in_window;
     const uint64_t us = (now_ns() - cb_t0) / 1000u;
     uint64_t s[6];
     char text[160];
 
     waits_line();
-    if (!cb_t0 || us < 50000u || __atomic_load_n(&lines, __ATOMIC_RELAXED) >= 24u)
+    if (!cb_t0 || us < 20000u)
         return;
-    (void)__atomic_add_fetch(&lines, 1u, __ATOMIC_RELAXED);
+    uint64_t in[2] = { 19, 255 }, out[10] = { 0 };
+    const uint32_t w = n10k_call(N10_SEL_SWITCH, in, 2, out, 10) ? 0u : (uint32_t)out[0];    /* refused: not backboardd */
+    if (w) {
+        if (__atomic_exchange_n(&window, w, __ATOMIC_RELAXED) != w)
+            __atomic_store_n(&in_window, 0u, __ATOMIC_RELAXED);
+        if (__atomic_add_fetch(&in_window, 1u, __ATOMIC_RELAXED) > 16u)
+            return;
+    } else {
+        if (us < 50000u || __atomic_load_n(&lines, __ATOMIC_RELAXED) >= 24u)
+            return;
+        (void)__atomic_add_fetch(&lines, 1u, __ATOMIC_RELAXED);
+    }
     n10_drm_slow(s);
-    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu comp=%llu/%llu", (unsigned long long)us,
+    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu comp=%llu/%llu map=%llu", (unsigned long long)us,
              (unsigned long long)((s[0] - cb_slow[0]) / 1000u), (unsigned long long)(s[2] - cb_slow[2]),
              (unsigned long long)((s[1] - cb_slow[1]) / 1000u), (unsigned long long)(s[4] - cb_slow[4]),
-             (unsigned long long)((s[5] - cb_slow[5]) / 1000u));
+             (unsigned long long)((s[5] - cb_slow[5]) / 1000u),
+             (unsigned long long)((n10_drm_map_ns - cb_map) / 1000000u));
     note(text);
 }
 #endif
@@ -1830,6 +1843,7 @@ __attribute__((visibility("default"))) void n10g_begin(void)
 #ifndef N10_HOSTSW
     cb_t0 = now_ns();
     n10_drm_slow(cb_slow);
+    cb_map = n10_drm_map_ns;
 #endif
     (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);
