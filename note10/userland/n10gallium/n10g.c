@@ -1693,6 +1693,28 @@ static int seed_of(const struct n10g_pass *p, const void *texture, uint32_t *see
 }
 #endif
 
+struct wait_call { const void *a, *b; };
+
+static void *wait_run(void *arg)
+{
+#ifndef N10_HOSTSW
+    const struct wait_call *c = arg;
+
+    n10_drm_wait_maps(c->a, c->b);
+#else
+    (void)arg;
+#endif
+    return NULL;
+}
+
+/* v729 (gpu-port 266 item 2): before a CPU copy between two buffers: only the jobs that use them */
+__attribute__((visibility("default"))) void n10g_wait_buffers(const void *a, const void *b)
+{
+    struct wait_call c = { a, b };
+
+    (void)on_thread(wait_run, &c);
+}
+
 static void *drain_run(void *arg)
 {
     (void)arg;
@@ -1762,31 +1784,24 @@ __attribute__((visibility("default"))) uint32_t n10g_l3(void)
 /* v703 (160.4): a command buffer over 50 ms: what was made meanwhile (buffers, shader compiles). 24 lines per process */
 static __thread uint64_t cb_t0, cb_slow[6];
 
-/* v728 (gpu-port 262 item 2): every 200 command buffers, the waits for the GPU by place: ms/count */
+/* v729 (gpu-port 266 item 3): the waits for the GPU by place, as totals (op 19, backboardd only); the kernel prints them per fps window */
 static void waits_line(void)
 {
 #ifndef N10_HOSTSW
-    static uint32_t cbs, pn[N10_PW_N];
-    static uint64_t pns[N10_PW_N];
-    const uint32_t n = __atomic_add_fetch(&cbs, 1u, __ATOMIC_RELAXED);
-    uint32_t ms[N10_PW_N], c[N10_PW_N];
-    char text[192];
+    static uint32_t sent[N10_PW_N];
+    static int refused;
 
-    if (n % 200u)
-        return;
-    for (uint32_t i = 0; i < N10_PW_N; i++) {
-        const uint64_t ns = n10_drm_pw_ns[i];
+    for (uint32_t i = 0; i < N10_PW_N && !__atomic_load_n(&refused, __ATOMIC_RELAXED); i++) {
+        const uint64_t ms = n10_drm_pw_ns[i] / 1000000u;
         const uint32_t k = n10_drm_pw_n[i];
+        uint64_t in[2] = { 19, i | (uint64_t)k << 8 | ms << 40 }, out[10] = { 0 };
 
-        ms[i] = (uint32_t)((ns - pns[i]) / 1000000u);
-        c[i] = k - pn[i];
-        pns[i] = ns;
-        pn[i] = k;
+        if (k == sent[i])
+            continue;
+        sent[i] = k;
+        if (n10k_call(N10_SEL_SWITCH, in, 2, out, 10))
+            __atomic_store_n(&refused, 1, __ATOMIC_RELAXED);
     }
-    snprintf(text, sizeof(text), "N728W n=%u drain=%u/%u write=%u/%u read=%u/%u end=%u/%u end2=%u/%u map=%u/%u full=%u/%u other=%u/%u", n,
-             ms[N10_PW_DRAIN], c[N10_PW_DRAIN], ms[N10_PW_WRITE], c[N10_PW_WRITE], ms[N10_PW_READ], c[N10_PW_READ], ms[N10_PW_END], c[N10_PW_END],
-             ms[N10_PW_END2], c[N10_PW_END2], ms[N10_PW_MAP], c[N10_PW_MAP], ms[N10_PW_FULL], c[N10_PW_FULL], ms[N10_PW_OTHER], c[N10_PW_OTHER]);
-    note(text);
 #endif
 }
 
@@ -2132,6 +2147,21 @@ __attribute__((visibility("default"))) void *n10g_surface(uint32_t surface, uint
 #endif
 }
 
+#ifndef N10_HOSTSW
+/* v729 (gpu-port 265.4): the kernel returns when a display surface is no longer shown (at most 40 ms); backboardd only */
+static void may_draw(const struct texture *t)
+{
+    static int refused;
+    uint64_t in[2] = { 17, 0 }, out[10] = { 0 };
+
+    if (refused || t->width != 1125u || t->height != 2436u || t->bpp != 4u)
+        return;
+    in[1] = n10_drm_surface_id(t->surface);
+    if (n10k_call(N10_SEL_SWITCH, in, 2, out, 10))
+        refused = 1;
+}
+#endif
+
 static void *pass_run(void *arg)
 {
     struct pass_call *c = arg;
@@ -2250,6 +2280,9 @@ static void *pass_run(void *arg)
 #endif
     n10_drm_last_status = N10_ST_DONE;
 #ifndef N10_HOSTSW
+    for (unsigned t = 0; t < count; t++)
+        if (ps.target[t] && ps.target[t]->surface)
+            may_draw(ps.target[t]);         /* v729: before the first job of this pass is sent */
     sync_surfaces(p, N10_SURF_BEFORE_GPU);
     const uint64_t t0 = now_ns();
 #endif
@@ -2548,6 +2581,20 @@ static void scanout_do(void)
             continue;
         const uint32_t id = n10_drm_surface_id(t->surface);
 
+        /* v729 (gpu-port 265): the kernel shows the surface itself: no copy, no sync here; it waits for this job before the flip */
+        in[0] = 18;
+        in[1] = id | n10_drm_last_job() << 32;
+        if (!sc_call(in, out) && out[0]) {
+            later.t[i] = later.t[--later.n];
+            t->synced = t->seeded;
+            t->mine = t->drawn;
+            __atomic_store_n(&l3_live, out[4] != 0u, __ATOMIC_RELEASE);
+            if (out[4])
+                l3_taken = 1;
+            break;
+        }
+        memset(out, 0, sizeof(out));
+        in[0] = 11;
         in[1] = id;
         if (sc_call(in, out) || !out[0] || out[0] > 2u)
             continue;

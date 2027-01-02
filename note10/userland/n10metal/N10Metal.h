@@ -65,6 +65,7 @@ struct n10_gallium_api {
 	int (*finish)(uint64_t from, uint64_t mark);
 	uint32_t (*l3)(void);	// v703: the kernel takes queued display copies
 	void (*drain)(void);                                                                  // v695 (gpu-port 119.3)
+	void (*wait_buffers)(const void *a, const void *b);                                   // v729
 	uint32_t (*refusal)(void);                                                            // v695 (gpu-port 119.1)
 	void (*locked)(void *texture);                                                         // v693 (114.3)
 	void (*stats)(uint32_t *buffers, uint64_t *bytes);
@@ -183,7 +184,6 @@ uint32_t n10_blit_op(id blit, uint64_t run);	// N10_ST_DONE, else the command bu
 	uint64_t _n10copied;			// the command buffer run it was filled for
 	BOOL _n10listed;			// v692: counted in the "N692B mem" list
 	BOOL _n10back;				// v723 (gpu-port 246.1): the copy is drawn into and read back
-	BOOL _n10direct;			// v728 (gpu-port 262): a pass may draw into the surface itself (one plane, row a multiple of 64)
 	BOOL _n10yuv, _n10rgb;			// v698 (gpu-port 134.1): a format 500 copy; no fragment buffer 3: converted to RGB
 	uint64_t _n10seed;			// v698: IOSurfaceGetSeed + 1 of the converted picture, 0 = none
 }

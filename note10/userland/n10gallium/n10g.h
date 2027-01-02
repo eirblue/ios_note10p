@@ -97,6 +97,7 @@ void n10g_begin(void);
 int n10g_end(void);              /* v695: -1 = a job of the command buffer failed */
 /* v695 (gpu-port 119.3): waits for the queued jobs; a bad status stays for the next pass or end */
 void n10g_drain(void);
+void n10g_wait_buffers(const void *a, const void *b);                              /* v729 */
 /* v693 (114.3): our code took a CPU lock on this surface texture, so it is cleaned again; and C47 (e): the LIVE rule forced on, any size */
 void n10g_locked(void *texture);
 void n10g_test_live(uint32_t on);

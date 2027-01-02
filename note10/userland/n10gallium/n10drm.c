@@ -231,6 +231,24 @@ static int wait_oldest(uint32_t n)
     return lost ? -1 : 0;
 }
 
+void n10_drm_wait_maps(const void *a, const void *b)
+{
+    uint64_t need = done;
+
+    for (uint32_t i = 0; i < N10_BOS; i++) {
+        const uint8_t *m = bos[i].map;
+
+        if (bos[i].live && m && (((const uint8_t *)a >= m && (const uint8_t *)a < m + bos[i].bytes) ||
+                                 ((const uint8_t *)b >= m && (const uint8_t *)b < m + bos[i].bytes)) && last[i] > need)
+            need = last[i];
+    }
+    if (need > done) {
+        n10_drm_place = N10_PW_BLIT;
+        (void)wait_oldest((uint32_t)(need - done));
+        n10_drm_place = N10_PW_OTHER;
+    }
+}
+
 int n10_drm_drain(void)
 {
     return wait_oldest(nqueued);
