@@ -13691,7 +13691,7 @@ index c3df3f6..5e6b06b 100644
  	*scalar_outputCnt = args.scalarOutputCount;
  	*inband_outputCnt = args.structureOutputSize;
 diff --git a/iokit/Kernel/NoteFramebuffer.cpp b/iokit/Kernel/NoteFramebuffer.cpp
-index 499bbd6..5cb3bc2 100644
+index 499bbd6..11abcc3 100644
 --- a/iokit/Kernel/NoteFramebuffer.cpp
 +++ b/iokit/Kernel/NoteFramebuffer.cpp
 @@ -342,7 +342,9 @@
@@ -18623,7 +18623,7 @@ index 499bbd6..5cb3bc2 100644
  #ifndef N472F_NETSTACK
  #define N472F_NETSTACK          1       /* v472 (0141, ios16_wifi5c_0141): the IONetworkStack stub; 0 = v471 */
  #endif
-@@ -5159,2213 +8646,17434 @@ n472ns_lookup(void)
+@@ -5159,2213 +8646,17453 @@ n472ns_lookup(void)
  	n472ns_line(ub, snprintf(ub, sizeof(ub) - 2, "N472NC t=%u.%03u\n", ms / 1000u, ms % 1000u), (int)sizeof(ub) - 2);
  }
  
@@ -21458,6 +21458,9 @@ index 499bbd6..5cb3bc2 100644
 +/* v701 (149.1): CPU copies with L2 on since "fps on": 0 unseen surface, 1 the free half still with the GPU, 2 a capture, 3 another surface
 + * than the copied one, 4 a swap with no copy, 5 the tick (no swap) */
 +static uint32_t n700_why = 5u, n700_cr[6];
++/* v737 (gpu-port 277.9 item 3): at a why 4 picture: the free half's state, 1 = it holds this surface, ms since the surface was given to it (op 11) */
++static uint64_t n737_given;
++static uint32_t n737_at[3], n737_w4[3];
 +static uint32_t n701_dead;                      /* v701: why L2 ended, four letters; 0 = it did not */
 +/* v702 (155.3), per "fps on" window, the ways a swap finds no finished GPU copy: 0 op 11 with L2 off or a surface not yet swapped, 1 buffers
 + * not made, 2 the free half held by this side, 3 op 12 refused; the ready copy dropped by 4 a new drawing without a new copy, 5 a CPU lock,
@@ -21990,6 +21993,14 @@ index 499bbd6..5cb3bc2 100644
 +	const uint32_t n700_st = __atomic_load_n(&n699.st, __ATOMIC_ACQUIRE);
 +
 +	n700_why = mach_absolute_time() < n699.until ? 2u : n700_new ? 0u : n700_st == N699_GPU ? 1u : n700_st == N699_READY && n699.id != id ? 3u : 4u;
++	if (n700_why == 4u) {
++		uint64_t ns;
++
++		absolutetime_to_nanoseconds(mach_absolute_time() - n737_given, &ns);
++		n737_at[0] = n700_st;
++		n737_at[1] = n699.id == id ? 1u : 0u;
++		n737_at[2] = (uint32_t)(ns / 1000000u);
++	}
 +	bool n702_d = false;
 +
 +	for (uint32_t i = 0; i < 4u; i++) {
@@ -23225,6 +23236,11 @@ index 499bbd6..5cb3bc2 100644
 +
 +		for (uint32_t i = 0; i < 7u; i++) {
 +			told += n702_no[i];
++		}
++		if (n700_why == 4u) {
++			n737_w4[0] = n737_at[0];
++			n737_w4[1] = n737_at[1];
++			n737_w4[2] = n737_at[2];
 +		}
 +		if (told == n736_seen) {
 +			(void)__atomic_add_fetch(&n736_nr[n700_why < 6u ? n700_why : 5u], 1u, __ATOMIC_RELAXED);
@@ -27197,6 +27213,7 @@ index 499bbd6..5cb3bc2 100644
 +		memcpy(n734_rp0, n734_rp, sizeof(n734_rp0));
 +		bzero(&n735, sizeof(n735));
 +		n736_seen = 0;
++		bzero(n737_w4, sizeof(n737_w4));
 +		bzero(n736_nr, sizeof(n736_nr));
 +		n734_win++;
 +		__atomic_store_n(&n685_fps_on, 1u, __ATOMIC_RELEASE);
@@ -27346,9 +27363,10 @@ index 499bbd6..5cb3bc2 100644
 +		char lm[200];
 +
 +		snprintf(lm, sizeof(lm), "N735B %s n=%u alloc=%u/%u lock=%u/%u map=%u lock=%u/%u call=%u/%u ml=%u rec=%u hit=%u miss=%u kept=%u drop=%u "
-+		    "why=%u/%u/%u/%u/%u/%u", name, n735.made, n735.alloc[0], n735.alloc[1], n735.lock[0], n735.lock[1], n735.maps, n735.maplock[0],
++		    "why=%u/%u/%u/%u/%u/%u w4=%u/%u/%u", name, n735.made, n735.alloc[0], n735.alloc[1], n735.lock[0], n735.lock[1], n735.maps, n735.maplock[0],
 +		    n735.maplock[1], n735.call[0], n735.call[1], n736_maplock, n736_recycle, n735.hit, n735.miss, n735.kept, n735.drop,
-+		    n736_nr[0], n736_nr[1], n736_nr[2], n736_nr[3], n736_nr[4], n736_nr[5]);
++		    n736_nr[0], n736_nr[1], n736_nr[2], n736_nr[3], n736_nr[4], n736_nr[5],
++		    n737_w4[0], n737_w4[1], n737_w4[2]);
 +		n10_dsslog_trace("%s", lm);
 +		return snprintf(out, N526_INMAX, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\nOK\n", line, l2, l3, l5, l7, l8, l9, lc, lw, lm);
 +	}
@@ -36066,6 +36084,7 @@ index 499bbd6..5cb3bc2 100644
 +			}
 +			if (ok) {
 +				n699.id = id;
++				n737_given = mach_absolute_time();
 +				o[0] = f + 1u;
 +				o[1] = h699[f] - 1u;
 +				o[2] = va699[f];
@@ -37473,7 +37492,7 @@ index 499bbd6..5cb3bc2 100644
 +	N548_LOG("N666V 0328\n");                             /* v666 (ios16_wifi7a_0328), GPU design section 21 */
 +	N548_LOG("N664V 0327\n");                             /* v664 (ios16_wifi7a_0327), DESIGN 243 */
 +	N548_LOG("N663V 0326\n");                             /* v663 (ios16_wifi7a_0326), DESIGN 241: the 0325 literals corrected */
-+	N548_LOG("N736V 0398\n");   /* v736 (0398, ios16_wifi7a_0398): own rw lock, maps do not wait for the GPU; large buffers recycled; no second clear (gpu-port 276) */
++	N548_LOG("N737V 0399\n");   /* v737 (0399, ios16_wifi7a_0399): the state behind a why 4 picture (gpu-port 277) */
 +/* v707 (0369, ios16_wifi7a_0369): op 11 wait repaired and smaller, late intervals by reason, CPU clock and floor */
 +/* v706 (0368, ios16_wifi7a_0368): op 11 waits while an older picture goes the CPU way, claim and lost exact, title row summary */
 +	N548_LOG("N595W wait 150 s\n");                        /* v595: after the log and the UI are up */
@@ -37830,7 +37849,7 @@ index 499bbd6..5cb3bc2 100644
  /* display thread (n10_disp_tick): the 300 s / 600 s snapshots */
  static void
  n480_snap(void)
-@@ -7455,6 +26163,17 @@ n10_disp_final(void)
+@@ -7455,6 +26182,17 @@ n10_disp_final(void)
  			n10_dsslog_final(ub, n);
  		}
  	}
@@ -37848,7 +37867,7 @@ index 499bbd6..5cb3bc2 100644
  #if N481F_ASYNC
  	{                                                       /* v487 N487D (replaces N486D): plain loads and divisions only */
  		uint32_t ru = n485d_run != 0 ? n485d_run : 1u, rc = n485d_rcn != 0 ? n485d_rcn : 1u, hn = n485d_run + n485d_rcn;
-@@ -7598,11 +26317,17 @@ n10_iomfb_publish(void)
+@@ -7598,11 +26336,17 @@ n10_iomfb_publish(void)
  	if (armio != NULL) {
  		IORegistryEntry *node = n10_fb_dt_node(armio, "disp0", "display-subsystem");
  		disp = node != NULL;
@@ -37866,7 +37885,7 @@ index 499bbd6..5cb3bc2 100644
  	IOMobileFramebuffer *fb = OSTypeAlloc(IOMobileFramebuffer);
  	if (fb != NULL && resources != NULL && fb->init() && fb->attach(resources)) {
  		fb_ok = fb->start(resources);
-@@ -7637,6 +26362,13 @@ n10_iomfb_publish(void)
+@@ -7637,6 +26381,13 @@ n10_iomfb_publish(void)
  	OSSafeReleaseNULL(hid);
  	n10_dsslog_trace("N392H publish hid=%d HIDServiceSupport", (int)hid_ok);
  	n10_bt_publish(resources);                      /* v437 button service, before the poll thread call exists */
@@ -37880,7 +37899,7 @@ index 499bbd6..5cb3bc2 100644
  	n10_ts_publish(resources);                      /* v404 touch service + poll thread call */
  #if N474F_BATT || N474F_BATTPROBE
  	n474b_start(resources);                         /* v474 (0142): battery thread call, once */
-@@ -7649,8 +26381,8 @@ n10_iomfb_publish(void)
+@@ -7649,8 +26400,8 @@ n10_iomfb_publish(void)
  	 */
  	bool surf_ok = false;
  	n10_surf_traps[0].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfLock;
@@ -37891,7 +37910,7 @@ index 499bbd6..5cb3bc2 100644
  	n10_surf_traps[3].func = (IOTrap)&IOMobileFramebufferUserClient::n10SurfRelease;
  	n10_surf_lock = IOLockAlloc();
  	n10_surfs = (struct n10_surf *)IOMallocZero(sizeof(struct n10_surf) * N10_SURF_MAX);
-@@ -7692,6 +26424,33 @@ n10_iomfb_publish(void)
+@@ -7692,6 +26443,33 @@ n10_iomfb_publish(void)
  }
  
  /* v402 thread call: single probe + arm if the SwapEnd path has not taken it, then one frame per tick until SwapEnd. */
@@ -37925,7 +37944,7 @@ index 499bbd6..5cb3bc2 100644
  static void
  n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  {
-@@ -7700,6 +26459,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7700,6 +26478,7 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  
  	(void)p0;
  	(void)p1;
@@ -37933,7 +37952,7 @@ index 499bbd6..5cb3bc2 100644
  #if N479F_KBD
  	n480_snap();                                    /* v480: N480K / N480R / N480X at 300 s and 600 s */
  #endif
-@@ -7717,6 +26477,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7717,6 +26496,24 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		nanoseconds_to_absolutetime(N10_DISP_RETRY_NS, &d);
  		n10_disp_retry_at = now + d;
  	}
@@ -37958,7 +37977,7 @@ index 499bbd6..5cb3bc2 100644
  	if (n10_disp_black == NULL) {                   /* v409: black row (BGRA words: A R G B) */
  		uint32_t *row = (uint32_t *)IOMalloc(N10_FB_WIDTH * 4u);
  		if (row != NULL) {
-@@ -7753,6 +26531,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
+@@ -7753,6 +26550,9 @@ n10_disp_tick(thread_call_param_t p0, thread_call_param_t p1)
  		    __atomic_load_n(&n10_disp_armed, __ATOMIC_RELAXED), seen, n10_disp_copies,
  		    __atomic_load_n(&n10_disp_frames, __ATOMIC_RELAXED), __atomic_load_n(&n10_disp_fails, __ATOMIC_RELAXED), re);
  	}

@@ -203,6 +203,7 @@ static dispatch_queue_t n10_aq;
 	NSError *error;
 	BOOL bad = NO;
 
+	n10_sw_gap(t0);
 	n10_sw_run_begin();
 	if (n10_gallium) {
 		n10_lib.begin();        // v692 (gpu-port 109.3): one cache sync after the whole buffer

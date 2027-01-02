@@ -232,6 +232,7 @@ void n10_sw_bad(uint32_t reason);
 void n10_sw_later(uint32_t reason);		// v689 (gpu-port 97.2): a refused item is counted; no stop, in shadow and in live
 uint32_t n10_connection(void);		// v685 (83.1): the process's one connection, 0 = none yet
 void n10_sw_note(const char *line);
+void n10_sw_gap(uint64_t t0);     // v737: before n10_sw_run_begin; t0 = mach time the buffer was submitted
 void n10_sw_run_begin(void);
 void n10_sw_run_end(int failed);
 // v692 (gpu-port 109.1 item 5): the live textures of the library by size, format and use; the 8 largest groups as "N692B mem" lines (12 at most)

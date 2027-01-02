@@ -440,6 +440,87 @@ void n10_sw_run_begin(void)
 	__atomic_store_n(&n10_sw_since, n10_sw_ms(), __ATOMIC_RELEASE);
 }
 
+/*
+ * v737 (gpu-port 277.9 items 1, 2): lines inside an "fps on" window (op 19 place 255 = its number, 0 = none), to the result text only.
+ * N737L w wall/thread n=passes/draws a=create,pass change,draw_vbo,emit,blit,gpu wait,op 11 b=lock,compile,copy,sync,map,free,index,uniforms,
+ * thread handover,state,textures,scanout rest; in 0.1 ms. "emit" is the rest of the draw time, so pass change, draw_vbo, state, textures are inside it.
+ * N737G w gap=start to start end=last end to start arr=last end to submit (below 0: submitted while the last one ran) q=submit to start
+ * cpu=process CPU since the last end; in 0.1 ms. arr large with cpu small = nothing arrived.
+ */
+#define N10_LONG_US     15000u
+#define N10_GAP_US      25000u
+static uint64_t n10_gap_start, n10_gap_end, n10_gap_cpu;
+
+static uint64_t n10_cpu_us(void)
+{
+	struct timespec t = { 0, 0 };
+
+	(void)clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+	return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+// the window's number if one more of this kind of line may go out in it, else 0
+static uint32_t n10_win_line(uint32_t *win, uint32_t *n, uint32_t max)
+{
+	const uint64_t in[2] = { 19u, 255u };
+	uint64_t out[10] = { 0 };
+	const uint32_t w = n10m_call(n10_swconn, N10_SEL_SWITCH, in, 2, out, 10) == 0 ? (uint32_t)out[0] : 0u;
+
+	if (w != *win) {
+		*win = w;
+		*n = 0;
+	}
+	return w != 0u && (*n)++ < max ? w : 0u;
+}
+
+static void n10_win_note(const char *line)
+{
+	const size_t len = strlen(line);
+
+	n10m_log(n10_swconn, N10_SEL_LOG, line, len < N10_LOG_MAX ? len : N10_LOG_MAX);
+}
+
+void n10_sw_gap(uint64_t t0)
+{
+	static uint32_t win, said;
+
+	if (!n10_bb) {
+		return;
+	}
+	mach_timebase_info_data_t tb;
+
+	(void)mach_timebase_info(&tb);
+	const uint64_t now = n10_sw_us(), at = t0 * tb.numer / tb.denom / 1000u, last = n10_gap_start;
+	uint32_t w;
+
+	n10_gap_start = now;
+	if (last != 0u && n10_gap_end != 0u && now - last > N10_GAP_US && (w = n10_win_line(&win, &said, 8u)) != 0u) {
+		char b[120];
+
+		(void)snprintf(b, sizeof(b), "N737G w=%u gap=%llu end=%lld arr=%lld q=%lld cpu=%llu", w, (now - last) / 100u,
+		    (long long)(now - n10_gap_end) / 100, (long long)(at - n10_gap_end) / 100, (long long)(now - at) / 100, (n10_cpu_us() - n10_gap_cpu) / 100u);
+		n10_win_note(b);
+	}
+}
+
+// v: lock, gpu wait, create, compile of n10g_slow as deltas, ns
+static void n10_long_line(uint64_t us, const uint64_t m[N10_M], const uint64_t v[7], uint64_t cop)
+{
+	static uint32_t win, said;
+	uint32_t w;
+
+	if (us < N10_LONG_US || (w = n10_win_line(&win, &said, 24u)) == 0u) {
+		return;
+	}
+	char b[160];
+#define T(x) ((unsigned)((x) / 100u))
+	(void)snprintf(b, sizeof(b), "N737L w=%u %u/%u n=%u/%u a=%u,%u,%u,%u,%u,%u,%u b=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u", w, T(us), T(n10_th_us),
+	    (unsigned)m[0], (unsigned)m[1], T(v[2] / 1000u), T(m[30]), T(m[28]), T(m[14]), T(m[15]), T(v[1] / 1000u), T(m[31]), T(v[0] / 1000u),
+	    T(v[6] / 1000u), T(cop), T(m[19]), T(m[10]), T(m[11]), T(m[12]), T(m[13]), T(m[9]), T(m[27]), T(m[29]), T(m[32]));
+#undef T
+	n10_win_note(b);
+}
+
 /* v691 (105.6): this command buffer's figures; "emit" is the rest of the draw time, mostly Mesa itself */
 static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N10_M])
 {
@@ -507,6 +588,7 @@ static void n10_measure(uint64_t us, uint64_t pass, uint64_t sync, uint64_t m[N1
 	for (uint32_t i = 0; i < 6u; i++) {         // v707 / v708: state, draw_vbo, textures, pass change, scanout's kernel calls, its rest
 		m[27u + i] = c[N10G_NS_STATE + i] / 1000u;
 	}
+	n10_long_line(us, m, v, cop);
 }
 
 /* v692 (109.4), v698: three lines with a running number; 90 pairs at most (v709), of the 300 lines the kernel takes */
@@ -706,6 +788,8 @@ void n10_sw_run_end(int failed)
 	uint64_t m[N10_M];
 
 	n10_measure(us, pass, sync, m);
+	n10_gap_end = n10_sw_us();
+	n10_gap_cpu = n10_cpu_us();
 	n10_damage_end();
 	if (live != 0u) {       // v700 (gpu-port 144.3): this buffer's CPU us, cc + its own time outside the GPU waits; the kernel times the jobs
 		// v707 (gpu-port 178.1 item 2): and in the high half the us this buffer was open (encode before the commit, then until now)
