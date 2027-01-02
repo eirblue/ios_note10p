@@ -21,6 +21,9 @@ void n10g_kinds(uint64_t out[9]);
  * the surface must stay referenced until the texture is released. The library may then clean its CPU cache itself. */
 void n10g_surface_memory(void *texture, void *base, size_t alloc);
 
+/* v740 (gpu-port 280.6 item 4): the process of the front app's surfaces as the kernel last saw it (backboardd only), 0 = none */
+uint32_t n10g_front(void);
+
 /* mapped persistent and coherent; *contents stays valid until release */
 void *n10g_buffer(size_t bytes, void **contents);
 /* 2D with 1..floor(log2(max side))+1 levels; format = MTLPixelFormat 70, 71, 80, 81, 115, 55, 10, 1, 30, 43, 23, 25 or 105; height 0 = 1D (one level) */

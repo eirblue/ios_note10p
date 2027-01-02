@@ -2,11 +2,13 @@
 // connection to the accelerator service.
 #import "N10Metal.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -490,6 +492,31 @@ static void n10_win_note(const char *line)
 	n10m_log(n10_swconn, N10_SEL_LOG, line, len < N10_LOG_MAX ? len : N10_LOG_MAX);
 }
 
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);   // libproc; no header in the iOS SDK
+
+// v740 (gpu-port 280.6 item 4): CPU and runnable time (mach units; runnable counts running too) of a process
+static int n10_rusage(int pid, uint64_t *cpu, uint64_t *run)
+{
+	static int said;
+	struct rusage_info_v4 ri;
+
+	if (pid <= 0) {
+		return 0;
+	}
+	if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) {
+		if (said++ == 0) {
+			char b[64];
+
+			(void)snprintf(b, sizeof(b), "N740P rusage pid=%d errno=%d", pid, errno);
+			n10_win_note(b);
+		}
+		return 0;
+	}
+	*cpu = ri.ri_user_time + ri.ri_system_time;
+	*run = ri.ri_runnable_time;
+	return 1;
+}
+
 void n10_sw_gap(uint64_t t0)
 {
 	static uint32_t win, said;
@@ -504,6 +531,27 @@ void n10_sw_gap(uint64_t t0)
 	uint32_t w;
 
 	n10_gap_start = now;
+	// v740: both processes' figures at every start; [0] the front app, [1] ours
+	static int app_was;
+	static uint64_t cpu_was[2], run_was[2];
+	static int had[2];
+	const int app = n10_lib.front != NULL ? (int)n10_lib.front() : 0;
+	uint64_t cpu[2] = { 0, 0 }, run[2] = { 0, 0 };
+	const int ok[2] = { n10_rusage(app, &cpu[0], &run[0]), n10_rusage((int)getpid(), &cpu[1], &run[1]) };
+	unsigned d[2][2] = { { 0, 0 }, { 0, 0 } };      // CPU and waiting, 0.1 ms
+
+	for (int i = 0; i < 2; i++) {
+		if (ok[i] && had[i] && (i == 1 || app == app_was)) {
+			const uint64_t c = (cpu[i] - cpu_was[i]) * tb.numer / tb.denom / 100000u, r = (run[i] - run_was[i]) * tb.numer / tb.denom / 100000u;
+
+			d[i][0] = (unsigned)c;
+			d[i][1] = (unsigned)(r > c ? r - c : 0u);
+		}
+		cpu_was[i] = cpu[i];
+		run_was[i] = run[i];
+		had[i] = ok[i];
+	}
+	app_was = app;
 	if (last != 0u && n10_gap_end != 0u && now - last > N10_GAP_US && (w = n10_win_line(&win, &said, 24u)) != 0u) {
 		char b[200];
 
@@ -519,6 +567,8 @@ void n10_sw_gap(uint64_t t0)
 			(void)snprintf(b + len, sizeof(b) - len, " k=%u,%u,%u,%u,%u,%u,%u,%u", K(1), K(2), K(3), K(4), K(5), K(6), K(7), K(8));
 #undef K
 		}
+		n10_win_note(b);
+		(void)snprintf(b, sizeof(b), "N740P w=%u app=%d %u/%u bb=%u/%u", w, app, d[0][0], d[0][1], d[1][0], d[1][1]);
 		n10_win_note(b);
 	}
 }

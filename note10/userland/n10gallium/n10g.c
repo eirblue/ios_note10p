@@ -62,13 +62,16 @@ static uint64_t kind_ns[KD_N];                      /* v739 (279.8 item 6): of a
 static __thread unsigned copy_kind = KD_WRITE;     /* of the copy calls in progress */
 #ifndef N10_HOSTSW
 static unsigned kind_of(void *(*fn)(void *));
+static int part_of(void *(*fn)(void *), const void *arg);
 /* per window, who held the library's lock and for how long */
 static struct { pthread_mutex_t lk; uint64_t ns[KD_N], longest; uint32_t n[KD_N], kind; } hold = { .lk = PTHREAD_MUTEX_INITIALIZER };
 static uint32_t window_now(int *lockfree);
 static int lockfree_on(void);
 static int fast3_on(void);                          /* v739 (279.8 item 5): "gpu fast3": the texture cache and the surface sync */
 /* v739 (item 7), per window: small textures from the cache and new, and the surface syncs */
-static struct { uint64_t hit_n, hit_ns, miss_n, miss_ns, sync_n, wait_ns, clean_ns; } st3;
+static struct { uint64_t hit_n, hit_ns, miss_n, miss_ns, sync_n, wait_ns, clean_ns, big_n, big_miss, c4_n, imp_n, imp_again; } st3;
+/* v740 (280.6 item 4): the holds of "other" (leave, finish, rest) and of texture (surface import, view, full-screen, rest) */
+static struct { uint64_t ns[7]; uint32_t n[7]; } part;
 #define ST3(f, v) ((void)__atomic_add_fetch(&st3.f, (v), __ATOMIC_RELAXED))
 static void tc_flush(void);
 #endif
@@ -302,7 +305,13 @@ static int on_thread(void *(*fn)(void *), void *arg)
     if (fair)
         pthread_mutex_unlock(&turn);
     KIND_ADD(kind, let - w0);
+    const int p = part_of(fn, arg);         /* v740: the part of "other" or of texture */
+
     pthread_mutex_lock(&hold.lk);
+    if (p >= 0) {
+        part.n[p]++;
+        part.ns[p] += let - got;
+    }
     hold.n[kind]++;
     hold.ns[kind] += let - got;
     if (let - got > hold.longest) {
@@ -421,6 +430,7 @@ struct texture {
     uint32_t used, copying;             /* v738: a pass, blit or view has had it; copies that run outside the lock */
     uint32_t viewed, keep;              /* v739: a view shares the resource; its bytes if it may be kept on release, else 0 */
     void *cpu;                          /* v739: a surface's memory in this process, if the library may clean it */
+    uint32_t dirty;                     /* v740: kept memory of an earlier texture: cleared before any use but a pass's own clear */
     struct pipe_resource *r;
     struct pipe_sampler_view *view;
 };
@@ -651,6 +661,17 @@ static int reserve_left(uint64_t need)
 }
 
 #ifndef N10_HOSTSW
+static uint32_t front_now, low_now, keepbig_now = 1u, op19_ok;  /* v740: from op 19 place 255 */
+static int keepbig_on(void);
+/*
+ * v740 (gpu-port 280.6 items 1, 2): full-screen textures (8 MB or more, one level, ours, no surface, no view) are kept too: 3 at most, for
+ * 6 s, and without the CPU's clear. What is taken again is "dirty": the next pass that draws into it clears it on the GPU whatever its load
+ * action says, and every other first use (sampled, copied, mapped, viewed) clears it first; so no byte of the old texture is ever read.
+ * Only in the process op 19 answers (backboardd), which also says when memory is low: then, and after 6 s, they go back.
+ */
+#define TC_BIG_ONE  (8u << 20)
+#define TC_BIG_N    3u
+#define TC_BIG_NS   6000000000ull
 /*
  * v739 (gpu-port 279.8 item 1): a released texture of up to 256 KB (ours, never a surface, no view of it) keeps its resource, with its
  * buffer and mapping, for the next one of the same format, size and levels: no kernel call for either. It is given out again only when every
@@ -659,8 +680,10 @@ static int reserve_left(uint64_t need)
 #define TC_ONE  (256u << 10)
 #define TC_ALL  (8u << 20)
 #define TC_N    256u
-static struct { struct pipe_resource *r; uint32_t format, width, height, levels, bytes; uint64_t mark, at; } tc[TC_N];
-static uint64_t tc_bytes, tc_clock;
+static struct { struct pipe_resource *r; uint32_t format, width, height, levels, bytes; uint64_t mark, at, until; } tc[TC_N];
+static uint64_t tc_bytes, tc_clock;         /* tc_bytes: of the small ones */
+static uint32_t tc_big;
+static int tc_armed;
 
 static uint32_t tc_size(uint32_t width, uint32_t height, uint32_t bpp, uint32_t levels)
 {
@@ -669,19 +692,35 @@ static uint32_t tc_size(uint32_t width, uint32_t height, uint32_t bpp, uint32_t 
     return n && n <= TC_ONE ? (uint32_t)n : 0u;
 }
 
+static uint32_t tc_big_size(uint32_t width, uint32_t height, uint32_t bpp, uint32_t levels)
+{
+    const uint64_t n = (uint64_t)width * height * bpp;
+
+    return levels == 1u && n >= TC_BIG_ONE && n < 0x40000000u ? (uint32_t)n : 0u;
+}
+
+/* off the list; the caller has the reference or drops it */
+static void tc_count_off(unsigned i)
+{
+    if (tc[i].bytes >= TC_BIG_ONE)
+        tc_big--;
+    else
+        tc_bytes -= tc[i].bytes;
+}
+
 static void tc_drop(unsigned i)
 {
-    tc_bytes -= tc[i].bytes;
+    tc_count_off(i);
     pipe_resource_reference(&tc[i].r, NULL);
 }
 
-/* the oldest kept one goes: 1, none kept: 0 */
-static int tc_oldest(void)
+/* the oldest kept one of the class (0 small, 1 full-screen, -1 any) goes: 1, none kept: 0 */
+static int tc_oldest(int big)
 {
     int old = -1;
 
     for (unsigned i = 0; i < TC_N; i++)
-        if (tc[i].r && (old < 0 || tc[i].at < tc[old].at))
+        if (tc[i].r && (big < 0 || (tc[i].bytes >= TC_BIG_ONE) == big) && (old < 0 || tc[i].at < tc[old].at))
             old = (int)i;
     if (old >= 0)
         tc_drop((unsigned)old);
@@ -690,22 +729,65 @@ static int tc_oldest(void)
 
 static void tc_flush(void)
 {
-    while (tc_oldest())
+    while (tc_oldest(-1))
         ;
+}
+
+/* the full-screen ones that are too old, or all of them when memory is low or the switch is off */
+static void tc_age(uint64_t now)
+{
+    const int all = __atomic_load_n(&low_now, __ATOMIC_RELAXED) || !keepbig_on();
+
+    for (unsigned i = 0; tc_big && i < TC_N; i++)
+        if (tc[i].r && tc[i].bytes >= TC_BIG_ONE && (all || now >= tc[i].until))
+            tc_drop(i);
+}
+
+static void tc_tick(void *unused);
+
+static void *tc_tick_run(void *arg)
+{
+    tc_age(now_ns());
+    if (!tc_big)
+        tc_armed = 0;
+    *(int *)arg = tc_armed;
+    return NULL;
+}
+
+/* once a second while a full-screen one is kept (the process may be idle) */
+static void tc_arm(void)
+{
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1000000000), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, tc_tick);
+}
+
+static void tc_tick(void *unused)
+{
+    int more = 1;
+
+    (void)unused;
+    (void)window_now(NULL);
+    if (on_thread(tc_tick_run, &more) || more)
+        tc_arm();
 }
 
 /* takes the released texture's reference */
 static void tc_put(struct texture *o)
 {
     int at = -1;
+    const int big = o->keep >= TC_BIG_ONE;
 
-    while (tc_bytes + o->keep > TC_ALL && tc_oldest())
+    if (big) {
+        tc_age(now_ns());
+        if (!keepbig_on() || __atomic_load_n(&low_now, __ATOMIC_RELAXED))
+            return;
+    }
+    while (big ? tc_big >= TC_BIG_N && tc_oldest(1) : tc_bytes + o->keep > TC_ALL && tc_oldest(0))
         ;
     for (unsigned i = 0; i < TC_N && at < 0; i++)
         if (!tc[i].r)
             at = (int)i;
     if (at < 0) {
-        (void)tc_oldest();
+        (void)tc_oldest(-1);
         for (unsigned i = 0; i < TC_N && at < 0; i++)
             if (!tc[i].r)
                 at = (int)i;
@@ -721,7 +803,16 @@ static void tc_put(struct texture *o)
     tc[at].bytes = o->keep;
     tc[at].mark = n10_drm_mark();
     tc[at].at = ++tc_clock;
-    tc_bytes += o->keep;
+    if (big) {
+        tc[at].until = now_ns() + TC_BIG_NS;
+        tc_big++;
+        if (!tc_armed) {
+            tc_armed = 1;
+            tc_arm();
+        }
+    } else {
+        tc_bytes += o->keep;
+    }
 }
 
 static int tc_clear(struct pipe_resource *r, uint32_t bpp)
@@ -743,16 +834,41 @@ static int tc_clear(struct pipe_resource *r, uint32_t bpp)
     return 1;
 }
 
-/* a kept resource of this kind, cleared, or NULL; "height" as the texture object has it (a 1D one: 1) */
-static struct pipe_resource *tc_take(uint32_t format, uint32_t width, uint32_t height, uint32_t levels, uint32_t bpp)
+/* a hint for n10g_texture, read without the lock: 1 = a full-screen one of this kind is kept */
+static int tc_has(uint32_t format, uint32_t width, uint32_t height)
+{
+    for (unsigned i = 0; i < TC_N; i++)
+        if (tc[i].r && tc[i].bytes >= TC_BIG_ONE && tc[i].format == format && tc[i].width == width && tc[i].height == height)
+            return 1;
+    return 0;
+}
+
+/* before any use of a texture but a pass's own clear: 1 = no old byte is left in it */
+static int undirty(struct texture *t)
+{
+    if (t && t->kind == K_TEXTURE && t->dirty) {
+        if (!tc_clear(t->r, t->bpp))
+            return 0;
+        t->dirty = 0;
+    }
+    return 1;
+}
+
+/* a kept resource of this kind, or NULL; "height" as the texture object has it (a 1D one: 1). A small one is cleared, a full-screen one
+ * is handed out as it is and "*dirty" set */
+static struct pipe_resource *tc_take(uint32_t format, uint32_t width, uint32_t height, uint32_t levels, uint32_t bpp, uint32_t *dirty)
 {
     for (unsigned i = 0; i < TC_N; i++)
         if (tc[i].r && tc[i].format == format && tc[i].width == width && tc[i].height == height && tc[i].levels == levels &&
             tc[i].mark <= n10_drm_done()) {
             struct pipe_resource *r = tc[i].r;
 
+            tc_count_off(i);
             tc[i].r = NULL;
-            tc_bytes -= tc[i].bytes;
+            if (tc[i].bytes >= TC_BIG_ONE) {
+                *dirty = 1;
+                return r;
+            }
             if (tc_clear(r, bpp))
                 return r;
             pipe_resource_reference(&r, NULL);
@@ -760,6 +876,8 @@ static struct pipe_resource *tc_take(uint32_t format, uint32_t width, uint32_t h
         }
     return NULL;
 }
+#else
+#define undirty(t) 1
 #endif
 
 static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t height, uint32_t levels)
@@ -797,24 +915,34 @@ static struct texture *texture_new(uint32_t format, uint32_t width, uint32_t hei
     const uint64_t t0 = now_ns();
 
     o->keep = fast3_on() ? tc_size(width, one ? 0 : height, bpp, levels) : 0u;
+    if (!o->keep && !one && keepbig_on())
+        o->keep = tc_big_size(width, height, bpp, levels);
+    if (tc_big)
+        tc_age(t0);
     if (o->keep && !one)                                    /* a 1D one has other bind flags: not kept */
-        o->r = tc_take(format, width, height, levels, bpp);
+        o->r = tc_take(format, width, height, levels, bpp, &o->dirty);
     else
         o->keep = 0;
     if (o->r) {
         listed(o);
-        ST3(hit_n, 1u);
-        ST3(hit_ns, now_ns() - t0);
+        if (o->keep >= TC_BIG_ONE) {
+            ST3(big_n, 1u);
+        } else {
+            ST3(hit_n, 1u);
+            ST3(hit_ns, now_ns() - t0);
+        }
         return o;
     }
 #endif
     o->r = gpu->resource_create(gpu, &t);
 #ifndef N10_HOSTSW
-    if (!o->r && tc_bytes) {                                /* the kept ones may hold what is missing */
+    if (!o->r && (tc_bytes || tc_big)) {                                /* the kept ones may hold what is missing */
         tc_flush();
         o->r = gpu->resource_create(gpu, &t);
     }
-    if (o->keep) {
+    if (o->keep >= TC_BIG_ONE) {
+        ST3(big_miss, 1u);
+    } else if (o->keep) {
         ST3(miss_n, 1u);
         ST3(miss_ns, now_ns() - t0);
     }
@@ -859,7 +987,8 @@ __attribute__((visibility("default"))) void *n10g_texture(uint32_t format, uint3
     uint32_t bpp = 0;
 
     (void)format_of(format, &bpp);
-    if (!fast3_on() || !tc_size(width, height, bpp, levels))
+    if ((!fast3_on() || !tc_size(width, height, bpp, levels)) &&
+        !(levels == 1u && keepbig_on() && tc_has(format, width, height)))
         ready_for(&c, KD_TEXTURE, format, width, height, levels);
 #endif
     return on_thread(texture_run, &c) ? NULL : c.result;
@@ -966,6 +1095,10 @@ static void *view_run(void *arg)
         ok |= (t->format == pairs[i][0] && c->format == pairs[i][1]) || (t->format == pairs[i][1] && c->format == pairs[i][0]);
     if (!ok || !(o = calloc(1, sizeof(*o))))
         return NULL;
+    if (!undirty((struct texture *)t)) {    /* v740 */
+        free(o);
+        return NULL;
+    }
     o->kind = K_TEXTURE;
     o->width = t->width;
     o->height = t->height;
@@ -1031,6 +1164,12 @@ static void *copy_run(void *arg)
     if (t->copying || !(c->write && t->levels == 1u && !c->level && !c->x && !c->y && c->w == t->width && c->h == t->height))
         (void)n10_drm_drain();
 #endif
+#ifndef N10_HOSTSW
+    if (c->write && t->levels == 1u && !c->level && !c->x && !c->y && c->w == t->width && c->h == t->height)
+        t->dirty = 0;                   /* v740: every byte is written */
+#endif
+    if (!undirty(t))
+        return NULL;
     u_box_2d(c->x, c->y, c->w, c->h, &box);
     if (c->write) {
         gctx->texture_subdata(gctx, t->r, c->level, PIPE_MAP_WRITE, &box, c->data, c->row, 0);
@@ -1104,7 +1243,7 @@ static void *map_run(void *arg)
         return NULL;
     if (t->height == 1 && c->h == 1 && !c->row)
         c->row = (size_t)c->w * t->bpp;
-    if (!gctx || t->surface || t->depth || (c->write && t->used) || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
+    if (!gctx || t->surface || t->depth || t->dirty || (c->write && t->used) || !inside(t, c->level, c->x, c->y, c->w, c->h) ||
         c->row < (size_t)c->w * t->bpp)
         return NULL;                    /* the locked way refuses or does it */
     n10_drm_place = c->write ? N10_PW_WRITE : N10_PW_READ;
@@ -1685,7 +1824,7 @@ static void *release_run(void *arg)
             drop_later(o);              /* v692: the list holds no released texture; v703: the others stay */
         pipe_sampler_view_reference(&o->view, NULL);
 #ifndef N10_HOSTSW
-        if (o->keep && !o->viewed && o->r && fast3_on())
+        if (o->keep && !o->viewed && o->r && (o->keep >= TC_BIG_ONE ? keepbig_on() : fast3_on()))
             tc_put(o);
 #endif
         pipe_resource_reference(&o->r, NULL);
@@ -1731,6 +1870,8 @@ static struct pass_state ps;
 
 static struct pipe_sampler_view *view_of(struct texture *t)
 {
+    if (!undirty(t))                    /* v740: no view = nothing to read */
+        return NULL;
     if (!t->view) {
         struct pipe_sampler_view v;
         u_sampler_view_default_template(&v, t->r, object_format(t));
@@ -2104,6 +2245,7 @@ struct pass_call { struct n10g_pass *p; int result; };
 static struct {
     uint32_t open, n, gen;            /* v693: gen counts n10g_begin and n10g_end */
     struct texture *t[64];
+    uint64_t mark[64];                /* v740: not 0: left behind by a command buffer, synced when its jobs up to here have ended */
 } later;
 static uint32_t live_forced;           /* v693: C47 (e) */
 
@@ -2142,6 +2284,7 @@ static void surf_sync(struct texture *t, uint32_t dir)
     if (bytes >= N10_CLEAN_MIN) {
         struct clean_call c = { (uintptr_t)t->cpu, (size_t)(bytes / 64u) };
 
+        ST3(c4_n, 1u);
         __asm__ volatile("dsb sy" : : : "memory");
         dispatch_apply_f(4u, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &c, clean_run);
         dir |= N10_SURF_CLEANED;
@@ -2172,6 +2315,15 @@ static void after_sync(struct texture *t)
 }
 #endif
 
+#ifndef N10_HOSTSW
+static void later_off(uint32_t i)
+{
+    later.n--;
+    later.t[i] = later.t[later.n];
+    later.mark[i] = later.mark[later.n];
+}
+#endif
+
 static void flush_later(void)
 {
 #ifndef N10_HOSTSW
@@ -2195,7 +2347,7 @@ static void drop_later(struct texture *t)
         if (later.t[i] == t) {
             t->cpu = NULL;              /* v739: a released texture: the kernel's own loop, which holds the memory */
             after_sync(t);
-            later.t[i] = later.t[--later.n];
+            later_off(i);
             return;
         }
 #else
@@ -2211,9 +2363,12 @@ static void after_gpu(struct texture *t)
     t->mine = 0;
     if (!old_sync() && __atomic_load_n(&later.open, __ATOMIC_ACQUIRE)) {
         for (uint32_t i = 0; i < later.n; i++)
-            if (later.t[i] == t)
+            if (later.t[i] == t) {
+                later.mark[i] = 0;      /* v740: this command buffer's again */
                 return;
+            }
         if (later.n < 64u) {
+            later.mark[later.n] = 0;
             later.t[later.n++] = t;
             return;
         }
@@ -2328,7 +2483,7 @@ __attribute__((visibility("default"))) uint32_t n10g_l3(void)
 static __thread uint64_t cb_t0, cb_slow[6], cb_map, cb_maps, cb_map_kb;
 
 /* v738: op 19 place 255: out[0] = the "fps on" window, out[1] = the switches: low 2 bits "gpu lockfree" (2 = off), bit 2 "gpu fast3"
- * off. Asked at most every 50 ms. */
+ * off; v740: bit 3 free memory low, bit 4 "gpu keepbig" off; out[2] = the front app's pid. Asked at most every 50 ms. */
 static uint32_t win_now, lockfree_now = 1u, fast3_now = 1u;
 
 static uint32_t window_now(int *lockfree)
@@ -2344,6 +2499,10 @@ static uint32_t window_now(int *lockfree)
             __atomic_store_n(&win_now, (uint32_t)out[0], __ATOMIC_RELAXED);
             __atomic_store_n(&lockfree_now, (out[1] & 3u) == 2u ? 0u : 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&fast3_now, out[1] & 4u ? 0u : 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&low_now, out[1] & 8u ? 1u : 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&keepbig_now, out[1] & 16u ? 0u : 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&front_now, (uint32_t)out[2], __ATOMIC_RELAXED);
+            __atomic_store_n(&op19_ok, 1u, __ATOMIC_RELAXED);
         }
     }
     if (lockfree)
@@ -2365,6 +2524,12 @@ static int fast3_on(void)
     return (int)__atomic_load_n(&fast3_now, __ATOMIC_RELAXED);
 }
 
+static int keepbig_on(void)
+{
+    (void)window_now(NULL);
+    return __atomic_load_n(&op19_ok, __ATOMIC_RELAXED) && __atomic_load_n(&keepbig_now, __ATOMIC_RELAXED);
+}
+
 /* v738 (gpu-port 278.5 item 7): when a window has ended, who held the library's lock in it: calls and time in 0.1 ms by kind
  * (buffer, texture, write, read, release, pipeline, pass, other), and the longest hold with its kind */
 static void hold_line(void)
@@ -2372,7 +2537,8 @@ static void hold_line(void)
     static uint32_t window;
     const uint32_t w = window_now(NULL);
     uint64_t ns[KD_N], longest;
-    uint32_t n[KD_N], kind, was;
+    uint32_t n[KD_N], kind, was, pn[7];
+    uint64_t pns[7];
     char text[160];
 
     pthread_mutex_lock(&hold.lk);
@@ -2391,6 +2557,9 @@ static void hold_line(void)
     memset(hold.ns, 0, sizeof(hold.ns));
     memset(hold.n, 0, sizeof(hold.n));
     hold.longest = 0;
+    memcpy(pns, part.ns, sizeof(pns));
+    memcpy(pn, part.n, sizeof(pn));
+    memset(&part, 0, sizeof(part));
     pthread_mutex_unlock(&hold.lk);
     if (!was)
         return;
@@ -2403,9 +2572,16 @@ static void hold_line(void)
 #define X(f) (unsigned long long)__atomic_exchange_n(&st3.f, 0u, __ATOMIC_RELAXED)
     const unsigned long long hn = X(hit_n), ht = X(hit_ns), mn = X(miss_n), mt = X(miss_ns), sn = X(sync_n), wt = X(wait_ns), ct = X(clean_ns);
 
-    snprintf(text, sizeof(text), "N739C w=%u hit=%llu/%llu miss=%llu/%llu sync=%llu/%llu/%llu", was, hn, ht / 100000u, mn, mt / 100000u, sn,
-             wt / 100000u, ct / 100000u);
+    const unsigned long long bh = X(big_n), bm = X(big_miss), c4 = X(c4_n), in = X(imp_n), ia = X(imp_again);
+
+    snprintf(text, sizeof(text), "N739C w=%u hit=%llu/%llu miss=%llu/%llu sync=%llu/%llu/%llu c4=%llu imp=%llu/%llu big=%llu/%llu", was, hn,
+             ht / 100000u, mn, mt / 100000u, sn, wt / 100000u, ct / 100000u, c4, in, ia, bh, bm);
 #undef X
+    note(text);
+    /* count/0.1 ms: o= leave, finish, rest; t= surface import, view, full-screen, rest */
+#define P(i) pn[i], (uint32_t)(pns[i] / 100000u)
+    snprintf(text, sizeof(text), "N740H w=%u o=%u/%u,%u/%u,%u/%u t=%u/%u,%u/%u,%u/%u,%u/%u", was, P(0), P(1), P(2), P(3), P(4), P(5), P(6));
+#undef P
     note(text);
 }
 
@@ -2524,12 +2700,15 @@ static void *leave_run(void *arg)
         l3_scanned = 1;
     }
     /* v703 (160.2 item 6): with L3 live a buffer without a granted queued copy ends here */
-    if (!later.n && n10_drm_queued() && !n10_drm_bad_after(l3_prev) && (!l3 || l3_taken)) {
+    if ((!later.n || l3) && n10_drm_queued() && !n10_drm_bad_after(l3_prev) && (!l3 || l3_taken)) {
         l3_scanned = 0;
         c->from = l3_prev;
         c->mark = l3_prev = n10_drm_mark();
         c->job = (uint32_t)n10_drm_last_job();
         c->result = 1;
+        for (uint32_t i = 0; i < later.n; i++)  /* v740 (280.6 item 3): finish_run syncs them, after the wait without the lock */
+            if (!later.mark[i])
+                later.mark[i] = c->mark;
     } else {
         int bad = 0;
 
@@ -2544,6 +2723,18 @@ static void *finish_run(void *arg)
     struct later_call *c = arg;
 
     c->result = n10_drm_wait_to(c->from, c->mark);
+    for (uint32_t i = 0; i < later.n;) {
+        struct texture *t = later.t[i];
+
+        if (!later.mark[i] || later.mark[i] > c->mark) {
+            i++;
+            continue;
+        }
+        later_off(i);
+        after_sync(t);
+        if (c->result)
+            t->synced = t->mine = 0;        /* seeded and drawn count only after good jobs */
+    }
     if (c->result) {
         failed_before = 1;
         context_again();
@@ -2703,6 +2894,23 @@ static void *surface_run(void *arg)
     char text[96];
     const enum pipe_format f = format_of(c->format, &bpp);
 
+    {                                       /* v740 (280.6 item 4): the same IOSurface again in this window (64 ids) */
+        static uint32_t ids[64], next, window;
+        const uint32_t w = window_now(NULL);
+        unsigned i = 0;
+
+        if (w != window) {
+            window = w;
+            memset(ids, 0, sizeof(ids));
+        }
+        while (i < 64u && ids[i] != (uint32_t)c->bytes)
+            i++;
+        ST3(imp_n, 1u);
+        if (i < 64u)
+            ST3(imp_again, 1u);
+        else
+            ids[next++ % 64u] = (uint32_t)c->bytes;
+    }
     refused_stage = 2;
     if ((c->format != 70 && c->format != 80 && c->format != 81 && c->format != 115) || !c->width || !c->height ||
         c->width > 4096 || c->height > 4096 || up() || !(o = calloc(1, sizeof(*o))))
@@ -2922,10 +3130,17 @@ static void *pass_run(void *arg)
     sync_surfaces(p, N10_SURF_BEFORE_GPU);
     const uint64_t t0 = now_ns();
 #endif
+    uint32_t wiped = 0;                 /* v740: dirty targets this pass clears */
     for (unsigned t = 0; t < count; t++)
-        if (ps.target[t] && !p->load[t]) {
-            const union pipe_color_union back = { .f = { p->clear[t][0], p->clear[t][1], p->clear[t][2], p->clear[t][3] } };
+        if (ps.target[t] && (!p->load[t] || ps.target[t]->dirty)) {
+            union pipe_color_union back = { .f = { 0, 0, 0, 0 } };
+
+            if (!p->load[t])
+                back = (union pipe_color_union){ .f = { p->clear[t][0], p->clear[t][1], p->clear[t][2], p->clear[t][3] } };
             gctx->clear(gctx, PIPE_CLEAR_COLOR0 << t, NULL, &back, 1.0, 0);
+            if (ps.target[t]->dirty)
+                wiped |= 1u << t;
+            ps.target[t]->dirty = 0;
         }
     counted[N10G_NS_PCHG] += T_NS() - pc0;
     for (uint32_t i = 0; i < p->ndraws; i++)
@@ -2950,6 +3165,9 @@ static void *pass_run(void *arg)
     (void)wanted;
 #endif
     failed_before = p->status != N10_ST_DONE;
+    for (unsigned t = 0; wiped && t < count; t++)
+        if (failed_before && (wiped >> t & 1u))
+            ps.target[t]->dirty = 1;    /* v740: the clear may not have run */
 #ifndef N10_HOSTSW
     pass_ns += now_ns() - t0;
     for (unsigned t = 0; t < N10G_TARGETS; t++)
@@ -3043,6 +3261,8 @@ static void *blit_run(void *arg)
         return NULL;
 #endif
     n10_drm_last_status = N10_ST_DONE;
+    if (!undirty(s) || !undirty(d))     /* v740 */
+        return NULL;
 #ifndef N10_HOSTSW
     if (!c->scan || d->surface) {       /* v699: the panel copy's source was just drawn by the GPU: no CPU line to clean */
         sync_one(s, N10_SURF_BEFORE_GPU);
@@ -3214,7 +3434,7 @@ static void scanout_do(void)
         struct texture *t = later.t[i];
         uint64_t in[2] = { 11, 0 }, out[10] = { 0 };
 
-        if (t->width != 1125u || t->height != 2436u || t->bpp != 4u)
+        if (later.mark[i] || t->width != 1125u || t->height != 2436u || t->bpp != 4u)   /* v740: an earlier buffer's is not shown */
             continue;
         const uint32_t id = n10_drm_surface_id(t->surface);
 
@@ -3270,7 +3490,7 @@ static void scanout_do(void)
             in[1] = id | f << 16 | n10_drm_last_job() << 32;
             if (!sc_call(in, out) && out[0]) {
                 if (later.n && later.t[i] == t) {
-                    later.t[i] = later.t[--later.n];
+                    later_off(i);
                     t->synced = t->seeded;
                     t->mine = t->drawn;
                 }
@@ -3282,7 +3502,7 @@ static void scanout_do(void)
         in[0] = 12;
         in[1] = id | f << 16 | (c.result == 0 && !n10_drm_bad_after(l3_prev) ? n10_drm_last_job() : 0) << 32;
         if (!sc_call(in, out) && out[0] && later.n && later.t[i] == t) {
-            later.t[i] = later.t[--later.n];    /* no sync: as after_sync without the call */
+            later_off(i);                       /* no sync: as after_sync without the call */
             t->synced = t->seeded;
             t->mine = t->drawn;
         }
@@ -3344,6 +3564,16 @@ __attribute__((visibility("default"))) void n10g_surface_memory(void *texture, v
     if (t && t->kind == K_TEXTURE && t->surface && base && !((uintptr_t)base & 4095u) &&
         n10_drm_surf_bytes(t->surface) == (((uint64_t)alloc + 4095u) & ~4095ull))
         t->cpu = base;
+#endif
+}
+
+__attribute__((visibility("default"))) uint32_t n10g_front(void)
+{
+#ifdef N10_HOSTSW
+    return 0;
+#else
+    (void)window_now(NULL);
+    return __atomic_load_n(&front_now, __ATOMIC_RELAXED);
 #endif
 }
 
@@ -3443,5 +3673,29 @@ static unsigned kind_of(void *(*fn)(void *))
     if (fn == pass_run || fn == blit_timed)
         return KD_PASS;
     return KD_OTHER;
+}
+
+/* v740: 0 leave, 1 finish, 2 other rest, 3 surface import, 4 view, 5 full-screen texture, 6 texture rest, -1 none of these */
+static int part_of(void *(*fn)(void *), const void *arg)
+{
+    const unsigned kind = kind_of(fn);
+
+    if (kind == KD_OTHER)
+        return fn == leave_run ? 0 : fn == finish_run ? 1 : 2;
+    if (kind != KD_TEXTURE)
+        return -1;
+    if (fn == surface_run || fn == surface_again)
+        return 3;
+    if (fn == view_run)
+        return 4;
+    if (fn == texture_run) {
+        const struct make_call *m = arg;
+        uint32_t bpp = 0;
+
+        (void)format_of(m->format, &bpp);
+        if ((uint64_t)m->width * m->height * bpp >= TC_BIG_ONE)
+            return 5;
+    }
+    return 6;
 }
 #endif
