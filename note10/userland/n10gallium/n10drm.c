@@ -50,7 +50,7 @@ static uint32_t nbad;
  */
 static uint64_t slow_v[6];
 static unsigned comp_depth;
-uint64_t n10_drm_maps, n10_drm_map_kb;
+uint64_t n10_drm_maps, n10_drm_map_kb, n10_drm_map_max_ns;
 uint32_t n10_comp_tag, n10_comp_draw, n10_comp_listed;
 struct n10_comp_rec n10_comp_list[N10_COMP_LIST];
 
@@ -484,7 +484,9 @@ void *n10_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, uint6
     }
     const uint64_t t0 = slow_ns();
     bos[i].map = n10k_map((uint32_t)i, bos[i].bytes);
-    n10_drm_map_ns += slow_ns() - t0;
+    const uint64_t took = slow_ns() - t0;
+    n10_drm_map_ns += took;
+    n10_drm_map_max_ns = took > n10_drm_map_max_ns ? took : n10_drm_map_max_ns;
     n10_drm_maps++;
     n10_drm_map_kb += bos[i].bytes / 1024u;
     if (!bos[i].map) {

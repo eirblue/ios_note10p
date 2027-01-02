@@ -1853,13 +1853,13 @@ static void cb_end(void)
         (void)__atomic_add_fetch(&lines, 1u, __ATOMIC_RELAXED);
     }
     n10_drm_slow(s);
-    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu/%lluk comp=%llu/%llu map=%llu/%llu/%lluk",
+    snprintf(text, sizeof(text), "N703U cb us=%llu wait=%llu bo=%llu/%llu/%lluk comp=%llu/%llu map=%llu/%llu/%lluk/%lluus",
              (unsigned long long)us,
              (unsigned long long)((s[0] - cb_slow[0]) / 1000u), (unsigned long long)(s[2] - cb_slow[2]),
              (unsigned long long)((s[1] - cb_slow[1]) / 1000u), (unsigned long long)((s[3] - cb_slow[3]) / 1024u),
              (unsigned long long)(s[4] - cb_slow[4]), (unsigned long long)((s[5] - cb_slow[5]) / 1000u),
              (unsigned long long)((n10_drm_map_ns - cb_map) / 1000000u), (unsigned long long)(n10_drm_maps - cb_maps),
-             (unsigned long long)(n10_drm_map_kb - cb_map_kb));
+             (unsigned long long)(n10_drm_map_kb - cb_map_kb), (unsigned long long)(n10_drm_map_max_ns / 1000u));
     note(text);
 }
 #endif
@@ -1872,6 +1872,7 @@ __attribute__((visibility("default"))) void n10g_begin(void)
     cb_map = n10_drm_map_ns;
     cb_maps = n10_drm_maps;
     cb_map_kb = n10_drm_map_kb;
+    n10_drm_map_max_ns = 0;
 #endif
     (void)__atomic_add_fetch(&later.gen, 1u, __ATOMIC_ACQ_REL);
     (void)__atomic_add_fetch(&later.open, 1u, __ATOMIC_ACQ_REL);

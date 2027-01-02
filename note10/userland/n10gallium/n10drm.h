@@ -60,7 +60,7 @@ void n10_comp_end(unsigned long long *from);
 /* v735 (gpu-port 275.7): buffers mapped and their KiB; and which shaders are compiled: the tag the caller set before (a hash
  * of the shader; at a draw, of the bound pipeline's fragment shader) with the time taken */
 #define N10_COMP_LIST 40u
-extern uint64_t n10_drm_maps, n10_drm_map_kb;
+extern uint64_t n10_drm_maps, n10_drm_map_kb, n10_drm_map_max_ns;      /* v736: the longest map call since n10g_begin */
 extern uint32_t n10_comp_tag, n10_comp_draw, n10_comp_listed;
 extern struct n10_comp_rec { uint32_t tag, draw, us; } n10_comp_list[N10_COMP_LIST];
 
